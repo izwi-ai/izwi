@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::debug;
 
+use crate::api::request_context::WebSocketSession;
 use crate::app::openai_realtime::{run_session, SessionKind, SessionSpec};
 use crate::state::AppState;
 
@@ -337,17 +338,27 @@ pub(crate) async fn handle_socket(
     correlation_id: String,
     query: CallParams,
     bound_session: Option<Value>,
+    audit: WebSocketSession,
 ) {
     let start = match tokio::time::timeout(START_TIMEOUT, read_start(&mut socket)).await {
         Ok(Some(Ok(start))) => start,
-        Ok(Some(Err(message))) => return refuse(&mut socket, None, &message).await,
-        Ok(None) => return,
-        Err(_) => return refuse(&mut socket, None, "No `start` frame arrived in time.").await,
+        Ok(Some(Err(message))) => {
+            audit.fail("invalid_call");
+            return refuse(&mut socket, None, &message).await;
+        }
+        Ok(None) => return audit.end("client_disconnected"),
+        Err(_) => {
+            audit.fail("start_timeout");
+            return refuse(&mut socket, None, "No `start` frame arrived in time.").await;
+        }
     };
     let params = start.params.over(query);
     let spec = match params.session_spec(bound_session) {
         Ok(spec) => spec,
-        Err(message) => return refuse(&mut socket, Some(&start.stream_sid), &message).await,
+        Err(message) => {
+            audit.fail("invalid_call");
+            return refuse(&mut socket, Some(&start.stream_sid), &message).await;
+        }
     };
     debug!(
         stream_sid = %start.stream_sid,
@@ -376,7 +387,7 @@ pub(crate) async fn handle_socket(
         frames,
         own_events.map(|event: String| Ok(Message::Text(event.into()))),
     );
-    run_session(sink, events, state, correlation_id, spec).await;
+    run_session(sink, events, state, correlation_id, spec, audit).await;
 }
 
 #[cfg(test)]

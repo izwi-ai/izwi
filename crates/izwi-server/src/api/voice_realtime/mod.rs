@@ -18,6 +18,7 @@ async fn ws_upgrade(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
 ) -> Response {
+    let audit = ctx.websocket_session();
     let correlation_id = ctx.correlation_id;
-    ws.on_upgrade(move |socket| voice_realtime::handle_socket(socket, state, correlation_id))
+    ws.on_upgrade(move |socket| voice_realtime::handle_socket(socket, state, correlation_id, audit))
 }

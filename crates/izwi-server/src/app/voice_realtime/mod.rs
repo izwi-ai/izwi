@@ -41,6 +41,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::api::openai::tool_calls::{parse_answer, ToolCallFormat, ToolCallParser};
+use crate::api::request_context::WebSocketSession;
 use crate::app::agent_runtime::{
     cancel_follows, cancel_with, drive_turn, finish_name, ChatAgentBackend, ConversationSummary,
     ThreadMemory, TurnTrace,
@@ -58,6 +59,7 @@ use crate::app::realtime_transport::{
     wav_bytes_from_pcm16_mono, ClientPcm16Frame, OutboundClass, OutboundEnqueueError, OutboundItem,
     OutboundLimits, OutboundMailbox, OutboundMessage,
 };
+use crate::app::realtime_transport::{report_session_end, SocketEnd};
 use crate::app::voice_reply::{SegmentJoiner, SpeechSegmenter, SpokenLedger};
 use crate::app::voice_tools::{function_call_message, PendingFunctionCalls, VoiceTools};
 use crate::ids::new_uuid;
@@ -1204,7 +1206,12 @@ fn encode_assistant_audio_binary_frame(
     out
 }
 
-pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_id: String) {
+pub async fn handle_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    correlation_id: String,
+    audit: WebSocketSession,
+) {
     let Some(_session_permit) = state.try_acquire_realtime_session() else {
         let _ = socket
             .send(Message::Text(
@@ -1224,7 +1231,7 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
                 reason: "realtime_session_capacity".into(),
             })))
             .await;
-        return;
+        return audit.fail("session_capacity");
     };
 
     let (ws_tx, mut ws_rx) = socket.split();
@@ -1244,7 +1251,7 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
     let mut actor_tick = tokio::time::interval(SESSION_ACTOR_TICK);
     actor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     actor_tick.tick().await;
-    loop {
+    let end = loop {
         conn.sync_voice_phase();
         let result = tokio::select! {
             result = ws_rx.next() => result,
@@ -1272,13 +1279,13 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
             }
         };
         let Some(result) = result else {
-            break;
+            break SocketEnd::ClientDisconnected;
         };
         let message = match result {
             Ok(message) => message,
             Err(err) => {
                 warn!("voice realtime websocket receive error: {err}");
-                break;
+                break SocketEnd::ReceiveError;
             }
         };
 
@@ -1298,19 +1305,20 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
                     &out_tx,
                     &mut conn,
                     data.to_vec(),
+                    &audit,
                 )
                 .await
                 {
                     send_error(&out_tx, None, None, err);
                 }
             }
-            Message::Close(_) => break,
+            Message::Close(_) => break SocketEnd::ClientClosed,
             Message::Ping(payload) => {
                 let _ = out_tx.send_diagnostic(Message::Pong(payload));
             }
             Message::Pong(_) => {}
         }
-    }
+    };
 
     if conn.held_reply.interrupt(&out_tx, "socket_closed") {
         state.runtime.record_voice_interruption();
@@ -1328,6 +1336,7 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
     }
     out_tx.close();
     let _ = writer.await;
+    report_session_end(&audit, &out_tx.mailbox, end);
 }
 
 async fn handle_text_message(
@@ -1727,12 +1736,14 @@ async fn handle_binary_message(
     out_tx: &OutboundTx,
     conn: &mut ConnectionState,
     audio_bytes: Vec<u8>,
+    audit: &WebSocketSession,
 ) -> Result<(), String> {
     let ClientPcm16Frame {
         frame_seq,
         sample_rate,
         payload,
     } = parse_client_pcm16_frame(&audio_bytes, WS_BIN_MAGIC, "voice realtime")?;
+    audit.audio_in_samples(payload.len() / 2, sample_rate);
     if !conn.started {
         return Err("Session not started. Send `session_start` first.".to_string());
     }

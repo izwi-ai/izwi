@@ -37,8 +37,11 @@ use super::session_config::{
 };
 use super::transcribe::Transcription;
 use super::voices::{resolve_custom_voice, resolve_named_voice};
+use crate::api::request_context::WebSocketSession;
 use crate::app::mcp::McpServerConfig;
-use crate::app::realtime_transport::{spawn_writer, OutboundLimits, OutboundMailbox};
+use crate::app::realtime_transport::{
+    report_session_end, spawn_writer, OutboundLimits, OutboundMailbox, SocketEnd,
+};
 use crate::app::voice_realtime::{
     normalize_stream_vad_threshold, StreamingInputConfig, StreamingInputState, TtsVoice,
     TurnControl, UtteranceOutcome, DEFAULT_BARGE_IN_MIN_SPEECH_MS, DEFAULT_STREAM_MIN_SPEECH_MS,
@@ -219,9 +222,10 @@ pub(crate) async fn handle_socket(
     state: AppState,
     correlation_id: String,
     spec: SessionSpec,
+    audit: WebSocketSession,
 ) {
     let (ws_tx, ws_rx) = socket.split();
-    run_session(ws_tx, ws_rx, state, correlation_id, spec).await;
+    run_session(ws_tx, ws_rx, state, correlation_id, spec, audit).await;
 }
 
 /// Run one session to its end over a socket's two halves. They carry
@@ -233,6 +237,7 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     state: AppState,
     correlation_id: String,
     spec: SessionSpec,
+    audit: WebSocketSession,
 ) where
     Tx: Sink<Message> + Unpin + Send + 'static,
     Rx: Stream<Item = Result<Message, E>> + Unpin,
@@ -256,7 +261,7 @@ pub(crate) async fn run_session<Tx, Rx, E>(
                 reason: "realtime_session_capacity".into(),
             })))
             .await;
-        return;
+        return audit.fail("session_capacity");
     };
 
     let tuning = crate::env_config::tuning();
@@ -334,10 +339,14 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     let mut tick = tokio::time::interval(SESSION_ACTOR_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
-    loop {
+    let end = loop {
         tokio::select! {
             message = ws_rx.next() => {
-                let Some(Ok(message)) = message else { break };
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    Some(Err(_)) => break SocketEnd::ReceiveError,
+                    None => break SocketEnd::ClientDisconnected,
+                };
                 match message {
                     Message::Text(text) => session.on_text(text.as_str()).await,
                     Message::Binary(_) => session.send_error(RealtimeError::invalid(
@@ -364,14 +373,14 @@ pub(crate) async fn run_session<Tx, Rx, E>(
                             class: crate::app::realtime_transport::OutboundClass::Critical,
                             turn_generation: None,
                         });
-                        break;
+                        break SocketEnd::ClientClosed;
                     }
                 }
             }
             Some((response_id, summary)) = finished_rx.recv() => session.on_response_finished(&response_id, summary),
             _ = tick.tick() => session.on_tick(),
         }
-    }
+    };
 
     for response in &session.responses {
         response.control.cancel("session_closed");
@@ -393,6 +402,8 @@ pub(crate) async fn run_session<Tx, Rx, E>(
         .record_voice_latency(izwi_core::VoiceLatency::SessionDuration, started.elapsed());
     mailbox.close();
     let _ = writer.await;
+    audit.audio_in(Duration::from_secs_f64(session.input_ms.max(0.0) / 1_000.0));
+    report_session_end(&audit, &mailbox, end);
 }
 
 impl Session {

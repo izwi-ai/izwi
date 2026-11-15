@@ -1,8 +1,16 @@
+#[path = "route_class.rs"]
+mod route_class;
 #[path = "speech_admission.rs"]
 mod speech_admission;
+#[path = "websocket_session.rs"]
+mod websocket_session;
+
+pub use route_class::RouteClass;
+pub use websocket_session::WebSocketSession;
 
 use axum::extract::Request;
 use axum::extract::State;
+use axum::extract::{ConnectInfo, MatchedPath};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -13,6 +21,7 @@ use izwi_hooks::{
     RequestEnvelope, ResourceDescriptor,
 };
 use izwi_serving_protocol::{trace::hex, TraceContext, TRACEPARENT_HEADER};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -53,6 +62,11 @@ pub struct RequestContext {
     /// (`/v1/audio/speech/stream`, `/v1/realtime`). The handler keeps it for
     /// as long as the socket is open; dropping it frees the slot.
     pub speech_connection: Option<SpeechConnection>,
+    /// The WebSocket session this request opens, when it asks for an
+    /// upgrade. The socket's handler keeps it for as long as the socket is
+    /// open, counts the audio it carries and names why it closed; the
+    /// request's audit and the session-end events are recorded when it ends.
+    pub session: Option<WebSocketSession>,
 }
 
 /// A slot of the speech quota held by an open speech WebSocket.
@@ -76,6 +90,7 @@ impl RequestContext {
             stream_outcome: StreamOutcome::default(),
             trace: TraceContext::new_root(),
             speech_connection: None,
+            session: None,
         }
     }
 
@@ -111,6 +126,14 @@ impl RequestContext {
     /// principal representation.
     pub fn tenant_scope(&self) -> String {
         principal_namespace(&self.principal)
+    }
+
+    /// The WebSocket session of this request, for the socket's handler to
+    /// keep until the socket closes.
+    pub fn websocket_session(&self) -> WebSocketSession {
+        self.session
+            .clone()
+            .unwrap_or_else(WebSocketSession::detached)
     }
 
     /// When this process received the request.
@@ -264,6 +287,7 @@ pub async fn attach_gateway_request_context(
     }
     let request_envelope = build_gateway_request_envelope(&req, &correlation_id);
     let resource = ResourceDescriptor::http_route(req.uri().path());
+    let route = RouteInfo::of(&req);
     let decision = match state
         .enterprise_hooks
         .policy
@@ -272,7 +296,7 @@ pub async fn attach_gateway_request_context(
             action: EnterpriseAction::Inference,
             resource: resource.clone(),
             request: Some(request_envelope.clone()),
-            metadata: HookMetadata::new(),
+            metadata: route.metadata(),
         })
         .await
     {
@@ -305,8 +329,12 @@ pub async fn attach_gateway_request_context(
     // Only the gateway names a caller's tenant to its upstreams.
     req.headers_mut().remove(GATEWAY_TENANT_HEADER);
     let trace = RequestTrace::resolve(&mut req).context;
-    let context = RequestContext::new(correlation_id.clone(), principal.clone()).with_trace(trace);
+    let mut context =
+        RequestContext::new(correlation_id.clone(), principal.clone()).with_trace(trace);
+    let session = open_websocket_session(&req);
+    context.session = session.clone();
     let stream_outcome = context.stream_outcome.clone();
+    let received_at = context.received_at;
     req.extensions_mut().insert(context);
     if let Ok(value) = HeaderValue::from_str(&correlation_id) {
         req.headers_mut().insert(REQUEST_ID_HEADER, value);
@@ -315,8 +343,9 @@ pub async fn attach_gateway_request_context(
     if let Ok(value) = HeaderValue::from_str(&correlation_id) {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
-    audit_at_body_end(
+    audit_when_request_ends(
         response,
+        session,
         PendingRequestAudit {
             hooks: state.enterprise_hooks.clone(),
             principal,
@@ -324,6 +353,8 @@ pub async fn attach_gateway_request_context(
             correlation_id,
             request: request_envelope,
             stream_outcome,
+            received_at,
+            route,
         },
     )
 }
@@ -445,7 +476,7 @@ fn build_gateway_request_envelope(req: &Request, correlation_id: &str) -> Reques
                 value: header_to_string(value).unwrap_or_default(),
             })
             .collect(),
-        remote_addr: None,
+        remote_addr: remote_addr(req),
     }
 }
 
@@ -501,6 +532,7 @@ pub async fn attach_enterprise_request_context_with_hooks(
     };
 
     let resource = ResourceDescriptor::http_route(req.uri().path());
+    let route = RouteInfo::of(&req);
     let decision = match hooks
         .policy
         .authorize(&AuthorizationRequest {
@@ -508,7 +540,7 @@ pub async fn attach_enterprise_request_context_with_hooks(
             action: EnterpriseAction::HttpRequest,
             resource: resource.clone(),
             request: Some(request_envelope.clone()),
-            metadata: HookMetadata::new(),
+            metadata: route.metadata(),
         })
         .await
     {
@@ -576,7 +608,10 @@ pub async fn attach_enterprise_request_context_with_hooks(
     } else {
         speech_permit
     };
+    let session = open_websocket_session(&req);
+    context.session = session.clone();
     let stream_outcome = context.stream_outcome.clone();
+    let received_at = context.received_at;
     req.extensions_mut().insert(context);
 
     if let Ok(value) = HeaderValue::from_str(&correlation_id) {
@@ -593,8 +628,9 @@ pub async fn attach_enterprise_request_context_with_hooks(
         response = speech_admission::guard_response(response, permit);
     }
 
-    audit_at_body_end(
+    audit_when_request_ends(
         response,
+        session,
         PendingRequestAudit {
             hooks: hooks.clone(),
             principal,
@@ -602,8 +638,83 @@ pub async fn attach_enterprise_request_context_with_hooks(
             correlation_id,
             request: request_envelope,
             stream_outcome,
+            received_at,
+            route,
         },
     )
+}
+
+/// The route a request matched, as the hooks are told it: the template
+/// (`/v1/models/{variant}/load`), which is bounded where raw paths are not,
+/// and what kind of route that is.
+#[derive(Clone, Debug)]
+struct RouteInfo {
+    template: Option<String>,
+    class: RouteClass,
+}
+
+impl RouteInfo {
+    /// Read inside the router, where the matched route is known.
+    fn of(req: &Request) -> Self {
+        let template = req
+            .extensions()
+            .get::<MatchedPath>()
+            .map(|matched| matched.as_str().to_string());
+        let class = RouteClass::of(req.method(), template.as_deref());
+        Self { template, class }
+    }
+
+    fn write(&self, metadata: &mut HookMetadata) {
+        metadata.insert(
+            "route".to_string(),
+            self.template
+                .clone()
+                .unwrap_or_else(|| UNMATCHED_ROUTE.to_string()),
+        );
+        metadata.insert("route_class".to_string(), self.class.as_str().to_string());
+    }
+
+    fn metadata(&self) -> HookMetadata {
+        let mut metadata = HookMetadata::new();
+        self.write(&mut metadata);
+        metadata
+    }
+}
+
+/// The `route` of a request no route template matched (a `404`, a UI asset).
+const UNMATCHED_ROUTE: &str = "unmatched";
+
+/// The peer's address as the listener saw it, never a forwarded header: a
+/// hook may trust it to recognise a reverse proxy.
+fn remote_addr(req: &Request) -> Option<String> {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| peer.ip().to_canonical().to_string())
+}
+
+/// A session for a request that asks for a WebSocket upgrade.
+fn open_websocket_session(req: &Request) -> Option<WebSocketSession> {
+    let upgrade = req.headers().get(header::UPGRADE)?;
+    upgrade
+        .as_bytes()
+        .eq_ignore_ascii_case(b"websocket")
+        .then(WebSocketSession::open)
+}
+
+/// Audit the request when it is really over: when the response body ends,
+/// or, for a WebSocket that was answered `101`, when its session ends.
+fn audit_when_request_ends(
+    response: Response,
+    session: Option<WebSocketSession>,
+    audit: PendingRequestAudit,
+) -> Response {
+    match session {
+        Some(session) if response.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            session.arm(audit);
+            response
+        }
+        _ => audit_at_body_end(response, audit),
+    }
 }
 
 /// The request audit, recorded once the response body has ended so a
@@ -616,6 +727,8 @@ struct PendingRequestAudit {
     correlation_id: String,
     request: RequestEnvelope,
     stream_outcome: StreamOutcome,
+    received_at: Instant,
+    route: RouteInfo,
 }
 
 impl PendingRequestAudit {
@@ -624,27 +737,84 @@ impl PendingRequestAudit {
             warn!("No runtime to record the request audit on");
             return;
         };
-        let outcome = if body != BodyEnd::Completed || self.stream_outcome.failed() {
-            AuditOutcome::Failure
-        } else if status.is_success() || status.is_redirection() {
-            AuditOutcome::Success
-        } else {
-            AuditOutcome::Failure
+        let stream_failed = self.stream_outcome.failed();
+        let end = RequestEnd {
+            status,
+            body,
+            latency: self.received_at.elapsed(),
+            error_type: error_type(status, body, stream_failed),
         };
         runtime.spawn(async move {
-            record_request_outcome(
-                &self.hooks,
-                &self.principal,
-                &self.resource,
-                &self.correlation_id,
-                &self.request,
-                status,
-                outcome,
-                body,
-            )
-            .await;
+            record_request_outcome(&self, &end).await;
         });
     }
+
+    /// The end of a WebSocket: the request's own events (its `101` is a
+    /// success, whatever the session did later), then the session's.
+    fn finish_session(self, session: websocket_session::SessionSummary) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!("No runtime to record the WebSocket session audit on");
+            return;
+        };
+        let end = RequestEnd {
+            status: StatusCode::SWITCHING_PROTOCOLS,
+            body: BodyEnd::Upgraded,
+            latency: session.upgrade_latency,
+            error_type: None,
+        };
+        runtime.spawn(async move {
+            record_request_outcome(&self, &end).await;
+            record_session_end(&self, &session).await;
+        });
+    }
+}
+
+/// How a request ended.
+struct RequestEnd {
+    status: StatusCode,
+    body: BodyEnd,
+    latency: Duration,
+    /// Why it failed; `None` for a success.
+    error_type: Option<&'static str>,
+}
+
+impl RequestEnd {
+    fn outcome(&self) -> AuditOutcome {
+        if self.error_type.is_some() {
+            AuditOutcome::Failure
+        } else {
+            AuditOutcome::Success
+        }
+    }
+}
+
+/// The `error_type` of a failed request, `None` for a success: how the body
+/// ended when that is what went wrong, the status class otherwise.
+fn error_type(status: StatusCode, body: BodyEnd, stream_failed: bool) -> Option<&'static str> {
+    match body {
+        BodyEnd::Failed => return Some("response_body_failed"),
+        BodyEnd::Interrupted => return Some("client_disconnected"),
+        BodyEnd::Completed | BodyEnd::Upgraded => {}
+    }
+    if stream_failed {
+        return Some("stream_failed");
+    }
+    if status.is_success() || status.is_redirection() || status == StatusCode::SWITCHING_PROTOCOLS {
+        return None;
+    }
+    Some(match status {
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => "invalid_request",
+        StatusCode::UNAUTHORIZED => "unauthenticated",
+        StatusCode::FORBIDDEN => "permission_denied",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => "timeout",
+        StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+        status if status.is_client_error() => "client_error",
+        _ => "server_error",
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -653,6 +823,8 @@ enum BodyEnd {
     Failed,
     /// Dropped before its end, e.g. the client disconnected mid-stream.
     Interrupted,
+    /// No body: the connection became a WebSocket.
+    Upgraded,
 }
 
 impl BodyEnd {
@@ -661,6 +833,7 @@ impl BodyEnd {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
+            Self::Upgraded => "upgraded",
         }
     }
 }
@@ -762,7 +935,7 @@ fn build_request_envelope(req: &Request, correlation_id: &str) -> RequestEnvelop
                 value: header_to_string(value).unwrap_or_default(),
             })
             .collect(),
-        remote_addr: None,
+        remote_addr: remote_addr(req),
     }
 }
 
@@ -791,47 +964,106 @@ async fn record_denied_request(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn record_request_outcome(
-    hooks: &izwi_hooks::EnterpriseHooks,
-    principal: &Principal,
-    resource: &ResourceDescriptor,
-    correlation_id: &str,
-    request: &RequestEnvelope,
-    status: StatusCode,
-    outcome: AuditOutcome,
-    body: BodyEnd,
-) {
+/// What every event about a request carries: where it came from and which
+/// route it matched.
+fn request_metadata(audit: &PendingRequestAudit) -> HookMetadata {
     let mut metadata = HookMetadata::new();
-    metadata.insert("method".to_string(), request.method.clone());
-    metadata.insert("path".to_string(), request.path.clone());
-    metadata.insert("status".to_string(), status.as_u16().to_string());
-    metadata.insert("body".to_string(), body.as_str().to_string());
+    metadata.insert("method".to_string(), audit.request.method.clone());
+    metadata.insert("path".to_string(), audit.request.path.clone());
+    audit.route.write(&mut metadata);
+    if let Some(remote_addr) = &audit.request.remote_addr {
+        metadata.insert("remote_addr".to_string(), remote_addr.clone());
+    }
+    metadata
+}
+
+async fn record_request_outcome(audit: &PendingRequestAudit, end: &RequestEnd) {
+    let mut metadata = request_metadata(audit);
+    metadata.insert("status".to_string(), end.status.as_u16().to_string());
+    metadata.insert("body".to_string(), end.body.as_str().to_string());
+    metadata.insert(
+        "latency_ms".to_string(),
+        end.latency.as_millis().to_string(),
+    );
+    if let Some(error_type) = end.error_type {
+        metadata.insert("error_type".to_string(), error_type.to_string());
+    }
 
     let audit_event = AuditEvent {
         category: AuditCategory::Request,
         action: EnterpriseAction::HttpRequest,
-        outcome,
-        principal: Some(principal.clone()),
-        resource: Some(resource.clone()),
-        correlation_id: Some(correlation_id.to_string()),
+        outcome: end.outcome(),
+        principal: Some(audit.principal.clone()),
+        resource: Some(audit.resource.clone()),
+        correlation_id: Some(audit.correlation_id.clone()),
         metadata: metadata.clone(),
     };
 
-    if let Err(err) = hooks.audit.record(audit_event).await {
+    if let Err(err) = audit.hooks.audit.record(audit_event).await {
         warn!(error = %err, "Enterprise audit hook failed for request");
     }
 
     let observability_event = ObservabilityEvent {
         kind: ObservabilityEventKind::Request,
         name: "http_request".to_string(),
-        principal: Some(principal.clone()),
-        correlation_id: Some(correlation_id.to_string()),
+        principal: Some(audit.principal.clone()),
+        correlation_id: Some(audit.correlation_id.clone()),
         attributes: metadata,
     };
 
-    if let Err(err) = hooks.observability.record(observability_event).await {
+    if let Err(err) = audit.hooks.observability.record(observability_event).await {
         warn!(error = %err, "Enterprise observability hook failed for request");
+    }
+}
+
+/// The name of the observability event a WebSocket session ends with.
+pub const WEBSOCKET_SESSION_EVENT: &str = "websocket_session";
+
+/// The session-end events of a WebSocket: one audit record and one
+/// observability event, under the correlation id of the request that opened
+/// it.
+async fn record_session_end(
+    audit: &PendingRequestAudit,
+    session: &websocket_session::SessionSummary,
+) {
+    let mut metadata = request_metadata(audit);
+    metadata.insert("event".to_string(), "session_end".to_string());
+    metadata.insert(
+        "duration_ms".to_string(),
+        session.duration.as_millis().to_string(),
+    );
+    metadata.insert(
+        "audio_seconds_in".to_string(),
+        format!("{:.3}", session.audio_in.as_secs_f64()),
+    );
+    metadata.insert(
+        "audio_seconds_out".to_string(),
+        format!("{:.3}", session.audio_out.as_secs_f64()),
+    );
+    metadata.insert("close_reason".to_string(), session.close_reason.clone());
+
+    let audit_event = AuditEvent {
+        category: AuditCategory::Inference,
+        action: EnterpriseAction::Inference,
+        outcome: session.outcome.clone(),
+        principal: Some(audit.principal.clone()),
+        resource: Some(audit.resource.clone()),
+        correlation_id: Some(audit.correlation_id.clone()),
+        metadata: metadata.clone(),
+    };
+    if let Err(err) = audit.hooks.audit.record(audit_event).await {
+        warn!(error = %err, "Enterprise audit hook failed for WebSocket session");
+    }
+
+    let observability_event = ObservabilityEvent {
+        kind: ObservabilityEventKind::Inference,
+        name: WEBSOCKET_SESSION_EVENT.to_string(),
+        principal: Some(audit.principal.clone()),
+        correlation_id: Some(audit.correlation_id.clone()),
+        attributes: metadata,
+    };
+    if let Err(err) = audit.hooks.observability.record(observability_event).await {
+        warn!(error = %err, "Enterprise observability hook failed for WebSocket session");
     }
 }
 
@@ -906,6 +1138,7 @@ mod tests {
         routing::get,
         Router,
     };
+    use izwi_hooks::recording::RecordingHooks;
     use tower::Service;
 
     async fn echo_context_and_header(
@@ -1224,6 +1457,226 @@ mod tests {
         };
         assert_eq!(event.outcome, AuditOutcome::Success);
         assert_eq!(event.metadata["body"], "completed");
+    }
+
+    fn recorded_app(route: axum::routing::MethodRouter) -> (Router, RecordingHooks) {
+        let recorder = RecordingHooks::new();
+        let hooks = recorder.hooks();
+        let app = Router::new()
+            .route("/v1/things/{thing_id}", route)
+            .layer(middleware::from_fn(move |req, next| {
+                let hooks = hooks.clone();
+                async move {
+                    attach_enterprise_request_context_with_hooks(&hooks, None, None, req, next)
+                        .await
+                }
+            }));
+        (app, recorder)
+    }
+
+    fn request_event(event: &AuditEvent) -> bool {
+        event.category == AuditCategory::Request
+    }
+
+    fn session_event(event: &AuditEvent) -> bool {
+        event.metadata.get("event").map(String::as_str) == Some("session_end")
+    }
+
+    #[tokio::test]
+    async fn request_events_carry_latency_route_class_error_type_and_peer() {
+        let (app, recorder) = recorded_app(get(|| async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            (StatusCode::SERVICE_UNAVAILABLE, "busy")
+        }));
+        let mut request = Request::builder()
+            .uri("/v1/things/42")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((
+                [0, 0, 0, 0, 0, 0xffff, 0x0a01, 0x0203],
+                4711,
+            ))));
+        let response = send_request(app, request).await;
+        let _ = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+
+        let authorization = &recorder.authorizations()[0];
+        assert_eq!(authorization.metadata["route"], "/v1/things/{thing_id}");
+        assert_eq!(authorization.metadata["route_class"], "data");
+        assert_eq!(
+            authorization
+                .request
+                .as_ref()
+                .unwrap()
+                .remote_addr
+                .as_deref(),
+            Some("10.1.2.3"),
+            "the peer address, without its port and unmapped"
+        );
+
+        let audit = recorder.audit_where(request_event).await;
+        assert_eq!(audit.outcome, AuditOutcome::Failure);
+        let event = recorder
+            .observation_where(|event| event.name == "http_request")
+            .await;
+        for metadata in [&audit.metadata, &event.attributes] {
+            assert_eq!(metadata["route"], "/v1/things/{thing_id}");
+            assert_eq!(metadata["path"], "/v1/things/42");
+            assert_eq!(metadata["route_class"], "data");
+            assert_eq!(metadata["status"], "503");
+            assert_eq!(metadata["error_type"], "unavailable");
+            assert_eq!(metadata["remote_addr"], "10.1.2.3");
+            let latency: u64 = metadata["latency_ms"].parse().unwrap();
+            assert!((30..5_000).contains(&latency), "latency_ms {latency}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_has_no_error_type_and_an_unmatched_request_is_public() {
+        let (app, recorder) = recorded_app(get(|| async { "ok" }));
+        for path in ["/v1/things/1", "/nowhere"] {
+            let response = send_request(
+                app.clone(),
+                Request::builder().uri(path).body(Body::empty()).unwrap(),
+            )
+            .await;
+            let _ = axum::body::to_bytes(response.into_body(), 1024).await;
+        }
+        let ok = recorder
+            .audit_where(|event| request_event(event) && event.metadata["status"] == "200")
+            .await;
+        assert_eq!(ok.outcome, AuditOutcome::Success);
+        assert!(!ok.metadata.contains_key("error_type"));
+        assert!(!ok.metadata.contains_key("remote_addr"));
+        let missing = recorder
+            .audit_where(|event| request_event(event) && event.metadata["status"] == "404")
+            .await;
+        assert_eq!(missing.metadata["route"], "unmatched");
+        assert_eq!(missing.metadata["route_class"], "public");
+        assert_eq!(missing.metadata["error_type"], "not_found");
+    }
+
+    /// A handler that answers a WebSocket upgrade and hands the session to
+    /// the test, as a socket task would hold it.
+    fn upgrading(
+        open: Arc<std::sync::Mutex<Option<WebSocketSession>>>,
+    ) -> axum::routing::MethodRouter {
+        get(
+            move |Extension(context): Extension<RequestContext>| async move {
+                *open.lock().unwrap() = Some(context.websocket_session());
+                StatusCode::SWITCHING_PROTOCOLS
+            },
+        )
+    }
+
+    fn upgrade_request() -> Request<Body> {
+        Request::builder()
+            .uri("/v1/things/7")
+            .header(header::UPGRADE, "WebSocket")
+            .header(REQUEST_ID_HEADER, "session-1")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_websocket_is_audited_as_a_success_when_its_session_ends() {
+        let open = Arc::new(std::sync::Mutex::new(None));
+        let (app, recorder) = recorded_app(upgrading(open.clone()));
+        let response = send_request(app, upgrade_request()).await;
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        drop(response);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            recorder.audits().is_empty() && recorder.observations().is_empty(),
+            "nothing is recorded while the socket is open: a metering hook \
+             keeps the request's slot until its `http_request` event"
+        );
+
+        let session = open.lock().unwrap().take().expect("the handler ran");
+        session.audio_in_samples(24_000, 16_000);
+        session.audio_out(Duration::from_millis(2_250));
+        session.end("client_closed");
+        // Only the first end counts, and later clones change nothing.
+        session.fail("socket_error");
+        drop(session);
+
+        let request = recorder.audit_where(request_event).await;
+        assert_eq!(request.outcome, AuditOutcome::Success, "a 101 succeeded");
+        assert_eq!(request.metadata["status"], "101");
+        assert_eq!(request.metadata["body"], "upgraded");
+        assert!(!request.metadata.contains_key("error_type"));
+        assert_eq!(request.correlation_id.as_deref(), Some("session-1"));
+
+        let ended = recorder.audit_where(session_event).await;
+        assert_eq!(ended.category, AuditCategory::Inference);
+        assert_eq!(ended.action, EnterpriseAction::Inference);
+        assert_eq!(ended.outcome, AuditOutcome::Success);
+        assert_eq!(ended.correlation_id.as_deref(), Some("session-1"));
+        let observed = recorder
+            .observation_where(|event| event.name == WEBSOCKET_SESSION_EVENT)
+            .await;
+        assert_eq!(observed.kind, ObservabilityEventKind::Inference);
+        assert_eq!(observed.correlation_id.as_deref(), Some("session-1"));
+        for metadata in [&ended.metadata, &observed.attributes] {
+            assert_eq!(metadata["route"], "/v1/things/{thing_id}");
+            assert_eq!(metadata["close_reason"], "client_closed");
+            assert_eq!(metadata["audio_seconds_in"], "1.500");
+            assert_eq!(metadata["audio_seconds_out"], "2.250");
+            let duration: u64 = metadata["duration_ms"].parse().unwrap();
+            assert!((50..5_000).contains(&duration), "duration_ms {duration}");
+        }
+        assert_eq!(
+            recorder
+                .observations()
+                .iter()
+                .filter(|event| event.name == "http_request")
+                .count(),
+            1,
+            "one request event per socket"
+        );
+        assert_eq!(recorder.audits().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_abandoned_websocket_session_says_so() {
+        let open = Arc::new(std::sync::Mutex::new(None));
+        let (app, recorder) = recorded_app(upgrading(open.clone()));
+
+        drop(send_request(app.clone(), upgrade_request()).await);
+        open.lock().unwrap().take().unwrap().fail("idle_timeout");
+        let failed = recorder.audit_where(session_event).await;
+        assert_eq!(failed.outcome, AuditOutcome::Failure);
+        assert_eq!(failed.metadata["close_reason"], "idle_timeout");
+        let request = recorder.audit_where(request_event).await;
+        assert_eq!(request.outcome, AuditOutcome::Success);
+
+        // A handler that drops the session without ending it.
+        recorder.clear();
+        drop(send_request(app, upgrade_request()).await);
+        drop(open.lock().unwrap().take());
+        let abandoned = recorder.audit_where(session_event).await;
+        assert_eq!(abandoned.outcome, AuditOutcome::Unknown);
+        assert_eq!(abandoned.metadata["close_reason"], "unspecified");
+    }
+
+    #[tokio::test]
+    async fn a_refused_upgrade_is_an_ordinary_failed_request() {
+        let (app, recorder) = recorded_app(get(
+            |Extension(context): Extension<RequestContext>| async move {
+                context.websocket_session().end("never_opened");
+                StatusCode::BAD_REQUEST
+            },
+        ));
+        let response = send_request(app, upgrade_request()).await;
+        let _ = axum::body::to_bytes(response.into_body(), 1024).await;
+        let request = recorder.audit_where(request_event).await;
+        assert_eq!(request.outcome, AuditOutcome::Failure);
+        assert_eq!(request.metadata["error_type"], "invalid_request");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!recorder.audits().iter().any(session_event));
     }
 
     async fn send_request(mut app: Router, request: Request<Body>) -> Response {

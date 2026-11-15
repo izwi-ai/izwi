@@ -221,6 +221,7 @@ async fn scripted_session(protocol: Option<(&str, u16)>) -> Vec<String> {
             &out_tx,
             &mut conn,
             client_frame(frame + 1, 16_000, &samples),
+            &WebSocketSession::detached(),
         )
         .await
         {

@@ -30,6 +30,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderValue};
 use axum::Router;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -100,9 +101,9 @@ pub async fn serve_router_with(
             }
             () = &mut signal => break,
         };
-        let stream = tokio::select! {
+        let (stream, peer) = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok(accepted) => accepted,
                 Err(error) => {
                     accept_backoff(error).await;
                     continue;
@@ -112,7 +113,9 @@ pub async fn serve_router_with(
         };
         let watcher = graceful.watcher();
         let builder = builder.clone();
-        let service = service.clone();
+        // The request-context middleware reports the peer to the enterprise
+        // hooks (`RequestEnvelope::remote_addr`).
+        let service = axum::Extension(ConnectInfo(peer)).layer(service.clone());
         let mut stopping = stopping.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -180,18 +183,24 @@ mod tests {
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let router = Router::new().route("/", get(|| async { "ok" })).route(
-            "/ws",
-            get(|upgrade: WebSocketUpgrade| async move {
-                upgrade.on_upgrade(|mut socket| async move {
-                    while let Some(Ok(message)) = socket.recv().await {
-                        if socket.send(message).await.is_err() {
-                            break;
+        let peer = |ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>| async move {
+            peer.ip().to_string()
+        };
+        let router = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route("/peer", get(peer))
+            .route(
+                "/ws",
+                get(|upgrade: WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.recv().await {
+                            if socket.send(message).await.is_err() {
+                                break;
+                            }
                         }
-                    }
-                })
-            }),
-        );
+                    })
+                }),
+            );
         let (stop, stopped) = oneshot::channel::<()>();
         let server = tokio::spawn(serve_router_with(
             listener,
@@ -205,9 +214,16 @@ mod tests {
     }
 
     async fn get_root(addr: std::net::SocketAddr) -> String {
+        get_path(addr, "/").await
+    }
+
+    async fn get_path(addr: std::net::SocketAddr, path: &str) -> String {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .await
             .unwrap();
         let mut response = String::new();
@@ -230,6 +246,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(TcpStream::connect(addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn requests_carry_the_peer_address() {
+        let (addr, stop, _server) = start(HttpLimits::default()).await;
+        assert!(get_path(addr, "/peer").await.ends_with("127.0.0.1"));
+        drop(stop);
     }
 
     #[tokio::test]

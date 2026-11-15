@@ -118,12 +118,13 @@ async fn ws_upgrade(
             .max_frame_size(MAX_MESSAGE_BYTES),
         &headers,
     );
+    let audit = ctx.websocket_session();
     let correlation_id = ctx.correlation_id;
     // The session counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
     let mut response = ws.on_upgrade(move |socket| async move {
         let _speech_connection = speech_connection;
-        handle_socket(socket, state, correlation_id, spec).await
+        handle_socket(socket, state, correlation_id, spec, audit).await
     });
     if let Ok(value) = axum::http::HeaderValue::from_str(&profile_header) {
         response
@@ -164,12 +165,13 @@ async fn media_stream_upgrade(
             .max_frame_size(media_stream::MAX_MESSAGE_BYTES),
         &headers,
     );
+    let audit = ctx.websocket_session();
     let correlation_id = ctx.correlation_id;
     // The call counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
     ws.on_upgrade(move |socket| async move {
         let _speech_connection = speech_connection;
-        media_stream::handle_socket(socket, state, correlation_id, params, bound).await
+        media_stream::handle_socket(socket, state, correlation_id, params, bound, audit).await
     })
 }
 

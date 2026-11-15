@@ -14,6 +14,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
+use crate::api::request_context::WebSocketSession;
 use crate::app::native_asr_stream;
 use crate::app::realtime_protocol::{
     RealtimeAudioGapAction, RealtimeClose, RealtimeCloseCode, RealtimeCloseReason,
@@ -26,6 +27,7 @@ use crate::app::realtime_transport::{
 };
 #[cfg(test)]
 use crate::app::realtime_transport::{pcm16_i16_to_f32, MailboxOutput};
+use crate::app::realtime_transport::{report_session_end, SocketEnd};
 use crate::state::AppState;
 pub(crate) use izwi_gateway::app::realtime_wire::{
     negotiate_transcription_protocol, parse_binary_message, BinaryMessageKind, ClientEvent,
@@ -385,7 +387,12 @@ impl RealtimeInferenceDiagnostics {
     }
 }
 
-pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_id: String) {
+pub async fn handle_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    correlation_id: String,
+    audit: WebSocketSession,
+) {
     let Some(_session_permit) = state.try_acquire_realtime_session() else {
         let _ = socket
             .send(Message::Text(
@@ -405,7 +412,7 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
                 reason: "realtime_session_capacity".into(),
             })))
             .await;
-        return;
+        return audit.fail("session_capacity");
     };
 
     let (ws_tx, mut ws_rx) = socket.split();
@@ -430,19 +437,22 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
         }),
     );
 
-    while let Some(result) = ws_rx.next().await {
+    let end = loop {
+        let Some(result) = ws_rx.next().await else {
+            break SocketEnd::ClientDisconnected;
+        };
         let message = match result {
             Ok(message) => message,
             Err(err) => {
                 warn!("transcription realtime websocket receive error: {err}");
-                break;
+                break SocketEnd::ReceiveError;
             }
         };
 
         match message {
             Message::Text(text) => {
                 if handle_text_message(&out_tx, &worker_tx, text.as_str()) {
-                    break;
+                    break SocketEnd::Completed("session_stopped");
                 }
             }
             Message::Binary(data) => match parse_binary_message(&data) {
@@ -451,6 +461,7 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
                     sample_rate,
                     payload,
                 }) => {
+                    audit.audio_in_samples(payload.len() / 2, sample_rate);
                     if !send_worker_command(
                         &worker_tx,
                         WorkerCommand::AudioFrame(AudioFrame {
@@ -469,23 +480,23 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
                             }),
                         );
                         out_tx.fail("input_command_queue_saturated");
-                        break;
+                        break SocketEnd::Failed("input_command_queue_saturated");
                     }
                 }
                 Err(err) => {
                     if !send_worker_command(&worker_tx, WorkerCommand::ProtocolError(err)) {
                         out_tx.fail("input_command_queue_saturated");
-                        break;
+                        break SocketEnd::Failed("input_command_queue_saturated");
                     }
                 }
             },
             Message::Ping(payload) => {
                 let _ = out_tx.send_diagnostic(Message::Pong(payload));
             }
-            Message::Close(_) => break,
+            Message::Close(_) => break SocketEnd::ClientClosed,
             Message::Pong(_) => {}
         }
-    }
+    };
 
     let _ = send_worker_command(&worker_tx, WorkerCommand::Shutdown);
     drop(worker_tx);
@@ -497,6 +508,7 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
     })));
     out_tx.close();
     let _ = writer.await;
+    report_session_end(&audit, &out_tx.mailbox, end);
 }
 
 fn handle_text_message(

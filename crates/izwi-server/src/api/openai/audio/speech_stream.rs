@@ -45,7 +45,7 @@ use tracing::debug;
 use super::speech::{
     build_generation_request, codec_api_error, validate_speech, SpeechRequest, ValidatedSpeech,
 };
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{RequestContext, WebSocketSession};
 use crate::app::voice_realtime::{acquire_stage_permit, AbortOnDropTask};
 use crate::app::voice_reply::{SegmentJoiner, SpeechSegmenter};
 use crate::error::ApiError;
@@ -119,6 +119,7 @@ pub async fn speech_stream(
         .into_response();
     };
     let tenant_key = ctx.tenant_key();
+    let audit = ctx.websocket_session();
     let correlation_id = ctx.correlation_id;
     // The socket counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
@@ -127,8 +128,11 @@ pub async fn speech_stream(
         .on_upgrade(move |socket| async move {
             let _slot = slot;
             let _speech_connection = speech_connection;
-            let session = Session::new(state, socket, dialect, tenant_key, correlation_id);
+            let mut session = Session::new(state, socket, dialect, tenant_key, correlation_id);
+            session.audit = audit.clone();
             session.run().await;
+            // A session that neither completed nor failed lost its client.
+            audit.end("client_disconnected");
         })
 }
 
@@ -167,6 +171,9 @@ struct Segment {
 }
 
 struct Session {
+    /// The enterprise view of this socket: the audio it was sent and why
+    /// it closed.
+    audit: WebSocketSession,
     state: AppState,
     socket: WebSocket,
     dialect: Dialect,
@@ -219,6 +226,7 @@ impl Session {
         correlation_id: String,
     ) -> Self {
         Self {
+            audit: WebSocketSession::detached(),
             state,
             socket,
             dialect,
@@ -269,6 +277,7 @@ impl Session {
     }
 
     async fn fail(&mut self, message: impl Into<String>, code: &str) {
+        self.audit.fail(code);
         let _ = self
             .send_json(error_event(message, "invalid_request_error", code, true))
             .await;
@@ -277,6 +286,7 @@ impl Session {
 
     async fn close(&mut self) {
         if !self.closed {
+            self.audit.end("completed");
             let _ = self
                 .socket
                 .send(Message::Close(Some(CloseFrame {
@@ -365,6 +375,7 @@ impl Session {
                         "idle_timeout",
                         true,
                     )).await;
+                    self.audit.fail("idle_timeout");
                     self.close().await;
                 }
             }
@@ -478,6 +489,7 @@ impl Session {
 
     /// Encodes and sends `samples` of the playing segment.
     async fn segment_audio(&mut self, samples: &[f32], rate: u32) -> Result<(), String> {
+        self.audit.audio_out_samples(samples.len(), rate);
         let config = self.config.as_ref().expect("configured");
         let output = config.speech.output.clone();
         let stream_audio = config.stream_audio;

@@ -69,6 +69,7 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+izwi-hooks = { path = "../izwi-hooks", features = ["test-support"] }
 async-trait = { workspace = true }
 izwi-db = { path = "../izwi-db", features = ["test-support"] }
 izwi-serving-worker = { path = "../izwi-serving-worker", features = ["test-support"] }
