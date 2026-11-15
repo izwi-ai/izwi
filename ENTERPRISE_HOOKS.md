@@ -1,0 +1,224 @@
+# Enterprise hooks: which hook fires where
+
+Izwi's server calls a bundle of hooks (`izwi_hooks::EnterpriseHooks`) at fixed points. The community build
+passes no-op hooks that allow everything and record nothing. A separate build supplies its own implementations
+and starts the same server:
+
+```rust
+fn main() -> anyhow::Result<()> {
+    izwi_server::run_from_cli_blocking(my_hooks()?)
+}
+```
+
+This repository never depends on an implementation. This document is the contract: for each hook, where the
+server calls it, with what, and what the server does with the answer. `crates/izwi-server/src/enterprise_hooks_tests.rs`
+and the tests in `crates/izwi-gateway/src/api/request_context.rs` hold the server to it with a recording hook
+bundle.
+
+## Compatibility rule
+
+The contract only grows. New information travels in the `metadata` and `attributes` maps and in new enum
+variants; no field is added to a struct an implementation builds. An implementation must therefore ignore
+metadata keys and enum variants it does not know.
+
+## Summary
+
+| Hook | Called | Where |
+|---|---|---|
+| `AuthProvider` | yes | Every request to the local server. The gateway uses its own API keys instead. |
+| `PolicyEngine` | yes | Every request (`HttpRequest` on the local server, `Inference` on the gateway), and every typed action below. |
+| `AuditSink` | yes | Request end, denied requests, WebSocket session end, typed actions, job cancel and retry. |
+| `ObservabilitySink` | yes | Request end (`http_request`) and WebSocket session end (`websocket_session`). |
+| `ModelArtifactPolicy` | yes | Model download, load, unload and delete. |
+| `DataGovernanceProvider` | yes | Reading, exporting and deleting stored records. |
+| `QuotaLimiter` | gateway only | Chat completions on the gateway (`evaluate`, then `commit` with token counts). |
+| `DatabaseProvider`, `MediaStorageResolver` | yes | Once, at startup. |
+| `SecretProvider`, `AgentToolPolicy`, `AdminWorkflowHooks`, `DesktopPolicyProvider`, `EditionCapabilities` | no | Nothing calls them yet. An implementation may provide them; they have no effect. |
+
+## Requests
+
+Every request to the local server passes, in order:
+
+1. `AuthProvider::authenticate(RequestEnvelope)`. An error answers `401` (`Denied`), `400` (`Invalid`) or `500`.
+2. `PolicyEngine::authorize` with action `HttpRequest` and an `HttpRoute` resource whose `id` is the request
+   path. A refusal answers `403` and is audited (`Security`, `Denied`). A hook error answers `403`, `400` or `500`.
+3. The handler.
+4. When the response body ends: one `AuditEvent` (`Request`, `HttpRequest`) and one `ObservabilityEvent`
+   (`Request`, name `http_request`) with the same correlation id. They are recorded on their own task and never
+   delay the response.
+
+The gateway does the same with its own key check in place of step 1 and action `Inference` in step 2.
+
+`RequestEnvelope` carries the correlation id (`x-request-id`, or a generated one), method, path, headers and
+`remote_addr`: the address of the TCP peer as the listener saw it, without a port, never a forwarded header.
+
+The policy request's `metadata`, and the metadata of both request-end events, carry:
+
+| Key | Value |
+|---|---|
+| `route` | The route template (`/v1/admin/models/{variant}/load`), or `unmatched` for a request no route matched. |
+| `route_class` | `inference`, `data`, `model_admin`, `metrics` or `public`. |
+
+The request-end events also carry:
+
+| Key | Value |
+|---|---|
+| `method`, `path`, `status` | As sent and answered. |
+| `body` | `completed`, `failed`, `interrupted` (the client went away) or `upgraded` (a WebSocket). |
+| `latency_ms` | From the request's arrival to the end of its response body; for a WebSocket, to its `101`. |
+| `error_type` | Only on a failure: `invalid_request`, `unauthenticated`, `permission_denied`, `not_found`, `conflict`, `payload_too_large`, `rate_limited`, `timeout`, `unavailable`, `client_error`, `server_error`, `stream_failed`, `response_body_failed` or `client_disconnected`. |
+| `remote_addr` | The peer address, when known. |
+
+The audit outcome is `Failure` exactly when `error_type` is present.
+
+`route_class` comes from the route template and method alone
+(`crates/izwi-gateway/src/api/route_class.rs`): health detail and metrics are `metrics`; everything under
+`/v1/admin` is `model_admin`; probes, the API description, the UI and unmatched requests are `public`; WebSockets
+and requests that create work are `inference`; reading, writing and deleting stored records, voices, files and
+settings are `data`.
+
+## WebSocket sessions
+
+A WebSocket's request is not over when its `101` is written. For `/v1/realtime`, `/v1/realtime/media-stream`,
+`/v1/audio/speech/stream`, `/v1/speech-to-text/realtime/ws` and `/v1/voice/realtime/ws`:
+
+- Nothing is recorded while the socket is open.
+- When it closes, the request's own events are recorded first (`status` `101`, outcome `Success`), then a
+  session-end `AuditEvent` (`Inference`, action `Inference`) and an `ObservabilityEvent` (`Inference`, name
+  `websocket_session`), all with the request's correlation id.
+
+A hook that frees a concurrency slot on `http_request` therefore holds the slot for as long as the socket is
+open. The session-end events carry `method`, `path`, `route`, `route_class`, `remote_addr` and:
+
+| Key | Value |
+|---|---|
+| `event` | `session_end` |
+| `duration_ms` | How long the socket was open. |
+| `audio_seconds_in` | Audio the client sent, in seconds with three decimals. |
+| `audio_seconds_out` | Audio sent to the client. For the speech stream this is the audio generated for it. |
+| `close_reason` | `client_closed`, `client_disconnected`, `completed`, `session_stopped`, `socket_error`, `session_capacity`, `idle_timeout`, `invalid_call`, `start_timeout`, an error code of the speech stream (`missing_session_config`, ...), or the reason the server dropped a client that stopped reading (`outbound_audio_saturated`, ...). `unspecified` when a handler ended without saying. |
+
+The outcome is `Success` for an intended close and `Failure` for one the server or the transport cut short.
+The gateway's relayed sockets get the same events with the duration; they do not count audio or name a close
+reason yet.
+
+## Typed actions
+
+Beyond "this HTTP request", the server asks about specific actions through one helper
+(`crates/izwi-server/src/enterprise_actions.rs`, `authorize_action`):
+
+1. `PolicyEngine::authorize` with the action, the resource and `request: None`.
+2. For a model action, `ModelArtifactPolicy::evaluate`; for a record action, `DataGovernanceProvider::evaluate`.
+3. A refusal from either is audited (`Denied`, with `reason`) and answers `403`. A hook error answers `403`
+   (`Denied`), `400` (`Invalid`) or `500`, and the action does not happen.
+4. When the action ends, one `AuditEvent` with outcome `Success` or `Failure` (with `reason`). An action whose
+   caller stopped waiting is a `Failure` with reason `abandoned`.
+
+The principal is the caller of the request the action happens for; a WebSocket's own task keeps acting as the
+caller that opened it. Work with no request behind it (a batch line, a preload at startup, a model reloaded for a
+queued job, a task a request or socket spawned and left running) acts as the principal `izwi-background` with the
+single role `background`, and its metadata carries `trigger: background`.
+
+| Action | Resource | Second hook | Fires at |
+|---|---|---|---|
+| `ModelDownload` | `ModelArtifact`, `id` and `model_id` the catalog id | `ModelArtifactPolicy` (`Download`) | `POST /v1/admin/models/{variant}/download` |
+| `ModelLoad` | same | `ModelArtifactPolicy` (`Load`) | Whenever a model that is not in memory is loaded: `POST .../load`, a request that needs the model, a session, a preload. |
+| `ModelUnload` | same | `ModelArtifactPolicy` (`Unload`) | `POST /v1/admin/models/{variant}/unload` |
+| `ModelDelete` | same | `ModelArtifactPolicy` (`Delete`) | `DELETE /v1/admin/models/{variant}` |
+| `VoiceClone` | `VoiceProfile` | none | Storing a voice, and reference audio sent with a synthesis request (below). |
+| `DataRead`, `DataExport`, `DataDelete` | `DataRecord` | `DataGovernanceProvider` (`Read`, `Export`, `Delete`) | Record routes (below). |
+
+Audit categories: `Model` for model actions, `Data` for record actions and voice clones.
+
+### Models
+
+`ModelArtifactRequest` carries the principal, the operation, `model_id` and, for a download, `source`: the
+configured Hub endpoint. The decision is honoured as follows.
+
+- `allowed: false` refuses the operation (`403`).
+- `source_override`, on a download: the model's Hub files are fetched from that endpoint instead (an `http(s)`
+  URL, optionally with a path prefix, serving the Hub's paths). The configured token is not sent to it.
+- `required_sha256`, on a download: the finished model must have that digest, or it is removed and the download
+  fails. On a load: the model on disk must have that digest, or the load is refused (`403`).
+
+The digest is one SHA-256 over the files the catalog downloads for the model, and nothing a load writes beside
+them later. Run in the model's directory, this reproduces it:
+
+```bash
+sha256sum <the model's downloaded files, in path order> | sha256sum
+```
+
+A download is audited when it ends (`Success`, or `Failure` for an error or a cancel), a load when the model is
+ready or has failed. A load is only put to the hooks when it starts: a model already in memory is used without
+asking again. Automatic eviction of an idle model is not an `ModelUnload`.
+
+The model source is configured with `IZWI_HF_ENDPOINT` (default `https://huggingface.co`) and `IZWI_HF_TOKEN`,
+a bearer token sent to that endpoint only. Files the catalog pins by URL on the Hub follow the endpoint; the few
+it pins on GitHub (Chatterbox's watermarker and Chinese segmenter) still come from GitHub and are held to a
+SHA-256 in the catalog.
+
+### Voice clones
+
+`VoiceClone` fires with this metadata:
+
+| Key | Value |
+|---|---|
+| `voice_source` | `saved_voice` (a voice being stored), `inline_reference` or `url_reference` (audio sent with a request). |
+| `voice_clone_consent` | `true` when the caller stated or proved permission, `false` otherwise. |
+| `consent_mode` | `attestation`, `recording` or `verified`; `none` for audio sent with a request. |
+| `consent_id` | The stored consent recording, when the voice links one. |
+| `voice_name` | The name of a voice being stored. |
+| `model` | The model of a synthesis request. |
+
+It fires at:
+
+- `POST /v1/voices` and `POST /v1/audio/voices`, after the server's own consent check and before the voice is
+  stored. The audit record names the stored voice (`resource.id`). A voice saved from a voice design is synthetic
+  and is not a clone.
+- Any synthesis request that carries reference audio: `reference_audio` (inline or a URL) or a dialogue
+  reference's `audio`, on `/v1/audio/speech`, `/v1/audio/speech/batch`, the speech stream socket, speech lines of
+  `/v1/batches`, `/v1/text-to-speech` and `/v1/voice-clones`. It fires before a URL is fetched. The server holds
+  no consent for such audio, so `voice_clone_consent` is `false`.
+
+Speaking with a voice that is already saved is not a `VoiceClone`; its consent was checked when it was stored,
+and a revoked voice is refused by the server itself.
+
+### Stored records
+
+Routes that read, export or delete stored records pass `DataRead`, `DataExport` or `DataDelete` before their
+handler runs, and are audited with how they ended (`Success` for a 2xx or 3xx answer). The resource is a
+`DataRecord` with the attribute `record_kind` and, when the route names one record, its `id`.
+
+| `record_kind` | Routes under `/v1` |
+|---|---|
+| `transcription` | `/speech-to-text/jobs` |
+| `diarization` | `/diarizations` |
+| `speech` | `/text-to-speech`, `/audio/speech/{speech_id}` |
+| `voice_design`, `voice_clone` | `/voice-designs`, `/voice-clones` |
+| `chat_thread` | `/chat/threads` |
+| `response` | `/responses` |
+| `saved_voice` | `/voices`, `/audio/voices` |
+| `voice_consent` | `/audio/voice_consents` |
+| `voice_session`, `voice_observation`, `voice_profile` | `/voice/sessions`, `/voice/observations`, `/voice/profile` |
+| `studio_project`, `studio_folder` | `/studio/projects`, `/studio/folders` |
+| `file`, `batch`, `job`, `media` | `/files`, `/batches`, `/jobs`, `/media` |
+
+On those routes `DELETE` (and `POST .../bulk-delete`) is a delete; a `GET` ending in `/audio`, `/content`,
+`/export` or `/events`, or of a media file, is an export; any other `GET` is a read, a listing included (its
+resource has no `id`). Creating and updating records is not governed yet, and
+`DataGovernanceDecision::retain_for_days` is not read.
+
+## What the hooks do not see yet
+
+- Tool calls (built-in, MCP, Realtime approvals): `AgentToolPolicy` is not called.
+- Usage on the local server and audio usage anywhere: `QuotaLimiter` runs for gateway chat completions only.
+- Edition and capability flags: no endpoint exposes `EditionCapabilities`.
+- A worker process of a gateway fleet loads its models without hooks; the hooks run in the gateway and in a
+  local server.
+- A batch keeps its tenant, not the caller who submitted it, so its lines act as `izwi-background`.
+
+## Testing an implementation
+
+`izwi_hooks::recording::RecordingHooks` (feature `test-support`) is a bundle that records every call to the
+policy, audit, observability, model artifact and data governance hooks, and can be told to deny an action, a
+model operation or a data action. The server's own tests use it; an implementation's contract tests can too.
