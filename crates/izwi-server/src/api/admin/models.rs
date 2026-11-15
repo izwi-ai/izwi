@@ -15,8 +15,10 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::{info, warn};
 use utoipa::ToSchema;
 
+use crate::enterprise_actions::{authorize_action, model_resource, Actor};
 use crate::error::{core_api_error, ApiError, ErrorClass};
 use crate::state::AppState;
+use izwi_hooks::{EnterpriseAction, HookMetadata};
 use izwi_core::model::download::{download_disk_required_bytes, DownloadState};
 use izwi_core::runtime_models::architectures::chatterbox::ChatterboxEdition;
 use izwi_core::{
@@ -822,12 +824,44 @@ pub async fn download_model(
         }));
     }
 
+    // The hooks may refuse the download, move it to another source or pin
+    // the weights it must produce.
+    let authorized = authorize_action(
+        &state.enterprise_hooks,
+        &Actor::current(),
+        EnterpriseAction::ModelDownload,
+        model_resource(variant),
+        HookMetadata::from([("source".to_string(), state.runtime.hub_endpoint())]),
+    )
+    .await?;
+    let decision = authorized.model.clone();
+    let options = izwi_core::artifacts::DownloadOptions {
+        endpoint: decision
+            .as_ref()
+            .and_then(|decision| decision.source_override.clone()),
+        required_sha256: decision.and_then(|decision| decision.required_sha256),
+    };
+
     // Spawn non-blocking download
-    state
-        .runtime
-        .spawn_download(variant)
-        .await
-        .map_err(core_api_error)?;
+    let mut progress = match state.runtime.spawn_download_with(variant, options).await {
+        Ok(progress) => progress,
+        Err(error) => {
+            authorized.failed(&error);
+            return Err(core_api_error(error));
+        }
+    };
+    // The download is audited when it ends, not when it starts.
+    let runtime = state.runtime.clone();
+    tokio::spawn(async move {
+        while !matches!(progress.recv().await, Err(RecvError::Closed)) {}
+        match runtime.model_manager().get_download_state(variant).await {
+            DownloadState::Downloaded => authorized.succeeded(),
+            DownloadState::Error => authorized.failed("the download failed"),
+            DownloadState::NotDownloaded | DownloadState::Downloading => {
+                authorized.failed("the download was cancelled")
+            }
+        }
+    });
 
     Ok(Json(DownloadResponse {
         status: "started",
@@ -973,9 +1007,17 @@ pub async fn unload_model(
     let variant = parse_variant(&variant)?;
     info!("Unloading model: {}", variant);
 
-    let cancelled_jobs =
-        crate::api::jobs::cancel_active_audio_jobs_for_model(&state, variant).await?;
-    unload_after_audio_job_cancellation(&state, variant, cancelled_jobs).await?;
+    let authorized = authorize_action(
+        &state.enterprise_hooks,
+        &Actor::current(),
+        EnterpriseAction::ModelUnload,
+        model_resource(variant),
+        HookMetadata::new(),
+    )
+    .await?;
+    let unloaded = cancel_jobs_and_unload(&state, variant).await;
+    authorized.finish(&unloaded.as_ref().map_err(|error| &error.message));
+    let cancelled_jobs = unloaded?;
 
     Ok(Json(DownloadResponse {
         status: "unloaded",
@@ -1000,13 +1042,21 @@ pub async fn delete_model(
     // deleted directly (the only operation it still supports).
     if let Some(removed) = removed_model_variant(&variant) {
         info!("Deleting removed model download: {}", removed.id);
-        if !state
+        let authorized = authorize_action(
+            &state.enterprise_hooks,
+            &Actor::current(),
+            EnterpriseAction::ModelDelete,
+            izwi_hooks::ResourceDescriptor::model_artifact(removed.id),
+            HookMetadata::new(),
+        )
+        .await?;
+        let deleted = state
             .runtime
             .model_manager()
             .delete_removed_model(removed)
-            .await
-            .map_err(core_api_error)?
-        {
+            .await;
+        authorized.finish(&deleted);
+        if !deleted.map_err(core_api_error)? {
             return Err(ApiError::not_found(format!(
                 "Removed model {} has no download to delete",
                 removed.id
@@ -1021,25 +1071,47 @@ pub async fn delete_model(
     let variant = parse_variant(&variant)?;
     info!("Deleting model: {}", variant);
 
-    // First cancel durable speech work, then unload through the runtime path so
-    // registry/executor/cache cleanup cannot race a batch retry that reloads it.
-    let cancelled_jobs =
-        crate::api::jobs::cancel_active_audio_jobs_for_model(&state, variant).await?;
-    unload_after_audio_job_cancellation(&state, variant, cancelled_jobs).await?;
+    let authorized = authorize_action(
+        &state.enterprise_hooks,
+        &Actor::current(),
+        EnterpriseAction::ModelDelete,
+        model_resource(variant),
+        HookMetadata::new(),
+    )
+    .await?;
+    let deleted = async {
+        // First cancel durable speech work, then unload through the runtime path so
+        // registry/executor/cache cleanup cannot race a batch retry that reloads it.
+        cancel_jobs_and_unload(&state, variant).await?;
 
-    // Delete the model files
-    state
-        .runtime
-        .model_manager()
-        .delete_model(variant)
-        .await
-        .map_err(core_api_error)?;
+        // Delete the model files
+        state
+            .runtime
+            .model_manager()
+            .delete_model(variant)
+            .await
+            .map_err(core_api_error)
+    }
+    .await;
+    authorized.finish(&deleted.as_ref().map_err(|error| &error.message));
+    deleted?;
 
     Ok(Json(DownloadResponse {
         status: "deleted",
         message: format!("Model {} deleted successfully", variant),
         warning: None,
     }))
+}
+
+/// Cancel the model's audio jobs, then unload it; the number cancelled.
+async fn cancel_jobs_and_unload(
+    state: &AppState,
+    variant: ModelVariant,
+) -> Result<usize, ApiError> {
+    let cancelled_jobs =
+        crate::api::jobs::cancel_active_audio_jobs_for_model(state, variant).await?;
+    unload_after_audio_job_cancellation(state, variant, cancelled_jobs).await?;
+    Ok(cancelled_jobs)
 }
 
 async fn unload_after_audio_job_cancellation(

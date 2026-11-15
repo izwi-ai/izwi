@@ -119,6 +119,8 @@ pub async fn speech_stream(
         .into_response();
     };
     let tenant_key = ctx.tenant_key();
+    // The socket's task acts as the caller that opened it.
+    let actor = crate::enterprise_actions::Actor::of(&ctx);
     let audit = ctx.websocket_session();
     let correlation_id = ctx.correlation_id;
     // The socket counts against the speech quota for as long as it is open.
@@ -130,7 +132,7 @@ pub async fn speech_stream(
             let _speech_connection = speech_connection;
             let mut session = Session::new(state, socket, dialect, tenant_key, correlation_id);
             session.audit = audit.clone();
-            session.run().await;
+            actor.scope(session.run()).await;
             // A session that neither completed nor failed lost its client.
             audit.end("client_disconnected");
         })

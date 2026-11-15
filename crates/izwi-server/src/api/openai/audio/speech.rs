@@ -537,6 +537,15 @@ pub(crate) async fn validate_speech(
         .map_err(|err| ApiError::bad_request(format!("Unsupported TTS model: {}", err)))?;
     crate::api::speech_dialogue::check_dialogue_request(variant, speech_dialogue(&req))?;
     resolve_uploaded_voice_name(state, &mut req, variant).await?;
+    crate::enterprise_actions::authorize_request_reference_audio(
+        &state.enterprise_hooks,
+        &req.model,
+        req.reference_audio.as_deref(),
+        req.references
+            .iter()
+            .filter_map(|reference| reference.audio.as_deref()),
+    )
+    .await?;
     fetch_remote_reference(&mut req).await?;
     let req = resolve_saved_voice_request(state, req).await?;
     info!("OpenAI speech request: {} bytes", req.input.len());

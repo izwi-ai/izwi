@@ -572,8 +572,10 @@ impl AppState {
         ));
         let batch_worker_health = BatchWorkerHealth::new("local-batch-worker");
 
+        let runtime = Arc::new(runtime);
+        crate::enterprise_actions::install_model_load_gate(&runtime, &enterprise_hooks);
         Ok(Self {
-            runtime: Arc::new(runtime),
+            runtime,
             enterprise_hooks,
             persistence: None,
             lifecycle: ServerLifecycle::new(),
@@ -685,8 +687,10 @@ impl AppState {
         ));
         let batch_worker_health = BatchWorkerHealth::new("local-batch-worker");
 
+        let runtime = Arc::new(runtime);
+        crate::enterprise_actions::install_model_load_gate(&runtime, &enterprise_hooks);
         Ok(Self {
-            runtime: Arc::new(runtime),
+            runtime,
             enterprise_hooks,
             persistence: Some(persistence),
             lifecycle: ServerLifecycle::new(),

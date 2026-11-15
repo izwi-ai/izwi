@@ -10,12 +10,14 @@ use crate::api::audio_payload::{
     decode_base64_audio_payload, inspect_audio_payload_with_diagnostics,
 };
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
+use crate::enterprise_actions::{authorize_voice_clone, VoiceCloneConsent};
 use crate::error::{ApiError, ApiJson};
 use crate::saved_voice_store::{
     NewSavedVoice, SavedVoice, SavedVoiceListCursor, SavedVoiceSourceRouteKind, SavedVoiceSummary,
     StoredSavedVoiceAudio,
 };
 use crate::state::AppState;
+use izwi_hooks::HookMetadata;
 
 const SAVED_VOICE_LIST_LIMIT: usize = 500;
 
@@ -196,7 +198,27 @@ pub async fn create_saved_voice(
         .or_else(|| audio_payload.content_type_hint().map(str::to_string))
         .unwrap_or_else(|| "audio/wav".to_string());
 
-    let voice = state
+    // Storing someone's voice is a voice clone the hooks decide on; a
+    // designed voice is not a clone.
+    let authorized = if req.source_route_kind == Some(SavedVoiceSourceRouteKind::VoiceDesign) {
+        None
+    } else {
+        Some(
+            authorize_voice_clone(
+                &state.enterprise_hooks,
+                "saved_voice",
+                VoiceCloneConsent {
+                    given: true,
+                    mode: "attestation",
+                    consent_id: None,
+                },
+                HookMetadata::from([("voice_name".to_string(), name.clone())]),
+            )
+            .await?,
+        )
+    };
+
+    let created = state
         .saved_voice_store
         .create_voice(NewSavedVoice {
             name,
@@ -210,8 +232,14 @@ pub async fn create_saved_voice(
             source_route_kind: req.source_route_kind,
             source_record_id: req.source_record_id,
         })
-        .await
-        .map_err(map_store_error)?;
+        .await;
+    if let Some(mut authorized) = authorized {
+        if let Ok(voice) = &created {
+            authorized.set_resource_id(voice.id.clone());
+        }
+        authorized.finish(&created);
+    }
+    let voice = created.map_err(map_store_error)?;
 
     Ok(Json(voice))
 }

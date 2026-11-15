@@ -135,6 +135,12 @@ pub fn create_router(state: AppState, serve_config: &ServeRuntimeConfig) -> Rout
 
     let app = apply_ui_fallback(app, serve_config)
         .layer(trace_layer)
+        // Inside the request context: handlers act as the request's caller,
+        // and record routes pass data governance.
+        .layer(middleware::from_fn_with_state(
+            middleware_state.clone(),
+            crate::enterprise_actions::enterprise_actions_layer,
+        ))
         .layer(middleware::from_fn_with_state(
             middleware_state,
             attach_enterprise_request_context,

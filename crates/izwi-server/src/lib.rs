@@ -25,6 +25,7 @@ pub mod batch_runtime;
 mod chat_store;
 mod cli;
 mod diarization_store;
+mod enterprise_actions;
 #[cfg(test)]
 mod enterprise_hooks_tests;
 mod entity;

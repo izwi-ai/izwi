@@ -920,6 +920,15 @@ async fn create_record(
         .map_err(core_api_error)?;
     }
     validate_reference_voice_selection(&req)?;
+    crate::enterprise_actions::authorize_request_reference_audio(
+        &state.enterprise_hooks,
+        &model_id,
+        req.reference_audio.as_deref(),
+        req.references
+            .iter()
+            .filter_map(|reference| reference.audio.as_deref()),
+    )
+    .await?;
     // The takes it continues, read now so a missing or unusable one is
     // refused before anything is queued or loaded; the stage reads them
     // again.

@@ -27,10 +27,12 @@ use crate::api::audio_payload::{
     inspect_audio_payload_with_diagnostics, read_multipart_audio_file_payload, AudioPayload,
 };
 use crate::api::request_context::RequestContext;
+use crate::enterprise_actions::{authorize_voice_clone, VoiceCloneConsent};
 use crate::env_config::VoiceConsentMode;
 use crate::error::{ApiError, ApiJson};
 use crate::saved_voice_store::{NewSavedVoice, NewVoiceConsent, SavedVoice, VoiceConsent};
 use crate::state::AppState;
+use izwi_hooks::HookMetadata;
 
 /// OpenAI's upload cap for a consent recording or an audio sample.
 pub(crate) const VOICE_UPLOAD_LIMIT_BYTES: usize = 10 * 1024 * 1024;
@@ -554,7 +556,24 @@ pub async fn create_voice(
         None => None,
     };
     let file_size = sample.bytes.len();
-    let voice = state
+    // Storing someone's voice is a voice clone the hooks decide on, told
+    // the consent it rests on.
+    let mut authorized = authorize_voice_clone(
+        &state.enterprise_hooks,
+        "saved_voice",
+        VoiceCloneConsent {
+            given: true,
+            mode: match consent_mode() {
+                VoiceConsentMode::Attestation => "attestation",
+                VoiceConsentMode::Recording => "recording",
+                VoiceConsentMode::Verified => "verified",
+            },
+            consent_id: consent_id.clone(),
+        },
+        HookMetadata::from([("voice_name".to_string(), name.clone())]),
+    )
+    .await?;
+    let created = state
         .saved_voice_store
         .create_voice(NewSavedVoice {
             name,
@@ -571,8 +590,12 @@ pub async fn create_voice(
             source_route_kind: None,
             source_record_id: None,
         })
-        .await
-        .map_err(store_error)?;
+        .await;
+    if let Ok(voice) = &created {
+        authorized.set_resource_id(voice.id.clone());
+    }
+    authorized.finish(&created);
+    let voice = created.map_err(store_error)?;
     Ok(Json(VoiceResource::from_voice(&voice, Some(file_size))))
 }
 

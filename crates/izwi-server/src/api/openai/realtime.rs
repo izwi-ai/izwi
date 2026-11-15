@@ -119,12 +119,16 @@ async fn ws_upgrade(
         &headers,
     );
     let audit = ctx.websocket_session();
+    // The socket's task acts as the caller that opened it.
+    let actor = crate::enterprise_actions::Actor::of(&ctx);
     let correlation_id = ctx.correlation_id;
     // The session counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
     let mut response = ws.on_upgrade(move |socket| async move {
         let _speech_connection = speech_connection;
-        handle_socket(socket, state, correlation_id, spec, audit).await
+        actor
+            .scope(handle_socket(socket, state, correlation_id, spec, audit))
+            .await
     });
     if let Ok(value) = axum::http::HeaderValue::from_str(&profile_header) {
         response
@@ -166,12 +170,22 @@ async fn media_stream_upgrade(
         &headers,
     );
     let audit = ctx.websocket_session();
+    let actor = crate::enterprise_actions::Actor::of(&ctx);
     let correlation_id = ctx.correlation_id;
     // The call counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
     ws.on_upgrade(move |socket| async move {
         let _speech_connection = speech_connection;
-        media_stream::handle_socket(socket, state, correlation_id, params, bound, audit).await
+        actor
+            .scope(media_stream::handle_socket(
+                socket,
+                state,
+                correlation_id,
+                params,
+                bound,
+                audit,
+            ))
+            .await
     })
 }
 
