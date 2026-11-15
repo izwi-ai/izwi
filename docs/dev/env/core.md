@@ -162,6 +162,8 @@ Booleans (`flag`) accept `true`, `1`, `yes`, `on` or `false`, `0`, `no`, `off`, 
 | `IZWI_GRANITE_SPEECH_RETAINED_DECODE` | flag | `true` | first use | Runs single-segment Granite Speech 4.1 ASR on its retained route, where concurrent requests decode together (one batched step per token, up to 32 rows on CUDA); false runs every request as one atomic invocation and fits no retained decoder state. |
 | `IZWI_GRANITE_TOKEN_DEBUG` | flag | `false` | first use | Adds per-token debug detail to Granite diagnostics; IZWI_GRANITE_TOKEN_DIAGNOSTICS is an alias. |
 | `IZWI_GRANITE_TOKEN_DIAGNOSTICS` | flag | `false` | first use | Alias of IZWI_GRANITE_TOKEN_DEBUG, consulted only when that variable is unset. |
+| `IZWI_HF_ENDPOINT` | text | `https://huggingface.co` | startup | Where model files are downloaded from: Hugging Face, or a mirror serving the same paths (an `http(s)` URL, optionally with a path prefix). Files the catalog pins on GitHub still come from GitHub. |
+| `IZWI_HF_TOKEN` | text | `unset` | startup | Access token sent as a bearer token with requests to `IZWI_HF_ENDPOINT` (gated models, an authenticated mirror). Never sent to another host. |
 | `IZWI_HOST` | text | `127.0.0.1` | startup | Sets the HTTP server bind address. |
 | `IZWI_INFERENCE_BROKER` | choice | `off` | startup | Sets the rollout inference broker mode: shadow or audit = shadow; enabled or a true boolean = on; anything else = off. |
 | `IZWI_INKLING2_DECODE_GRAPHS` | flag | true (CUDA only) | model load | Kill switch: legacy/off runs the pure stages of an Inkling 2 decode step eagerly instead of replaying them as CUDA graphs (two per layer application; the attention core is always eager). Also: `legacy` means false. |

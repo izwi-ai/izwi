@@ -23,6 +23,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+use super::hub_source::HubSource;
+use super::model_digest;
 use crate::catalog::ModelFamily;
 use crate::catalog::ModelVariant;
 use crate::error::{Error, Result};
@@ -43,7 +45,6 @@ use crate::models::architectures::nemotron::asr::nemotron_native_artifacts_compl
 use crate::models::architectures::parakeet::asr::parakeet_native_artifacts_complete;
 use crate::models::shared::weights::nemo::ensure_free_disk;
 
-const HF_BASE_URL: &str = "https://huggingface.co";
 pub const ARTIFACT_MANIFEST_FILE: &str = "izwi-artifact.json";
 /// On-disk cache of resolved expected download sizes, so cold starts do not
 /// need a Hugging Face round-trip per catalog variant to render the model
@@ -1163,14 +1164,18 @@ impl FileDownloadPlan {
         }
     }
 
-    /// The file's `resolve` URL on the Hub at `base`, or its pinned URL.
-    fn url(&self, base: &str) -> String {
+    /// The file's `resolve` URL on `hub`, or its pinned URL (on `hub` too
+    /// when it is pinned to the Hub).
+    fn url(&self, hub: &HubSource) -> String {
         if let Some(pinned) = self.pinned {
-            return pinned.url.to_string();
+            return hub.resolve(pinned.url);
         }
         format!(
-            "{base}/{}/resolve/{}/{}",
-            self.source_repo, self.source_revision, self.source_file
+            "{}/{}/resolve/{}/{}",
+            hub.endpoint(),
+            self.source_repo,
+            self.source_revision,
+            self.source_file
         )
     }
 
@@ -1512,6 +1517,24 @@ pub struct ModelDownloader {
     state_manager: DownloadStateManager,
     /// `IZWI_OFFLINE`: no request ever goes to Hugging Face.
     offline: bool,
+    /// Where Hub files come from (`IZWI_HF_ENDPOINT`, `IZWI_HF_TOKEN`).
+    hub: HubSource,
+    /// The digest of each model's files, with the file sizes and times it
+    /// was computed for.
+    digests: Arc<RwLock<HashMap<ModelVariant, (DigestFingerprint, String)>>>,
+}
+
+type DigestFingerprint = Vec<(u64, Option<std::time::SystemTime>)>;
+
+/// How one download differs from the configured defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadOptions {
+    /// Fetch Hub files from this endpoint instead of the configured one.
+    pub endpoint: Option<String>,
+    /// The digest ([`ModelDownloader::model_digest`]) the downloaded model
+    /// must have. A model that does not match is removed and the download
+    /// fails.
+    pub required_sha256: Option<String>,
 }
 
 impl ModelDownloader {
@@ -1553,6 +1576,8 @@ impl ModelDownloader {
             multi_progress,
             state_manager: DownloadStateManager::new(),
             offline: crate::env::flag_or("IZWI_OFFLINE", false),
+            hub: HubSource::from_env()?,
+            digests: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -1589,11 +1614,13 @@ impl ModelDownloader {
 
         let url = format!(
             "{}/api/models/{}/tree/{}?recursive=1",
-            HF_BASE_URL, repo_id, revision
+            self.hub.endpoint(),
+            repo_id,
+            revision
         );
         let response = self
-            .http_client
-            .get(&url)
+            .hub
+            .authorize(self.http_client.get(&url), &url)
             .header("User-Agent", USER_AGENT)
             .send()
             .await
@@ -1641,11 +1668,14 @@ impl ModelDownloader {
         self.ensure_online()?;
         let url = format!(
             "{}/{}/resolve/{}/{}",
-            HF_BASE_URL, repo_id, revision, filename
+            self.hub.endpoint(),
+            repo_id,
+            revision,
+            filename
         );
         let response = self
-            .http_client
-            .get(&url)
+            .hub
+            .authorize(self.http_client.get(&url), &url)
             .header("User-Agent", USER_AGENT)
             .send()
             .await
@@ -1679,7 +1709,7 @@ impl ModelDownloader {
     ) -> Result<u64> {
         let bytes = self
             .fetch_with_retries(
-                &plan.url(HF_BASE_URL),
+                &plan.url(&self.hub),
                 plan.immutable(),
                 plan.exact_size(),
                 dest,
@@ -1774,7 +1804,10 @@ impl ModelDownloader {
         let resume =
             resumable_partial(&partial_path, &sidecar_path, url, immutable, exact_size).await;
 
-        let mut request = self.http_client.get(url).header("User-Agent", USER_AGENT);
+        let mut request = self
+            .hub
+            .authorize(self.http_client.get(url), url)
+            .header("User-Agent", USER_AGENT);
         if let Some((offset, sidecar)) = &resume {
             request = request.header(RANGE, format!("bytes={offset}-"));
             // A changed file answers with all of its bytes instead.
@@ -2339,7 +2372,23 @@ impl ModelDownloader {
         &self,
         variant: ModelVariant,
     ) -> Result<broadcast::Receiver<DownloadProgress>> {
+        self.spawn_download_with(variant, DownloadOptions::default())
+            .await
+    }
+
+    /// [`spawn_download`](Self::spawn_download) from another endpoint or
+    /// held to a digest.
+    pub async fn spawn_download_with(
+        &self,
+        variant: ModelVariant,
+        options: DownloadOptions,
+    ) -> Result<broadcast::Receiver<DownloadProgress>> {
         self.ensure_download_allowed(variant)?;
+        let mut downloader = self.clone_downloader();
+        if let Some(endpoint) = options.endpoint.as_deref() {
+            downloader.hub = self.hub.with_endpoint(endpoint)?;
+        }
+        let required_sha256 = options.required_sha256;
         // Set initial state
         self.clear_latest_progress(variant).await;
         self.state_manager
@@ -2348,14 +2397,18 @@ impl ModelDownloader {
 
         // Create broadcast channel for progress (allows multiple subscribers)
         let (progress_tx, _progress_rx) = broadcast::channel(512);
-        let downloader = self.clone_downloader();
         let progress_tx_clone = progress_tx.clone();
 
         // Spawn background download task
         let handle = tokio::spawn(async move {
-            let result = downloader
+            let mut result = downloader
                 .download_with_progress(variant, progress_tx_clone)
                 .await;
+            if let (Ok(_), Some(required)) = (&result, required_sha256.as_deref()) {
+                if let Err(error) = downloader.verify_required_digest(variant, required).await {
+                    result = Err(error);
+                }
+            }
 
             if let Err(err) = &result {
                 warn!("Background download failed for {}: {}", variant, err);
@@ -2414,7 +2467,86 @@ impl ModelDownloader {
             multi_progress: MultiProgress::new(), // Each spawned task gets its own multi-progress
             state_manager: self.state_manager.clone(),
             offline: self.offline,
+            hub: self.hub.clone(),
+            digests: Arc::clone(&self.digests),
         }
+    }
+
+    /// The Hub endpoint downloads use.
+    pub fn hub_endpoint(&self) -> &str {
+        self.hub.endpoint()
+    }
+
+    /// The SHA-256 of `variant`'s downloaded files (see
+    /// [`model_digest`](super::model_digest)): one value a policy can pin a
+    /// model's exact weights with. It reads every byte the first time and
+    /// again after any of the files changes.
+    pub async fn model_digest(&self, variant: ModelVariant) -> Result<String> {
+        let dir = self.model_path(variant);
+        let mut files: Vec<String> = self
+            .digest_file_specs(variant)
+            .await?
+            .into_iter()
+            .map(|spec| spec.local_file)
+            // A file the model can do without is not downloaded for
+            // everyone: only what is on disk is pinned.
+            .filter(|file| dir.join(file).exists())
+            .collect();
+        files.sort();
+        files.dedup();
+        if files.is_empty() {
+            return Err(Error::ModelNotFound(format!(
+                "{variant} has no downloaded files to verify"
+            )));
+        }
+        let (scan_dir, scan_files) = (dir.clone(), files.clone());
+        let fingerprint =
+            tokio::task::spawn_blocking(move || model_digest::fingerprint(&scan_dir, &scan_files))
+                .await
+                .map_err(|error| Error::DownloadError(error.to_string()))??;
+        if let Some((cached, digest)) = self.digests.read().await.get(&variant) {
+            if *cached == fingerprint {
+                return Ok(digest.clone());
+            }
+        }
+        let digest =
+            tokio::task::spawn_blocking(move || model_digest::digest_files(&dir, &files))
+                .await
+                .map_err(|error| Error::DownloadError(error.to_string()))??;
+        self.digests
+            .write()
+            .await
+            .insert(variant, (fingerprint, digest.clone()));
+        Ok(digest)
+    }
+
+    /// The files a download of `variant` writes.
+    async fn digest_file_specs(&self, variant: ModelVariant) -> Result<Vec<ModelFileSpec>> {
+        if variant.is_qwen38_fp8() {
+            self.get_qwen38_indexed_file_specs().await
+        } else if variant.is_qwen35_moe_fp8() {
+            self.get_qwen35_moe_indexed_file_specs().await
+        } else {
+            Ok(self.get_model_file_specs(variant))
+        }
+    }
+
+    /// Hold a finished download to the digest a policy requires: a model
+    /// that does not match is removed.
+    async fn verify_required_digest(&self, variant: ModelVariant, required: &str) -> Result<()> {
+        let digest = self.model_digest(variant).await?;
+        if digest.eq_ignore_ascii_case(required.trim()) {
+            return Ok(());
+        }
+        let dir = self.model_path(variant);
+        if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
+            warn!("Could not remove unverified model {}: {error}", dir.display());
+        }
+        self.digests.write().await.remove(&variant);
+        Err(Error::DownloadError(format!(
+            "{variant} does not match its required SHA-256 (got {digest}, expected {}); removed it",
+            required.trim()
+        )))
     }
 
     /// `IZWI_OFFLINE` refuses every download, whichever path started it.
@@ -3205,12 +3337,15 @@ impl ModelDownloader {
         self.ensure_online()?;
         let url = format!(
             "{}/{}/resolve/{}/{}",
-            HF_BASE_URL, repo_id, revision, filename
+            self.hub.endpoint(),
+            repo_id,
+            revision,
+            filename
         );
 
         let response = self
-            .http_client
-            .head(&url)
+            .hub
+            .authorize(self.http_client.head(&url), &url)
             .header("User-Agent", USER_AGENT)
             .send()
             .await
@@ -3805,7 +3940,8 @@ mod tests {
             .find(|spec| spec.local_file == PERTH_CHECKPOINT_FILE)
             .expect("spec");
         let plan = FileDownloadPlan::pinned(&spec, pinned);
-        assert_eq!(plan.url(HF_BASE_URL), pinned.url);
+        let hub = HubSource::new(super::super::hub_source::DEFAULT_HUB_ENDPOINT, None).unwrap();
+        assert_eq!(plan.url(&hub), pinned.url);
         assert!(plan.immutable());
         assert_eq!(plan.exact_size(), Some(37_429_684));
     }
@@ -4025,6 +4161,233 @@ mod tests {
             }
         });
         (url, requests)
+    }
+
+    /// Each request's path and `Authorization` header.
+    type HubRequestLog = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    /// A local HTTP/1.1 server that answers every request with `body` and
+    /// logs its path and `Authorization` header.
+    async fn logging_server(body: &'static str) -> (String, HubRequestLog) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = HubRequestLog::default();
+        let log = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => head.extend_from_slice(&buf[..read]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let authorization = head.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_string())
+                });
+                log.lock().unwrap().push((path, authorization));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (origin, requests)
+    }
+
+    /// R2: Hub requests go to the configured mirror with its token; a
+    /// policy's per-download endpoint gets the requests and not the token.
+    #[tokio::test]
+    async fn hub_requests_go_to_the_configured_mirror_with_its_token() {
+        let (origin, requests) = logging_server("{}").await;
+        let (mut downloader, temp_dir) = test_downloader();
+        assert_eq!(downloader.hub_endpoint(), "https://huggingface.co");
+        downloader.hub = HubSource::new(&format!("{origin}/hf/"), Some("hf_token".into())).unwrap();
+        assert_eq!(downloader.hub_endpoint(), format!("{origin}/hf"));
+
+        let bytes = downloader
+            .get_file_bytes("org/model", "main", "config.json")
+            .await
+            .expect("the mirror serves the file");
+        assert_eq!(bytes, b"{}");
+        let size = downloader
+            .get_actual_file_size("org/model", "main", "model.bin")
+            .await
+            .expect("the mirror answers the size probe");
+        assert_eq!(size, 2);
+        let dest = temp_dir.join("fetched.json");
+        let plan = FileDownloadPlan {
+            source_repo: "org/model".to_string(),
+            source_revision: "main".to_string(),
+            source_file: "tokenizer.json".to_string(),
+            local_file: "tokenizer.json".to_string(),
+            expected_size: 2,
+            strict_size_check: true,
+            pinned: None,
+        };
+        downloader
+            .fetch_plan(
+                &plan,
+                &dest,
+                "tokenizer.json",
+                &FileProgress {
+                    bar: None,
+                    channel: None,
+                },
+            )
+            .await
+            .expect("the mirror serves the planned file");
+        // A file pinned to the Hub moves to the mirror; one pinned on
+        // GitHub stays where it is.
+        let pinned = |pinned| FileDownloadPlan {
+            pinned: Some(pinned),
+            ..plan.clone()
+        };
+        assert_eq!(
+            pinned(MIMI_CONFIG).url(&downloader.hub),
+            format!(
+                "{origin}/hf/kyutai/mimi/resolve/\
+                 89091b3e466eb6a9d11e537bf26b144f194978f7/config.json"
+            )
+        );
+        assert_eq!(
+            pinned(PERTH_CHECKPOINT).url(&downloader.hub),
+            PERTH_CHECKPOINT.url
+        );
+
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "/hf/org/model/resolve/main/config.json".to_string(),
+                    Some("Bearer hf_token".to_string())
+                ),
+                (
+                    "/hf/org/model/resolve/main/model.bin".to_string(),
+                    Some("Bearer hf_token".to_string())
+                ),
+                (
+                    "/hf/org/model/resolve/main/tokenizer.json".to_string(),
+                    Some("Bearer hf_token".to_string())
+                ),
+            ]
+        );
+
+        // Another endpoint for one download: same paths, no token.
+        requests.lock().unwrap().clear();
+        let mut overridden = downloader.clone_downloader();
+        overridden.hub = downloader.hub.with_endpoint(&format!("{origin}/bundle")).unwrap();
+        overridden
+            .get_file_bytes("org/model", "main", "config.json")
+            .await
+            .expect("the override serves the file");
+        assert_eq!(
+            requests.lock().unwrap().clone(),
+            vec![("/bundle/org/model/resolve/main/config.json".to_string(), None)]
+        );
+        assert!(matches!(
+            downloader
+                .spawn_download_with(
+                    ModelVariant::Qwen3Tts12Hz06BBase,
+                    DownloadOptions {
+                        endpoint: Some("not a url".to_string()),
+                        required_sha256: None,
+                    },
+                )
+                .await,
+            Err(Error::ConfigError(_))
+        ));
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn the_hub_endpoint_and_token_come_from_the_environment() {
+        let _env = crate::env_test_lock();
+        std::env::set_var("IZWI_HF_ENDPOINT", "https://mirror.example.com/hf/");
+        std::env::set_var("IZWI_HF_TOKEN", "hf_from_env");
+        let hub = HubSource::from_env();
+        std::env::set_var("IZWI_HF_ENDPOINT", "mirror.example.com");
+        let invalid = HubSource::from_env();
+        std::env::remove_var("IZWI_HF_ENDPOINT");
+        std::env::remove_var("IZWI_HF_TOKEN");
+        assert_eq!(
+            hub.unwrap(),
+            HubSource::new("https://mirror.example.com/hf", Some("hf_from_env".into())).unwrap()
+        );
+        assert!(matches!(
+            invalid,
+            Err(Error::ConfigError(message)) if message.contains("IZWI_HF_ENDPOINT")
+        ));
+        assert_eq!(
+            HubSource::from_env().unwrap(),
+            HubSource::new("https://huggingface.co", None).unwrap()
+        );
+    }
+
+    /// A download held to a digest keeps a model that matches it and
+    /// removes one that does not.
+    #[tokio::test]
+    async fn a_required_digest_keeps_a_matching_model_and_removes_any_other() {
+        let (downloader, temp_dir) = test_downloader();
+        let variant = ModelVariant::Qwen3Tts12Hz06BBase;
+        let dir = downloader.model_path(variant);
+        let files: Vec<String> = downloader
+            .get_model_file_specs(variant)
+            .into_iter()
+            .map(|spec| spec.local_file)
+            .take(2)
+            .collect();
+        assert_eq!(files.len(), 2, "the variant downloads several files");
+        for (index, file) in files.iter().enumerate() {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("weights {index}")).unwrap();
+        }
+        // Written by a load, not by the download: not part of the digest.
+        std::fs::write(dir.join("extracted-on-load.bin"), b"later").unwrap();
+
+        let digest = downloader.model_digest(variant).await.unwrap();
+        assert_eq!(digest, model_digest::digest_files(&dir, &files).unwrap());
+        assert_eq!(digest.len(), 64);
+        downloader
+            .verify_required_digest(variant, &digest.to_uppercase())
+            .await
+            .expect("a matching model is kept");
+        assert!(dir.exists());
+
+        // Changed weights change the digest, cached or not.
+        std::fs::write(dir.join(&files[0]), b"tampered weights").unwrap();
+        assert_ne!(downloader.model_digest(variant).await.unwrap(), digest);
+        let error = downloader
+            .verify_required_digest(variant, &digest)
+            .await
+            .expect_err("a model with other bytes is refused");
+        assert!(matches!(
+            &error,
+            Error::DownloadError(message) if message.contains("required SHA-256")
+        ));
+        assert!(!dir.exists(), "the unverified model is removed");
+        assert!(matches!(
+            downloader.model_digest(variant).await,
+            Err(Error::ModelNotFound(_))
+        ));
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     fn test_body() -> Arc<Vec<u8>> {

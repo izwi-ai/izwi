@@ -5,12 +5,15 @@
 //! compatibility shims.
 
 pub mod downloader;
+mod hub_source;
+mod model_digest;
 
 pub use crate::model::{
     ModelArtifactState, ModelLifecycleSnapshot, ModelManager, ModelResidency, ModelResidencyState,
     ModelWeights,
 };
 pub use downloader::{
-    read_artifact_manifest, ArtifactManifest, DownloadProgress, DownloadState, ModelDownloader,
-    ARTIFACT_MANIFEST_FILE,
+    read_artifact_manifest, ArtifactManifest, DownloadOptions, DownloadProgress, DownloadState,
+    ModelDownloader, ARTIFACT_MANIFEST_FILE,
 };
+pub use hub_source::DEFAULT_HUB_ENDPOINT;

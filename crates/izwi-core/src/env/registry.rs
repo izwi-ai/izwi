@@ -1072,6 +1072,20 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Alias of IZWI_GRANITE_TOKEN_DEBUG, consulted only when that variable is unset.",
     ),
     CoreEnvVar::new(
+        "IZWI_HF_ENDPOINT",
+        Text,
+        "https://huggingface.co",
+        Startup,
+        "Where model files are downloaded from: Hugging Face, or a mirror serving the same paths (an `http(s)` URL, optionally with a path prefix). Files the catalog pins on GitHub still come from GitHub.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_HF_TOKEN",
+        Text,
+        "unset",
+        Startup,
+        "Access token sent as a bearer token with requests to `IZWI_HF_ENDPOINT` (gated models, an authenticated mirror). Never sent to another host.",
+    ),
+    CoreEnvVar::new(
         "IZWI_HOST",
         Text,
         "127.0.0.1",

@@ -428,6 +428,30 @@ impl RuntimeService {
         self.model_manager.spawn_download(variant).await
     }
 
+    /// Spawn a background download from another endpoint or held to a
+    /// digest (an enterprise model policy's `source_override` and
+    /// `required_sha256`).
+    pub async fn spawn_download_with(
+        &self,
+        variant: ModelVariant,
+        options: crate::artifacts::DownloadOptions,
+    ) -> Result<broadcast::Receiver<DownloadProgress>> {
+        self.model_manager
+            .spawn_download_with(variant, options)
+            .await
+    }
+
+    /// The SHA-256 of a downloaded model's files
+    /// ([`ModelDownloader::model_digest`](crate::artifacts::ModelDownloader::model_digest)).
+    pub async fn model_digest(&self, variant: ModelVariant) -> Result<String> {
+        self.model_manager.model_digest(variant).await
+    }
+
+    /// The Hub endpoint model downloads use.
+    pub fn hub_endpoint(&self) -> String {
+        self.model_manager.hub_endpoint()
+    }
+
     /// Check if a download is active.
     pub async fn is_download_active(&self, variant: ModelVariant) -> bool {
         self.model_manager.is_download_active(variant).await
