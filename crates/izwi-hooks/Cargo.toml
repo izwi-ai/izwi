@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# `izwi_hooks::recording`: a hook bundle that records its calls, for tests.
+test-support = []
+
 [dependencies]
 async-trait = { workspace = true }
 serde = { workspace = true }

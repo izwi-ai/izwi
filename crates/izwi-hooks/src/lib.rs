@@ -12,6 +12,9 @@
 //! `#[tokio::main]`, make `main` synchronous, build the hooks without
 //! `.await`, and call `run_from_cli_blocking`.
 
+#[cfg(feature = "test-support")]
+pub mod recording;
+
 use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
@@ -78,6 +81,8 @@ pub enum EnterpriseAction {
     Inference,
     ModelDownload,
     ModelLoad,
+    /// Taking a loaded model out of memory.
+    ModelUnload,
     ModelDelete,
     DataRead,
     DataWrite,
@@ -121,6 +126,42 @@ impl ResourceDescriptor {
         Self {
             kind: ResourceKind::HttpRoute,
             id: Some(path.into()),
+            model_id: None,
+            tenant_id: None,
+            attributes: HookMetadata::new(),
+        }
+    }
+
+    /// A model's weights, named by the model id the catalog uses.
+    pub fn model_artifact(model_id: impl Into<String>) -> Self {
+        let model_id = model_id.into();
+        Self {
+            kind: ResourceKind::ModelArtifact,
+            id: Some(model_id.clone()),
+            model_id: Some(model_id),
+            tenant_id: None,
+            attributes: HookMetadata::new(),
+        }
+    }
+
+    /// A stored record. `record_kind` (`transcription`, `chat_thread`, ...)
+    /// is the `record_kind` attribute; `id` is `None` for a whole listing.
+    pub fn data_record(record_kind: impl Into<String>, id: Option<String>) -> Self {
+        Self {
+            kind: ResourceKind::DataRecord,
+            id,
+            model_id: None,
+            tenant_id: None,
+            attributes: HookMetadata::from([("record_kind".to_string(), record_kind.into())]),
+        }
+    }
+
+    /// A voice: a saved voice by its id, or `None` for reference audio that
+    /// arrives with a request and is not stored as a voice.
+    pub fn voice_profile(id: Option<String>) -> Self {
+        Self {
+            kind: ResourceKind::VoiceProfile,
+            id,
             model_id: None,
             tenant_id: None,
             attributes: HookMetadata::new(),
