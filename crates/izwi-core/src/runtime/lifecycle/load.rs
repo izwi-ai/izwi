@@ -1688,6 +1688,23 @@ impl ModelLifecycleController {
     }
 }
 
+/// Asked before a model that is not in memory is loaded, whoever asks for
+/// it: an explicit load, a request that needs the model, a preload. An
+/// error refuses the load and is what the caller gets
+/// ([`Error::PolicyDenied`] for a policy's refusal). The embedding server
+/// installs one to put loads under its own policy; without one every load
+/// is allowed.
+pub type ModelLoadGate = Arc<
+    dyn Fn(ModelVariant) -> futures::future::BoxFuture<'static, Result<ModelLoadTicket>>
+        + Send
+        + Sync,
+>;
+
+/// Called once with how the load a [`ModelLoadGate`] allowed ended: `None`
+/// when the model is ready, the failure otherwise. Dropped uncalled when the
+/// caller stopped waiting.
+pub type ModelLoadTicket = Box<dyn FnOnce(Option<&Error>) + Send>;
+
 impl RuntimeService {
     /// Refuses a model this server's backend cannot run at all
     /// ([`ModelVariant::required_backend`]), before anything is queued,
@@ -1714,11 +1731,36 @@ impl RuntimeService {
         Err(Error::InvalidInput(message))
     }
 
+    /// Install the gate every model load passes. Only the first call
+    /// installs one; it returns whether this call did.
+    pub fn set_model_load_gate(&self, gate: ModelLoadGate) -> bool {
+        self.model_load_gate.set(gate).is_ok()
+    }
+
     pub(crate) async fn load_model_for_inference(
         &self,
         variant: ModelVariant,
     ) -> Result<crate::model::ModelResidencyLease> {
         self.ensure_model_runs_on_this_backend(variant)?;
+        if let Some(lease) = self.model_lifecycle.try_acquire_ready_lease(variant) {
+            self.model_lifecycle.touch_model_usage(variant).await;
+            return Ok(lease);
+        }
+        let ticket = match self.model_load_gate.get() {
+            Some(gate) => Some(gate(variant).await?),
+            None => None,
+        };
+        let loaded = self.load_until_ready(variant).await;
+        if let Some(ticket) = ticket {
+            ticket(loaded.as_ref().err());
+        }
+        loaded
+    }
+
+    async fn load_until_ready(
+        &self,
+        variant: ModelVariant,
+    ) -> Result<crate::model::ModelResidencyLease> {
         loop {
             if let Some(lease) = self.model_lifecycle.try_acquire_ready_lease(variant) {
                 self.model_lifecycle.touch_model_usage(variant).await;

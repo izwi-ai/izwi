@@ -8,4 +8,4 @@ mod phases;
 mod publish;
 mod unload;
 
-pub use load::SessionModelLeases;
+pub use load::{ModelLoadGate, ModelLoadTicket, SessionModelLeases};

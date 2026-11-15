@@ -73,6 +73,11 @@ pub enum Error {
 
     #[error("Unsupported platform: {0}")]
     UnsupportedPlatform(String),
+
+    /// The embedding application's policy refused the operation (a model
+    /// load the [`ModelLoadGate`](crate::ModelLoadGate) turned down).
+    #[error("Not permitted: {0}")]
+    PolicyDenied(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -102,11 +107,14 @@ pub enum ErrorKind {
     Unavailable,
     /// A fault in the server, its configuration, a model or a device.
     Internal,
+    /// Policy refused the request; the same caller asking again is refused
+    /// again.
+    PermissionDenied,
 }
 
 impl ErrorKind {
     /// Every kind, for exhaustive mapping tables.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::InvalidInput,
         Self::ContextLengthExceeded,
         Self::ModelNotFound,
@@ -116,6 +124,7 @@ impl ErrorKind {
         Self::Cancelled,
         Self::Unavailable,
         Self::Internal,
+        Self::PermissionDenied,
     ];
 }
 
@@ -142,6 +151,7 @@ const DISPLAY_PREFIXES: &[(&str, fn(String) -> Error)] = &[
     ("HuggingFace Hub error: ", Error::HfHubError),
     ("Safetensors error: ", Error::SafetensorsError),
     ("Unsupported platform: ", Error::UnsupportedPlatform),
+    ("Not permitted: ", Error::PolicyDenied),
 ];
 
 impl Error {
@@ -156,6 +166,7 @@ impl Error {
             Self::Timeout(_) => ErrorKind::Timeout,
             Self::Cancelled(_) => ErrorKind::Cancelled,
             Self::MissingDependency(_) => ErrorKind::Unavailable,
+            Self::PolicyDenied(_) => ErrorKind::PermissionDenied,
             Self::ModelError(_)
             | Self::ModelLoadError(_)
             | Self::DownloadError(_)
@@ -210,6 +221,7 @@ impl Error {
             Self::HfHubError(message) => Self::HfHubError(message.clone()),
             Self::SafetensorsError(message) => Self::SafetensorsError(message.clone()),
             Self::UnsupportedPlatform(message) => Self::UnsupportedPlatform(message.clone()),
+            Self::PolicyDenied(message) => Self::PolicyDenied(message.clone()),
             Self::IoError(_) | Self::SerializationError(_) | Self::HttpError(_) => {
                 Self::InferenceError(self.to_string())
             }
@@ -284,6 +296,7 @@ mod tests {
             Error::HfHubError(detail()),
             Error::SafetensorsError(detail()),
             Error::UnsupportedPlatform(detail()),
+            Error::PolicyDenied(detail()),
         ] {
             let text = error.to_string();
             let decoded = Error::from_display(text.clone());
@@ -316,6 +329,7 @@ mod tests {
             ErrorKind::Cancelled => 6,
             ErrorKind::Unavailable => 7,
             ErrorKind::Internal => 8,
+            ErrorKind::PermissionDenied => 9,
         };
         for (index, kind) in ErrorKind::ALL.into_iter().enumerate() {
             assert_eq!(position(kind), index);

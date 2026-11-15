@@ -374,6 +374,7 @@ pub fn admission_rejection_code(kind: ErrorKind) -> RejectionCode {
         ErrorKind::CapacityExhausted => RejectionCode::CapacityExhausted,
         ErrorKind::Timeout => RejectionCode::QueueWaitExceeded,
         ErrorKind::Cancelled => RejectionCode::WorkerDraining,
+        ErrorKind::PermissionDenied => RejectionCode::PolicyDenied,
         ErrorKind::ModelNotFound
         | ErrorKind::ModelBusy
         | ErrorKind::Unavailable
@@ -395,6 +396,7 @@ pub fn execution_error_code(kind: ErrorKind) -> InvocationErrorCode {
         ErrorKind::ModelNotFound
         | ErrorKind::ModelBusy
         | ErrorKind::Cancelled
+        | ErrorKind::PermissionDenied
         | ErrorKind::Internal => InvocationErrorCode::ExecutionFailed,
     }
 }

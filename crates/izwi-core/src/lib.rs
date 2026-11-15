@@ -146,6 +146,7 @@ pub use runtime::{
     TRACE_MODEL_VARIANT, TRACE_PIPELINE_KIND, TRACE_PIPELINE_STAGE, TRACE_REQUEST_ID,
     TRACE_STREAMING_MODE,
 };
+pub use runtime::{ModelLoadGate, ModelLoadTicket};
 pub use serve_runtime::{ServeRuntimeConfig, ServeRuntimeConfigOverrides};
 
 // Canonical catalog/artifact/runtime-model re-exports
