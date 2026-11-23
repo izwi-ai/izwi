@@ -4164,3 +4164,200 @@ async fn relays_vouch_for_the_caller_with_a_signed_identity() {
     let answer = body(send(unsigned, get("/v1/files")).await).await;
     assert_eq!(answer["tenant"], serde_json::Value::Null, "{answer}");
 }
+
+/// A relayed speech response holds the request's global admission permit and
+/// its tenant lease until the streamed body has been sent whole, or the
+/// client has gone: a tenant at its concurrent-work limit is refused while
+/// its first body still streams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audio_relay_holds_admission_until_the_body_ends() {
+    use crate::app::audio_proxy::AudioUpstreams;
+
+    // A stand-in izwi-server whose body stalls after its first chunk until
+    // the gate opens.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let speech = {
+        let gate = gate.clone();
+        move || {
+            let gate = gate.clone();
+            async move {
+                let body = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"first"));
+                    if let Ok(permit) = gate.acquire().await {
+                        permit.forget();
+                    }
+                    yield Ok(bytes::Bytes::from_static(b"second"));
+                };
+                ([("content-type", "audio/mpeg")], Body::from_stream(body)).into_response()
+            }
+        }
+    };
+    let upstream_app = Router::new().route("/v1/audio/speech", axum::routing::post(speech));
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+
+    let (state, _worker) = registry_gateway_state(ModelVariant::Qwen354BGguf).await;
+    let state = state
+        .with_tenant_concurrency_config(
+            GatewayTenantConcurrencyConfig::new(1, 4).expect("test tenant limit"),
+        )
+        .with_audio_upstreams(
+            AudioUpstreams::new(
+                vec![format!("http://127.0.0.1:{upstream_port}")],
+                None,
+                false,
+                2,
+            )
+            .unwrap(),
+        );
+    let total_permits = state.request_admission.available_permits();
+    let app = create_gateway_router(state.clone(), &GatewayServeConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::new();
+    let speak = || {
+        client
+            .post(format!("http://127.0.0.1:{port}/v1/audio/speech"))
+            .bearer_auth(TEST_API_KEY)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"Kokoro-82M","input":"hi"}"#)
+            .send()
+    };
+    let released = || async {
+        for _ in 0..200 {
+            if state.request_admission.available_permits() == total_permits
+                && state.tenant_concurrency.active_owned_work() == 0
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    };
+
+    // The response head is back and the body is still streaming.
+    let mut first = speak().await.unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.chunk().await.unwrap().unwrap().as_ref(), b"first");
+    assert_eq!(
+        state.request_admission.available_permits(),
+        total_permits - 1,
+        "the global permit is held while the body streams"
+    );
+    assert_eq!(state.tenant_concurrency.active_owned_work(), 1);
+    let refused = speak().await.unwrap();
+    assert_eq!(
+        refused.status(),
+        429,
+        "the tenant's one lease is held while the body streams"
+    );
+
+    // The body ends: both are released and the tenant is admitted again.
+    gate.add_permits(1);
+    assert_eq!(first.chunk().await.unwrap().unwrap().as_ref(), b"second");
+    assert!(first.chunk().await.unwrap().is_none());
+    assert!(released().await, "admission is released when the body ends");
+
+    // A client that goes away mid-body releases them too.
+    let abandoned = speak().await.unwrap();
+    assert_eq!(abandoned.status(), 200);
+    assert_eq!(state.tenant_concurrency.active_owned_work(), 1);
+    drop(abandoned);
+    assert!(
+        released().await,
+        "admission is released when the client drops the body"
+    );
+    gate.add_permits(8);
+    let again = speak().await.unwrap();
+    assert_eq!(again.status(), 200);
+    assert_eq!(again.text().await.unwrap(), "firstsecond");
+}
+
+/// A relayed session socket takes one tenant lease, not two: a tenant
+/// limited to one concurrent piece of work can open a speech stream or a
+/// realtime session, is refused a second while it is open, and is admitted
+/// again once it closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relayed_sockets_take_one_tenant_lease() {
+    use crate::app::audio_proxy::AudioUpstreams;
+    use crate::app::openai_realtime_proxy::OpenAiRealtimeUpstreams;
+    use axum::extract::ws::{Message as AxumMessage, WebSocketUpgrade};
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest, http::HeaderValue, Error as WsError,
+    };
+
+    let socket = |upgrade: WebSocketUpgrade| async move {
+        upgrade.on_upgrade(|mut socket| async move {
+            let _ = socket.send(AxumMessage::Text("open".into())).await;
+            while let Some(Ok(_)) = socket.next().await {}
+        })
+    };
+    let upstream_app = Router::new()
+        .route("/v1/realtime", axum::routing::get(socket))
+        .route("/v1/realtime/media-stream", axum::routing::get(socket))
+        .route("/v1/audio/speech/stream", axum::routing::get(socket));
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!(
+        "http://127.0.0.1:{}",
+        upstream_listener.local_addr().unwrap().port()
+    );
+    tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+
+    let (state, _worker) = registry_gateway_state(ModelVariant::Qwen354BGguf).await;
+    let state = state
+        .with_tenant_concurrency_config(
+            GatewayTenantConcurrencyConfig::new(1, 4).expect("test tenant limit"),
+        )
+        .with_audio_upstreams(AudioUpstreams::new(vec![upstream.clone()], None, false, 4).unwrap())
+        .with_openai_realtime(OpenAiRealtimeUpstreams::new(vec![upstream], None, 4).unwrap());
+    let total_permits = state.request_admission.available_permits();
+    let app = create_gateway_router(state.clone(), &GatewayServeConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let dial = |path: &'static str| async move {
+        let mut request = format!("ws://127.0.0.1:{port}{path}")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {TEST_API_KEY}")).unwrap(),
+        );
+        tokio_tungstenite::connect_async(request).await
+    };
+    for path in [
+        "/v1/audio/speech/stream",
+        "/v1/realtime",
+        "/v1/realtime/media-stream",
+    ] {
+        let (mut open, _) = dial(path)
+            .await
+            .unwrap_or_else(|error| panic!("{path}: one lease admits one session: {error}"));
+        let greeting = open.next().await.unwrap().unwrap();
+        assert_eq!(greeting.to_text().unwrap(), "open", "{path}");
+        assert_eq!(state.tenant_concurrency.active_owned_work(), 1, "{path}");
+        match dial(path).await {
+            Err(WsError::Http(response)) => assert_eq!(response.status(), 429, "{path}"),
+            other => panic!("{path}: a second session was not refused: {other:?}"),
+        }
+        open.close(None).await.unwrap();
+        drop(open);
+        let mut released = false;
+        for _ in 0..200 {
+            if state.tenant_concurrency.active_owned_work() == 0
+                && state.request_admission.available_permits() == total_permits
+            {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(released, "{path}: the lease is released with the session");
+    }
+}
