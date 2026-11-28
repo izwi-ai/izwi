@@ -154,6 +154,12 @@ pub static GATEWAY_ENV: &[EnvVar] = &[
         "8 (at most the gateway's max in flight)",
         "Concurrent requests per tenant.",
     ),
+    // Signed caller identity to izwi-server upstreams (gateway_identity.rs)
+    var(
+        "IZWI_GATEWAY_IDENTITY_KEY_REF",
+        "",
+        "Secret reference (env:VAR or file:/path, at least 32 bytes) of the key the gateway signs each caller's identity with to its izwi-server upstreams; the servers list it in IZWI_TRUSTED_GATEWAY_KEY_REFS.",
+    ),
     // Enterprise auth hook fallback (gateway_auth_hook.rs)
     var(
         "IZWI_GATEWAY_AUTH_HOOK_MAX_IN_FLIGHT",

@@ -450,6 +450,10 @@ pub struct AppState {
     pub runtime: Arc<RuntimeService>,
     /// Enterprise integration hooks. Community builds use no-op hooks.
     pub enterprise_hooks: EnterpriseHooks,
+    /// The gateway keys this server trusts a signed caller identity from
+    /// (`IZWI_TRUSTED_GATEWAY_KEY_REFS`). Empty: no gateway is trusted, and
+    /// the local anonymous principal owns everything, as on a single node.
+    pub trusted_gateway_keys: Arc<[izwi_gateway::gateway_identity::GatewayIdentityKey]>,
     /// Startup-resolved persistence providers. Older unit helpers may omit this.
     pub persistence: Option<PersistenceContext>,
     /// Server lifecycle state used by readiness and liveness probes.
@@ -577,6 +581,7 @@ impl AppState {
         Ok(Self {
             runtime,
             enterprise_hooks,
+            trusted_gateway_keys: Arc::from(Vec::new()),
             persistence: None,
             lifecycle: ServerLifecycle::new(),
             request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests)),
@@ -610,6 +615,15 @@ impl AppState {
             batch_worker_health,
             stream_shutdown: Arc::new(tokio::sync::watch::Sender::new(false)),
         })
+    }
+
+    /// Trust a signed caller identity from a gateway holding one of `keys`.
+    pub fn with_trusted_gateway_keys(
+        mut self,
+        keys: Vec<izwi_gateway::gateway_identity::GatewayIdentityKey>,
+    ) -> Self {
+        self.trusted_gateway_keys = Arc::from(keys);
+        self
     }
 
     pub fn with_enterprise_hooks_and_persistence(
@@ -692,6 +706,7 @@ impl AppState {
         Ok(Self {
             runtime,
             enterprise_hooks,
+            trusted_gateway_keys: Arc::from(Vec::new()),
             persistence: Some(persistence),
             lifecycle: ServerLifecycle::new(),
             request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests)),

@@ -20,12 +20,13 @@
 //! otherwise a voice, file or batch made through one upstream would be
 //! missing on the next.
 //!
-//! An upstream sees the gateway as one caller (the upstream API key), so
-//! every relayed request names the caller's tenant in
-//! `X-Izwi-Gateway-Tenant`. An upstream started with
-//! `IZWI_TRUST_GATEWAY_TENANT_HEADER=true` keeps each tenant's files,
-//! batches, jobs and speech lookups apart; one without it shares them among
-//! every gateway principal. Voices and consents are shared either way.
+//! An upstream sees the gateway as one caller (the upstream API key), so a
+//! gateway with a signing key (`IZWI_GATEWAY_IDENTITY_KEY_REF`) vouches for
+//! the caller on every relayed request ([`crate::gateway_identity`]). An
+//! upstream that trusts the key (`IZWI_TRUSTED_GATEWAY_KEY_REFS`) keeps the
+//! caller's records under its own tenant, the same one it has when it
+//! reaches the upstream directly; without it every gateway principal shares
+//! them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -79,6 +80,8 @@ pub struct AudioUpstreams {
     next: AtomicUsize,
     speech_ids: Mutex<SpeechIdMemory>,
     sessions: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The key this gateway signs its callers' identity with.
+    identity: Option<crate::gateway_identity::GatewayIdentityKey>,
 }
 
 impl std::fmt::Debug for AudioUpstreams {
@@ -159,7 +162,18 @@ impl AudioUpstreams {
             next: AtomicUsize::new(0),
             speech_ids: Mutex::new(SpeechIdMemory::default()),
             sessions: std::sync::Arc::new(tokio::sync::Semaphore::new(max_sessions.max(1))),
+            identity: None,
         })
+    }
+
+    /// Vouch for each caller to the upstreams with `key`
+    /// ([`crate::gateway_identity`]).
+    pub fn with_identity_key(
+        mut self,
+        key: Option<crate::gateway_identity::GatewayIdentityKey>,
+    ) -> Self {
+        self.identity = key;
+        self
     }
 
     pub fn shared_state(&self) -> bool {
@@ -202,13 +216,18 @@ async fn forward(
     body: reqwest::Body,
 ) -> reqwest::Result<reqwest::Response> {
     let url = format!("{}{}", upstreams.bases[upstream], path_and_query);
+    let identity =
+        crate::gateway_identity::vouch(upstreams.identity.as_ref(), context, method.as_str(), &url);
     // The client's headers are relayed by name, so only this copy of the
-    // tenant header reaches the upstream.
+    // tenant header and identity reaches the upstream.
     let mut request = upstreams
         .client
         .request(method, url)
         .header(GATEWAY_TENANT_HEADER, context.gateway_tenant())
         .body(body);
+    for (name, value) in identity {
+        request = request.header(name, value);
+    }
     for name in FORWARDED_REQUEST_HEADERS {
         if let Some(value) = headers.get(*name) {
             request = request.header(*name, value.clone());
@@ -421,6 +440,19 @@ pub async fn proxy_speech_stream(
         upstream_request
             .headers_mut()
             .insert(GATEWAY_TENANT_HEADER, value);
+    }
+    let path_and_query = upstream_request
+        .uri()
+        .path_and_query()
+        .map(|path| path.as_str().to_string())
+        .unwrap_or_default();
+    for (name, value) in crate::gateway_identity::vouch_path(
+        upstreams.identity.as_ref(),
+        &context,
+        "GET",
+        &path_and_query,
+    ) {
+        upstream_request.headers_mut().insert(name, value);
     }
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))

@@ -73,6 +73,8 @@ pub struct OpenAiRealtimeUpstreams {
     next: AtomicUsize,
     client: reqwest::Client,
     client_secrets: Mutex<ClientSecretMemory>,
+    /// The key this gateway signs its callers' identity with.
+    identity: Option<crate::gateway_identity::GatewayIdentityKey>,
 }
 
 /// A client secret an upstream minted through this gateway.
@@ -174,7 +176,18 @@ impl OpenAiRealtimeUpstreams {
             next: AtomicUsize::new(0),
             client,
             client_secrets: Mutex::default(),
+            identity: None,
         })
+    }
+
+    /// Vouch for each caller to the upstreams with `key`
+    /// ([`crate::gateway_identity`]).
+    pub fn with_identity_key(
+        mut self,
+        key: Option<crate::gateway_identity::GatewayIdentityKey>,
+    ) -> Self {
+        self.identity = key;
+        self
     }
 
     pub fn active_sessions(&self) -> usize {
@@ -221,12 +234,17 @@ impl OpenAiRealtimeUpstreams {
         let base = &self.urls[upstream];
         // Upstreams are kept as WebSocket bases: ws(s) maps onto http(s).
         let url = format!("http{}{path}", base.trim_start_matches("ws"));
+        let identity =
+            crate::gateway_identity::vouch(self.identity.as_ref(), context, method.as_str(), &url);
         let mut request = self
             .client
             .request(method, url)
             .header("x-request-id", &context.correlation_id)
             .header(GATEWAY_TENANT_HEADER, context.gateway_tenant())
             .body(body);
+        for (name, value) in identity {
+            request = request.header(name, value);
+        }
         if let Some(content_type) = headers.get(header::CONTENT_TYPE) {
             request = request.header(header::CONTENT_TYPE, content_type.clone());
         }
@@ -492,6 +510,19 @@ async fn relay_session(
     }
     if let Ok(value) = HeaderValue::from_str(&context.gateway_tenant()) {
         request.headers_mut().insert(GATEWAY_TENANT_HEADER, value);
+    }
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map(|path| path.as_str().to_string())
+        .unwrap_or_default();
+    for (name, value) in crate::gateway_identity::vouch_path(
+        upstreams.identity.as_ref(),
+        &context,
+        "GET",
+        &path_and_query,
+    ) {
+        request.headers_mut().insert(name, value);
     }
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))

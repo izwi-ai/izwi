@@ -4,7 +4,7 @@
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 
 pub use izwi_gateway::api::request_context::*;
 
@@ -28,6 +28,35 @@ pub async fn attach_enterprise_request_context(
     if let Some(principal) = minted_by {
         req.extensions_mut()
             .insert(PreauthenticatedPrincipal(principal));
+    } else {
+        // A trusted gateway vouches for the caller it authenticated, so the
+        // caller's records and hooks see its own tenant.
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|path| path.as_str())
+            .unwrap_or_else(|| req.uri().path());
+        match izwi_gateway::gateway_identity::verify(
+            &state.trusted_gateway_keys,
+            req.method().as_str(),
+            path_and_query,
+            req.headers(),
+        ) {
+            Ok(Some(principal)) => {
+                req.extensions_mut()
+                    .insert(PreauthenticatedPrincipal(principal));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "Refused a gateway identity");
+                let mut response =
+                    crate::error::ApiError::unauthorized(error.to_string()).into_response();
+                if let Some(id) = req.headers().get("x-request-id").cloned() {
+                    response.headers_mut().insert("x-request-id", id);
+                }
+                return response;
+            }
+        }
     }
     attach_enterprise_request_context_with_hooks(
         &state.enterprise_hooks,

@@ -3914,3 +3914,61 @@ async fn a_hook_principal_may_not_claim_the_perimeter_tenant() {
     let response = send_raw(app, chat_request_with_bearer("izwi_test_tenant", 4)).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn relays_vouch_for_the_caller_with_a_signed_identity() {
+    use crate::app::audio_proxy::AudioUpstreams;
+    use crate::gateway_identity::{verify, GatewayIdentityKey};
+    use axum::http::{HeaderMap, Method, Uri};
+
+    let key = GatewayIdentityKey::new(&[42; 32]).unwrap();
+    // A stand-in izwi-server that trusts the key and answers with the
+    // tenant the signed identity names.
+    let verifying = key.clone();
+    let upstream_app = Router::new().fallback(
+        move |method: Method, uri: Uri, headers: HeaderMap| {
+            let verifying = verifying.clone();
+            async move {
+                let path = uri
+                    .path_and_query()
+                    .map(|path| path.as_str().to_string())
+                    .unwrap_or_default();
+                let verified = verify(&[verifying], method.as_str(), &path, &headers);
+                axum::Json(json!({
+                    "tenant": verified.clone().ok().flatten().and_then(|principal| principal.tenant_id),
+                    "refused": verified.is_err(),
+                }))
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, upstream_app).await });
+
+    let body = |response: Response| async move {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let signing = create_gateway_router(
+        unreachable_gateway_state(test_perimeter()).with_audio_upstreams(
+            AudioUpstreams::new(vec![upstream.clone()], None, true, 2)
+                .unwrap()
+                .with_identity_key(Some(key)),
+        ),
+        &GatewayServeConfig::default(),
+    );
+    let answer = body(send(signing, get("/v1/files?limit=5")).await).await;
+    assert_eq!(answer["tenant"], "test-tenant", "{answer}");
+    assert_eq!(answer["refused"], false);
+
+    // A gateway without a key vouches for nobody.
+    let unsigned = create_gateway_router(
+        unreachable_gateway_state(test_perimeter())
+            .with_audio_upstreams(AudioUpstreams::new(vec![upstream], None, true, 2).unwrap()),
+        &GatewayServeConfig::default(),
+    );
+    let answer = body(send(unsigned, get("/v1/files")).await).await;
+    assert_eq!(answer["tenant"], serde_json::Value::Null, "{answer}");
+}

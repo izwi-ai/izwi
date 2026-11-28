@@ -404,6 +404,16 @@ enum SecretRefError {
     Invalid,
 }
 
+/// The secret a reference names (`env:VARIABLE` or `file:/absolute/path`),
+/// for credentials other modules configure.
+pub fn resolve_secret_reference(secret_ref: &str) -> Result<String, String> {
+    resolve_secret_ref(secret_ref).map_err(|error| match error {
+        SecretRefError::Reference => format!("`{secret_ref}` is not an env: or file: reference"),
+        SecretRefError::Missing => format!("`{secret_ref}` names no secret"),
+        SecretRefError::Invalid => format!("`{secret_ref}` holds no valid secret"),
+    })
+}
+
 /// The secret a reference names: `env:VARIABLE`, or `file:/absolute/path`
 /// (a Docker or systemd secret; one trailing newline is ignored).
 fn resolve_secret_ref(secret_ref: &str) -> Result<String, SecretRefError> {

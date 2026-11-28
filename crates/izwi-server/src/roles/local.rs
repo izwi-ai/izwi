@@ -75,18 +75,22 @@ pub(crate) async fn run_local(
              load and delete models and read or delete history. Set IZWI_API_KEY instead."
         );
     }
-    if tuning.trust_gateway_tenant_header {
+    let trusted_gateway_keys =
+        local_security::trusted_gateway_keys_from_env(tuning.trust_gateway_tenant_header)?;
+    if !trusted_gateway_keys.is_empty() {
         info!(
-            "IZWI_TRUST_GATEWAY_TENANT_HEADER: files, batches and jobs are kept per gateway \
-             tenant (X-Izwi-Gateway-Tenant). Anyone who can reach this server with its API key \
-             can name any tenant, so only the gateway should reach it."
+            keys = trusted_gateway_keys.len(),
+            "Trusting signed caller identities from gateways holding a key in \
+             IZWI_TRUSTED_GATEWAY_KEY_REFS: each caller's records are kept under its own tenant"
         );
+        if tuning.trust_gateway_tenant_header {
+            warn!(
+                "IZWI_TRUST_GATEWAY_TENANT_HEADER is deprecated and ignored: \
+                 IZWI_TRUSTED_GATEWAY_KEY_REFS turns gateway trust on"
+            );
+        }
     }
-    let enterprise_hooks = local_security::with_api_key(
-        enterprise_hooks,
-        api_key,
-        tuning.trust_gateway_tenant_header,
-    );
+    let enterprise_hooks = local_security::with_api_key(enterprise_hooks, api_key);
 
     let effective_runtime_config = serde_json::to_string(&serve_config)
         .context("failed to serialize effective server runtime configuration")?;
@@ -126,7 +130,8 @@ pub(crate) async fn run_local(
         &serve_config,
         enterprise_hooks,
         persistence,
-    )?;
+    )?
+    .with_trusted_gateway_keys(trusted_gateway_keys);
     state.runtime.spawn_idle_model_reaper();
     // Resolve precise Hugging Face download sizes off the request path so the
     // model-list endpoint stays instant on cold starts; the UI picks refined

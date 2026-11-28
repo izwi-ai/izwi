@@ -1311,13 +1311,14 @@ between the batch ending and the delivery, so keep a poll as the fallback.
 to its audio upstreams only with `IZWI_GATEWAY_AUDIO_SHARED_STATE=true`,
 which says every upstream shares one records database and media store (a
 single upstream does). The upstream sees the gateway as one caller, so the
-gateway tells it which tenant each request is for (the key's `tenant_id`,
-or the key itself when it has none). Start every upstream with
-`IZWI_TRUST_GATEWAY_TENANT_HEADER=true` and each tenant sees only its own
-files and batches: another tenant's id answers `404`. Only the gateway may
-reach such an upstream, because anyone holding the upstream's API key could
-name any tenant. Without the setting, files and batches made through the
-gateway are shared by every gateway principal. Uploads stream through and
+gateway vouches for each request's caller with an identity it signs
+(`IZWI_GATEWAY_IDENTITY_KEY_REF`). List that key in every upstream's
+`IZWI_TRUSTED_GATEWAY_KEY_REFS` and each tenant sees only its own files and
+batches, the same ones it sees when it reaches an upstream directly: another
+tenant's id answers `404`. Only a gateway holding the key can vouch for a
+caller, so the upstream's API key alone names no tenant. Without a trusted
+key, files and batches made through the gateway are shared by every gateway
+principal. Uploads stream through and
 are bounded by the upstream's `IZWI_FILES_MAX_BYTES`.
 
 Transcribe recordings:

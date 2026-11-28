@@ -667,6 +667,11 @@ pub async fn gateway_state(
     } else {
         state
     };
+    // The key the gateway signs each caller's identity with to its
+    // izwi-server upstreams, so they file the caller's records under its own
+    // tenant.
+    let identity_key = crate::gateway_identity::gateway_signer_from_env()
+        .map_err(|error| anyhow::anyhow!(error))?;
     let state = if args.gateway_openai_realtime_upstreams.is_empty() {
         state
     } else {
@@ -675,7 +680,8 @@ pub async fn gateway_state(
             args.gateway_openai_realtime_upstream_api_key.clone(),
             args.gateway_realtime_max_sessions,
         )
-        .map_err(|error| anyhow::anyhow!(error))?;
+        .map_err(|error| anyhow::anyhow!(error))?
+        .with_identity_key(identity_key.clone());
         info!(
             service = service_name(),
             version = SERVICE_VERSION,
@@ -710,7 +716,8 @@ pub async fn gateway_state(
             args.gateway_audio_shared_state,
             args.gateway_realtime_max_sessions,
         )
-        .map_err(|error| anyhow::anyhow!(error))?;
+        .map_err(|error| anyhow::anyhow!(error))?
+        .with_identity_key(identity_key.clone());
         info!(
             service = service_name(),
             version = SERVICE_VERSION,

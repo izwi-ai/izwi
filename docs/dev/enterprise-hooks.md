@@ -102,6 +102,30 @@ The audit outcome is `Failure` exactly when `error_type` is present.
 and requests that create work are `inference`; reading, writing and deleting stored records, voices, files and
 settings are `data`.
 
+## Through a gateway
+
+An izwi-server upstream of a gateway sees every relayed request arrive with the gateway's one upstream API key.
+So that the server's own hooks see the caller, a gateway with a signing key (`IZWI_GATEWAY_IDENTITY_KEY_REF`)
+vouches for the principal it authenticated, and a server that lists the key in `IZWI_TRUSTED_GATEWAY_KEY_REFS`
+acts for that principal:
+
+- The server builds the principal from the gateway's signed identity (`id`, `tenant_id`, `roles`) and does **not**
+  call its own `AuthProvider` for the request. `PolicyEngine`, quotas, data governance and audit then see the
+  caller's tenant, and its records are filed under the same tenant scope it has when it reaches the server
+  directly.
+- The principal carries the attributes `credential_type = gateway_assertion`, `gateway_correlation_id` and
+  `izwi.gateway_admitted = true`. The gateway has already admitted the request (its policy `Inference` call, its
+  rate limits and its tenant concurrency), so a policy hook must not count it against the tenant's rate again. A
+  per-server limit, such as a licence's concurrency cap, still applies.
+- An identity the server cannot verify answers `401`: a key it does not list, a signature over another method,
+  path or query, one more than 60 s from the server's clock, half of the header pair, or any signed identity
+  on a server that trusts no key. A principal whose `id` or `tenant_id` contains `/` is refused.
+- With a trusted key configured, a keyed request without a signed identity acts as the local anonymous
+  principal, and that principal has no admin rights there. Without one, the local anonymous principal owns
+  every record, as on a single node.
+- The old `X-Izwi-Gateway-Tenant` header names no tenant on a server. `IZWI_TRUST_GATEWAY_TENANT_HEADER` is
+  deprecated; set without a trusted key, the server refuses to start.
+
 ## WebSocket sessions
 
 A WebSocket's request is not over when its `101` is written. For `/v1/realtime`, `/v1/realtime/media-stream`,

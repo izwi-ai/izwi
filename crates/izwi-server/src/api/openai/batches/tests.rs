@@ -343,7 +343,7 @@ async fn batches_are_created_read_listed_and_cancelled() {
 }
 
 #[tokio::test]
-async fn a_trusted_gateway_tenant_header_keeps_each_tenants_batches_apart() {
+async fn a_signed_gateway_identity_keeps_each_tenants_batches_apart() {
     let server = TestServer::behind_gateway("batches-gateway-tenants", true);
     let batch = create(&server, "tenant-a", TRANSCRIPTIONS, &input(&["one"])).await;
     let id = batch["id"].as_str().unwrap();
