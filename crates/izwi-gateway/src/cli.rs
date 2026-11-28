@@ -325,8 +325,9 @@ pub struct GatewayArgs {
     /// (`/v1/jobs`) are relayed too. The upstreams see the gateway as one
     /// caller, so a gateway with a signing key (`IZWI_GATEWAY_IDENTITY_KEY_REF`)
     /// vouches for each caller: upstreams that trust the key
-    /// (`IZWI_TRUSTED_GATEWAY_KEY_REFS`) keep each tenant's records apart, and
-    /// without it every gateway principal shares them.
+    /// (`IZWI_TRUSTED_GATEWAY_KEY_REFS`) keep each tenant's voices, consents,
+    /// files, batches and jobs apart, and without it every gateway principal
+    /// shares them.
     #[arg(long, env = "IZWI_GATEWAY_AUDIO_SHARED_STATE", default_value_t = false)]
     pub gateway_audio_shared_state: bool,
 }

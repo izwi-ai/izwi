@@ -35,6 +35,7 @@ use serde_json::{Map, Value};
 use super::speech::{prepare_speech, run_prepared_speech, SpeechRequest};
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
 use crate::api::request_context::RequestContext;
+use crate::api::saved_voices::VoiceScope;
 use crate::error::{ApiError, ApiJson};
 use crate::speech_outcomes::SpeechMode;
 use crate::state::AppState;
@@ -170,6 +171,7 @@ pub async fn speech_batch(
     }
 
     let tenant_key = ctx.tenant_key();
+    let voices = VoiceScope::of(&ctx);
     let budget = tuning.batch_max_output_bytes;
     let total = merged.len();
     let jobs: Vec<_> = merged
@@ -178,6 +180,7 @@ pub async fn speech_batch(
         .map(|(index, fields)| {
             run_item(
                 state.clone(),
+                voices.clone(),
                 tenant_key,
                 format!("{}-{index}", ctx.correlation_id),
                 index,
@@ -249,6 +252,7 @@ fn batch_service_tier(
 
 async fn run_item(
     state: AppState,
+    voices: VoiceScope,
     tenant_key: Option<[u8; 32]>,
     correlation_id: String,
     index: usize,
@@ -267,6 +271,7 @@ async fn run_item(
     };
     let prepared = match prepare_speech(
         &state,
+        &voices,
         tenant_key,
         correlation_id,
         req,

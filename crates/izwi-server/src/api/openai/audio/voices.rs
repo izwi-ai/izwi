@@ -7,8 +7,8 @@
 //! built-in voices), and `/v1/realtime` as `session.audio.output.voice`.
 //!
 //! What creating a voice needs depends on `IZWI_VOICE_CONSENT_MODE`:
-//! - `attestation`: any non-empty `consent` (OpenAI's consent id, or
-//!   SGLang-Omni's free text), kept as the voice's provenance;
+//! - `attestation`: any non-empty `consent` (a consent recording made here,
+//!   or SGLang-Omni's free text), kept as the voice's provenance;
 //! - `recording`: `consent` names a consent recording made here;
 //! - `verified`: that recording's transcript matched a published consent
 //!   phrase (`GET /v1/audio/consent_phrases`).
@@ -16,6 +16,12 @@
 //! Unset, a server protected by an API key uses `recording` and an open
 //! local server `attestation`. Deleting a consent revokes every voice made
 //! with it.
+//!
+//! Voices and consents belong to the tenant that made them, and a voice is
+//! made only with a consent of its own tenant's: in any mode, a `cons_` id
+//! that names none of the caller's consents answers `404`. A tenant lists
+//! and names its own voices plus the ones an admin shared (`shared`); an
+//! admin reaches any tenant's voice or consent by id.
 
 use axum::{
     extract::{Extension, Multipart, Path, Query, State},
@@ -27,12 +33,16 @@ use crate::api::audio_payload::{
     inspect_audio_payload_with_diagnostics, read_multipart_audio_file_payload, AudioPayload,
 };
 use crate::api::request_context::RequestContext;
+use crate::api::saved_voices::VoiceScope;
 use crate::enterprise_actions::{authorize_voice_clone, VoiceCloneConsent};
 use crate::env_config::VoiceConsentMode;
 use crate::error::{ApiError, ApiJson};
-use crate::saved_voice_store::{NewSavedVoice, NewVoiceConsent, SavedVoice, VoiceConsent};
+use crate::saved_voice_store::{
+    NewSavedVoice, NewVoiceConsent, SavedVoice, VoiceConsent, VOICE_CONSENT_ID_PREFIX,
+};
 use crate::state::AppState;
-use izwi_hooks::HookMetadata;
+use crate::tenancy::{self, RecordScope};
+use izwi_hooks::{HookMetadata, TenantScope};
 
 /// OpenAI's upload cap for a consent recording or an audio sample.
 pub(crate) const VOICE_UPLOAD_LIMIT_BYTES: usize = 10 * 1024 * 1024;
@@ -159,6 +169,7 @@ async fn text_field(
 /// `language` (BCP 47).
 pub async fn create_voice_consent(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     mut multipart: Multipart,
 ) -> Result<Json<VoiceConsentResource>, ApiError> {
     let (mut name, mut language, mut recording) = (None, None, None::<AudioPayload>);
@@ -193,22 +204,32 @@ pub async fn create_voice_consent(
     let recording =
         recording.ok_or_else(|| ApiError::invalid_param("recording", "`recording` is required"))?;
     inspect_audio_payload_with_diagnostics("audio.voice_consents", &recording)?;
+    let owner = tenancy::owner(&ctx);
     let consent = state
         .saved_voice_store
-        .create_consent(NewVoiceConsent {
-            name,
-            language: language.clone(),
-            recording_mime_type: recording
-                .content_type_hint()
-                .unwrap_or("audio/wav")
-                .to_string(),
-            recording_filename: recording.filename.clone(),
-            recording_bytes: recording.bytes.clone(),
-        })
+        .create_consent(
+            NewVoiceConsent {
+                name,
+                language: language.clone(),
+                recording_mime_type: recording
+                    .content_type_hint()
+                    .unwrap_or("audio/wav")
+                    .to_string(),
+                recording_filename: recording.filename.clone(),
+                recording_bytes: recording.bytes.clone(),
+            },
+            &owner,
+        )
         .await
         .map_err(store_error)?;
     let consent = if consent_mode() == VoiceConsentMode::Verified {
-        verify_consent(&state, consent, &recording.bytes).await?
+        verify_consent(
+            &state,
+            consent,
+            &recording.bytes,
+            &RecordScope::Tenant(owner),
+        )
+        .await?
     } else {
         consent
     };
@@ -222,6 +243,7 @@ async fn verify_consent(
     state: &AppState,
     consent: VoiceConsent,
     recording: &[u8],
+    scope: &RecordScope,
 ) -> Result<VoiceConsent, ApiError> {
     let base_language = consent
         .language
@@ -238,7 +260,7 @@ async fn verify_consent(
         });
         return state
             .saved_voice_store
-            .set_consent_verification(&consent.id, "rejected", &verification)
+            .set_consent_verification(&consent.id, "rejected", &verification, scope)
             .await
             .map_err(store_error)?
             .ok_or_else(|| ApiError::internal("Consent vanished during verification"));
@@ -272,7 +294,7 @@ async fn verify_consent(
     };
     state
         .saved_voice_store
-        .set_consent_verification(&consent.id, status, &verification)
+        .set_consent_verification(&consent.id, status, &verification, scope)
         .await
         .map_err(store_error)?
         .ok_or_else(|| ApiError::internal("Consent vanished during verification"))
@@ -307,11 +329,16 @@ pub(crate) fn phrase_match(transcript: &str, phrase: &str) -> f32 {
 
 pub async fn list_voice_consents(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<VoiceConsentList>, ApiError> {
     let (consents, has_more) = state
         .saved_voice_store
-        .list_consents(query.after.as_deref(), query.limit.unwrap_or(20))
+        .list_consents(
+            query.after.as_deref(),
+            query.limit.unwrap_or(20),
+            &RecordScope::own(&ctx),
+        )
         .await
         .map_err(store_error)?;
     let data: Vec<VoiceConsentResource> = consents.into_iter().map(Into::into).collect();
@@ -324,10 +351,14 @@ pub async fn list_voice_consents(
     }))
 }
 
-async fn consent_or_404(state: &AppState, id: &str) -> Result<VoiceConsent, ApiError> {
+async fn consent_or_404(
+    state: &AppState,
+    id: &str,
+    scope: &RecordScope,
+) -> Result<VoiceConsent, ApiError> {
     state
         .saved_voice_store
-        .get_consent(id)
+        .get_consent(id, scope)
         .await
         .map_err(store_error)?
         .ok_or_else(|| ApiError::not_found(format!("No voice consent with id {id}")))
@@ -335,9 +366,13 @@ async fn consent_or_404(state: &AppState, id: &str) -> Result<VoiceConsent, ApiE
 
 pub async fn get_voice_consent(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(consent_id): Path<String>,
 ) -> Result<Json<VoiceConsentResource>, ApiError> {
-    Ok(Json(consent_or_404(&state, &consent_id).await?.into()))
+    let scope = RecordScope::reachable(&ctx);
+    Ok(Json(
+        consent_or_404(&state, &consent_id, &scope).await?.into(),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -347,27 +382,30 @@ pub struct UpdateVoiceConsentRequest {
 
 pub async fn update_voice_consent(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(consent_id): Path<String>,
     ApiJson(req): ApiJson<UpdateVoiceConsentRequest>,
 ) -> Result<Json<VoiceConsentResource>, ApiError> {
-    consent_or_404(&state, &consent_id).await?;
+    let scope = RecordScope::reachable(&ctx);
+    consent_or_404(&state, &consent_id, &scope).await?;
     let consent = state
         .saved_voice_store
-        .rename_consent(&consent_id, &req.name)
+        .rename_consent(&consent_id, &req.name, &scope)
         .await
         .map_err(store_error)?
         .ok_or_else(|| ApiError::not_found(format!("No voice consent with id {consent_id}")))?;
     Ok(Json(consent.into()))
 }
 
-/// Deletes a consent and revokes the voices made with it.
+/// Deletes a consent and revokes the voices its tenant made with it.
 pub async fn delete_voice_consent(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(consent_id): Path<String>,
 ) -> Result<Json<DeletedResource>, ApiError> {
     if !state
         .saved_voice_store
-        .delete_consent(&consent_id)
+        .delete_consent(&consent_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(store_error)?
     {
@@ -420,6 +458,9 @@ pub struct VoiceResource {
     reference_language: Option<String>,
     /// izwi: whether the voice may still be spoken.
     usable: bool,
+    /// izwi: an admin's voice every tenant may use (`true` only).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    shared: bool,
 }
 
 impl VoiceResource {
@@ -443,15 +484,19 @@ impl VoiceResource {
             ref_text: voice.reference_text.clone(),
             reference_language: voice.reference_language.clone(),
             usable: voice.allows_local_tts_use(),
+            shared: voice.shared,
         }
     }
 }
 
 /// How a voice upload's `consent` checks out under the consent mode: the
-/// consent it links, and the provenance it records.
+/// consent it links, and the provenance it records. A consent recording
+/// counts only in `owner`'s scope, where the voice is made; another
+/// tenant's answers `404` like a missing one, in attestation mode too.
 async fn check_consent(
     state: &AppState,
     consent: &str,
+    owner: &TenantScope,
 ) -> Result<(Option<String>, String), ApiError> {
     let consent = consent.trim();
     if consent.is_empty() {
@@ -462,7 +507,7 @@ async fn check_consent(
     }
     let recorded = state
         .saved_voice_store
-        .get_consent(consent)
+        .get_consent(consent, &RecordScope::Tenant(owner.clone()))
         .await
         .map_err(store_error)?;
     match (consent_mode(), recorded) {
@@ -480,7 +525,9 @@ async fn check_consent(
             ))
         }
         (_, Some(recorded)) => Ok((Some(recorded.id.clone()), format!("consent:{}", recorded.id))),
-        (VoiceConsentMode::Attestation, None) => {
+        // A consent id is never an attestation: one that names none of
+        // the caller's consents is missing.
+        (VoiceConsentMode::Attestation, None) if !consent.starts_with(VOICE_CONSENT_ID_PREFIX) => {
             Ok((None, format!("attestation:{}", consent.chars().take(200).collect::<String>())))
         }
         (_, None) => Err(ApiError::not_found(format!(
@@ -495,10 +542,12 @@ async fn check_consent(
 /// equivalent is `/v1/voice-designs`.
 pub async fn create_voice(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     mut multipart: Multipart,
 ) -> Result<Json<VoiceResource>, ApiError> {
     let (mut name, mut consent, mut sample) = (None, None, None::<AudioPayload>);
     let (mut ref_text, mut reference_language, mut kind) = (None, None, None);
+    let mut shared = None;
     while let Some(field) = multipart
         .next_field()
         .await
@@ -513,6 +562,7 @@ pub async fn create_voice(
                 reference_language = Some(text_field(field, "reference_language").await?)
             }
             "type" => kind = Some(text_field(field, "type").await?),
+            "shared" => shared = Some(text_field(field, "shared").await?),
             "audio_sample" | "file" => {
                 sample = read_multipart_audio_file_payload(
                     field,
@@ -543,9 +593,22 @@ pub async fn create_voice(
             format!("`{name}` is a built-in voice name; choose another"),
         ));
     }
+    let shared = match shared.as_deref() {
+        None | Some("" | "false" | "0") => false,
+        Some("true" | "1") => true,
+        Some(_) => {
+            return Err(ApiError::invalid_param(
+                "shared",
+                "`shared` is `true` or `false`",
+            ))
+        }
+    };
+    crate::api::saved_voices::handlers::check_shared_voice(&ctx, shared)?;
     let sample = sample
         .ok_or_else(|| ApiError::invalid_param("audio_sample", "`audio_sample` is required"))?;
-    let (consent_id, provenance) = check_consent(&state, consent.as_deref().unwrap_or("")).await?;
+    let owner = tenancy::owner(&ctx);
+    let (consent_id, provenance) =
+        check_consent(&state, consent.as_deref().unwrap_or(""), &owner).await?;
     let inspection = inspect_audio_payload_with_diagnostics("audio.voices", &sample)?;
     crate::api::saved_voices::handlers::validate_saved_voice_reference(inspection.duration_secs)?;
     let reference_language = match reference_language.filter(|value| !value.is_empty()) {
@@ -575,21 +638,25 @@ pub async fn create_voice(
     .await?;
     let created = state
         .saved_voice_store
-        .create_voice(NewSavedVoice {
-            name,
-            consent_id,
-            permission_provenance: Some(provenance),
-            reference_text: ref_text.filter(|text| !text.is_empty()),
-            reference_language,
-            audio_mime_type: sample
-                .content_type_hint()
-                .unwrap_or("audio/wav")
-                .to_string(),
-            audio_filename: sample.filename.clone(),
-            audio_bytes: sample.bytes,
-            source_route_kind: None,
-            source_record_id: None,
-        })
+        .create_voice(
+            NewSavedVoice {
+                name,
+                consent_id,
+                permission_provenance: Some(provenance),
+                reference_text: ref_text.filter(|text| !text.is_empty()),
+                reference_language,
+                audio_mime_type: sample
+                    .content_type_hint()
+                    .unwrap_or("audio/wav")
+                    .to_string(),
+                audio_filename: sample.filename.clone(),
+                audio_bytes: sample.bytes,
+                source_route_kind: None,
+                source_record_id: None,
+                shared,
+            },
+            &owner,
+        )
         .await;
     if let Ok(voice) = &created {
         authorized.set_resource_id(voice.id.clone());
@@ -620,17 +687,24 @@ pub struct UploadedVoice {
     ref_text: Option<String>,
 }
 
-/// `GET /v1/audio/voices`: every saved voice, in OpenAI-style `data` and
-/// SGLang-Omni's `voices`/`uploaded_voices` (`?names_only=true` gives only
-/// `uploaded_voice_names`).
+/// `GET /v1/audio/voices`: the caller's saved voices and the shared ones,
+/// in OpenAI-style `data` and SGLang-Omni's `voices`/`uploaded_voices`
+/// (`?names_only=true` gives only `uploaded_voice_names`).
 pub async fn list_voices(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(query): Query<ListQuery>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
+    let scope = RecordScope::own(&ctx);
     let (summaries, _) = state
         .saved_voice_store
-        .list_voices_page(query.limit.unwrap_or(500).clamp(1, 2000), None, None)
+        .list_voices_page(
+            query.limit.unwrap_or(500).clamp(1, 2000),
+            None,
+            None,
+            &scope,
+        )
         .await
         .map_err(store_error)?;
     if query.names_only == Some(true) {
@@ -641,7 +715,7 @@ pub async fn list_voices(
     for summary in summaries {
         if let Some(voice) = state
             .saved_voice_store
-            .get_voice(summary.id.clone())
+            .get_voice(summary.id.clone(), &scope)
             .await
             .map_err(store_error)?
         {
@@ -668,14 +742,16 @@ pub async fn list_voices(
     .into_response())
 }
 
-/// The saved voice `id_or_name` names: by id first, then by name.
+/// The saved voice `id_or_name` names among those `scope` may use: by id
+/// first, then by name.
 pub(crate) async fn find_voice(
     state: &AppState,
+    scope: &VoiceScope,
     id_or_name: &str,
 ) -> Result<Option<SavedVoice>, ApiError> {
     if let Some(voice) = state
         .saved_voice_store
-        .get_voice(id_or_name.trim().to_string())
+        .get_voice(id_or_name.trim().to_string(), &scope.reach)
         .await
         .map_err(store_error)?
     {
@@ -683,36 +759,43 @@ pub(crate) async fn find_voice(
     }
     state
         .saved_voice_store
-        .find_voice_by_name(id_or_name)
+        .find_voice_by_name(id_or_name, &scope.own)
         .await
         .map_err(store_error)
 }
 
 pub async fn get_voice(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(voice_id): Path<String>,
 ) -> Result<Json<VoiceResource>, ApiError> {
-    let voice = find_voice(&state, &voice_id)
+    let voice = find_voice(&state, &VoiceScope::of(&ctx), &voice_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("No voice `{voice_id}`")))?;
     Ok(Json(VoiceResource::from_voice(&voice, None)))
 }
 
 /// `DELETE /v1/audio/voices/{id_or_name}` (OpenAI deletes by id, SGLang-Omni
-/// and vLLM-Omni by name).
+/// and vLLM-Omni by name). Only the voice's owner (or an admin) deletes it;
+/// a shared voice of another tenant's answers `404`.
 pub async fn delete_voice(
     State(state): State<AppState>,
-    Extension(_ctx): Extension<RequestContext>,
+    Extension(ctx): Extension<RequestContext>,
     Path(voice_id): Path<String>,
 ) -> Result<Json<DeletedResource>, ApiError> {
-    let voice = find_voice(&state, &voice_id)
+    let scope = VoiceScope::of(&ctx);
+    let not_found = || ApiError::not_found(format!("No voice `{voice_id}`"));
+    let voice = find_voice(&state, &scope, &voice_id)
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("No voice `{voice_id}`")))?;
-    state
+        .ok_or_else(not_found)?;
+    if !state
         .saved_voice_store
-        .delete_voice(voice.id.clone())
+        .delete_voice(voice.id.clone(), &scope.reach)
         .await
-        .map_err(store_error)?;
+        .map_err(store_error)?
+    {
+        return Err(not_found());
+    }
     Ok(Json(DeletedResource {
         id: voice.id,
         object: "audio.voice.deleted",

@@ -326,6 +326,9 @@ pub mod saved_voices {
         pub permission_provenance: Option<String>,
         pub permission_revoked_at: Option<i64>,
         pub reference_language: Option<String>,
+        pub tenant_scope: String,
+        /// 1 for an operator's voice every tenant may use.
+        pub shared: i64,
     }
     empty_relation!();
 }

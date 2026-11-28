@@ -24,9 +24,10 @@
 //! gateway with a signing key (`IZWI_GATEWAY_IDENTITY_KEY_REF`) vouches for
 //! the caller on every relayed request ([`crate::gateway_identity`]). An
 //! upstream that trusts the key (`IZWI_TRUSTED_GATEWAY_KEY_REFS`) keeps the
-//! caller's records under its own tenant, the same one it has when it
-//! reaches the upstream directly; without it every gateway principal shares
-//! them.
+//! caller's voices, consents, files, batches and jobs under its own tenant,
+//! the same one it has when it reaches the upstream directly, and speaks
+//! only that tenant's saved voices (and the ones an admin shared); without
+//! it every gateway principal shares them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};

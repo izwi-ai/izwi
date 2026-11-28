@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::request_context::RequestContext;
+use crate::api::saved_voices::VoiceScope;
 use crate::app::media_stream::{self, CallParams};
 use crate::app::openai_realtime::events::Ids;
 use crate::app::openai_realtime::live::{transcribes_live, transcription_mode};
@@ -119,15 +120,24 @@ async fn ws_upgrade(
         &headers,
     );
     let audit = ctx.websocket_session();
-    // The socket's task acts as the caller that opened it.
+    // The socket's task acts as the caller that opened it, and speaks its
+    // saved voices.
     let actor = crate::enterprise_actions::Actor::of(&ctx);
+    let voices = VoiceScope::of(&ctx);
     let correlation_id = ctx.correlation_id;
     // The session counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
     let mut response = ws.on_upgrade(move |socket| async move {
         let _speech_connection = speech_connection;
         actor
-            .scope(handle_socket(socket, state, correlation_id, spec, audit))
+            .scope(handle_socket(
+                socket,
+                state,
+                correlation_id,
+                spec,
+                voices,
+                audit,
+            ))
             .await
     });
     if let Ok(value) = axum::http::HeaderValue::from_str(&profile_header) {
@@ -171,6 +181,7 @@ async fn media_stream_upgrade(
     );
     let audit = ctx.websocket_session();
     let actor = crate::enterprise_actions::Actor::of(&ctx);
+    let voices = VoiceScope::of(&ctx);
     let correlation_id = ctx.correlation_id;
     // The call counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
@@ -183,6 +194,7 @@ async fn media_stream_upgrade(
                 correlation_id,
                 params,
                 bound,
+                voices,
                 audit,
             ))
             .await

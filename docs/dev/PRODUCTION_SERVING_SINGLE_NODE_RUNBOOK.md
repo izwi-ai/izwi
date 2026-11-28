@@ -881,25 +881,26 @@ Three limits of these relayed records:
   request it relays: its principal id, tenant and roles, signed with the
   method, path, query and time (`X-Izwi-Gateway-Principal`,
   `X-Izwi-Gateway-Signature`). An upstream that lists the key in
-  `IZWI_TRUSTED_GATEWAY_KEY_REFS` acts for that caller: files, batches (with
-  their output, error and speech audio files), `/v1/jobs/{id}` lookups,
-  speech lookups, idempotency keys, the upstream's per-tenant limits and its
-  enterprise hooks all see the caller's own tenant, the same one it has when
-  it reaches the upstream directly. Another tenant's id answers `404`, like
-  one that does not exist. Gateway and upstream clocks must agree to within
-  a minute.
+  `IZWI_TRUSTED_GATEWAY_KEY_REFS` acts for that caller: voices and consents
+  (and the saved voices speech resolves), files, batches (with their output,
+  error and speech audio files), `/v1/jobs/{id}` lookups, speech lookups,
+  idempotency keys, the upstream's per-tenant limits and its enterprise
+  hooks all see the caller's own tenant, the same one it has when it
+  reaches the upstream directly. Another tenant's id answers `404`, like one
+  that does not exist. Gateway and upstream clocks must agree to within a
+  minute.
 - Only a gateway holding the key can vouch for a caller, so the upstream's
   API key alone names no tenant. An identity the upstream cannot verify
   (another key, an expired signature, a gateway whose key it does not list)
-  answers `401`. Without a trusted key, files, batches and jobs are shared
-  by every gateway principal: a file one gateway key uploads can be listed
-  and read with another. To rotate the key, add the new one to every
-  upstream's list, switch the gateway, then drop the old one. Records a
-  gateway tenant made before this release, under the old
+  answers `401`. Without a trusted key, voices, consents, files, batches and
+  jobs are shared by every gateway principal: a file one gateway key uploads
+  can be listed and read with another. To rotate the key, add the new one
+  to every upstream's list, switch the gateway, then drop the old one.
+  Records a gateway tenant made before this release, under the old
   `X-Izwi-Gateway-Tenant` header, stay under that scope until an operator
-  reassigns them. Voices and consents are shared by every gateway principal
-  either way. Do not set `IZWI_GATEWAY_AUDIO_SHARED_STATE` on a gateway
-  whose principals must not use each other's voices.
+  reassigns them. A voice's name is unique within its tenant, and a voice
+  an admin creates with `shared: true` is offered to every tenant, which
+  may speak it but not delete it.
 - An upload to `/v1/files` streams through the gateway unbuffered. The
   upstream's `IZWI_FILES_MAX_BYTES` bounds it and answers `413`; the gateway
   adds no limit of its own.

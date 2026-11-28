@@ -62,6 +62,7 @@ use crate::speech_history_store::{
     StoredSpeechAudio,
 };
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 use izwi_core::audio::{inspect_audio_bytes, AudioEncoder, AudioFormat};
 #[cfg(test)]
 use izwi_core::runtime_models::architectures::vibevoice::tts::vibevoice_tts_auto_max_frames_for_text;
@@ -950,7 +951,10 @@ async fn create_record(
             "Idempotency-Key is not supported for streaming text-to-speech requests",
         ));
     }
-    req = resolve_saved_voice_selection(&state, variant, req).await?;
+    // The saved voices the caller reaches; the durable enqueue re-reads the
+    // chosen voice's recording in the same reach.
+    let voices = RecordScope::reachable(&ctx);
+    req = resolve_saved_voice_selection(&state, &voices, variant, req).await?;
     req = normalize_for_model_capabilities(route_kind, variant, req)?;
     if req.stream.unwrap_or(false) && route_kind != SpeechRouteKind::TextToSpeech {
         return Err(ApiError::bad_request(
@@ -1054,6 +1058,7 @@ async fn create_record(
             route_kind,
             model_id,
             input_text,
+            &voices,
             ctx.tenant_key(),
             Some(ctx.correlation_id.clone()),
             reservation.clone(),
@@ -1377,13 +1382,15 @@ fn record_take_inputs(
 }
 
 /// One reference's audio as a durable input: a saved voice's stored audio
-/// (`saved_voice_id`), else the request's base64 clip.
+/// (`saved_voice_id`, among the voices `voices` reaches), else the request's
+/// base64 clip.
 async fn ingest_batch_reference_audio(
     state: &AppState,
     placeholder: &SpeechHistoryRecord,
     route_kind: SpeechRouteKind,
     reference_audio: Option<&str>,
     saved_voice_id: Option<&str>,
+    voices: &RecordScope,
 ) -> Result<Option<MediaIngestResult>, ApiError> {
     let Some(reference_audio) = reference_audio else {
         return Ok(None);
@@ -1394,7 +1401,7 @@ async fn ingest_batch_reference_audio(
     if let Some(saved_voice_id) = saved_voice_id {
         let saved_audio = state
             .saved_voice_store
-            .get_audio(saved_voice_id.to_string())
+            .get_audio(saved_voice_id.to_string(), voices)
             .await
             .map_err(map_store_error)?
             .ok_or_else(|| ApiError::not_found("Saved voice audio not found"))?;
@@ -1449,6 +1456,7 @@ async fn enqueue_batch_speech_job(
     route_kind: SpeechRouteKind,
     model_id: String,
     input_text: String,
+    voices: &RecordScope,
     tenant_key: Option<[u8; 32]>,
     correlation_id: Option<String>,
     reservation: Option<DurableIdempotencyReservation>,
@@ -1464,6 +1472,7 @@ async fn enqueue_batch_speech_job(
         route_kind,
         req.reference_audio.as_deref(),
         req.saved_voice_id.as_deref(),
+        voices,
     )
     .await?;
     // Each dialogue reference is its own pair of input artifacts, numbered
@@ -1476,6 +1485,7 @@ async fn enqueue_batch_speech_job(
             route_kind,
             reference.audio.as_deref(),
             reference.saved_voice_id.as_deref(),
+            voices,
         )
         .await?
         .ok_or_else(|| ApiError::internal("A dialogue reference reached enqueue without audio"))?;
@@ -2056,9 +2066,12 @@ async fn publish_speech_audio_runtime_artifact(
     Ok((artifact, storage_key))
 }
 
+/// Synthesizes `req` as `ctx`, speaking a saved voice among those `voices`
+/// reaches.
 pub(crate) async fn synthesize_record(
     state: &AppState,
     ctx: &RequestContext,
+    voices: &RecordScope,
     req: CreateSpeechHistoryRecordRequest,
     route_kind: SpeechRouteKind,
 ) -> Result<SpeechHistoryRecord, ApiError> {
@@ -2069,7 +2082,7 @@ pub(crate) async fn synthesize_record(
         .map_err(|err| ApiError::bad_request(format!("Unsupported TTS model: {err}")))?;
 
     validate_reference_voice_selection(&req)?;
-    req = resolve_saved_voice_selection(state, variant, req).await?;
+    req = resolve_saved_voice_selection(state, voices, variant, req).await?;
     req = normalize_for_model_capabilities(route_kind, variant, req)?;
     synthesize_record_internal(
         state,
@@ -2895,17 +2908,20 @@ fn speech_dialogue(
     }
 }
 
+/// Fills in the clip and transcript of the saved voices `req` names, among
+/// those `scope` reaches; one out of reach answers `404`.
 async fn resolve_saved_voice_selection(
     state: &AppState,
+    scope: &RecordScope,
     variant: ModelVariant,
     mut req: CreateSpeechHistoryRecordRequest,
 ) -> Result<CreateSpeechHistoryRecordRequest, ApiError> {
-    crate::api::speech_dialogue::resolve_saved_voices(state, &mut req.references).await?;
+    crate::api::speech_dialogue::resolve_saved_voices(state, scope, &mut req.references).await?;
     let Some(saved_voice_id) = req.saved_voice_id.as_deref() else {
         return Ok(req);
     };
 
-    let saved_voice = resolve_saved_voice_reference(state, saved_voice_id).await?;
+    let saved_voice = resolve_saved_voice_reference(state, scope, saved_voice_id).await?;
     req.saved_voice_id = Some(saved_voice.voice_id);
     req.reference_audio = Some(saved_voice.reference_audio_base64);
     req.reference_text = saved_voice.reference_text;

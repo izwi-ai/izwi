@@ -1345,8 +1345,8 @@ fn add_speech_api_paths(paths: &mut Map<String, Value>) {
         "get",
         "OpenAI Compatible",
         "List voices",
-        "Every saved voice, as OpenAI `audio.voice` objects in `data` and SGLang-Omni's \
-         `voices`/`uploaded_voices`.",
+        "The caller's saved voices and the shared ones, as OpenAI `audio.voice` objects in \
+         `data` and SGLang-Omni's `voices`/`uploaded_voices`.",
         preview_response(),
     );
     add_operation(
@@ -1357,7 +1357,8 @@ fn add_speech_api_paths(paths: &mut Map<String, Value>) {
         "Create a voice",
         "Multipart `name`, `audio_sample` (at most 10 MiB) and `consent` (a consent id from \
          /v1/audio/voice_consents, or an attestation, per IZWI_VOICE_CONSENT_MODE); optional \
-         `ref_text`, `reference_language`. Speak it with `voice: {\"id\": ...}`.",
+         `ref_text`, `reference_language`, and `shared` (an admin offers the voice to every \
+         tenant). Speak it with `voice: {\"id\": ...}`.",
         preview_response(),
     );
     add_operation(

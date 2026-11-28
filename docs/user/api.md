@@ -925,7 +925,8 @@ clients. They sit over the saved-voice store, so a voice made here is in
 
 `IZWI_VOICE_CONSENT_MODE` sets what `consent` must be:
 
-- `attestation`: any non-empty `consent`, kept as the voice's provenance.
+- `attestation`: any non-empty `consent`, kept as the voice's provenance (a
+  `cons_…` id must still name one of your consent recordings).
 - `recording`: the id of a consent recording.
 - `verified`: the id of a consent recording whose transcript matched a
   published phrase.
@@ -933,6 +934,16 @@ clients. They sit over the saved-voice store, so a voice made here is in
 Unset, a server protected by an API key uses `recording` and an open local
 server `attestation`. Speak a voice with `voice: {"id": "<id>"}` on
 `/v1/audio/speech`, or with `session.audio.output.voice` on `/v1/realtime`.
+
+Voices and consents belong to the caller's tenant. A tenant lists, names and
+speaks its own voices plus the ones an admin shared, and its own voice wins
+over a shared one of the same name. Only an admin may create a voice with
+`shared` set to `true` (a multipart field here, a JSON field on
+`/v1/voices`; anyone else gets `403`), and a shared voice carries
+`"shared": true`. A voice is made only with a consent recording of the
+caller's tenant. Another tenant's voice or consent id answers `404`, as a
+missing one does, and only a voice's owner (or an admin) deletes it, shared
+or not. Deleting a consent revokes only its own tenant's voices.
 
 ### Audio Transcriptions
 
@@ -1755,7 +1766,12 @@ voices default to `permission_scope: "local_owner"`,
 `consent_status: "granted"`, and `allowed_uses` containing `local_tts`.
 Migrated local voices use `permission_scope: "legacy_local"`. Reuse through
 `saved_voice_id` returns `403` when consent is not granted, the voice is
-revoked, or `local_tts` is not allowed.
+revoked, or `local_tts` is not allowed, and `404` for another tenant's voice.
+
+Saved voices belong to the caller's tenant, as described under
+[Audio Voices and Consents](#audio-voices-and-consents): a list shows the
+tenant's own voices and the shared ones, and `POST /v1/voices` takes
+`"shared": true` from an admin only.
 
 ### Studio
 

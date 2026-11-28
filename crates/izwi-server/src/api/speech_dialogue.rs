@@ -216,10 +216,11 @@ pub(crate) fn check_dialogue_request(
     Ok(())
 }
 
-/// Replaces each saved voice in `references` with its clip and transcript;
-/// the id stays, for the record.
+/// Replaces each saved voice in `references` with its clip and transcript,
+/// among the voices `scope` reaches; the id stays, for the record.
 pub(crate) async fn resolve_saved_voices(
     state: &AppState,
+    scope: &crate::tenancy::RecordScope,
     references: &mut [SpeechDialogueReference],
 ) -> Result<(), ApiError> {
     for reference in references {
@@ -227,7 +228,8 @@ pub(crate) async fn resolve_saved_voices(
             continue;
         };
         let saved_voice =
-            crate::api::saved_voices::resolve_saved_voice_reference(state, saved_voice_id).await?;
+            crate::api::saved_voices::resolve_saved_voice_reference(state, scope, saved_voice_id)
+                .await?;
         reference.saved_voice_id = Some(saved_voice.voice_id);
         reference.audio = Some(saved_voice.reference_audio_base64);
         reference.text = saved_voice.reference_text;

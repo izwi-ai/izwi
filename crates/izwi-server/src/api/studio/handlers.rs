@@ -21,6 +21,7 @@ use crate::studio_project_store::{
     StudioProjectVoiceMode, StudioSegmentVoiceOverride, UpdateStudioProjectRecord,
     UpsertStudioProjectMetaRecord,
 };
+use crate::tenancy::RecordScope;
 use izwi_audio_codec::{AudioFormat, EncoderOptions};
 use izwi_core::audio::resample_mono_high_quality;
 use izwi_core::parse_tts_model_variant;
@@ -496,6 +497,7 @@ pub async fn create_studio_project(
 
     validate_project_voice_state(
         &state,
+        &STUDIO_VOICE_SCOPE,
         model_id.as_str(),
         voice_mode,
         req.speaker.as_deref(),
@@ -616,6 +618,7 @@ pub async fn update_studio_project(
     if voice_changed {
         validate_project_voice_state(
             &state,
+            &STUDIO_VOICE_SCOPE,
             next_model_id.as_str(),
             next_voice_mode,
             next_speaker.as_deref(),
@@ -731,6 +734,7 @@ pub async fn update_studio_project_segment(
             .or_else(|| project.saved_voice_id.clone());
         validate_project_voice_state(
             &state,
+            &STUDIO_VOICE_SCOPE,
             resolved_model_id.as_str(),
             voice_mode,
             resolved_speaker.as_deref(),
@@ -1208,8 +1212,16 @@ fn normalize_segment_update_request(
     req
 }
 
+/// The saved voices Studio speaks. Studio projects have no tenant yet, so
+/// Studio (its routes and its render worker) resolves saved voices across
+/// every tenant until its own records are kept per tenant.
+pub(super) const STUDIO_VOICE_SCOPE: RecordScope = RecordScope::All;
+
+/// Checks the model can speak the project's voice: a built-in speaker, or a
+/// saved voice among those `voices` reaches whose recording is still there.
 pub(super) async fn validate_project_voice_state(
     state: &AppState,
+    voices: &RecordScope,
     model_id: &str,
     voice_mode: StudioProjectVoiceMode,
     speaker: Option<&str>,
@@ -1250,7 +1262,7 @@ pub(super) async fn validate_project_voice_state(
             };
             let exists = state
                 .saved_voice_store
-                .get_voice(voice_id.to_string())
+                .get_voice(voice_id.to_string(), voices)
                 .await
                 .map_err(map_saved_voice_store_error)?
                 .is_some();
@@ -1260,7 +1272,7 @@ pub(super) async fn validate_project_voice_state(
             // Every paragraph would fail on a voice whose recording is gone.
             let has_audio = state
                 .saved_voice_store
-                .get_audio(voice_id.to_string())
+                .get_audio(voice_id.to_string(), voices)
                 .await
                 .map_err(map_saved_voice_store_error)?
                 .is_some();

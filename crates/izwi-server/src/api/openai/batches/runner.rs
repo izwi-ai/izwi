@@ -17,6 +17,7 @@ use crate::api::openai::audio::resolve_audio_upload_limit_bytes;
 use crate::api::openai::audio::speech::{prepare_speech, run_prepared_speech, SpeechRequest};
 use crate::api::openai::audio::transcriptions::{self, BatchAudio};
 use crate::api::openai::service_tier::ServiceTier;
+use crate::api::saved_voices::VoiceScope;
 use crate::error::{store_api_error, ApiError};
 use crate::file_store::{FilePurpose, FileSpool};
 use crate::speech_outcomes::SpeechMode;
@@ -56,8 +57,12 @@ fn batch_tier() -> ServiceTier {
 async fn speech_line(state: &AppState, job: &LineJob) -> Result<Value, ApiError> {
     let request = SpeechRequest::deserialize(&job.body)
         .map_err(|err| ApiError::bad_request(format!("Invalid request body: {err}")))?;
+    // The line speaks the voices of the tenant that made the batch.
+    let tenant = izwi_hooks::TenantScope::parse(job.tenant.as_str())
+        .ok_or_else(|| ApiError::internal("The batch's tenant is not a record scope"))?;
     let prepared = prepare_speech(
         state,
+        &VoiceScope::tenant(tenant),
         job.tenant.scheduling_key(),
         job.request_id.clone(),
         request,

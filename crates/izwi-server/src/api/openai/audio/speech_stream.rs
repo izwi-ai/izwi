@@ -46,6 +46,7 @@ use super::speech::{
     build_generation_request, codec_api_error, validate_speech, SpeechRequest, ValidatedSpeech,
 };
 use crate::api::request_context::{RequestContext, WebSocketSession};
+use crate::api::saved_voices::VoiceScope;
 use crate::app::voice_realtime::{acquire_stage_permit, AbortOnDropTask};
 use crate::app::voice_reply::{SegmentJoiner, SpeechSegmenter};
 use crate::error::ApiError;
@@ -119,6 +120,7 @@ pub async fn speech_stream(
         .into_response();
     };
     let tenant_key = ctx.tenant_key();
+    let voices = VoiceScope::of(&ctx);
     // The socket's task acts as the caller that opened it.
     let actor = crate::enterprise_actions::Actor::of(&ctx);
     let audit = ctx.websocket_session();
@@ -130,7 +132,8 @@ pub async fn speech_stream(
         .on_upgrade(move |socket| async move {
             let _slot = slot;
             let _speech_connection = speech_connection;
-            let mut session = Session::new(state, socket, dialect, tenant_key, correlation_id);
+            let mut session =
+                Session::new(state, socket, dialect, tenant_key, voices, correlation_id);
             session.audit = audit.clone();
             actor.scope(session.run()).await;
             // A session that neither completed nor failed lost its client.
@@ -180,6 +183,8 @@ struct Session {
     socket: WebSocket,
     dialect: Dialect,
     tenant_key: Option<[u8; 32]>,
+    /// The saved voices the caller that opened the socket may speak.
+    voices: VoiceScope,
     correlation_id: String,
     session_id: String,
     config: Option<StreamConfig>,
@@ -225,6 +230,7 @@ impl Session {
         socket: WebSocket,
         dialect: Dialect,
         tenant_key: Option<[u8; 32]>,
+        voices: VoiceScope,
         correlation_id: String,
     ) -> Self {
         Self {
@@ -233,6 +239,7 @@ impl Session {
             socket,
             dialect,
             tenant_key,
+            voices,
             correlation_id,
             session_id: format!("sstream_{}", uuid::Uuid::new_v4().simple()),
             config: None,
@@ -909,7 +916,7 @@ impl Session {
                 flat
             }
         };
-        let config = parse_stream_config(&self.state, fields, self.dialect).await?;
+        let config = parse_stream_config(&self.state, &self.voices, fields, self.dialect).await?;
         // Warm the model once, so the first segment does not pay for it.
         self.leases
             .hold(&self.state.runtime, config.speech.variant)
@@ -986,6 +993,7 @@ fn take_bool(fields: &mut Map<String, Value>, name: &str, default: bool) -> Resu
 /// `input`), plus the stream's own.
 async fn parse_stream_config(
     state: &AppState,
+    voices: &VoiceScope,
     mut fields: Map<String, Value>,
     dialect: Dialect,
 ) -> Result<StreamConfig, ApiError> {
@@ -1034,7 +1042,7 @@ async fn parse_stream_config(
     fields.insert("input".into(), Value::String("Hello.".into()));
     let req: SpeechRequest = serde_json::from_value(Value::Object(fields))
         .map_err(|err| ApiError::bad_request(format!("Invalid session.config: {err}")))?;
-    let speech = validate_speech(state, req).await?;
+    let speech = validate_speech(state, voices, req).await?;
     Ok(StreamConfig {
         speech,
         stream_audio,

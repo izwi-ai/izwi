@@ -1,13 +1,20 @@
 //! Persistent saved voice storage backed by SQLite.
+//!
+//! Voices and consents belong to the tenant that made them. A tenant lists
+//! and names its own voices plus the shared ones (an admin's voices every
+//! tenant may use, `saved_voices.shared`); by id it reaches its own, the
+//! shared ones, and every tenant's for an admin ([`RecordScope::All`]). Only
+//! the owner (or an admin) deletes a voice, shared or not.
 
 use anyhow::{anyhow, Context};
-use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider};
-use sea_orm::{ConnectionTrait, EntityTrait, QueryResult, Set, SqlErr};
+use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider, TenantScope};
+use sea_orm::{ConnectionTrait, EntityTrait, QueryResult, Set, SqlErr, Value};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::StoreError;
+use crate::tenancy::RecordScope;
 use crate::{
     db::{raw, StoreDatabase},
     entity::saved_voices,
@@ -68,6 +75,9 @@ pub struct SavedVoiceSummary {
     /// across languages (Maya 2 Native); absent, they read it from the
     /// transcript.
     pub reference_language: Option<String>,
+    /// An admin's voice every tenant may use (`true` only).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +104,9 @@ pub struct SavedVoice {
     pub reference_language: Option<String>,
     /// The consent recording the voice was made with, if any.
     pub consent_id: Option<String>,
+    /// An admin's voice every tenant may use (`true` only).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 impl SavedVoice {
@@ -139,6 +152,8 @@ pub struct NewSavedVoice {
     pub audio_bytes: Vec<u8>,
     pub source_route_kind: Option<SavedVoiceSourceRouteKind>,
     pub source_record_id: Option<String>,
+    /// Offer the voice to every tenant (an admin's choice).
+    pub shared: bool,
 }
 
 #[derive(Clone)]
@@ -168,13 +183,15 @@ impl SavedVoiceStore {
         Self { db, media_storage }
     }
 
-    /// A page of saved voices, newest first; `search` matches the name or
-    /// the reference text, ignoring case.
+    /// A page of the saved voices `scope` may use (its own and the shared
+    /// ones), newest first; `search` matches the name or the reference text,
+    /// ignoring case.
     pub async fn list_voices_page(
         &self,
         limit: usize,
         cursor: Option<SavedVoiceListCursor>,
         search: Option<&str>,
+        scope: &RecordScope,
     ) -> anyhow::Result<(Vec<SavedVoiceSummary>, Option<SavedVoiceListCursor>)> {
         let db = self.db.connection().await?;
         let list_limit = i64::try_from(limit.clamp(1, 2000).max(1)).unwrap_or(500);
@@ -193,20 +210,22 @@ impl SavedVoiceStore {
             .map(str::trim)
             .filter(|search| !search.is_empty())
             .map(raw::like_contains_pattern);
+        let mut values: Vec<Value> = vec![
+            search.into(),
+            cursor_updated_at.into(),
+            cursor_created_at.into(),
+            cursor_id.into(),
+            fetch_limit.into(),
+        ];
+        let usable = usable_by(scope, &mut values);
         let rows = db
             .query_all_raw(raw::statement(
                 db,
-                SAVED_VOICE_PAGE_SQL,
-                vec![
-                    search.into(),
-                    cursor_updated_at.into(),
-                    cursor_created_at.into(),
-                    cursor_id.into(),
-                    fetch_limit.into(),
-                ],
+                format!("{SAVED_VOICE_PAGE_SQL}{usable}{SAVED_VOICE_PAGE_ORDER_SQL}"),
+                values,
             )?)
             .await
-        .context("Failed to list saved voices")?;
+            .context("Failed to list saved voices")?;
 
         let mut records = rows
             .iter()
@@ -230,25 +249,33 @@ impl SavedVoiceStore {
         Ok((records, next_cursor))
     }
 
-    pub async fn get_voice(&self, voice_id: String) -> anyhow::Result<Option<SavedVoice>> {
+    /// The voice `voice_id`, if `scope` may use it (its own or a shared one).
+    pub async fn get_voice(
+        &self,
+        voice_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<SavedVoice>> {
         let db = self.db.connection().await?;
-        fetch_voice_without_audio(db, &voice_id).await
+        fetch_voice_without_audio(db, &voice_id, scope).await
     }
 
+    /// The recording of voice `voice_id`, if `scope` may use the voice.
     pub async fn get_audio(
         &self,
         voice_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StoredSavedVoiceAudio>> {
         let db = self.db.connection().await?;
+        let mut values: Vec<Value> = vec![voice_id.into()];
+        let usable = usable_by(scope, &mut values);
         let audio = db
             .query_one_raw(raw::statement(
                 db,
-                r#"
-                SELECT audio_storage_path, audio_mime_type, audio_filename
-                FROM saved_voices
-                WHERE id = ?1
-                "#,
-                vec![voice_id.into()],
+                format!(
+                    "SELECT audio_storage_path, audio_mime_type, audio_filename \
+                     FROM saved_voices WHERE id = ?1{usable}"
+                ),
+                values,
             )?)
             .await
             .context("Failed to load saved voice audio metadata")?;
@@ -282,7 +309,13 @@ impl SavedVoiceStore {
         }))
     }
 
-    pub async fn create_voice(&self, voice: NewSavedVoice) -> anyhow::Result<SavedVoice> {
+    /// Stores `voice` as `owner`'s. Its name must be new among the owner's
+    /// voices (ignoring case); another tenant may use the same name.
+    pub async fn create_voice(
+        &self,
+        voice: NewSavedVoice,
+        owner: &TenantScope,
+    ) -> anyhow::Result<SavedVoice> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
         let voice_id = new_uuid();
@@ -322,7 +355,7 @@ impl SavedVoiceStore {
             audio_filename.as_deref(),
             audio_mime_type.as_str(),
             &voice.audio_bytes,
-            HookMetadata::new(),
+            tenant_metadata(owner),
         )
         .await?;
 
@@ -343,12 +376,16 @@ impl SavedVoiceStore {
             permission_provenance: Set(permission_provenance),
             permission_revoked_at: Set(None),
             reference_language: Set(reference_language),
+            tenant_scope: Set(owner.as_str().to_string()),
+            shared: Set(i64::from(voice.shared)),
         })
         .exec(db)
         .await
         {
             let _ = delete_media_object(&self.media_storage, Some(&audio_storage_path)).await;
-            // The id is new, so the name is the only unique value that can clash.
+            // The id is new, so the name is the only unique value that can
+            // clash, and only with one of the owner's own voices: the
+            // message names nothing of another tenant's.
             if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) {
                 return Err(StoreError::invalid(
                     "A saved voice with this name already exists. Choose a different name.",
@@ -367,18 +404,27 @@ impl SavedVoiceStore {
             .context("Failed to link the saved voice to its consent")?;
         }
 
-        fetch_voice_without_audio(db, &voice_id)
+        fetch_voice_without_audio(db, &voice_id, &RecordScope::Tenant(owner.clone()))
             .await?
             .ok_or_else(|| anyhow!("Failed to fetch created saved voice"))
     }
 
-    pub async fn delete_voice(&self, voice_id: String) -> anyhow::Result<bool> {
+    /// Deletes voice `voice_id` and its recording if `scope` owns it (a
+    /// shared voice is deleted only by its owner or an admin). Returns
+    /// whether it did.
+    pub async fn delete_voice(
+        &self,
+        voice_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<bool> {
         let db = self.db.connection().await?;
+        let mut values: Vec<Value> = vec![voice_id.into()];
+        let owned = scope.and_condition("tenant_scope", &mut values);
         let audio_storage_path = db
             .query_one_raw(raw::statement(
                 db,
-                "SELECT audio_storage_path FROM saved_voices WHERE id = ?1",
-                vec![voice_id.clone().into()],
+                format!("SELECT audio_storage_path FROM saved_voices WHERE id = ?1{owned}"),
+                values.clone(),
             )?)
             .await
             .context("Failed to load saved voice media path")?
@@ -386,17 +432,38 @@ impl SavedVoiceStore {
             .transpose()?
             .flatten();
 
-        let result = saved_voices::Entity::delete_by_id(voice_id)
-            .exec(db)
+        let result = db
+            .execute_raw(raw::statement(
+                db,
+                format!("DELETE FROM saved_voices WHERE id = ?1{owned}"),
+                values,
+            )?)
             .await
             .context("Failed to delete saved voice")?;
 
-        if result.rows_affected > 0 {
+        if result.rows_affected() > 0 {
             delete_media_object(&self.media_storage, audio_storage_path.as_deref()).await?;
         }
 
-        Ok(result.rows_affected > 0)
+        Ok(result.rows_affected() > 0)
     }
+}
+
+/// `AND …` keeping a saved-voice query to the voices `scope` may use: its
+/// own and every shared one. Binds the scope after `values`.
+fn usable_by(scope: &RecordScope, values: &mut Vec<Value>) -> String {
+    match scope.condition("tenant_scope", values.len() + 1) {
+        Some((condition, value)) => {
+            values.push(value);
+            format!(" AND ({condition} OR shared <> 0)")
+        }
+        None => String::new(),
+    }
+}
+
+/// The media metadata naming the tenant a recording belongs to.
+fn tenant_metadata(owner: &TenantScope) -> HookMetadata {
+    HookMetadata::from([("tenant_id".to_string(), owner.as_str().to_string())])
 }
 
 /// A consent recording (`/v1/audio/voice_consents`): someone saying, in their
@@ -415,6 +482,9 @@ pub struct VoiceConsent {
     pub verification: Option<serde_json::Value>,
     #[serde(skip)]
     pub recording_storage_path: String,
+    /// The tenant that owns the consent and the voices made with it.
+    #[serde(skip)]
+    pub tenant_scope: String,
 }
 
 #[derive(Debug, Clone)]
@@ -430,11 +500,12 @@ pub struct NewVoiceConsent {
 pub const VOICE_CONSENT_ID_PREFIX: &str = "cons_";
 
 const VOICE_CONSENT_COLUMNS: &str = "id, created_at, updated_at, name, language, \
-    recording_storage_path, recording_mime_type, status, verification_json";
+    recording_storage_path, recording_mime_type, status, verification_json, tenant_scope";
 
 fn map_voice_consent(row: &QueryResult) -> anyhow::Result<VoiceConsent> {
     let verification: Option<String> = row.try_get_by_index(8)?;
     Ok(VoiceConsent {
+        tenant_scope: row.try_get_by_index(9)?,
         id: row.try_get_by_index(0)?,
         created_at: i64_to_u64(row.try_get_by_index(1)?),
         updated_at: i64_to_u64(row.try_get_by_index(2)?),
@@ -448,24 +519,37 @@ fn map_voice_consent(row: &QueryResult) -> anyhow::Result<VoiceConsent> {
 }
 
 impl SavedVoiceStore {
-    /// The saved voice named `name` (names are unique without regard to
-    /// case).
-    pub async fn find_voice_by_name(&self, name: &str) -> anyhow::Result<Option<SavedVoice>> {
+    /// The saved voice named `name` (ignoring case) that tenant `own` may
+    /// use: its own voice of that name (names are unique within a tenant),
+    /// else the most recent shared one.
+    pub async fn find_voice_by_name(
+        &self,
+        name: &str,
+        own: &TenantScope,
+    ) -> anyhow::Result<Option<SavedVoice>> {
         let db = self.db.connection().await?;
         let row = db
             .query_one_raw(raw::statement(
                 db,
                 format!(
-                    "SELECT {SAVED_VOICE_COLUMNS} FROM saved_voices WHERE LOWER(name) = LOWER(?1)"
+                    "SELECT {SAVED_VOICE_COLUMNS} FROM saved_voices \
+                     WHERE LOWER(name) = LOWER(?1) AND (tenant_scope = ?2 OR shared <> 0) \
+                     ORDER BY CASE WHEN tenant_scope = ?2 THEN 0 ELSE 1 END, \
+                     updated_at DESC, created_at DESC, id DESC LIMIT 1"
                 ),
-                vec![name.trim().into()],
+                vec![name.trim().into(), own.as_str().into()],
             )?)
             .await
             .context("Failed to look up saved voice by name")?;
         row.as_ref().map(map_saved_voice).transpose()
     }
 
-    pub async fn create_consent(&self, consent: NewVoiceConsent) -> anyhow::Result<VoiceConsent> {
+    /// Stores `consent` as `owner`'s.
+    pub async fn create_consent(
+        &self,
+        consent: NewVoiceConsent,
+        owner: &TenantScope,
+    ) -> anyhow::Result<VoiceConsent> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
         let id = format!("{VOICE_CONSENT_ID_PREFIX}{}", new_uuid().replace('-', ""));
@@ -482,15 +566,16 @@ impl SavedVoiceStore {
             consent.recording_filename.as_deref(),
             mime_type.as_str(),
             &consent.recording_bytes,
-            HookMetadata::new(),
+            tenant_metadata(owner),
         )
         .await?;
         if let Err(err) = db
             .execute_raw(raw::statement(
                 db,
                 "INSERT INTO voice_consents (id, created_at, updated_at, name, language, \
-                 recording_storage_path, recording_mime_type, status, verification_json) \
-                 VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 'recorded', NULL)",
+                 recording_storage_path, recording_mime_type, status, verification_json, \
+                 tenant_scope) \
+                 VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 'recorded', NULL, ?7)",
                 vec![
                     id.clone().into(),
                     now.into(),
@@ -498,6 +583,7 @@ impl SavedVoiceStore {
                     language.into(),
                     storage_path.clone().into(),
                     mime_type.into(),
+                    owner.as_str().into(),
                 ],
             )?)
             .await
@@ -505,57 +591,69 @@ impl SavedVoiceStore {
             let _ = delete_media_object(&self.media_storage, Some(&storage_path)).await;
             return Err(err).context("Failed to insert voice consent");
         }
-        self.get_consent(&id)
+        self.get_consent(&id, &RecordScope::Tenant(owner.clone()))
             .await?
             .ok_or_else(|| anyhow!("Failed to fetch created voice consent"))
     }
 
-    pub async fn get_consent(&self, id: &str) -> anyhow::Result<Option<VoiceConsent>> {
+    /// The consent `id`, if it is in `scope`.
+    pub async fn get_consent(
+        &self,
+        id: &str,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<VoiceConsent>> {
         let db = self.db.connection().await?;
+        let mut values: Vec<Value> = vec![id.trim().into()];
+        let in_scope = scope.and_condition("tenant_scope", &mut values);
         let row = db
             .query_one_raw(raw::statement(
                 db,
-                format!("SELECT {VOICE_CONSENT_COLUMNS} FROM voice_consents WHERE id = ?1"),
-                vec![id.trim().into()],
+                format!(
+                    "SELECT {VOICE_CONSENT_COLUMNS} FROM voice_consents WHERE id = ?1{in_scope}"
+                ),
+                values,
             )?)
             .await
             .context("Failed to load voice consent")?;
         row.as_ref().map(map_voice_consent).transpose()
     }
 
-    /// Up to `limit` consents, newest first, after the consent `after`.
-    /// Returns whether more follow.
+    /// Up to `limit` of the consents in `scope`, newest first, after the
+    /// consent `after`. Returns whether more follow.
     pub async fn list_consents(
         &self,
         after: Option<&str>,
         limit: usize,
+        scope: &RecordScope,
     ) -> anyhow::Result<(Vec<VoiceConsent>, bool)> {
         let db = self.db.connection().await?;
         let cursor = match after {
             Some(after) => Some(
-                self.get_consent(after)
+                self.get_consent(after, scope)
                     .await?
                     .ok_or_else(|| StoreError::invalid(format!("Unknown cursor `{after}`")))?,
             ),
             None => None,
         };
         let limit = limit.clamp(1, 100);
+        let mut values: Vec<Value> = vec![
+            cursor
+                .as_ref()
+                .map(|consent| i64::try_from(consent.created_at).unwrap_or(i64::MAX))
+                .into(),
+            cursor.map(|consent| consent.id).into(),
+            i64::try_from(limit + 1).unwrap_or(101).into(),
+        ];
+        let in_scope = scope.and_condition("tenant_scope", &mut values);
         let rows = db
             .query_all_raw(raw::statement(
                 db,
                 format!(
                     "SELECT {VOICE_CONSENT_COLUMNS} FROM voice_consents \
-                     WHERE ?1 IS NULL OR created_at < ?1 OR (created_at = ?1 AND id < ?2) \
+                     WHERE (?1 IS NULL OR created_at < ?1 OR (created_at = ?1 AND id < ?2)){in_scope} \
                      ORDER BY created_at DESC, id DESC LIMIT ?3"
                 ),
-                vec![
-                    cursor
-                        .as_ref()
-                        .map(|consent| i64::try_from(consent.created_at).unwrap_or(i64::MAX))
-                        .into(),
-                    cursor.map(|consent| consent.id).into(),
-                    i64::try_from(limit + 1).unwrap_or(101).into(),
-                ],
+                values,
             )?)
             .await
             .context("Failed to list voice consents")?;
@@ -568,59 +666,78 @@ impl SavedVoiceStore {
         Ok((consents, has_more))
     }
 
+    /// Renames the consent `id` if it is in `scope`.
     pub async fn rename_consent(
         &self,
         id: &str,
         name: &str,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<VoiceConsent>> {
         let db = self.db.connection().await?;
         let name = sanitize_required_text(name, 256, "name")?;
+        let mut values: Vec<Value> =
+            vec![name.into(), now_unix_millis_i64().into(), id.trim().into()];
+        let in_scope = scope.and_condition("tenant_scope", &mut values);
         db.execute_raw(raw::statement(
             db,
-            "UPDATE voice_consents SET name = ?1, updated_at = ?2 WHERE id = ?3",
-            vec![name.into(), now_unix_millis_i64().into(), id.trim().into()],
+            format!("UPDATE voice_consents SET name = ?1, updated_at = ?2 WHERE id = ?3{in_scope}"),
+            values,
         )?)
         .await
         .context("Failed to rename voice consent")?;
-        self.get_consent(id).await
+        self.get_consent(id, scope).await
     }
 
+    /// Records the transcript check of the consent `id` if it is in `scope`.
     pub async fn set_consent_verification(
         &self,
         id: &str,
         status: &str,
         verification: &serde_json::Value,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<VoiceConsent>> {
         let db = self.db.connection().await?;
+        let mut values: Vec<Value> = vec![
+            status.into(),
+            verification.to_string().into(),
+            now_unix_millis_i64().into(),
+            id.trim().into(),
+        ];
+        let in_scope = scope.and_condition("tenant_scope", &mut values);
         db.execute_raw(raw::statement(
             db,
-            "UPDATE voice_consents SET status = ?1, verification_json = ?2, updated_at = ?3 WHERE id = ?4",
-            vec![
-                status.into(),
-                verification.to_string().into(),
-                now_unix_millis_i64().into(),
-                id.trim().into(),
-            ],
+            format!(
+                "UPDATE voice_consents SET status = ?1, verification_json = ?2, updated_at = ?3 \
+                 WHERE id = ?4{in_scope}"
+            ),
+            values,
         )?)
         .await
         .context("Failed to record voice consent verification")?;
-        self.get_consent(id).await
+        self.get_consent(id, scope).await
     }
 
-    /// Deletes a consent and its recording, and revokes every voice made
-    /// with it (they stay listed, but `/v1/audio/speech` and Realtime
-    /// refuse them). Returns whether the consent existed.
-    pub async fn delete_consent(&self, id: &str) -> anyhow::Result<bool> {
-        let Some(consent) = self.get_consent(id).await? else {
+    /// Deletes a consent in `scope` and its recording, and revokes every
+    /// voice its tenant made with it (they stay listed, but `/v1/audio/speech`
+    /// and Realtime refuse them). Returns whether the consent existed.
+    pub async fn delete_consent(&self, id: &str, scope: &RecordScope) -> anyhow::Result<bool> {
+        let Some(consent) = self.get_consent(id, scope).await? else {
             return Ok(false);
         };
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
+        // A voice is made only with a consent of its own tenant's, so the
+        // revocation stays in the consent's scope.
         db.execute_raw(raw::statement(
             db,
             "UPDATE saved_voices SET permission_revoked_at = ?1, consent_status = 'revoked', \
-             updated_at = ?1 WHERE consent_id = ?2 AND permission_revoked_at IS NULL",
-            vec![now.into(), consent.id.clone().into()],
+             updated_at = ?1 WHERE consent_id = ?2 AND permission_revoked_at IS NULL \
+             AND tenant_scope = ?3",
+            vec![
+                now.into(),
+                consent.id.clone().into(),
+                consent.tenant_scope.clone().into(),
+            ],
         )?)
         .await
         .context("Failed to revoke the consent's voices")?;
@@ -652,10 +769,12 @@ const SAVED_VOICE_COLUMNS: &str = r#"
     permission_provenance,
     permission_revoked_at,
     reference_language,
-    consent_id
+    consent_id,
+    shared
 "#;
 
-/// ?1 search pattern (or NULL), ?2-?4 cursor (or NULL), ?5 limit.
+/// ?1 search pattern (or NULL), ?2-?4 cursor (or NULL), ?5 limit
+/// ([`SAVED_VOICE_PAGE_ORDER_SQL`]); a scope condition follows, binding ?6.
 const SAVED_VOICE_PAGE_SQL: &str = r#"
     SELECT
         id,
@@ -672,7 +791,8 @@ const SAVED_VOICE_PAGE_SQL: &str = r#"
         allowed_uses_json,
         permission_provenance,
         permission_revoked_at,
-        reference_language
+        reference_language,
+        shared
     FROM saved_voices
     WHERE (
         ?1 IS NULL
@@ -690,6 +810,9 @@ const SAVED_VOICE_PAGE_SQL: &str = r#"
             )
         )
     )
+"#;
+
+const SAVED_VOICE_PAGE_ORDER_SQL: &str = r#"
     ORDER BY updated_at DESC, created_at DESC, id DESC
     LIMIT ?5
 "#;
@@ -697,12 +820,15 @@ const SAVED_VOICE_PAGE_SQL: &str = r#"
 async fn fetch_voice_without_audio(
     db: &sea_orm::DatabaseConnection,
     voice_id: &str,
+    scope: &RecordScope,
 ) -> anyhow::Result<Option<SavedVoice>> {
+    let mut values: Vec<Value> = vec![voice_id.into()];
+    let usable = usable_by(scope, &mut values);
     let row = db
         .query_one_raw(raw::statement(
             db,
-            format!("SELECT {SAVED_VOICE_COLUMNS} FROM saved_voices WHERE id = ?1"),
-            vec![voice_id.into()],
+            format!("SELECT {SAVED_VOICE_COLUMNS} FROM saved_voices WHERE id = ?1{usable}"),
+            values,
         )?)
         .await
         .context("Failed to load saved voice")?;
@@ -731,6 +857,7 @@ fn map_saved_voice(row: &QueryResult) -> anyhow::Result<SavedVoice> {
         permission_revoked_at: row.try_get_by_index::<Option<i64>>(13)?.map(i64_to_u64),
         reference_language: row.try_get_by_index(14)?,
         consent_id: row.try_get_by_index(15)?,
+        shared: row.try_get_by_index::<i64>(16)? != 0,
     })
 }
 
@@ -760,6 +887,7 @@ fn map_saved_voice_summary(row: &QueryResult) -> anyhow::Result<SavedVoiceSummar
         permission_provenance: row.try_get_by_index(12)?,
         permission_revoked_at: row.try_get_by_index::<Option<i64>>(13)?.map(i64_to_u64),
         reference_language: row.try_get_by_index(14)?,
+        shared: row.try_get_by_index::<i64>(15)? != 0,
     })
 }
 
@@ -869,6 +997,7 @@ mod tests {
             database.database(),
             Arc::new(LocalMediaStorageProvider::new(media.path().to_path_buf())),
         );
+        let local = TenantScope::anonymous();
         let voice = |name: &str| NewSavedVoice {
             name: name.to_string(),
             consent_id: None,
@@ -880,13 +1009,14 @@ mod tests {
             audio_bytes: vec![1, 2, 3, 4],
             source_route_kind: None,
             source_record_id: None,
+            shared: false,
         };
         store
-            .create_voice(voice("Demo"))
+            .create_voice(voice("Demo"), &local)
             .await
             .expect("first voice");
         let error = store
-            .create_voice(voice("demo"))
+            .create_voice(voice("demo"), &local)
             .await
             .expect_err("names are unique regardless of case");
         assert!(
@@ -902,6 +1032,7 @@ mod tests {
     async fn a_voice_may_omit_its_transcript() {
         let _guard = env_lock();
         let (_temp, store) = setup_store();
+        let local = TenantScope::anonymous();
         let voice = |name: &str, transcript: Option<&str>| NewSavedVoice {
             name: name.to_string(),
             consent_id: None,
@@ -913,25 +1044,26 @@ mod tests {
             audio_bytes: vec![1, 2, 3, 4],
             source_route_kind: None,
             source_record_id: None,
+            shared: false,
         };
         let without = store
-            .create_voice(voice("Audio only", None))
+            .create_voice(voice("Audio only", None), &local)
             .await
             .expect("a voice without a transcript");
         assert_eq!(without.reference_text, None);
         let blank = store
-            .create_voice(voice("Blank", Some("   ")))
+            .create_voice(voice("Blank", Some("   ")), &local)
             .await
             .expect("a blank transcript is none");
         assert_eq!(blank.reference_text, None);
         let read = store
-            .get_voice(without.id.clone())
+            .get_voice(without.id.clone(), &RecordScope::anonymous())
             .await
             .expect("voice reads")
             .expect("voice exists");
         assert_eq!(read.reference_text, None);
         let (voices, _) = store
-            .list_voices_page(10, None, None)
+            .list_voices_page(10, None, None, &RecordScope::anonymous())
             .await
             .expect("voices list");
         let listed = voices
@@ -946,20 +1078,25 @@ mod tests {
     async fn creates_lists_reads_audio_and_deletes_voice() {
         let _guard = env_lock();
         let (_temp, store) = setup_store();
+        let local = TenantScope::anonymous();
 
         let created = store
-            .create_voice(NewSavedVoice {
-                name: "  Demo Voice ".to_string(),
-                consent_id: None,
-                permission_provenance: None,
-                reference_text: Some(" A calm reference sample ".to_string()),
-                reference_language: Some("hi".to_string()),
-                audio_mime_type: "audio/wav".to_string(),
-                audio_filename: Some("demo.wav".to_string()),
-                audio_bytes: vec![1, 2, 3, 4],
-                source_route_kind: Some(SavedVoiceSourceRouteKind::VoiceCloning),
-                source_record_id: Some("speech-1".to_string()),
-            })
+            .create_voice(
+                NewSavedVoice {
+                    name: "  Demo Voice ".to_string(),
+                    consent_id: None,
+                    permission_provenance: None,
+                    reference_text: Some(" A calm reference sample ".to_string()),
+                    reference_language: Some("hi".to_string()),
+                    audio_mime_type: "audio/wav".to_string(),
+                    audio_filename: Some("demo.wav".to_string()),
+                    audio_bytes: vec![1, 2, 3, 4],
+                    source_route_kind: Some(SavedVoiceSourceRouteKind::VoiceCloning),
+                    source_record_id: Some("speech-1".to_string()),
+                    shared: false,
+                },
+                &local,
+            )
             .await
             .expect("voice should create");
 
@@ -983,14 +1120,14 @@ mod tests {
         assert!(created.allows_local_tts_use());
 
         let audio = store
-            .get_audio(created.id.clone())
+            .get_audio(created.id.clone(), &RecordScope::anonymous())
             .await
             .expect("audio should load")
             .expect("audio should exist");
         assert_eq!(audio.audio_bytes, vec![1, 2, 3, 4]);
 
         let (voices, cursor) = store
-            .list_voices_page(10, None, None)
+            .list_voices_page(10, None, None, &RecordScope::anonymous())
             .await
             .expect("voices should list");
         assert!(cursor.is_none());
@@ -1014,7 +1151,7 @@ mod tests {
             .await
             .expect("voice permission should update");
         let revoked = store
-            .get_voice(created.id.clone())
+            .get_voice(created.id.clone(), &RecordScope::anonymous())
             .await
             .expect("voice lookup should succeed")
             .expect("voice should exist");
@@ -1022,15 +1159,247 @@ mod tests {
         assert_eq!(revoked.reference_language.as_deref(), Some("hi"));
 
         assert!(store
-            .delete_voice(created.id.clone())
+            .delete_voice(created.id.clone(), &RecordScope::anonymous())
             .await
             .expect("voice should delete"));
         assert!(store
-            .get_voice(created.id)
+            .get_voice(created.id, &RecordScope::anonymous())
             .await
             .expect("voice lookup should succeed")
             .is_none());
 
         clear_env();
+    }
+
+    fn store_on(
+        database: &crate::db::test_database::TestDatabase,
+        media: &std::path::Path,
+    ) -> SavedVoiceStore {
+        SavedVoiceStore::initialize_with_storage(
+            database.database(),
+            Arc::new(LocalMediaStorageProvider::new(media.to_path_buf())),
+        )
+    }
+
+    fn new_voice(name: &str, shared: bool, consent_id: Option<&str>) -> NewSavedVoice {
+        NewSavedVoice {
+            name: name.to_string(),
+            consent_id: consent_id.map(str::to_string),
+            permission_provenance: None,
+            reference_text: Some("A calm reference sample".to_string()),
+            reference_language: None,
+            audio_mime_type: "audio/wav".to_string(),
+            audio_filename: None,
+            audio_bytes: vec![1, 2, 3, 4],
+            source_route_kind: None,
+            source_record_id: None,
+            shared,
+        }
+    }
+
+    /// A voice's name is unique within its tenant only, a tenant reaches
+    /// its own voices and the shared ones (its own name first), and only
+    /// the owner deletes a voice. Runs on PostgreSQL too when
+    /// `IZWI_TEST_STORE_PG_URL` is set.
+    #[tokio::test]
+    async fn voices_are_kept_per_tenant_and_shared_ones_reach_every_tenant() {
+        let database = crate::db::test_database::TestDatabase::new().await;
+        let media = tempfile::tempdir().expect("temp dir");
+        let store = store_on(&database, media.path());
+        let (a, b) = (TenantScope::for_tenant("a"), TenantScope::for_tenant("b"));
+        let (in_a, in_b) = (
+            RecordScope::Tenant(a.clone()),
+            RecordScope::Tenant(b.clone()),
+        );
+        let admin = TenantScope::anonymous();
+
+        let a_voice = store
+            .create_voice(new_voice("Narrator", false, None), &a)
+            .await
+            .expect("a's voice");
+        let b_voice = store
+            .create_voice(new_voice("narrator", false, None), &b)
+            .await
+            .expect("another tenant may reuse the name");
+        let error = store
+            .create_voice(new_voice("NARRATOR", false, None), &a)
+            .await
+            .expect_err("a's name is taken within a");
+        let api = crate::error::store_api_error(error, "Saved voice storage error");
+        assert_eq!(api.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(api.message.contains("already exists"), "{}", api.message);
+
+        // By id, b reaches nothing of a's; an admin reaches it.
+        assert!(store
+            .get_voice(a_voice.id.clone(), &in_b)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_audio(a_voice.id.clone(), &in_b)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!store.delete_voice(a_voice.id.clone(), &in_b).await.unwrap());
+        assert!(store
+            .get_voice(a_voice.id.clone(), &RecordScope::All)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_audio(a_voice.id.clone(), &in_a)
+            .await
+            .unwrap()
+            .is_some());
+        // By name, each tenant finds its own.
+        let found = |name: &'static str, own: TenantScope| {
+            let store = store.clone();
+            async move {
+                store
+                    .find_voice_by_name(name, &own)
+                    .await
+                    .unwrap()
+                    .map(|voice| voice.id)
+            }
+        };
+        assert_eq!(found("NARRATOR", b.clone()).await, Some(b_voice.id.clone()));
+        assert_eq!(found("narrator", a.clone()).await, Some(a_voice.id.clone()));
+        assert_eq!(found("narrator", TenantScope::for_tenant("c")).await, None);
+
+        // A shared voice is listed to and usable by every tenant.
+        let shared = store
+            .create_voice(new_voice("Host", true, None), &admin)
+            .await
+            .expect("a shared voice");
+        assert!(shared.shared);
+        let (listed, _) = store.list_voices_page(10, None, None, &in_b).await.unwrap();
+        let mut listed: Vec<_> = listed
+            .iter()
+            .map(|voice| (voice.id.clone(), voice.shared))
+            .collect();
+        listed.sort();
+        let mut expected = vec![(shared.id.clone(), true), (b_voice.id.clone(), false)];
+        expected.sort();
+        assert_eq!(listed, expected);
+        assert!(store
+            .get_voice(shared.id.clone(), &in_b)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_audio(shared.id.clone(), &in_b)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(found("host", b.clone()).await, Some(shared.id.clone()));
+        // A tenant's own name wins over a shared one.
+        let b_host = store
+            .create_voice(new_voice("host", false, None), &b)
+            .await
+            .expect("b's own Host");
+        assert_eq!(found("Host", b.clone()).await, Some(b_host.id.clone()));
+        assert_eq!(found("Host", a.clone()).await, Some(shared.id.clone()));
+        // Only its owner deletes a shared voice.
+        assert!(!store.delete_voice(shared.id.clone(), &in_b).await.unwrap());
+        assert!(store
+            .get_voice(shared.id.clone(), &in_a)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(store
+            .delete_voice(shared.id.clone(), &RecordScope::Tenant(admin))
+            .await
+            .unwrap());
+        assert!(store.get_voice(shared.id, &in_a).await.unwrap().is_none());
+    }
+
+    /// A consent belongs to its tenant, and deleting it revokes only that
+    /// tenant's voices. Runs on PostgreSQL too when `IZWI_TEST_STORE_PG_URL`
+    /// is set.
+    #[tokio::test]
+    async fn consents_are_kept_per_tenant() {
+        let database = crate::db::test_database::TestDatabase::new().await;
+        let media = tempfile::tempdir().expect("temp dir");
+        let store = store_on(&database, media.path());
+        let (a, b) = (TenantScope::for_tenant("a"), TenantScope::for_tenant("b"));
+        let (in_a, in_b) = (
+            RecordScope::Tenant(a.clone()),
+            RecordScope::Tenant(b.clone()),
+        );
+        let consent = store
+            .create_consent(
+                NewVoiceConsent {
+                    name: "Sam".to_string(),
+                    language: "en".to_string(),
+                    recording_bytes: vec![1, 2, 3, 4],
+                    recording_mime_type: "audio/wav".to_string(),
+                    recording_filename: None,
+                },
+                &a,
+            )
+            .await
+            .expect("a's consent");
+        assert_eq!(consent.tenant_scope, a.as_str());
+
+        assert!(store
+            .get_consent(&consent.id, &in_b)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_consent(&consent.id, &RecordScope::All)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(store
+            .list_consents(None, 10, &in_b)
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+        assert_eq!(
+            store.list_consents(None, 10, &in_a).await.unwrap().0.len(),
+            1
+        );
+        assert!(store
+            .list_consents(Some(&consent.id), 10, &in_b)
+            .await
+            .is_err());
+        assert!(store
+            .rename_consent(&consent.id, "Other", &in_b)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .set_consent_verification(&consent.id, "verified", &serde_json::json!({}), &in_b)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!store.delete_consent(&consent.id, &in_b).await.unwrap());
+        let kept = store
+            .get_consent(&consent.id, &in_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (kept.name.as_str(), kept.status.as_str()),
+            ("Sam", "recorded")
+        );
+
+        // A voice of b's that carries a's consent id (as an older release
+        // allowed) is not a's to revoke.
+        let a_voice = store
+            .create_voice(new_voice("Sam", false, Some(&consent.id)), &a)
+            .await
+            .expect("a's voice");
+        let b_voice = store
+            .create_voice(new_voice("Sam", false, Some(&consent.id)), &b)
+            .await
+            .expect("b's voice");
+        assert!(store.delete_consent(&consent.id, &in_a).await.unwrap());
+        let a_voice = store.get_voice(a_voice.id, &in_a).await.unwrap().unwrap();
+        assert!(!a_voice.allows_local_tts_use());
+        let b_voice = store.get_voice(b_voice.id, &in_b).await.unwrap().unwrap();
+        assert!(b_voice.allows_local_tts_use());
     }
 }

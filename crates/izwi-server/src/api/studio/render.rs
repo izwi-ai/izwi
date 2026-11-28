@@ -7,7 +7,7 @@ use izwi_core::{parse_tts_model_variant, ModelStatus};
 use izwi_hooks::Principal;
 use tracing::{info, warn};
 
-use super::handlers::{release_studio_audio, validate_project_voice_state};
+use super::handlers::{release_studio_audio, validate_project_voice_state, STUDIO_VOICE_SCOPE};
 use crate::api::request_context::RequestContext;
 use crate::api::speech_history::{synthesize_record, CreateSpeechHistoryRecordRequest};
 use crate::speech_history_store::SpeechRouteKind;
@@ -126,6 +126,7 @@ async fn render_segment(state: &AppState, claim: &StudioRenderClaim) -> Result<(
     }
     validate_project_voice_state(
         state,
+        &STUDIO_VOICE_SCOPE,
         &model_id,
         settings.voice_mode,
         settings.speaker.as_deref(),
@@ -169,9 +170,15 @@ async fn render_segment(state: &AppState, claim: &StudioRenderClaim) -> Result<(
         uuid::Uuid::new_v4().to_string(),
         Principal::local_anonymous(),
     );
-    let record = synthesize_record(state, &ctx, request, SpeechRouteKind::Studio)
-        .await
-        .map_err(|err| RenderFailure::Paragraph(err.message))?;
+    let record = synthesize_record(
+        state,
+        &ctx,
+        &STUDIO_VOICE_SCOPE,
+        request,
+        SpeechRouteKind::Studio,
+    )
+    .await
+    .map_err(|err| RenderFailure::Paragraph(err.message))?;
 
     match state
         .studio_store

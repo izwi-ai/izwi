@@ -38,6 +38,7 @@ use super::session_config::{
 use super::transcribe::Transcription;
 use super::voices::{resolve_custom_voice, resolve_named_voice};
 use crate::api::request_context::WebSocketSession;
+use crate::api::saved_voices::VoiceScope;
 use crate::app::mcp::McpServerConfig;
 use crate::app::realtime_transport::{
     report_session_end, spawn_writer, OutboundLimits, OutboundMailbox, SocketEnd,
@@ -115,6 +116,8 @@ struct Session {
     voice_locked: bool,
     /// A saved voice the session speaks in, resolved at `session.update`.
     custom_voice: Option<TtsVoice>,
+    /// The saved voices the caller that opened the socket may speak.
+    voices: VoiceScope,
     model_leases: SessionModelLeases,
     pending_transcripts: PendingTranscripts,
     lane: Arc<tokio::sync::Mutex<()>>,
@@ -216,16 +219,18 @@ impl SessionSpec {
     }
 }
 
-/// Run one `/v1/realtime` socket to its end.
+/// Run one `/v1/realtime` socket to its end, speaking the saved voices
+/// `voices` reaches.
 pub(crate) async fn handle_socket(
     socket: WebSocket,
     state: AppState,
     correlation_id: String,
     spec: SessionSpec,
+    voices: VoiceScope,
     audit: WebSocketSession,
 ) {
     let (ws_tx, ws_rx) = socket.split();
-    run_session(ws_tx, ws_rx, state, correlation_id, spec, audit).await;
+    run_session(ws_tx, ws_rx, state, correlation_id, spec, voices, audit).await;
 }
 
 /// Run one session to its end over a socket's two halves. They carry
@@ -237,6 +242,7 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     state: AppState,
     correlation_id: String,
     spec: SessionSpec,
+    voices: VoiceScope,
     audit: WebSocketSession,
 ) where
     Tx: Sink<Message> + Unpin + Send + 'static,
@@ -304,6 +310,7 @@ pub(crate) async fn run_session<Tx, Rx, E>(
         pending_auto_response: false,
         voice_locked: false,
         custom_voice: None,
+        voices,
         model_leases: SessionModelLeases::default(),
         pending_transcripts: Arc::default(),
         lane: Arc::default(),
@@ -628,7 +635,7 @@ impl Session {
         }
         self.custom_voice = match &self.config.voice {
             Voice::Custom(id) => Some(
-                resolve_custom_voice(&self.state, &self.profile, id)
+                resolve_custom_voice(&self.state, &self.voices.reach, &self.profile, id)
                     .await
                     .unwrap_or_else(|reason| {
                         warn!(voice = %id, "realtime custom voice not used: {reason}");
@@ -637,7 +644,9 @@ impl Session {
             ),
             // An uploaded voice by name, for a TTS model that clones and has
             // no built-in voices.
-            Voice::Named(name) => resolve_named_voice(&self.state, &self.profile, name).await,
+            Voice::Named(name) => {
+                resolve_named_voice(&self.state, &self.voices, &self.profile, name).await
+            }
         };
         Ok(())
     }

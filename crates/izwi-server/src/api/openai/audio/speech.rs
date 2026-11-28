@@ -28,7 +28,7 @@ use tracing::info;
 
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
 use crate::api::request_context::RequestContext;
-use crate::api::saved_voices::resolve_saved_voice_reference;
+use crate::api::saved_voices::{resolve_saved_voice_reference, VoiceScope};
 use crate::api::tts_policy::resolve_tts_output_frames;
 use crate::error::{core_api_error, ApiError, ApiJson};
 use crate::speech_outcomes::{
@@ -431,6 +431,7 @@ pub async fn speech(
     )?;
     let prepared = prepare_speech(
         &state,
+        &VoiceScope::of(&ctx),
         ctx.tenant_key(),
         ctx.correlation_id,
         req,
@@ -470,11 +471,13 @@ pub(crate) struct ValidatedSpeech {
     delivery: SpeechDelivery,
 }
 
-/// Validates `req` (everything that needs no model work) and records it in
-/// the outcome store; `mode` overrides the delivery's (batch items). The
-/// request runs at `service_tier`, whatever its own `service_tier` says.
+/// Validates `req` (everything that needs no model work, with the saved
+/// voices `voices` reaches) and records it in the outcome store; `mode`
+/// overrides the delivery's (batch items). The request runs at
+/// `service_tier`, whatever its own `service_tier` says.
 pub(crate) async fn prepare_speech(
     state: &AppState,
+    voices: &VoiceScope,
     tenant_key: Option<[u8; 32]>,
     correlation_id: String,
     req: SpeechRequest,
@@ -486,7 +489,7 @@ pub(crate) async fn prepare_speech(
         variant,
         output,
         delivery,
-    } = validate_speech(state, req).await?;
+    } = validate_speech(state, voices, req).await?;
     let speech_id = new_speech_id();
     state.speech_outcomes.begin(
         &speech_id,
@@ -512,11 +515,12 @@ pub(crate) async fn prepare_speech(
 }
 
 /// Every check of a speech request that needs no model work: the model and
-/// its aliases, voices (uploaded names, saved ids, reference URLs), the
-/// model's controls and the output format. The text-in socket validates its
-/// session configuration through this too.
+/// its aliases, voices (uploaded names and saved ids among those `voices`
+/// reaches, reference URLs), the model's controls and the output format.
+/// The text-in socket validates its session configuration through this too.
 pub(crate) async fn validate_speech(
     state: &AppState,
+    voices: &VoiceScope,
     req: SpeechRequest,
 ) -> Result<ValidatedSpeech, ApiError> {
     let mut req = normalize_speech_request(req)?;
@@ -536,7 +540,7 @@ pub(crate) async fn validate_speech(
     let variant = parse_tts_model_variant(&req.model)
         .map_err(|err| ApiError::bad_request(format!("Unsupported TTS model: {}", err)))?;
     crate::api::speech_dialogue::check_dialogue_request(variant, speech_dialogue(&req))?;
-    resolve_uploaded_voice_name(state, &mut req, variant).await?;
+    resolve_uploaded_voice_name(state, &voices.own, &mut req, variant).await?;
     crate::enterprise_actions::authorize_request_reference_audio(
         &state.enterprise_hooks,
         &req.model,
@@ -547,7 +551,7 @@ pub(crate) async fn validate_speech(
     )
     .await?;
     fetch_remote_reference(&mut req).await?;
-    let req = resolve_saved_voice_request(state, req).await?;
+    let req = resolve_saved_voice_request(state, &voices.reach, req).await?;
     info!("OpenAI speech request: {} bytes", req.input.len());
     validate_speech_voice_contract(&req, variant)?;
     crate::api::tts_policy::validate_speech_speed(variant, req.speed)?;
@@ -1040,10 +1044,12 @@ fn open_fish_spool(output: &SpeechOutput, rate: u32) -> Result<FishSpool, ApiErr
 /// `voice: "<name>"` names an uploaded voice (`/v1/audio/voices`) when the
 /// model clones from a reference and has no built-in voices of its own, and
 /// the request gives no other reference: the way SGLang-Omni and vLLM-Omni
-/// clients speak with their uploads. A model with built-in voices always
-/// reads the name as its own voice.
+/// clients speak with their uploads. The name is the caller's own voice's
+/// (tenant `own`), else a shared voice's. A model with built-in voices
+/// always reads the name as its own voice.
 async fn resolve_uploaded_voice_name(
     state: &AppState,
+    own: &izwi_hooks::TenantScope,
     req: &mut SpeechRequest,
     variant: ModelVariant,
 ) -> Result<(), ApiError> {
@@ -1062,7 +1068,7 @@ async fn resolve_uploaded_voice_name(
     }
     if let Some(voice) = state
         .saved_voice_store
-        .find_voice_by_name(name)
+        .find_voice_by_name(name, own)
         .await
         .map_err(|err| crate::error::store_api_error(err, "Saved voice storage error"))?
     {
@@ -1147,9 +1153,10 @@ fn speech_dialogue(req: &SpeechRequest) -> crate::api::speech_dialogue::SpeechDi
 
 async fn resolve_saved_voice_request(
     state: &AppState,
+    scope: &crate::tenancy::RecordScope,
     mut req: SpeechRequest,
 ) -> Result<SpeechRequest, ApiError> {
-    crate::api::speech_dialogue::resolve_saved_voices(state, &mut req.references).await?;
+    crate::api::speech_dialogue::resolve_saved_voices(state, scope, &mut req.references).await?;
     let Some(saved_voice_id) = req.saved_voice_id.as_deref() else {
         return Ok(req);
     };
@@ -1170,7 +1177,7 @@ async fn resolve_saved_voice_request(
         ));
     }
 
-    let saved_voice = resolve_saved_voice_reference(state, saved_voice_id).await?;
+    let saved_voice = resolve_saved_voice_reference(state, scope, saved_voice_id).await?;
     req.saved_voice_id = Some(saved_voice.voice_id);
     req.reference_audio = Some(saved_voice.reference_audio_base64);
     req.reference_text = saved_voice.reference_text;

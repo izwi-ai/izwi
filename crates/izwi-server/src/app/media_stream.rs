@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use tracing::debug;
 
 use crate::api::request_context::WebSocketSession;
+use crate::api::saved_voices::VoiceScope;
 use crate::app::openai_realtime::{run_session, SessionKind, SessionSpec};
 use crate::state::AppState;
 
@@ -331,13 +332,15 @@ async fn refuse(socket: &mut WebSocket, stream_sid: Option<&str>, message: &str)
         .await;
 }
 
-/// Run one media-stream socket, which carries one call, to its end.
+/// Run one media-stream socket, which carries one call, to its end,
+/// speaking the saved voices `voices` reaches.
 pub(crate) async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
     correlation_id: String,
     query: CallParams,
     bound_session: Option<Value>,
+    voices: VoiceScope,
     audit: WebSocketSession,
 ) {
     let start = match tokio::time::timeout(START_TIMEOUT, read_start(&mut socket)).await {
@@ -387,7 +390,7 @@ pub(crate) async fn handle_socket(
         frames,
         own_events.map(|event: String| Ok(Message::Text(event.into()))),
     );
-    run_session(sink, events, state, correlation_id, spec, audit).await;
+    run_session(sink, events, state, correlation_id, spec, voices, audit).await;
 }
 
 #[cfg(test)]
