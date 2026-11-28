@@ -64,6 +64,7 @@ use crate::app::voice_reply::{SegmentJoiner, SpeechSegmenter, SpokenLedger};
 use crate::app::voice_tools::{function_call_message, PendingFunctionCalls, VoiceTools};
 use crate::ids::new_uuid;
 use crate::state::{AppState, OwnedAdmissionPermit};
+use crate::tenancy::RecordScope;
 use crate::voice_defaults::{
     DEFAULT_VOICE_AGENT_ID, DEFAULT_VOICE_AGENT_NAME, DEFAULT_VOICE_AGENT_SYSTEM_PROMPT,
 };
@@ -2853,8 +2854,9 @@ async fn stream_unified_s2s_to_socket(
         created_at: 0,
         updated_at: 0,
     };
-    // The turn keeps its own conversation; nothing is read from the store.
-    let memory = ThreadMemory::new(state.chat_store.clone(), None);
+    // The turn keeps its own conversation; nothing is read from the store,
+    // so the memory's scope goes unused.
+    let memory = ThreadMemory::new(state.chat_store.clone(), RecordScope::anonymous(), None);
     let (cancel, _cancel_link) = cancel_with(control);
     let (events, heard) = tokio::sync::mpsc::unbounded_channel();
     let turn = izwi_agent::TurnContext {
@@ -3516,10 +3518,16 @@ impl AgentSessionSlot {
 
         let model_id = resolve_chat_model_id(Some(text_model_id))?;
         // The thread is the agent's memory for this voice session: not a
-        // Chat thread, and deleted with the session.
+        // Chat thread, and deleted with the session. The socket does not
+        // carry its caller's scope yet (the voice records take it next), so
+        // the thread is the anonymous scope's.
         let thread = state
             .chat_store
-            .create_voice_thread(voice_session_id.to_string(), Some(model_id.clone()))
+            .create_voice_thread(
+                voice_session_id.to_string(),
+                Some(model_id.clone()),
+                &izwi_hooks::TenantScope::anonymous(),
+            )
             .await
             .map_err(|err| format!("Chat storage error: {err:#}"))?;
 
@@ -3670,8 +3678,13 @@ async fn start_agent_reply(
         let input = input.to_string();
         tokio::spawn(async move {
             let config = &plan.config;
-            let memory = ThreadMemory::new(plan.state.chat_store.clone(), memory_context)
-                .with_summary(plan.agent_session.summary.clone());
+            // The voice thread's scope (see `AgentSessionSlot::ensure`).
+            let memory = ThreadMemory::new(
+                plan.state.chat_store.clone(),
+                RecordScope::anonymous(),
+                memory_context,
+            )
+            .with_summary(plan.agent_session.summary.clone());
             let backend = ChatAgentBackend::new(&plan.state, plan.correlation_id.clone());
             let tools = config
                 .tools
@@ -3746,12 +3759,10 @@ async fn finish_agent_reply(
         record.session = Some(reply.session.clone());
         record.turn_record_id = Some(turn_record_id.to_string());
     }
+    // The voice thread's scope (see `AgentSessionSlot::ensure`).
+    let memory = ThreadMemory::new(state.chat_store.clone(), RecordScope::anonymous(), None);
     AgentEngine
-        .commit_user_message(
-            &ThreadMemory::new(state.chat_store.clone(), None),
-            &reply.session,
-            &reply.input,
-        )
+        .commit_user_message(&memory, &reply.session, &reply.input)
         .await
         .map_err(|err| err.to_string())?;
     let _cancel_link = cancel_follows(control, reply.cancel.clone());
@@ -3826,6 +3837,7 @@ async fn finish_agent_reply(
     plan.agent_session.summary.refresh(
         state,
         &reply.session.thread_id,
+        RecordScope::anonymous(),
         &reply.model_id,
         &plan.correlation_id,
         VOICE_HISTORY_BUDGET,
@@ -3851,7 +3863,8 @@ async fn store_reply(state: &AppState, control: &TurnControl) {
             reply.raw_text.clone(),
         )
     };
-    let memory = ThreadMemory::new(state.chat_store.clone(), None);
+    // The voice thread's scope (see `AgentSessionSlot::ensure`).
+    let memory = ThreadMemory::new(state.chat_store.clone(), RecordScope::anonymous(), None);
     if let Err(err) = AgentEngine
         .commit_assistant_reply(&memory, &session, &text, meta)
         .await
@@ -4932,7 +4945,7 @@ mod tests {
     async fn thread_text(state: &AppState, thread_id: &str) -> Vec<String> {
         state
             .chat_store
-            .list_messages(thread_id.to_string())
+            .list_messages(thread_id.to_string(), &RecordScope::anonymous())
             .await
             .expect("messages")
             .into_iter()

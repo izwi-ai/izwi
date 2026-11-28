@@ -21,6 +21,7 @@ use crate::api::openai::tool_calls::{parse_answer, ToolCallFormat, ToolChoice, T
 use crate::app::voice_realtime::{acquire_stage_permit, TurnControl};
 use crate::chat_store::ChatStore;
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 
 /// A chat model as the agent's backend: a streamed reply without reasoning
 /// (voice cannot speak thinking, and waiting for it would hold back the
@@ -281,17 +282,25 @@ fn stored_tool_calls(parts: Option<&[Value]>) -> Vec<izwi_agent::ToolCallRecord>
 /// A stored chat thread as the agent's memory, with the context a voice
 /// profile remembers about its user ahead of it. An assistant reply is
 /// stored with the calls its turn made, and read back as the messages that
-/// turn's rounds read, so a later turn knows what was looked up.
+/// turn's rounds read, so a later turn knows what was looked up. The agent
+/// names threads by id only; every store call this makes is kept to
+/// `scope`, so a thread outside it reads as empty and takes no messages.
 pub(crate) struct ThreadMemory {
     chat_store: Arc<ChatStore>,
+    scope: RecordScope,
     memory_context: Option<String>,
     summary: Option<ConversationSummary>,
 }
 
 impl ThreadMemory {
-    pub(crate) fn new(chat_store: Arc<ChatStore>, memory_context: Option<String>) -> Self {
+    pub(crate) fn new(
+        chat_store: Arc<ChatStore>,
+        scope: RecordScope,
+        memory_context: Option<String>,
+    ) -> Self {
         Self {
             chat_store,
+            scope,
             memory_context,
             summary: None,
         }
@@ -354,11 +363,12 @@ impl ConversationSummary {
     }
 
     /// Rewrite the summary in the background when enough of `thread_id`'s
-    /// messages have fallen out of `budget`.
+    /// messages (read in `scope`) have fallen out of `budget`.
     pub(crate) fn refresh(
         &self,
         state: &AppState,
         thread_id: &str,
+        scope: RecordScope,
         model_id: &str,
         correlation_id: &str,
         budget: izwi_agent::HistoryBudget,
@@ -370,7 +380,7 @@ impl ConversationSummary {
             correlation_id.to_string(),
         );
         tokio::spawn(async move {
-            let memory = ThreadMemory::new(state.chat_store.clone(), None);
+            let memory = ThreadMemory::new(state.chat_store.clone(), scope, None);
             let Ok(messages) = memory.load_messages(&thread_id).await else {
                 return;
             };
@@ -465,7 +475,7 @@ impl MemoryStore for ThreadMemory {
     async fn load_messages(&self, thread_id: &str) -> izwi_agent::Result<Vec<MemoryMessage>> {
         let records = self
             .chat_store
-            .list_messages(thread_id.to_string())
+            .list_messages(thread_id.to_string(), &self.scope)
             .await
             .map_err(|err| AgentError::Memory(err.to_string()))?;
 
@@ -517,6 +527,7 @@ impl MemoryStore for ThreadMemory {
                 meta.model_id,
                 meta.tokens_generated,
                 meta.generation_time_ms,
+                &self.scope,
             )
             .await
             .map_err(|err| AgentError::Memory(err.to_string()))?;

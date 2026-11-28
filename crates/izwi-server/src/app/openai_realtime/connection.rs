@@ -1412,6 +1412,7 @@ impl Session {
             pending_transcripts: self.pending_transcripts.clone(),
             lane: self.lane.clone(),
             mcp: self.mcp.clone(),
+            scope: self.voices.reach.clone(),
         };
         let id = plan.id.clone();
         let generation = plan.audio_generation;

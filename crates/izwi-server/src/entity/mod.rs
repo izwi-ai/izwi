@@ -47,6 +47,7 @@ pub mod chat_threads {
         /// The voice session whose agent memory this thread holds; such
         /// threads are not listed in Chat.
         pub voice_session_id: Option<String>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -68,6 +69,8 @@ pub mod chat_messages {
         pub model_id: Option<String>,
         pub finish_reason: Option<String>,
         pub reasoning_ms: Option<i64>,
+        /// The thread's scope, copied when the message is written.
+        pub tenant_scope: String,
     }
     empty_relation!();
 }

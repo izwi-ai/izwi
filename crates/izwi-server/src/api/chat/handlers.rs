@@ -28,6 +28,7 @@ use crate::chat_store::{
 };
 use crate::error::{ApiError, ApiJson};
 use crate::state::AppState;
+use crate::tenancy::{self, RecordScope};
 use izwi_core::chat_reasoning::reasoning_opened_in_prompt;
 use izwi_core::{
     ChatFinishReason, ChatGeneration, ChatMediaInput, ChatMediaKind, ChatMessage,
@@ -229,11 +230,12 @@ fn thread_stream_interruption_payload(saw_terminal: bool) -> Option<String> {
     (!saw_terminal).then(|| thread_stream_error_payload(CHAT_STREAM_INTERRUPTED_ERROR))
 }
 
-/// Lists threads, most recently updated first. Without `limit` every
-/// matching thread is returned, as before; with it, results are paged by
-/// `cursor`.
+/// Lists the caller's threads, most recently updated first. Without
+/// `limit` every matching thread is returned, as before; with it, results
+/// are paged by `cursor`.
 pub async fn list_threads(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(params): Query<ChatThreadListParams>,
 ) -> Result<Json<ChatThreadListResponse>, ApiError> {
     let paging = CursorPaginationQuery {
@@ -243,11 +245,14 @@ pub async fn list_threads(
     let limit = params.limit.map(|_| paging.resolved_limit(50, 500));
     let page = state
         .chat_store
-        .list_threads_page(ChatThreadListQuery {
-            search: params.q,
-            limit,
-            after: paging.decode_cursor::<ChatThreadListCursor>()?,
-        })
+        .list_threads_page(
+            ChatThreadListQuery {
+                search: params.q,
+                limit,
+                after: paging.decode_cursor::<ChatThreadListCursor>()?,
+            },
+            &RecordScope::own(&ctx),
+        )
         .await
         .map_err(map_store_error)?;
 
@@ -265,11 +270,17 @@ pub async fn list_threads(
 
 pub async fn create_thread(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<CreateChatThreadRequest>,
 ) -> Result<Json<ChatThreadSummary>, ApiError> {
     let thread = state
         .chat_store
-        .create_thread_with_system_prompt(req.title, req.model_id, req.system_prompt)
+        .create_thread_with_system_prompt(
+            req.title,
+            req.model_id,
+            req.system_prompt,
+            &tenancy::owner(&ctx),
+        )
         .await
         .map_err(map_store_error)?;
 
@@ -279,11 +290,13 @@ pub async fn create_thread(
 pub async fn get_thread(
     State(state): State<AppState>,
     Path(thread_id): Path<String>,
+    Extension(ctx): Extension<RequestContext>,
 ) -> Result<Json<ChatThreadDetailResponse>, ApiError> {
-    let thread = get_thread_or_not_found(&state, &thread_id).await?;
+    let scope = RecordScope::reachable(&ctx);
+    let thread = get_thread_or_not_found(&state, &thread_id, &scope).await?;
     let messages = state
         .chat_store
-        .list_messages(thread_id)
+        .list_messages(thread_id, &scope)
         .await
         .map_err(map_store_error)?;
 
@@ -293,11 +306,13 @@ pub async fn get_thread(
 pub async fn list_thread_messages(
     State(state): State<AppState>,
     Path(thread_id): Path<String>,
+    Extension(ctx): Extension<RequestContext>,
 ) -> Result<Json<Vec<ChatThreadMessage>>, ApiError> {
-    get_thread_or_not_found(&state, &thread_id).await?;
+    let scope = RecordScope::reachable(&ctx);
+    get_thread_or_not_found(&state, &thread_id, &scope).await?;
     let messages = state
         .chat_store
-        .list_messages(thread_id)
+        .list_messages(thread_id, &scope)
         .await
         .map_err(map_store_error)?;
 
@@ -307,10 +322,11 @@ pub async fn list_thread_messages(
 pub async fn delete_thread(
     State(state): State<AppState>,
     Path(thread_id): Path<String>,
+    Extension(ctx): Extension<RequestContext>,
 ) -> Result<Json<DeleteChatThreadResponse>, ApiError> {
     let deleted = state
         .chat_store
-        .delete_thread(thread_id.clone())
+        .delete_thread(thread_id.clone(), &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?;
 
@@ -327,6 +343,7 @@ pub async fn delete_thread(
 pub async fn update_thread(
     State(state): State<AppState>,
     Path(thread_id): Path<String>,
+    Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<UpdateChatThreadRequest>,
 ) -> Result<Json<ChatThreadSummary>, ApiError> {
     if req.title.is_none() && req.system_prompt.is_none() {
@@ -342,7 +359,12 @@ pub async fn update_thread(
 
     let updated = state
         .chat_store
-        .update_thread_settings(thread_id, req.title, req.system_prompt)
+        .update_thread_settings(
+            thread_id,
+            req.title,
+            req.system_prompt,
+            &RecordScope::reachable(&ctx),
+        )
         .await
         .map_err(map_store_error)?;
 
@@ -400,13 +422,16 @@ pub async fn regenerate_thread_message(
 pub async fn delete_thread_message(
     State(state): State<AppState>,
     Path((thread_id, message_id)): Path<(String, String)>,
+    Extension(ctx): Extension<RequestContext>,
 ) -> Result<Json<DeleteChatMessageResponse>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
+    // Only a thread in reach is waited on.
+    get_thread_or_not_found(&state, &thread_id, &scope).await?;
     // Wait for a running turn so it cannot commit around the deletion.
     let _turn_guard = state.chat_store.lock_turn(&thread_id).await;
-    get_thread_or_not_found(&state, &thread_id).await?;
     let deleted = state
         .chat_store
-        .delete_message(thread_id, message_id.clone())
+        .delete_message(thread_id, message_id.clone(), &scope)
         .await
         .map_err(map_store_error)?;
     if !deleted {
@@ -466,6 +491,7 @@ fn message_index(messages: &[ChatThreadMessage], message_id: &str) -> Result<usi
 async fn resolve_turn(
     state: &AppState,
     thread_id: &str,
+    scope: &RecordScope,
     mut existing: Vec<ChatThreadMessage>,
     target: TurnTarget,
 ) -> Result<ResolvedTurn, ApiError> {
@@ -481,6 +507,7 @@ async fn resolve_turn(
                     thread_id.to_string(),
                     flattened.display_text.clone(),
                     content_parts,
+                    scope,
                 )
                 .await
                 .map_err(map_store_or_not_found)?;
@@ -552,12 +579,16 @@ async fn run_thread_turn(
     let started = Instant::now();
     let model_variant = parse_chat_model(&options.model)?;
     let model_id = model_variant.dir_name().to_string();
+    let scope = RecordScope::reachable(&ctx);
 
+    // Only a thread in reach is locked: another tenant's request neither
+    // waits on its turns nor holds them up.
+    get_thread_or_not_found(&state, &thread_id, &scope).await?;
     // Hold one turn lock across history read, generation, and terminal
     // persistence. Concurrent sends to the same thread therefore observe the
     // preceding assistant response instead of branching from stale history.
     let turn_guard = state.chat_store.lock_turn(&thread_id).await;
-    let thread = get_thread_or_not_found(&state, &thread_id).await?;
+    let thread = get_thread_or_not_found(&state, &thread_id, &scope).await?;
     let requested_system_prompt = options.system_prompt.clone();
     let effective_system_prompt = match requested_system_prompt.as_deref() {
         Some(prompt) => sanitize_system_prompt(Some(prompt)),
@@ -565,10 +596,10 @@ async fn run_thread_turn(
     };
     let existing_messages = state
         .chat_store
-        .list_messages(thread_id.clone())
+        .list_messages(thread_id.clone(), &scope)
         .await
         .map_err(map_store_error)?;
-    let turn = resolve_turn(&state, &thread_id, existing_messages, target).await?;
+    let turn = resolve_turn(&state, &thread_id, &scope, existing_messages, target).await?;
 
     // A thread that once used an image or audio model can continue on one
     // that does not hear that media: earlier turns are sent as their text,
@@ -614,6 +645,7 @@ async fn run_thread_turn(
 
     let commit = TurnCommit {
         chat_store: state.chat_store.clone(),
+        scope,
         user_message: turn.user_message,
         model_id,
         placement: turn.placement,
@@ -658,6 +690,9 @@ async fn run_thread_turn(
 /// What a turn commits once its generation ends.
 struct TurnCommit {
     chat_store: Arc<ChatStore>,
+    /// The caller's reach: the thread must still be in it when the turn
+    /// commits.
+    scope: RecordScope,
     user_message: ChatThreadMessage,
     model_id: String,
     placement: TurnPlacement,
@@ -686,6 +721,7 @@ impl TurnCommit {
             finish_reason,
             system_prompt_update: self.system_prompt_update.clone(),
             placement: self.placement,
+            scope: self.scope.clone(),
         }
     }
 
@@ -1041,13 +1077,16 @@ fn parse_stored_role(role: &str) -> Result<ChatRole, ApiError> {
     }
 }
 
+/// The thread `thread_id` if it is in `scope`; one outside it answers the
+/// same `404` as one that does not exist.
 pub(super) async fn get_thread_or_not_found(
     state: &AppState,
     thread_id: &str,
+    scope: &RecordScope,
 ) -> Result<ChatThreadSummary, ApiError> {
     let thread = state
         .chat_store
-        .get_thread(thread_id.to_string())
+        .get_thread(thread_id.to_string(), scope)
         .await
         .map_err(map_store_error)?;
 
@@ -1500,11 +1539,17 @@ mod tests {
         let store = Arc::new(ChatStore::initialize().unwrap());
         let thread = store.create_thread(None, None).await.unwrap();
         let pending = store
-            .prepare_user_message(thread.id.clone(), "Tell me a story".into(), None)
+            .prepare_user_message(
+                thread.id.clone(),
+                "Tell me a story".into(),
+                None,
+                &RecordScope::anonymous(),
+            )
             .await
             .unwrap();
         let commit = || TurnCommit {
             chat_store: store.clone(),
+            scope: RecordScope::anonymous(),
             user_message: pending.clone(),
             model_id: "Qwen3.5-0.8B".into(),
             placement: TurnPlacement::Append,
@@ -1524,7 +1569,7 @@ mod tests {
         drop(finished);
         assert!(completion_rx.await.is_ok(), "finish acknowledges");
         assert!(store
-            .list_messages(thread.id.clone())
+            .list_messages(thread.id.clone(), &RecordScope::anonymous())
             .await
             .unwrap()
             .is_empty());
@@ -1539,7 +1584,10 @@ mod tests {
             completion: Some(completion),
         });
         let _ = completion_rx.await;
-        let messages = store.list_messages(thread.id.clone()).await.unwrap();
+        let messages = store
+            .list_messages(thread.id.clone(), &RecordScope::anonymous())
+            .await
+            .unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].id, pending.id);
         assert_eq!(messages[1].content, "Once upon");
@@ -1551,7 +1599,12 @@ mod tests {
         // Stopped while reasoning after a prompt that opened `<think>`: the
         // opener is stored, so the reply reads as reasoning, not an answer.
         let next = store
-            .prepare_user_message(thread.id.clone(), "Another".into(), None)
+            .prepare_user_message(
+                thread.id.clone(),
+                "Another".into(),
+                None,
+                &RecordScope::anonymous(),
+            )
             .await
             .unwrap();
         let (completion, completion_rx) = ChatStreamCompletion::channel();
@@ -1566,7 +1619,10 @@ mod tests {
             completion: Some(completion),
         });
         let _ = completion_rx.await;
-        let messages = store.list_messages(thread.id.clone()).await.unwrap();
+        let messages = store
+            .list_messages(thread.id.clone(), &RecordScope::anonymous())
+            .await
+            .unwrap();
         let stopped = messages.last().unwrap();
         assert_eq!(stopped.content, "<think>The user wants a story");
         assert!(stopped.reasoning_ms.is_some());

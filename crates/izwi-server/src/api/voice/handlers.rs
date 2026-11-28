@@ -1,14 +1,16 @@
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::header,
     response::Response,
     Json,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api::request_context::RequestContext;
 use crate::error::{ApiError, ApiJson};
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 use crate::voice_defaults::DEFAULT_VOICE_AGENT_SYSTEM_PROMPT;
 use crate::voice_observation_store::VoiceObservation;
 use crate::voice_store::{
@@ -371,6 +373,7 @@ pub async fn export_voice_session(
 pub async fn delete_voice_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    Extension(ctx): Extension<RequestContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let deleted = state
         .voice_store
@@ -380,10 +383,11 @@ pub async fn delete_voice_session(
     if !deleted {
         return Err(ApiError::not_found("Voice session not found"));
     }
-    // The agent's memory of the session goes with it.
+    // The agent's memory of the session goes with it, as far as the caller
+    // reaches.
     state
         .chat_store
-        .delete_voice_threads(session_id.clone())
+        .delete_voice_threads(session_id.clone(), &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?;
     Ok(Json(serde_json::json!({

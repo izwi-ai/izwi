@@ -8,6 +8,7 @@ use crate::batch_runtime::{
     },
 };
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 use crate::test_support::env_lock;
 use async_trait::async_trait;
 use axum::{
@@ -3588,7 +3589,12 @@ async fn chat_thread_title_route_titles_untitled_threads_only() {
     let thread = state.chat_store.create_thread(None, None).await.unwrap();
     let pending = state
         .chat_store
-        .prepare_user_message(thread.id.clone(), "  Name one\nplanet  ".into(), None)
+        .prepare_user_message(
+            thread.id.clone(),
+            "  Name one\nplanet  ".into(),
+            None,
+            &RecordScope::anonymous(),
+        )
         .await
         .unwrap();
     state
@@ -3626,7 +3632,12 @@ async fn chat_thread_title_route_titles_untitled_threads_only() {
 
     state
         .chat_store
-        .update_thread_settings(thread.id.clone(), Some("Planets".into()), None)
+        .update_thread_settings(
+            thread.id.clone(),
+            Some("Planets".into()),
+            None,
+            &RecordScope::anonymous(),
+        )
         .await
         .unwrap();
     let response = send_request(
@@ -3666,7 +3677,12 @@ async fn chat_message_routes_delete_and_refuse_the_wrong_targets() {
     let thread = state.chat_store.create_thread(None, None).await.unwrap();
     let pending = state
         .chat_store
-        .prepare_user_message(thread.id.clone(), "Hi".into(), None)
+        .prepare_user_message(
+            thread.id.clone(),
+            "Hi".into(),
+            None,
+            &RecordScope::anonymous(),
+        )
         .await
         .unwrap();
     let (user, reply) = state
@@ -3736,7 +3752,7 @@ async fn chat_message_routes_delete_and_refuse_the_wrong_targets() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let messages = state
         .chat_store
-        .list_messages(thread.id.clone())
+        .list_messages(thread.id.clone(), &RecordScope::anonymous())
         .await
         .unwrap();
     assert_eq!(messages.len(), 1);

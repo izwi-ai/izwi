@@ -1877,6 +1877,15 @@ Durable local chat history:
 | `GET`, `PATCH`, `DELETE` | `/v1/chat/threads/{thread_id}` | Fetch, rename, or delete a thread. |
 | `GET`, `POST` | `/v1/chat/threads/{thread_id}/messages` | List messages or send a new user message. |
 
+Threads belong to the caller's tenant, and their messages with them. A tenant
+lists, counts and searches (`q`) only its own threads, and another tenant's
+thread id answers `404` on every thread route, like an id that names nothing:
+the thread, its messages, rename, delete, title, and sending, editing,
+deleting or regenerating a message. Such a request never waits for that
+thread's running turn. An admin, including the local user of a single-user
+install, reaches every tenant's thread by id but lists only its own; a message
+it sends to another tenant's thread belongs to that thread's tenant.
+
 Send-message request fields:
 
 | Field | Notes |

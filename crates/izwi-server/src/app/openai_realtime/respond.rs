@@ -53,6 +53,7 @@ use crate::app::voice_realtime::{
     TurnControl,
 };
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 use izwi_core::chat_tools::render_tool_calls;
 
 /// A reply's token budget when the client leaves it at `"inf"`.
@@ -230,6 +231,8 @@ pub(crate) struct ResponseContext {
     pub(crate) lane: Arc<tokio::sync::Mutex<()>>,
     /// The session's connections to its MCP servers.
     pub(crate) mcp: SharedMcp,
+    /// The records the caller that opened the socket reaches.
+    pub(crate) scope: RecordScope,
 }
 
 /// A session's MCP servers and the tools last listed from them.
@@ -1291,7 +1294,7 @@ async fn run_modular(
         };
         // The session's items are the conversation; nothing is read from
         // or written to the chat store.
-        let memory = ThreadMemory::new(state.chat_store.clone(), None);
+        let memory = ThreadMemory::new(state.chat_store.clone(), ctx.scope.clone(), None);
         let backend =
             ChatAgentBackend::new(state, ctx.correlation_id.clone()).with_tool_choice(choice);
         let (cancel, _cancel_link) = cancel_with(control);
