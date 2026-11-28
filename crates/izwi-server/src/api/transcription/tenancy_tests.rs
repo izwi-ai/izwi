@@ -68,7 +68,7 @@ fn transcription(secret: &str) -> NewTranscriptionRecord {
     }
 }
 
-async fn seed_transcription(
+pub(crate) async fn seed_transcription(
     server: &TestServer,
     owner: &TenantScope,
     secret: &str,
@@ -81,7 +81,10 @@ async fn seed_transcription(
         .expect("transcription record")
 }
 
-async fn seed_diarization(server: &TestServer, owner: &TenantScope) -> DiarizationRecord {
+pub(crate) async fn seed_diarization(
+    server: &TestServer,
+    owner: &TenantScope,
+) -> DiarizationRecord {
     let mut record = crate::diarization_store::tests::sample_record();
     record.audio_bytes = wav();
     record.audio_filename = Some("diarized-secret.wav".to_string());

@@ -3,7 +3,7 @@
 
 mod handlers;
 #[cfg(test)]
-mod tenancy_tests;
+pub(crate) mod tenancy_tests;
 pub(crate) use handlers::durable::DurableSpeechProgress;
 
 use axum::{extract::DefaultBodyLimit, routing::get, Router};

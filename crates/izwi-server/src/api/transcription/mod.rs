@@ -3,7 +3,7 @@
 mod handlers;
 mod realtime;
 #[cfg(test)]
-mod tenancy_tests;
+pub(crate) mod tenancy_tests;
 mod unified_read;
 mod unified_write;
 

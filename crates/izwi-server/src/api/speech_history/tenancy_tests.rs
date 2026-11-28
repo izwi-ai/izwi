@@ -26,7 +26,7 @@ use crate::tenancy::RecordScope;
 
 /// An id no record has.
 const MISSING_ID: &str = "00000000-0000-4000-8000-000000000000";
-const DRAMA3: &str = "FishAudio-Drama-3";
+pub(crate) const DRAMA3: &str = "FishAudio-Drama-3";
 
 fn wav() -> Vec<u8> {
     let tone: Vec<f32> = (0..2_400)
@@ -38,7 +38,7 @@ fn wav() -> Vec<u8> {
 }
 
 /// A finished record of `route_kind` saying `input` with `model`.
-async fn seed_record(
+pub(crate) async fn seed_record(
     server: &TestServer,
     owner: &TenantScope,
     route_kind: SpeechRouteKind,
@@ -104,7 +104,11 @@ async fn seed_voice(server: &TestServer, owner: &TenantScope, name: &str) -> Sav
 
 /// A queued speech job of `owner`'s for record `record_id`, as durable
 /// acceptance leaves one.
-async fn seed_job(server: &TestServer, owner: &TenantScope, record_id: &str) -> RuntimeJob {
+pub(crate) async fn seed_job(
+    server: &TestServer,
+    owner: &TenantScope,
+    record_id: &str,
+) -> RuntimeJob {
     server
         .state
         .batch_runtime_store

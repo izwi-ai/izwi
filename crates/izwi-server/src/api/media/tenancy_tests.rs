@@ -26,7 +26,12 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// `POST /v1/media` of `bytes` from `tenant`; the upload's answer.
-async fn upload(server: &TestServer, tenant: &str, bytes: &[u8], content_type: &str) -> Value {
+pub(crate) async fn upload(
+    server: &TestServer,
+    tenant: &str,
+    bytes: &[u8],
+    content_type: &str,
+) -> Value {
     let response = server
         .post_json(
             "/v1/media",

@@ -142,7 +142,12 @@ async fn column(server: &TestServer, table: &str, column: &str, id: &str) -> Str
 }
 
 /// A finished turn in `owner`'s session `session_id`.
-async fn seed_turn(server: &TestServer, owner: &TenantScope, session_id: &str, said: &str) {
+pub(crate) async fn seed_turn(
+    server: &TestServer,
+    owner: &TenantScope,
+    session_id: &str,
+    said: &str,
+) {
     let store = &server.state.voice_store;
     let in_scope = RecordScope::Tenant(owner.clone());
     let turn = store
@@ -175,7 +180,11 @@ async fn seed_turn(server: &TestServer, owner: &TenantScope, session_id: &str, s
 }
 
 /// Remember `summary` on `owner`'s profile; the observation's id.
-async fn seed_observation(server: &TestServer, owner: &TenantScope, summary: &str) -> String {
+pub(crate) async fn seed_observation(
+    server: &TestServer,
+    owner: &TenantScope,
+    summary: &str,
+) -> String {
     let profile = server
         .state
         .voice_store

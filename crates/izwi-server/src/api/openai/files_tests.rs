@@ -256,15 +256,26 @@ impl TestServer {
 
     /// A JSON request from `tenant`.
     pub(crate) async fn post_json(&self, path: &str, tenant: &str, body: Value) -> Response {
-        self.send(
-            self.request(tenant)
-                .method(Method::POST)
-                .uri(path)
+        self.send_json(Method::POST, path, tenant, Some(&body))
+            .await
+    }
+
+    /// `method` on `path` from `tenant`, with a JSON `body` when given.
+    pub(crate) async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        tenant: &str,
+        body: Option<&Value>,
+    ) -> Response {
+        let builder = self.request(tenant).method(method).uri(path);
+        let request = match body {
+            Some(body) => builder
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
+                .body(Body::from(body.to_string())),
+            None => builder.body(Body::empty()),
+        };
+        self.send(request.unwrap()).await
     }
 
     /// `POST /v1/files` from `tenant`, as the SDK sends it.

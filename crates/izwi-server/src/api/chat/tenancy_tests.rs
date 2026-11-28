@@ -22,7 +22,7 @@ use crate::tenancy::RecordScope;
 const MISSING_ID: &str = "00000000-0000-4000-8000-000000000000";
 /// A chat model the catalog knows. None is loaded: no request below that
 /// another tenant makes gets as far as generating.
-const MODEL: &str = "Qwen3.5-0.8B";
+pub(crate) const MODEL: &str = "Qwen3.5-0.8B";
 
 /// The scope of the test tenant `tenant` (`anonymous` is the local
 /// anonymous principal, the plain server's admin).
@@ -111,7 +111,7 @@ async fn listed(server: &TestServer, tenant: &str, path: &str) -> (Vec<String>, 
 }
 
 /// One exchange in `owner`'s thread `thread_id`, stored as a finished turn.
-async fn seed_exchange(
+pub(crate) async fn seed_exchange(
     server: &TestServer,
     owner: &TenantScope,
     thread_id: &str,

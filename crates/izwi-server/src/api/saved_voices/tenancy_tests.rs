@@ -21,7 +21,7 @@ use crate::tenancy::RecordScope;
 
 /// A clone-only TTS model with no built-in voices: `voice: "<name>"` names
 /// an uploaded voice for it.
-const CLONING_MODEL: &str = "VibeVoice-1.5B";
+pub(crate) const CLONING_MODEL: &str = "VibeVoice-1.5B";
 
 /// The scope of the test tenant `tenant` (`anonymous` is the local
 /// anonymous principal, the plain server's admin).
@@ -146,7 +146,12 @@ fn listed_ids(list: &Value, field: &str) -> Vec<String> {
         .collect()
 }
 
-async fn seed_voice(server: &TestServer, tenant: &str, name: &str, shared: bool) -> SavedVoice {
+pub(crate) async fn seed_voice(
+    server: &TestServer,
+    tenant: &str,
+    name: &str,
+    shared: bool,
+) -> SavedVoice {
     server
         .state
         .saved_voice_store

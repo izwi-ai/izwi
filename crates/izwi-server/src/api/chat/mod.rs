@@ -2,7 +2,7 @@
 
 mod handlers;
 #[cfg(test)]
-mod tenancy_tests;
+pub(crate) mod tenancy_tests;
 mod title;
 
 use axum::{

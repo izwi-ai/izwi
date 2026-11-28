@@ -27,6 +27,8 @@ pub(crate) mod speech_takes;
 pub(crate) mod speech_text_upload;
 pub mod studio;
 pub(crate) mod summary;
+#[cfg(test)]
+mod tenancy_acceptance_tests;
 pub(crate) mod transcript_alignment;
 pub mod transcription;
 pub(crate) mod tts_long_form;
