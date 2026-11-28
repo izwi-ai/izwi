@@ -4,15 +4,15 @@
 use std::time::Duration;
 
 use izwi_core::{parse_tts_model_variant, ModelStatus};
-use izwi_hooks::Principal;
 use tracing::{info, warn};
 
-use super::handlers::{release_studio_audio, validate_project_voice_state, STUDIO_VOICE_SCOPE};
+use super::handlers::{release_studio_audio, validate_project_voice_state};
 use crate::api::request_context::RequestContext;
 use crate::api::speech_history::{synthesize_record, CreateSpeechHistoryRecordRequest};
 use crate::speech_history_store::SpeechRouteKind;
 use crate::state::AppState;
-use crate::studio_project_store::{segment_render_input, StudioRenderClaim};
+use crate::studio_project_store::{segment_render_input, ReleasedStudioAudio, StudioRenderClaim};
+use crate::tenancy::RecordScope;
 
 /// How long an idle worker waits before looking at the queue again when
 /// nothing wakes it.
@@ -23,6 +23,8 @@ pub fn spawn_render_worker(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(run(state))
 }
 
+/// The worker serves every tenant's queue; each render acts for its
+/// project's tenant. Restart recovery covers every tenant's renders.
 async fn run(state: AppState) {
     match state.studio_store.requeue_interrupted_renders().await {
         Ok(0) => {}
@@ -58,7 +60,7 @@ enum RenderFailure {
     Job(String),
 }
 
-async fn render_claim(state: &AppState, claim: &StudioRenderClaim) {
+pub(super) async fn render_claim(state: &AppState, claim: &StudioRenderClaim) {
     let failure = match render_segment(state, claim).await {
         Ok(()) => return,
         Err(failure) => failure,
@@ -77,11 +79,20 @@ async fn render_claim(state: &AppState, claim: &StudioRenderClaim) {
     }
 }
 
+/// The context a claimed render runs in (H5): its project's tenant's, so
+/// the saved voices it speaks are ones that tenant can use, and the speech
+/// record and audio it writes are that tenant's.
+pub(super) fn render_context(claim: &StudioRenderClaim) -> RequestContext {
+    RequestContext::for_scope(uuid::Uuid::new_v4().to_string(), claim.scope.clone())
+}
+
 async fn render_segment(state: &AppState, claim: &StudioRenderClaim) -> Result<(), RenderFailure> {
     let store_failure = |err: anyhow::Error| RenderFailure::Paragraph(err.to_string());
+    let ctx = render_context(claim);
+    let scope = RecordScope::own(&ctx);
     let Some(project) = state
         .studio_store
-        .get_project(claim.project_id.clone())
+        .get_project(claim.project_id.clone(), &scope)
         .await
         .map_err(store_failure)?
     else {
@@ -94,11 +105,14 @@ async fn render_segment(state: &AppState, claim: &StudioRenderClaim) -> Result<(
     else {
         return Ok(());
     };
-    let pronunciations = state
+    let Some(pronunciations) = state
         .studio_store
-        .list_project_pronunciations(claim.project_id.clone())
+        .list_project_pronunciations(claim.project_id.clone(), &scope)
         .await
-        .map_err(store_failure)?;
+        .map_err(store_failure)?
+    else {
+        return Ok(());
+    };
     let (text, settings, fingerprint) = segment_render_input(&project, segment, &pronunciations);
 
     let model_id = settings.model_id.clone().ok_or_else(|| {
@@ -126,7 +140,7 @@ async fn render_segment(state: &AppState, claim: &StudioRenderClaim) -> Result<(
     }
     validate_project_voice_state(
         state,
-        &STUDIO_VOICE_SCOPE,
+        &scope,
         &model_id,
         settings.voice_mode,
         settings.speaker.as_deref(),
@@ -166,19 +180,9 @@ async fn render_segment(state: &AppState, claim: &StudioRenderClaim) -> Result<(
         stream: Some(false),
         sampling: Default::default(),
     };
-    let ctx = RequestContext::new(
-        uuid::Uuid::new_v4().to_string(),
-        Principal::local_anonymous(),
-    );
-    let record = synthesize_record(
-        state,
-        &ctx,
-        &STUDIO_VOICE_SCOPE,
-        request,
-        SpeechRouteKind::Studio,
-    )
-    .await
-    .map_err(|err| RenderFailure::Paragraph(err.message))?;
+    let record = synthesize_record(state, &ctx, &scope, request, SpeechRouteKind::Studio)
+        .await
+        .map_err(|err| RenderFailure::Paragraph(err.message))?;
 
     match state
         .studio_store
@@ -190,7 +194,11 @@ async fn render_segment(state: &AppState, claim: &StudioRenderClaim) -> Result<(
             Ok(())
         }
         Err(err) => {
-            release_studio_audio(state, vec![record.id]).await;
+            let take = ReleasedStudioAudio {
+                owner: claim.scope.clone(),
+                speech_record_ids: vec![record.id],
+            };
+            release_studio_audio(state, take).await;
             Err(store_failure(err))
         }
     }

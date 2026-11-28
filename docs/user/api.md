@@ -1799,6 +1799,23 @@ tenant's own voices and the shared ones, and `POST /v1/voices` takes
 
 Studio is the long-form TTS project API.
 
+Projects and folders belong to the caller's tenant, and a project's segments,
+metadata, pronunciations, snapshots, render jobs and audio with it. A tenant
+lists only its own projects and folders, and another tenant's project id
+answers `404` on every project route, like an id that names nothing. A
+project's lists of pronunciations, snapshots and render jobs answer `404` for
+a project that does not exist, too (they answered an empty list). An admin,
+including the local user of a single-user install, reaches every tenant's
+project by id but lists only its own; what it adds to another tenant's
+project belongs to that project's tenant.
+
+A project files only in its tenant's folders, and a folder nests only under
+its tenant's: `folder_id` or `parent_id` naming another tenant's folder, or
+none, answers `404`. A project speaks only saved voices its tenant can use,
+whoever edits it, and restoring a snapshot that names a saved voice the
+project's tenant can no longer use answers `404`. The server renders a
+project's paragraphs as its tenant, so their audio is that tenant's.
+
 Project and folder routes:
 
 | Method | Path |

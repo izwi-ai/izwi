@@ -1,13 +1,21 @@
 //! Persistent text-to-speech project storage backed by SQLite.
+//!
+//! Projects and folders belong to the tenant that made them. A project's
+//! children (segments, metadata, pronunciations, snapshots and render jobs)
+//! are its tenant's and are reached only through it: every call that names
+//! a project takes the [`RecordScope`] it must be in, and a project outside
+//! it is treated as one that does not exist.
 
 use anyhow::{anyhow, Context};
-use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, TransactionTrait, Value};
+use izwi_hooks::TenantScope;
+use sea_orm::{ConnectionTrait, QueryResult, TransactionTrait, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::StoreError;
+use crate::tenancy::RecordScope;
 use crate::{
     db::{raw, write_transaction_options, StoreDatabase},
     ids::new_uuid,
@@ -126,6 +134,9 @@ impl StudioSegmentRenderState {
 /// Editing a segment that failed to render clears the failure: the next
 /// render is a new attempt.
 const CLEAR_RENDER_FAILURE: &str = "render_status = CASE WHEN render_status = 'failed' THEN NULL ELSE render_status END, render_error = NULL";
+
+/// What a folder that isn't the caller's, or doesn't exist, answers.
+const FOLDER_NOT_FOUND: &str = "Studio project folder not found";
 
 /// The queue position stored on a segment (`render_status`).
 const RENDER_STATUS_QUEUED: &str = "queued";
@@ -262,12 +273,19 @@ pub struct StudioSegmentVoiceOverride {
     pub saved_voice_id: Option<String>,
 }
 
-/// A mutation's result plus the Studio audio it no longer references,
-/// which the caller deletes.
+/// Studio audio no segment references any more, which the caller deletes:
+/// speech records of the project's tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasedStudioAudio {
+    pub owner: TenantScope,
+    pub speech_record_ids: Vec<String>,
+}
+
+/// A mutation's result plus the Studio audio it no longer references.
 #[derive(Debug, Clone)]
 pub struct StudioProjectChange {
     pub project: StudioProjectRecord,
-    pub released_speech_record_ids: Vec<String>,
+    pub released: ReleasedStudioAudio,
 }
 
 /// One segment the render worker owns until it completes or fails it.
@@ -276,6 +294,8 @@ pub struct StudioRenderClaim {
     pub job_id: String,
     pub project_id: String,
     pub segment_id: String,
+    /// The project's tenant, whom the render is for.
+    pub scope: TenantScope,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +315,17 @@ pub struct StudioProjectRecord {
     /// The oldest queued or running render job, if any.
     #[serde(default)]
     pub active_render_job: Option<StudioProjectRenderJobRecord>,
+    /// The tenant that owns the project; empty in a snapshot's payload.
+    #[serde(skip)]
+    pub tenant_scope: String,
+}
+
+impl StudioProjectRecord {
+    /// The project's tenant: its children, the saved voices it speaks and
+    /// the speech records of its audio are that tenant's.
+    pub fn owner(&self) -> anyhow::Result<TenantScope> {
+        parse_scope(&self.tenant_scope)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -384,34 +415,51 @@ impl StudioProjectStore {
         Self { db }
     }
 
+    /// A page of the projects in `scope`, most recently changed first.
     pub async fn list_projects_page(
         &self,
         limit: usize,
         cursor: Option<StudioProjectListCursor>,
+        scope: &RecordScope,
     ) -> anyhow::Result<(Vec<StudioProjectSummary>, Option<StudioProjectListCursor>)> {
         let db = self.db.connection().await?;
         let list_limit = i64::try_from(limit.clamp(1, 200).max(1)).unwrap_or(100);
         let page_size = usize::try_from(list_limit).unwrap_or(100);
         let fetch_limit = list_limit.saturating_add(1);
 
+        // The scope binds after every other value, so their numbers stand.
         let rows = if let Some(cursor) = cursor {
             let cursor_updated_at = i64::try_from(cursor.updated_at).unwrap_or(i64::MAX);
+            let mut values: Vec<Value> = vec![
+                cursor_updated_at.into(),
+                cursor.id.into(),
+                fetch_limit.into(),
+            ];
+            let in_scope = scope.and_condition("tenant_scope", &mut values);
             query_all(
                 db,
-                STUDIO_PROJECT_PAGE_AFTER_CURSOR_SQL,
-                vec![
-                    cursor_updated_at.into(),
-                    cursor.id.into(),
-                    fetch_limit.into(),
-                ],
+                format!(
+                    "{STUDIO_PROJECT_SUMMARY_SQL}
+                    WHERE (updated_at < ?1 OR (updated_at = ?1 AND id < ?2)){in_scope}
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT ?3"
+                ),
+                values,
                 "Failed to list Studio projects page after cursor",
             )
             .await?
         } else {
+            let mut values: Vec<Value> = vec![fetch_limit.into()];
+            let in_scope = scope.and_condition("tenant_scope", &mut values);
             query_all(
                 db,
-                STUDIO_PROJECT_PAGE_SQL,
-                vec![fetch_limit.into()],
+                format!(
+                    "{STUDIO_PROJECT_SUMMARY_SQL}
+                    WHERE 1 = 1{in_scope}
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT ?1"
+                ),
+                values,
                 "Failed to list Studio projects page",
             )
             .await?
@@ -445,17 +493,21 @@ impl StudioProjectStore {
         Ok((projects, next_cursor))
     }
 
+    /// The project `project_id`, if it is in `scope`.
     pub async fn get_project(
         &self,
         project_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRecord>> {
         let db = self.db.connection().await?;
-        fetch_project(db, &project_id).await
+        fetch_project(db, &project_id, scope).await
     }
 
+    /// Create a project of `owner`'s, with its segments.
     pub async fn create_project(
         &self,
         record: NewStudioProjectRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<StudioProjectRecord> {
         let db = self.db.connection().await?;
         let tx = db
@@ -479,8 +531,9 @@ impl StudioProjectStore {
                 voice_mode,
                 speaker,
                 saved_voice_id,
-                speed
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                speed,
+                tenant_scope
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             "#,
             vec![
                 project_id.clone().into(),
@@ -494,6 +547,7 @@ impl StudioProjectStore {
                 record.speaker.into(),
                 record.saved_voice_id.into(),
                 record.speed.into(),
+                owner.as_str().into(),
             ],
             "Failed to create Studio project",
         )
@@ -513,8 +567,9 @@ impl StudioProjectStore {
                     speaker,
                     saved_voice_id,
                     speech_record_id,
-                    updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)
+                    updated_at,
+                    tenant_scope
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10)
                 "#,
                 vec![
                     new_uuid().into(),
@@ -526,6 +581,7 @@ impl StudioProjectStore {
                     segment.speaker.into(),
                     segment.saved_voice_id.into(),
                     now.into(),
+                    owner.as_str().into(),
                 ],
                 "Failed to create Studio project segment",
             )
@@ -535,7 +591,7 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio project create transaction")?;
-        fetch_project(db, &project_id)
+        fetch_project(db, &project_id, &RecordScope::Tenant(owner.clone()))
             .await?
             .ok_or_else(|| anyhow!("Created Studio project was not found"))
     }
@@ -544,6 +600,7 @@ impl StudioProjectStore {
         &self,
         project_id: String,
         update: UpdateStudioProjectRecord,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRecord>> {
         let db = self.db.connection().await?;
         let tx = db
@@ -551,9 +608,12 @@ impl StudioProjectStore {
             .await
             .context("Failed to start Studio project update transaction")?;
 
+        let mut values: Vec<Value> = vec![project_id.clone().into()];
+        let in_scope = scope.and_condition("tenant_scope", &mut values);
         let current = query_one(
             &tx,
-            r#"
+            format!(
+                r#"
             SELECT
                 name,
                 model_id,
@@ -562,9 +622,10 @@ impl StudioProjectStore {
                 saved_voice_id,
                 speed
             FROM studio_projects
-            WHERE id = ?1
-            "#,
-            vec![project_id.clone().into()],
+            WHERE id = ?1{in_scope}
+            "#
+            ),
+            values,
             "Failed to load Studio project for update",
         )
         .await?
@@ -625,7 +686,7 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio project update transaction")?;
-        fetch_project(db, &project_id).await
+        fetch_project(db, &project_id, scope).await
     }
 
     /// Change a segment's text, its voice override (`Some(None)` returns it
@@ -637,6 +698,7 @@ impl StudioProjectStore {
         segment_id: String,
         text: Option<String>,
         voice: Option<Option<StudioSegmentVoiceOverride>>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRecord>> {
         let db = self.db.connection().await?;
         let tx = db
@@ -645,7 +707,9 @@ impl StudioProjectStore {
             .context("Failed to start Studio segment update transaction")?;
         let now = now_unix_millis_i64();
 
-        if !segment_exists(&tx, &project_id, &segment_id).await? {
+        if project_owner(&tx, &project_id, scope).await?.is_none()
+            || !segment_exists(&tx, &project_id, &segment_id).await?
+        {
             return Ok(None);
         }
         if let Some(text) = text {
@@ -703,7 +767,7 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio segment update transaction")?;
-        fetch_project(db, &project_id).await
+        fetch_project(db, &project_id, scope).await
     }
 
     /// Add a segment after `after_segment_id`, or at the end. It renders
@@ -713,6 +777,7 @@ impl StudioProjectStore {
         project_id: String,
         after_segment_id: Option<String>,
         text: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRecord>> {
         let db = self.db.connection().await?;
         let tx = db
@@ -721,9 +786,9 @@ impl StudioProjectStore {
             .context("Failed to start Studio segment insert transaction")?;
         let now = now_unix_millis_i64();
 
-        if !project_exists(&tx, &project_id).await? {
+        let Some(owner) = project_owner(&tx, &project_id, scope).await? else {
             return Ok(None);
-        }
+        };
         let insert_position: i64 = if let Some(anchor_segment_id) = after_segment_id {
             let anchor_position = query_one(
                 &tx,
@@ -773,8 +838,9 @@ impl StudioProjectStore {
                 project_id,
                 position,
                 text,
-                updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5)
+                updated_at,
+                tenant_scope
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             "#,
             vec![
                 new_uuid().into(),
@@ -782,6 +848,7 @@ impl StudioProjectStore {
                 insert_position.into(),
                 text.into(),
                 now.into(),
+                owner.as_str().into(),
             ],
             "Failed to insert Studio segment",
         )
@@ -792,7 +859,7 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio segment insert transaction")?;
-        fetch_project(db, &project_id).await
+        fetch_project(db, &project_id, scope).await
     }
 
     pub async fn split_segment(
@@ -801,6 +868,7 @@ impl StudioProjectStore {
         segment_id: String,
         before_text: String,
         after_text: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRecord>> {
         let db = self.db.connection().await?;
         let tx = db
@@ -809,6 +877,9 @@ impl StudioProjectStore {
             .context("Failed to start Studio segment split transaction")?;
         let now = now_unix_millis_i64();
 
+        let Some(owner) = project_owner(&tx, &project_id, scope).await? else {
+            return Ok(None);
+        };
         let segment_state = query_one(
             &tx,
             r#"
@@ -889,8 +960,9 @@ impl StudioProjectStore {
                 speaker,
                 saved_voice_id,
                 speech_record_id,
-                updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)
+                updated_at,
+                tenant_scope
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10)
             "#,
             vec![
                 new_uuid().into(),
@@ -902,6 +974,7 @@ impl StudioProjectStore {
                 speaker.into(),
                 saved_voice_id.into(),
                 now.into(),
+                owner.as_str().into(),
             ],
             "Failed to insert Studio split segment",
         )
@@ -912,13 +985,14 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio segment split transaction")?;
-        fetch_project(db, &project_id).await
+        fetch_project(db, &project_id, scope).await
     }
 
     pub async fn delete_segment(
         &self,
         project_id: String,
         segment_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectChange>> {
         let db = self.db.connection().await?;
         let tx = db
@@ -927,6 +1001,9 @@ impl StudioProjectStore {
             .context("Failed to start Studio segment delete transaction")?;
         let now = now_unix_millis_i64();
 
+        if project_owner(&tx, &project_id, scope).await?.is_none() {
+            return Ok(None);
+        }
         let segment = query_one(
             &tx,
             r#"
@@ -995,13 +1072,20 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio segment delete transaction")?;
-        project_change(db, &project_id, speech_record_id.into_iter().collect()).await
+        project_change(
+            db,
+            &project_id,
+            scope,
+            speech_record_id.into_iter().collect(),
+        )
+        .await
     }
 
     pub async fn merge_segment_with_next(
         &self,
         project_id: String,
         segment_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectChange>> {
         let db = self.db.connection().await?;
         let tx = db
@@ -1010,6 +1094,9 @@ impl StudioProjectStore {
             .context("Failed to start Studio segment merge transaction")?;
         let now = now_unix_millis_i64();
 
+        if project_owner(&tx, &project_id, scope).await?.is_none() {
+            return Ok(None);
+        }
         let current = query_one(
             &tx,
             r#"
@@ -1109,13 +1196,14 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio segment merge transaction")?;
-        project_change(db, &project_id, next_record_id.into_iter().collect()).await
+        project_change(db, &project_id, scope, next_record_id.into_iter().collect()).await
     }
 
     pub async fn reorder_segments(
         &self,
         project_id: String,
         ordered_segment_ids: Vec<String>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRecord>> {
         let db = self.db.connection().await?;
         let tx = db
@@ -1123,6 +1211,9 @@ impl StudioProjectStore {
             .await
             .context("Failed to start Studio segment reorder transaction")?;
 
+        if project_owner(&tx, &project_id, scope).await?.is_none() {
+            return Ok(None);
+        }
         let rows = query_all(
             &tx,
             r#"
@@ -1184,19 +1275,23 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio segment reorder transaction")?;
-        fetch_project(db, &project_id).await
+        fetch_project(db, &project_id, scope).await
     }
 
     pub async fn delete_segments(
         &self,
         project_id: String,
         segment_ids: Vec<String>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectChange>> {
         let db = self.db.connection().await?;
         let tx = db
             .begin_with_options(write_transaction_options())
             .await
             .context("Failed to start Studio segment batch delete transaction")?;
+        if project_owner(&tx, &project_id, scope).await?.is_none() {
+            return Ok(None);
+        }
         let rows = query_all(
             &tx,
             r#"
@@ -1227,7 +1322,7 @@ impl StudioProjectStore {
             tx.rollback()
                 .await
                 .context("Failed to roll back empty Studio segment delete transaction")?;
-            return project_change(db, &project_id, Vec::new()).await;
+            return project_change(db, &project_id, scope, Vec::new()).await;
         }
         let released = existing
             .iter()
@@ -1287,17 +1382,24 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio segment batch delete transaction")?;
-        project_change(db, &project_id, released).await
+        project_change(db, &project_id, scope, released).await
     }
 
     /// Delete a project. Returns the Studio audio it referenced, or `None`
-    /// when there was no such project.
-    pub async fn delete_project(&self, project_id: String) -> anyhow::Result<Option<Vec<String>>> {
+    /// when there was no such project in `scope`.
+    pub async fn delete_project(
+        &self,
+        project_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<ReleasedStudioAudio>> {
         let db = self.db.connection().await?;
         let tx = db
             .begin_with_options(write_transaction_options())
             .await
             .context("Failed to start Studio project delete transaction")?;
+        let Some(owner) = project_owner(&tx, &project_id, scope).await? else {
+            return Ok(None);
+        };
         let released = query_all(
             &tx,
             "SELECT speech_record_id FROM studio_project_segments WHERE project_id = ?1 AND speech_record_id IS NOT NULL",
@@ -1325,42 +1427,63 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio project delete transaction")?;
-        Ok((deleted > 0).then_some(released))
+        Ok((deleted > 0).then_some(ReleasedStudioAudio {
+            owner,
+            speech_record_ids: released,
+        }))
     }
 
-    pub async fn list_folders(&self) -> anyhow::Result<Vec<StudioProjectFolderRecord>> {
+    /// The folders in `scope`.
+    pub async fn list_folders(
+        &self,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Vec<StudioProjectFolderRecord>> {
         let db = self.db.connection().await?;
+        let mut values: Vec<Value> = Vec::new();
+        let in_scope = scope.and_condition("tenant_scope", &mut values);
         let rows = query_all(
             db,
-            r#"
+            format!(
+                r#"
             SELECT id, created_at, updated_at, name, parent_id, sort_order
             FROM studio_project_folders
+            WHERE 1 = 1{in_scope}
             ORDER BY
                 CASE WHEN parent_id IS NULL THEN 0 ELSE 1 END ASC,
                 parent_id ASC,
                 sort_order ASC,
                 updated_at DESC,
                 id DESC
-            "#,
-            vec![],
+            "#
+            ),
+            values,
             "Failed to list Studio project folders",
         )
         .await?;
         rows.iter().map(map_folder_row).collect()
     }
 
+    /// Create a folder of `owner`'s. Its parent must be one of `owner`'s
+    /// folders.
     pub async fn create_folder(
         &self,
         record: NewStudioProjectFolderRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<StudioProjectFolderRecord> {
         let db = self.db.connection().await?;
+        let scope = RecordScope::Tenant(owner.clone());
+        if let Some(parent_id) = record.parent_id.as_deref() {
+            if fetch_folder(db, parent_id, &scope).await?.is_none() {
+                return Err(StoreError::not_found(FOLDER_NOT_FOUND).into());
+            }
+        }
         let now = now_unix_millis_i64();
         let id = new_uuid();
         execute(
             db,
             r#"
-            INSERT INTO studio_project_folders (id, created_at, updated_at, name, parent_id, sort_order)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO studio_project_folders (id, created_at, updated_at, name, parent_id, sort_order, tenant_scope)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             "#,
             vec![
                 id.clone().into(),
@@ -1369,36 +1492,51 @@ impl StudioProjectStore {
                 record.name.into(),
                 record.parent_id.into(),
                 record.sort_order.unwrap_or(0).into(),
+                owner.as_str().into(),
             ],
             "Failed to create Studio project folder",
         )
         .await?;
-        fetch_folder(db, &id)
+        fetch_folder(db, &id, &scope)
             .await?
             .ok_or_else(|| anyhow!("Created Studio project folder was not found"))
     }
 
+    /// The stored metadata of project `project_id`, if the project is in
+    /// `scope` and has any.
     pub async fn get_project_meta(
         &self,
         project_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectMetaRecord>> {
         let db = self.db.connection().await?;
+        if project_owner(db, &project_id, scope).await?.is_none() {
+            return Ok(None);
+        }
         fetch_project_meta(db, &project_id).await
     }
 
+    /// Change a project's metadata. A folder it names must be one of the
+    /// project's tenant's.
     pub async fn upsert_project_meta(
         &self,
         project_id: String,
         update: UpsertStudioProjectMetaRecord,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectMetaRecord>> {
         let db = self.db.connection().await?;
         let tx = db
             .begin_with_options(write_transaction_options())
             .await
             .context("Failed to start Studio project metadata transaction")?;
-        let exists = project_exists(&tx, &project_id).await?;
-        if !exists {
+        let Some(owner) = project_owner(&tx, &project_id, scope).await? else {
             return Ok(None);
+        };
+        if let Some(Some(folder_id)) = update.folder_id.as_ref() {
+            let folders = RecordScope::Tenant(owner.clone());
+            if fetch_folder(&tx, folder_id, &folders).await?.is_none() {
+                return Err(StoreError::not_found(FOLDER_NOT_FOUND).into());
+            }
         }
 
         let current = query_one(
@@ -1491,9 +1629,10 @@ impl StudioProjectStore {
                     tags_json,
                     default_export_format,
                     last_render_job_id,
-                    last_rendered_at
+                    last_rendered_at,
+                    tenant_scope
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                 "#,
                 vec![
                     project_id.clone().into(),
@@ -1502,6 +1641,7 @@ impl StudioProjectStore {
                     next_export.as_db_value().into(),
                     next_last_render_job_id.into(),
                     next_last_rendered_at_i64.into(),
+                    owner.as_str().into(),
                 ],
                 "Failed to insert Studio project metadata",
             )
@@ -1514,23 +1654,30 @@ impl StudioProjectStore {
         fetch_project_meta(db, &project_id).await
     }
 
+    /// The pronunciation rules of project `project_id`, or `None` when the
+    /// project is not in `scope`.
     pub async fn list_project_pronunciations(
         &self,
         project_id: String,
-    ) -> anyhow::Result<Vec<StudioProjectPronunciationRecord>> {
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<Vec<StudioProjectPronunciationRecord>>> {
         let db = self.db.connection().await?;
-        fetch_pronunciations(db, &project_id).await
+        if project_owner(db, &project_id, scope).await?.is_none() {
+            return Ok(None);
+        }
+        fetch_pronunciations(db, &project_id).await.map(Some)
     }
 
     pub async fn create_project_pronunciation(
         &self,
         project_id: String,
         record: NewStudioProjectPronunciationRecord,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectPronunciationRecord>> {
         let db = self.db.connection().await?;
-        if !project_exists(db, &project_id).await? {
+        let Some(owner) = project_owner(db, &project_id, scope).await? else {
             return Ok(None);
-        }
+        };
 
         let now = now_unix_millis_i64();
         let id = new_uuid();
@@ -1538,8 +1685,8 @@ impl StudioProjectStore {
             db,
             r#"
             INSERT INTO studio_project_pronunciations (
-                id, project_id, source_text, replacement_text, locale, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                id, project_id, source_text, replacement_text, locale, created_at, updated_at, tenant_scope
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             "#,
             vec![
                 id.clone().into(),
@@ -1549,6 +1696,7 @@ impl StudioProjectStore {
                 record.locale.into(),
                 now.into(),
                 now.into(),
+                owner.as_str().into(),
             ],
             "Failed to create Studio project pronunciation",
         )
@@ -1561,8 +1709,12 @@ impl StudioProjectStore {
         &self,
         project_id: String,
         pronunciation_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<bool> {
         let db = self.db.connection().await?;
+        if project_owner(db, &project_id, scope).await?.is_none() {
+            return Ok(false);
+        }
         let deleted = execute(
             db,
             r#"
@@ -1576,11 +1728,17 @@ impl StudioProjectStore {
         Ok(deleted > 0)
     }
 
+    /// The snapshots of project `project_id`, or `None` when the project is
+    /// not in `scope`.
     pub async fn list_project_snapshots(
         &self,
         project_id: String,
-    ) -> anyhow::Result<Vec<StudioProjectSnapshotRecord>> {
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<Vec<StudioProjectSnapshotRecord>>> {
         let db = self.db.connection().await?;
+        if project_owner(db, &project_id, scope).await?.is_none() {
+            return Ok(None);
+        }
         let rows = query_all(
             db,
             studio_project_snapshots_sql(db)?,
@@ -1588,20 +1746,24 @@ impl StudioProjectStore {
             "Failed to list Studio project snapshots",
         )
         .await?;
-        rows.iter().map(map_snapshot_row).collect()
+        rows.iter()
+            .map(map_snapshot_row)
+            .collect::<anyhow::Result<_>>()
+            .map(Some)
     }
 
     pub async fn create_project_snapshot(
         &self,
         project_id: String,
         record: NewStudioProjectSnapshotRecord,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectSnapshotRecord>> {
         let db = self.db.connection().await?;
         let tx = db
             .begin_with_options(write_transaction_options())
             .await
             .context("Failed to start Studio project snapshot transaction")?;
-        let Some(project) = fetch_project(&tx, &project_id).await? else {
+        let Some(project) = fetch_project(&tx, &project_id, scope).await? else {
             return Ok(None);
         };
         let payload = serde_json::to_string(&project)
@@ -1611,8 +1773,8 @@ impl StudioProjectStore {
         execute(
             &tx,
             r#"
-            INSERT INTO studio_project_snapshots (id, project_id, created_at, label, project_json)
-            VALUES (?1, ?2, ?3, ?4, ?5)
+            INSERT INTO studio_project_snapshots (id, project_id, created_at, label, project_json, tenant_scope)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             "#,
             vec![
                 snapshot_id.clone().into(),
@@ -1620,6 +1782,7 @@ impl StudioProjectStore {
                 now.into(),
                 record.label.into(),
                 payload.into(),
+                project.tenant_scope.into(),
             ],
             "Failed to create Studio project snapshot",
         )
@@ -1631,35 +1794,44 @@ impl StudioProjectStore {
         fetch_snapshot(db, &snapshot_id).await
     }
 
+    /// The project as snapshot `snapshot_id` saved it, owned by the
+    /// project's tenant, or `None` when the project is not in `scope` or has
+    /// no such snapshot.
+    pub async fn get_project_snapshot(
+        &self,
+        project_id: String,
+        snapshot_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<StudioProjectRecord>> {
+        let db = self.db.connection().await?;
+        let Some(owner) = project_owner(db, &project_id, scope).await? else {
+            return Ok(None);
+        };
+        Ok(fetch_snapshot_payload(db, &project_id, &snapshot_id)
+            .await?
+            .map(|mut snapshot| {
+                snapshot.tenant_scope = owner.as_str().to_string();
+                snapshot
+            }))
+    }
+
     pub async fn restore_project_snapshot(
         &self,
         project_id: String,
         snapshot_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRecord>> {
         let db = self.db.connection().await?;
         let tx = db
             .begin_with_options(write_transaction_options())
             .await
             .context("Failed to start Studio project snapshot restore transaction")?;
-        let snapshot_json = query_one(
-            &tx,
-            r#"
-            SELECT project_json
-            FROM studio_project_snapshots
-            WHERE id = ?1 AND project_id = ?2
-            "#,
-            vec![snapshot_id.into(), project_id.clone().into()],
-            "Failed to load Studio project snapshot payload",
-        )
-        .await?
-        .map(|row| row.try_get_by_index::<String>(0))
-        .transpose()?;
-        let Some(snapshot_json) = snapshot_json else {
+        let Some(owner) = project_owner(&tx, &project_id, scope).await? else {
             return Ok(None);
         };
-
-        let snapshot: StudioProjectRecord = serde_json::from_str(snapshot_json.as_str())
-            .context("Failed to decode project snapshot payload")?;
+        let Some(snapshot) = fetch_snapshot_payload(&tx, &project_id, &snapshot_id).await? else {
+            return Ok(None);
+        };
         let now = now_unix_millis_i64();
         execute(
             &tx,
@@ -1714,8 +1886,9 @@ impl StudioProjectStore {
                     speaker,
                     saved_voice_id,
                     speech_record_id,
-                    updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    updated_at,
+                    tenant_scope
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 "#,
                 vec![
                     segment.id.into(),
@@ -1728,6 +1901,7 @@ impl StudioProjectStore {
                     segment.saved_voice_id.into(),
                     segment.speech_record_id.into(),
                     now.into(),
+                    owner.as_str().into(),
                 ],
                 "Failed to restore Studio project snapshot segment",
             )
@@ -1737,14 +1911,20 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio project snapshot restore transaction")?;
-        fetch_project(db, &project_id).await
+        fetch_project(db, &project_id, scope).await
     }
 
+    /// The render jobs of project `project_id`, or `None` when the project
+    /// is not in `scope`.
     pub async fn list_project_render_jobs(
         &self,
         project_id: String,
-    ) -> anyhow::Result<Vec<StudioProjectRenderJobRecord>> {
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<Vec<StudioProjectRenderJobRecord>>> {
         let db = self.db.connection().await?;
+        if project_owner(db, &project_id, scope).await?.is_none() {
+            return Ok(None);
+        }
         let rows = query_all(
             db,
             STUDIO_PROJECT_RENDER_JOBS_SQL,
@@ -1752,7 +1932,10 @@ impl StudioProjectStore {
             "Failed to list Studio project render jobs",
         )
         .await?;
-        rows.iter().map(map_render_job_row).collect()
+        rows.iter()
+            .map(map_render_job_row)
+            .collect::<anyhow::Result<_>>()
+            .map(Some)
     }
 
     /// Queue segments for the render worker: `segment_ids`, or every
@@ -1762,15 +1945,17 @@ impl StudioProjectStore {
         &self,
         project_id: String,
         segment_ids: Option<Vec<String>>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRenderJobRecord>> {
         let db = self.db.connection().await?;
         let tx = db
             .begin_with_options(write_transaction_options())
             .await
             .context("Failed to start Studio render enqueue transaction")?;
-        let Some(project) = fetch_project(&tx, &project_id).await? else {
+        let Some(project) = fetch_project(&tx, &project_id, scope).await? else {
             return Ok(None);
         };
+        let owner = project.owner()?;
 
         let queued = match segment_ids {
             Some(requested) => {
@@ -1820,8 +2005,9 @@ impl StudioProjectStore {
                 updated_at,
                 status,
                 error_message,
-                queued_segment_ids_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)
+                queued_segment_ids_json,
+                tenant_scope
+            ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)
             "#,
             vec![
                 job_id.clone().into(),
@@ -1830,6 +2016,7 @@ impl StudioProjectStore {
                 now.into(),
                 StudioProjectRenderJobStatus::Queued.as_db_value().into(),
                 encode_json_string_vec(queued.as_slice()).into(),
+                owner.as_str().into(),
             ],
             "Failed to create Studio project render job",
         )
@@ -1847,7 +2034,7 @@ impl StudioProjectStore {
             )
             .await?;
         }
-        upsert_last_render_job(&tx, &project_id, &job_id, None).await?;
+        upsert_last_render_job(&tx, &project_id, &owner, &job_id, None).await?;
 
         tx.commit()
             .await
@@ -1855,8 +2042,9 @@ impl StudioProjectStore {
         fetch_render_job(db, &project_id, &job_id).await
     }
 
-    /// Hand the oldest job's next queued segment to the render worker, and
-    /// finish jobs that have nothing left.
+    /// Hand the oldest job's next queued segment, of any tenant's, to the
+    /// render worker, and finish jobs that have nothing left. The claim
+    /// names the project's tenant, for whom the worker renders.
     pub async fn claim_next_render(&self) -> anyhow::Result<Option<StudioRenderClaim>> {
         let db = self.db.connection().await?;
         let tx = db
@@ -1866,7 +2054,7 @@ impl StudioProjectStore {
         let jobs = query_all(
             &tx,
             r#"
-            SELECT id, project_id, queued_segment_ids_json
+            SELECT id, project_id, queued_segment_ids_json, tenant_scope
             FROM studio_project_render_jobs
             WHERE status IN ('queued', 'running')
             ORDER BY created_at ASC, id ASC
@@ -1881,6 +2069,9 @@ impl StudioProjectStore {
             let job_id: String = row.try_get_by_index(0)?;
             let project_id: String = row.try_get_by_index(1)?;
             let job_segment_ids = parse_json_string_vec(row.try_get_by_index(2)?);
+            // A job is its project's tenant's (children copy the project's
+            // scope), so the render is that tenant's.
+            let scope = parse_scope(&row.try_get_by_index::<String>(3)?)?;
             let statuses = segment_render_statuses(&tx, &project_id).await?;
             let status_of = |id: &String| statuses.get(id).and_then(|status| status.as_deref());
 
@@ -1917,6 +2108,7 @@ impl StudioProjectStore {
                     job_id,
                     project_id,
                     segment_id: segment_id.clone(),
+                    scope,
                 }));
             }
             if job_segment_ids
@@ -1925,7 +2117,7 @@ impl StudioProjectStore {
             {
                 continue;
             }
-            finish_render_job(&tx, &project_id, &job_id, &job_segment_ids, now).await?;
+            finish_render_job(&tx, &project_id, &scope, &job_id, &job_segment_ids, now).await?;
         }
 
         tx.commit()
@@ -1942,7 +2134,11 @@ impl StudioProjectStore {
         claim: &StudioRenderClaim,
         speech_record_id: String,
         render_fingerprint: String,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<ReleasedStudioAudio> {
+        let released = |speech_record_ids: Vec<String>| ReleasedStudioAudio {
+            owner: claim.scope.clone(),
+            speech_record_ids,
+        };
         let db = self.db.connection().await?;
         let tx = db
             .begin_with_options(write_transaction_options())
@@ -1964,7 +2160,7 @@ impl StudioProjectStore {
             tx.commit()
                 .await
                 .context("Failed to commit Studio render completion transaction")?;
-            return Ok(vec![speech_record_id]);
+            return Ok(released(vec![speech_record_id]));
         };
 
         let now = now_unix_millis_i64();
@@ -1994,10 +2190,12 @@ impl StudioProjectStore {
         tx.commit()
             .await
             .context("Failed to commit Studio render completion transaction")?;
-        Ok(previous
-            .filter(|previous| *previous != speech_record_id)
-            .into_iter()
-            .collect())
+        Ok(released(
+            previous
+                .filter(|previous| *previous != speech_record_id)
+                .into_iter()
+                .collect(),
+        ))
     }
 
     /// Record why a claimed segment did not render.
@@ -2054,12 +2252,16 @@ impl StudioProjectStore {
         &self,
         project_id: String,
         job_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRenderJobRecord>> {
         let db = self.db.connection().await?;
         let tx = db
             .begin_with_options(write_transaction_options())
             .await
             .context("Failed to start Studio render cancel transaction")?;
+        if project_owner(&tx, &project_id, scope).await?.is_none() {
+            return Ok(None);
+        }
         let Some(job) = fetch_render_job(&tx, &project_id, &job_id).await? else {
             return Ok(None);
         };
@@ -2174,7 +2376,7 @@ impl StudioProjectStore {
                 .begin_with_options(write_transaction_options())
                 .await
                 .context("Failed to start Studio fingerprint transaction")?;
-            let Some(project) = fetch_project(&tx, &project_id).await? else {
+            let Some(project) = fetch_project(&tx, &project_id, &RecordScope::All).await? else {
                 continue;
             };
             let pronunciations = fetch_pronunciations(&tx, &project_id).await?;
@@ -2352,7 +2554,7 @@ fn segment_render_fingerprint(
 }
 
 // The list reads only the columns a summary needs: no source text.
-const STUDIO_PROJECT_PAGE_SQL: &str = r#"
+const STUDIO_PROJECT_SUMMARY_SQL: &str = r#"
     SELECT
         id,
         created_at,
@@ -2364,31 +2566,12 @@ const STUDIO_PROJECT_PAGE_SQL: &str = r#"
         voice_mode,
         speaker,
         saved_voice_id,
-        speed
+        speed,
+        tenant_scope
     FROM studio_projects
-    ORDER BY updated_at DESC, id DESC
-    LIMIT ?1
 "#;
 
-const STUDIO_PROJECT_PAGE_AFTER_CURSOR_SQL: &str = r#"
-    SELECT
-        id,
-        created_at,
-        updated_at,
-        name,
-        source_filename,
-        '' AS source_text,
-        model_id,
-        voice_mode,
-        speaker,
-        saved_voice_id,
-        speed
-    FROM studio_projects
-    WHERE updated_at < ?1 OR (updated_at = ?1 AND id < ?2)
-    ORDER BY updated_at DESC, id DESC
-    LIMIT ?3
-"#;
-
+/// Then the caller's scope condition.
 const STUDIO_PROJECT_BY_ID_SQL: &str = r#"
     SELECT
         id,
@@ -2401,13 +2584,15 @@ const STUDIO_PROJECT_BY_ID_SQL: &str = r#"
         voice_mode,
         speaker,
         saved_voice_id,
-        speed
+        speed,
+        tenant_scope
     FROM studio_projects
     WHERE id = ?1
 "#;
 
 // Segment audio is a Studio speech record; projects rendered before Studio
-// had its own route kind point at text-to-speech records.
+// had its own route kind point at text-to-speech records. Either is the
+// project's tenant's, as the segment is.
 const STUDIO_PROJECT_SEGMENTS_SQL: &str = r#"
     SELECT
         s.id,
@@ -2430,6 +2615,7 @@ const STUDIO_PROJECT_SEGMENTS_SQL: &str = r#"
     LEFT JOIN speech_history_records h
         ON h.id = s.speech_record_id
        AND h.route_kind IN ('studio', 'text_to_speech')
+       AND h.tenant_scope = s.tenant_scope
     WHERE s.project_id = ?1
     ORDER BY s.position ASC, s.id ASC
 "#;
@@ -2532,14 +2718,21 @@ const STUDIO_PROJECT_RENDER_JOB_BY_ID_SQL: &str = r#"
     WHERE project_id = ?1 AND id = ?2
 "#;
 
-async fn fetch_project<C>(db: &C, project_id: &str) -> anyhow::Result<Option<StudioProjectRecord>>
+/// The project `project_id`, if it is in `scope`.
+async fn fetch_project<C>(
+    db: &C,
+    project_id: &str,
+    scope: &RecordScope,
+) -> anyhow::Result<Option<StudioProjectRecord>>
 where
     C: ConnectionTrait,
 {
+    let mut values: Vec<Value> = vec![project_id.into()];
+    let in_scope = scope.and_condition("tenant_scope", &mut values);
     let project = query_one(
         db,
-        STUDIO_PROJECT_BY_ID_SQL,
-        vec![project_id.into()],
+        format!("{STUDIO_PROJECT_BY_ID_SQL}{in_scope}"),
+        values,
         "Failed to load Studio project",
     )
     .await?
@@ -2567,17 +2760,20 @@ where
 async fn project_change<C>(
     db: &C,
     project_id: &str,
+    scope: &RecordScope,
     released_speech_record_ids: Vec<String>,
 ) -> anyhow::Result<Option<StudioProjectChange>>
 where
     C: ConnectionTrait,
 {
-    Ok(fetch_project(db, project_id)
-        .await?
-        .map(|project| StudioProjectChange {
-            project,
-            released_speech_record_ids,
-        }))
+    let Some(project) = fetch_project(db, project_id, scope).await? else {
+        return Ok(None);
+    };
+    let released = ReleasedStudioAudio {
+        owner: project.owner()?,
+        speech_record_ids: released_speech_record_ids,
+    };
+    Ok(Some(StudioProjectChange { project, released }))
 }
 
 async fn segment_exists<C>(db: &C, project_id: &str, segment_id: &str) -> anyhow::Result<bool>
@@ -2623,6 +2819,7 @@ where
 async fn finish_render_job<C>(
     db: &C,
     project_id: &str,
+    owner: &TenantScope,
     job_id: &str,
     job_segment_ids: &[String],
     now: i64,
@@ -2671,7 +2868,7 @@ where
         "Failed to finish Studio render job",
     )
     .await?;
-    upsert_last_render_job(db, project_id, job_id, Some(now)).await
+    upsert_last_render_job(db, project_id, owner, job_id, Some(now)).await
 }
 
 /// Load a project's segments and work out where each one's audio stands.
@@ -2789,18 +2986,27 @@ fn project_summary(project: &StudioProjectRecord) -> StudioProjectSummary {
     }
 }
 
-async fn fetch_folder(
-    db: &DatabaseConnection,
+/// The folder `folder_id`, if it is in `scope`.
+async fn fetch_folder<C>(
+    db: &C,
     folder_id: &str,
-) -> anyhow::Result<Option<StudioProjectFolderRecord>> {
+    scope: &RecordScope,
+) -> anyhow::Result<Option<StudioProjectFolderRecord>>
+where
+    C: ConnectionTrait,
+{
+    let mut values: Vec<Value> = vec![folder_id.into()];
+    let in_scope = scope.and_condition("tenant_scope", &mut values);
     query_one(
         db,
-        r#"
+        format!(
+            r#"
         SELECT id, created_at, updated_at, name, parent_id, sort_order
         FROM studio_project_folders
-        WHERE id = ?1
-        "#,
-        vec![folder_id.into()],
+        WHERE id = ?1{in_scope}
+        "#
+        ),
+        values,
         "Failed to load Studio project folder",
     )
     .await?
@@ -2828,10 +3034,13 @@ where
     .transpose()
 }
 
-async fn fetch_project_pronunciation(
-    db: &DatabaseConnection,
+async fn fetch_project_pronunciation<C>(
+    db: &C,
     pronunciation_id: &str,
-) -> anyhow::Result<Option<StudioProjectPronunciationRecord>> {
+) -> anyhow::Result<Option<StudioProjectPronunciationRecord>>
+where
+    C: ConnectionTrait,
+{
     query_one(
         db,
         r#"
@@ -2848,10 +3057,13 @@ async fn fetch_project_pronunciation(
     .transpose()
 }
 
-async fn fetch_snapshot(
-    db: &DatabaseConnection,
+async fn fetch_snapshot<C>(
+    db: &C,
     snapshot_id: &str,
-) -> anyhow::Result<Option<StudioProjectSnapshotRecord>> {
+) -> anyhow::Result<Option<StudioProjectSnapshotRecord>>
+where
+    C: ConnectionTrait,
+{
     query_one(
         db,
         studio_project_snapshot_by_id_sql(db)?,
@@ -2862,6 +3074,35 @@ async fn fetch_snapshot(
     .as_ref()
     .map(map_snapshot_row)
     .transpose()
+}
+
+/// The project as its snapshot `snapshot_id` saved it.
+async fn fetch_snapshot_payload<C>(
+    db: &C,
+    project_id: &str,
+    snapshot_id: &str,
+) -> anyhow::Result<Option<StudioProjectRecord>>
+where
+    C: ConnectionTrait,
+{
+    let snapshot_json = query_one(
+        db,
+        r#"
+        SELECT project_json
+        FROM studio_project_snapshots
+        WHERE id = ?1 AND project_id = ?2
+        "#,
+        vec![snapshot_id.into(), project_id.into()],
+        "Failed to load Studio project snapshot payload",
+    )
+    .await?
+    .map(|row| row.try_get_by_index::<String>(0))
+    .transpose()?;
+    snapshot_json
+        .map(|json| {
+            serde_json::from_str(json.as_str()).context("Failed to decode project snapshot payload")
+        })
+        .transpose()
 }
 
 async fn fetch_render_job<C>(
@@ -2884,18 +3125,32 @@ where
     .transpose()
 }
 
-async fn project_exists<C>(db: &C, project_id: &str) -> anyhow::Result<bool>
+/// The tenant of project `project_id`, if the project is in `scope`: the
+/// check every call that reaches a project's children makes first.
+async fn project_owner<C>(
+    db: &C,
+    project_id: &str,
+    scope: &RecordScope,
+) -> anyhow::Result<Option<TenantScope>>
 where
     C: ConnectionTrait,
 {
-    Ok(query_one(
+    let mut values: Vec<Value> = vec![project_id.into()];
+    let in_scope = scope.and_condition("tenant_scope", &mut values);
+    query_one(
         db,
-        "SELECT 1 FROM studio_projects WHERE id = ?1",
-        vec![project_id.into()],
+        format!("SELECT tenant_scope FROM studio_projects WHERE id = ?1{in_scope}"),
+        values,
         "Failed to check Studio project existence",
     )
     .await?
-    .is_some())
+    .map(|row| parse_scope(&row.try_get_by_index::<String>(0)?))
+    .transpose()
+}
+
+/// A stored tenant scope.
+fn parse_scope(stored: &str) -> anyhow::Result<TenantScope> {
+    TenantScope::parse(stored).ok_or_else(|| anyhow!("Invalid stored Studio tenant scope"))
 }
 
 async fn touch_project<C>(db: &C, project_id: &str, updated_at: i64) -> anyhow::Result<()>
@@ -2944,9 +3199,12 @@ where
     Ok(())
 }
 
+/// Record a project's latest render job; metadata it creates is the
+/// project tenant's, `owner`.
 async fn upsert_last_render_job<C>(
     db: &C,
     project_id: &str,
+    owner: &TenantScope,
     job_id: &str,
     last_rendered_at: Option<i64>,
 ) -> anyhow::Result<()>
@@ -3001,11 +3259,17 @@ where
                     tags_json,
                     default_export_format,
                     last_render_job_id,
-                    last_rendered_at
+                    last_rendered_at,
+                    tenant_scope
                 )
-                VALUES (?1, NULL, '[]', 'wav', ?2, ?3)
+                VALUES (?1, NULL, '[]', 'wav', ?2, ?3, ?4)
                 "#,
-                vec![project_id.into(), job_id.into(), last_rendered_at.into()],
+                vec![
+                    project_id.into(),
+                    job_id.into(),
+                    last_rendered_at.into(),
+                    owner.as_str().into(),
+                ],
                 "Failed to insert Studio project completed render metadata",
             )
             .await?;
@@ -3020,11 +3284,12 @@ where
                     tags_json,
                     default_export_format,
                     last_render_job_id,
-                    last_rendered_at
+                    last_rendered_at,
+                    tenant_scope
                 )
-                VALUES (?1, NULL, '[]', 'wav', ?2, NULL)
+                VALUES (?1, NULL, '[]', 'wav', ?2, NULL, ?3)
                 "#,
-                vec![project_id.into(), job_id.into()],
+                vec![project_id.into(), job_id.into(), owner.as_str().into()],
                 "Failed to insert Studio project render metadata",
             )
             .await?;
@@ -3097,6 +3362,7 @@ fn map_project_row(row: &QueryResult) -> anyhow::Result<StudioProjectRecord> {
         speed: row.try_get_by_index(10)?,
         segments: Vec::new(),
         active_render_job: None,
+        tenant_scope: row.try_get_by_index(11)?,
     })
 }
 
@@ -3225,11 +3491,13 @@ fn usize_to_i64(value: usize) -> i64 {
 mod tests {
     use super::{
         apply_pronunciations, segment_render_input, NewStudioProjectPronunciationRecord,
-        NewStudioProjectRecord, NewStudioProjectSegment, StudioProjectPronunciationRecord,
-        StudioProjectRecord, StudioProjectRenderJobStatus, StudioProjectStore,
-        StudioProjectVoiceMode, StudioRenderClaim, StudioSegmentRenderState,
+        NewStudioProjectRecord, NewStudioProjectSegment, ReleasedStudioAudio,
+        StudioProjectPronunciationRecord, StudioProjectRecord, StudioProjectRenderJobStatus,
+        StudioProjectStore, StudioProjectVoiceMode, StudioRenderClaim, StudioSegmentRenderState,
         StudioSegmentVoiceOverride, UpdateStudioProjectRecord,
     };
+    use crate::tenancy::RecordScope;
+    use izwi_hooks::TenantScope;
     use sea_orm::ConnectionTrait;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3264,31 +3532,34 @@ mod tests {
         let store = initialize_test_store(root.join("test.sqlite3"), root.join("media")).await;
         let removed = "Qwen3-TTS-12Hz-0.6B-CustomVoice-4bit".to_string();
         let created = store
-            .create_project(NewStudioProjectRecord {
-                name: "Old project".to_string(),
-                source_filename: None,
-                source_text: "Hello world.".to_string(),
-                model_id: Some(removed.clone()),
-                voice_mode: StudioProjectVoiceMode::BuiltIn,
-                speaker: Some("Vivian".to_string()),
-                saved_voice_id: None,
-                speed: None,
-                segments: vec![NewStudioProjectSegment {
-                    position: 0,
-                    text: "Hello world.".to_string(),
-                    model_id: Some(removed),
-                    voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
+            .create_project(
+                NewStudioProjectRecord {
+                    name: "Old project".to_string(),
+                    source_filename: None,
+                    source_text: "Hello world.".to_string(),
+                    model_id: Some(removed.clone()),
+                    voice_mode: StudioProjectVoiceMode::BuiltIn,
                     speaker: Some("Vivian".to_string()),
                     saved_voice_id: None,
-                }],
-            })
+                    speed: None,
+                    segments: vec![NewStudioProjectSegment {
+                        position: 0,
+                        text: "Hello world.".to_string(),
+                        model_id: Some(removed),
+                        voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
+                        speaker: Some("Vivian".to_string()),
+                        saved_voice_id: None,
+                    }],
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("project should be created");
         let dense = Some("Qwen3-TTS-12Hz-0.6B-CustomVoice");
         assert_eq!(created.model_id.as_deref(), dense);
         assert_eq!(created.segments[0].model_id.as_deref(), dense);
         let read = store
-            .get_project(created.id.clone())
+            .get_project(created.id.clone(), &RecordScope::anonymous())
             .await
             .expect("read should succeed")
             .expect("project should exist");
@@ -3306,34 +3577,37 @@ mod tests {
 
         let store = initialize_test_store(db_path, media_dir).await;
         let created = store
-            .create_project(NewStudioProjectRecord {
-                name: "Narration project".to_string(),
-                source_filename: Some("script.txt".to_string()),
-                source_text: "Hello world. Another sentence.".to_string(),
-                model_id: Some("Qwen3-TTS".to_string()),
-                voice_mode: StudioProjectVoiceMode::BuiltIn,
-                speaker: Some("Vivian".to_string()),
-                saved_voice_id: None,
-                speed: Some(1.1),
-                segments: vec![
-                    NewStudioProjectSegment {
-                        position: 0,
-                        text: "Hello world.".to_string(),
-                        model_id: Some("Qwen3-TTS".to_string()),
-                        voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
-                        speaker: Some("Vivian".to_string()),
-                        saved_voice_id: None,
-                    },
-                    NewStudioProjectSegment {
-                        position: 1,
-                        text: "Another sentence.".to_string(),
-                        model_id: Some("Qwen3-TTS".to_string()),
-                        voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
-                        speaker: Some("Vivian".to_string()),
-                        saved_voice_id: None,
-                    },
-                ],
-            })
+            .create_project(
+                NewStudioProjectRecord {
+                    name: "Narration project".to_string(),
+                    source_filename: Some("script.txt".to_string()),
+                    source_text: "Hello world. Another sentence.".to_string(),
+                    model_id: Some("Qwen3-TTS".to_string()),
+                    voice_mode: StudioProjectVoiceMode::BuiltIn,
+                    speaker: Some("Vivian".to_string()),
+                    saved_voice_id: None,
+                    speed: Some(1.1),
+                    segments: vec![
+                        NewStudioProjectSegment {
+                            position: 0,
+                            text: "Hello world.".to_string(),
+                            model_id: Some("Qwen3-TTS".to_string()),
+                            voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
+                            speaker: Some("Vivian".to_string()),
+                            saved_voice_id: None,
+                        },
+                        NewStudioProjectSegment {
+                            position: 1,
+                            text: "Another sentence.".to_string(),
+                            model_id: Some("Qwen3-TTS".to_string()),
+                            voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
+                            speaker: Some("Vivian".to_string()),
+                            saved_voice_id: None,
+                        },
+                    ],
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("project should be created");
 
@@ -3349,6 +3623,7 @@ mod tests {
                     saved_voice_id: Some(Some("voice-1".to_string())),
                     ..UpdateStudioProjectRecord::default()
                 },
+                &RecordScope::anonymous(),
             )
             .await
             .expect("update should succeed")
@@ -3365,6 +3640,7 @@ mod tests {
                 segment.id.clone(),
                 Some("Updated line.".to_string()),
                 None,
+                &RecordScope::anonymous(),
             )
             .await
             .expect("segment update should succeed")
@@ -3386,34 +3662,37 @@ mod tests {
         let store = initialize_test_store(db_path, media_dir).await;
 
         let created = store
-            .create_project(NewStudioProjectRecord {
-                name: "Narration project".to_string(),
-                source_filename: Some("script.txt".to_string()),
-                source_text: "Hello world. Another sentence.".to_string(),
-                model_id: Some("Qwen3-TTS".to_string()),
-                voice_mode: StudioProjectVoiceMode::BuiltIn,
-                speaker: Some("Vivian".to_string()),
-                saved_voice_id: None,
-                speed: Some(1.0),
-                segments: vec![
-                    NewStudioProjectSegment {
-                        position: 0,
-                        text: "Hello world. Another sentence.".to_string(),
-                        model_id: Some("Qwen3-TTS".to_string()),
-                        voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
-                        speaker: Some("Vivian".to_string()),
-                        saved_voice_id: None,
-                    },
-                    NewStudioProjectSegment {
-                        position: 1,
-                        text: "Closing line.".to_string(),
-                        model_id: Some("Qwen3-TTS".to_string()),
-                        voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
-                        speaker: Some("Vivian".to_string()),
-                        saved_voice_id: None,
-                    },
-                ],
-            })
+            .create_project(
+                NewStudioProjectRecord {
+                    name: "Narration project".to_string(),
+                    source_filename: Some("script.txt".to_string()),
+                    source_text: "Hello world. Another sentence.".to_string(),
+                    model_id: Some("Qwen3-TTS".to_string()),
+                    voice_mode: StudioProjectVoiceMode::BuiltIn,
+                    speaker: Some("Vivian".to_string()),
+                    saved_voice_id: None,
+                    speed: Some(1.0),
+                    segments: vec![
+                        NewStudioProjectSegment {
+                            position: 0,
+                            text: "Hello world. Another sentence.".to_string(),
+                            model_id: Some("Qwen3-TTS".to_string()),
+                            voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
+                            speaker: Some("Vivian".to_string()),
+                            saved_voice_id: None,
+                        },
+                        NewStudioProjectSegment {
+                            position: 1,
+                            text: "Closing line.".to_string(),
+                            model_id: Some("Qwen3-TTS".to_string()),
+                            voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
+                            speaker: Some("Vivian".to_string()),
+                            saved_voice_id: None,
+                        },
+                    ],
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("project should be created");
 
@@ -3424,6 +3703,7 @@ mod tests {
                 first_segment.id.clone(),
                 "Hello world.".to_string(),
                 "Another sentence.".to_string(),
+                &RecordScope::anonymous(),
             )
             .await
             .expect("split should succeed")
@@ -3439,7 +3719,11 @@ mod tests {
         );
 
         let deleted = store
-            .delete_segment(split.id.clone(), split.segments[1].id.clone())
+            .delete_segment(
+                split.id.clone(),
+                split.segments[1].id.clone(),
+                &RecordScope::anonymous(),
+            )
             .await
             .expect("delete should succeed")
             .expect("project should exist")
@@ -3465,34 +3749,37 @@ mod tests {
         let store = initialize_test_store(db_path, media_dir).await;
 
         let created = store
-            .create_project(NewStudioProjectRecord {
-                name: "Narration project".to_string(),
-                source_filename: Some("script.txt".to_string()),
-                source_text: "Intro block.\n\nClosing block.".to_string(),
-                model_id: Some("Qwen3-TTS".to_string()),
-                voice_mode: StudioProjectVoiceMode::BuiltIn,
-                speaker: Some("Vivian".to_string()),
-                saved_voice_id: None,
-                speed: Some(1.0),
-                segments: vec![
-                    NewStudioProjectSegment {
-                        position: 0,
-                        text: "Intro block.".to_string(),
-                        model_id: Some("Qwen3-TTS".to_string()),
-                        voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
-                        speaker: Some("Vivian".to_string()),
-                        saved_voice_id: None,
-                    },
-                    NewStudioProjectSegment {
-                        position: 1,
-                        text: "Closing block.".to_string(),
-                        model_id: Some("Qwen3-TTS".to_string()),
-                        voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
-                        speaker: Some("Vivian".to_string()),
-                        saved_voice_id: None,
-                    },
-                ],
-            })
+            .create_project(
+                NewStudioProjectRecord {
+                    name: "Narration project".to_string(),
+                    source_filename: Some("script.txt".to_string()),
+                    source_text: "Intro block.\n\nClosing block.".to_string(),
+                    model_id: Some("Qwen3-TTS".to_string()),
+                    voice_mode: StudioProjectVoiceMode::BuiltIn,
+                    speaker: Some("Vivian".to_string()),
+                    saved_voice_id: None,
+                    speed: Some(1.0),
+                    segments: vec![
+                        NewStudioProjectSegment {
+                            position: 0,
+                            text: "Intro block.".to_string(),
+                            model_id: Some("Qwen3-TTS".to_string()),
+                            voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
+                            speaker: Some("Vivian".to_string()),
+                            saved_voice_id: None,
+                        },
+                        NewStudioProjectSegment {
+                            position: 1,
+                            text: "Closing block.".to_string(),
+                            model_id: Some("Qwen3-TTS".to_string()),
+                            voice_mode: Some(StudioProjectVoiceMode::BuiltIn),
+                            speaker: Some("Vivian".to_string()),
+                            saved_voice_id: None,
+                        },
+                    ],
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("project should be created");
 
@@ -3502,6 +3789,7 @@ mod tests {
                 created.id.clone(),
                 Some(anchor_segment.id.clone()),
                 "Middle block.".to_string(),
+                &RecordScope::anonymous(),
             )
             .await
             .expect("insert should succeed")
@@ -3570,7 +3858,7 @@ mod tests {
 
     async fn project(store: &StudioProjectStore, id: &str) -> StudioProjectRecord {
         store
-            .get_project(id.to_string())
+            .get_project(id.to_string(), &RecordScope::anonymous())
             .await
             .expect("read should succeed")
             .expect("project should exist")
@@ -3585,7 +3873,8 @@ mod tests {
             .render_state
     }
 
-    /// Finish the claimed render the way the worker does.
+    /// Finish the claimed render the way the worker does; the takes it
+    /// released.
     async fn complete(
         store: &StudioProjectStore,
         claim: &StudioRenderClaim,
@@ -3593,9 +3882,10 @@ mod tests {
     ) -> Vec<String> {
         let current = project(store, &claim.project_id).await;
         let pronunciations = store
-            .list_project_pronunciations(claim.project_id.clone())
+            .list_project_pronunciations(claim.project_id.clone(), &RecordScope::anonymous())
             .await
-            .expect("pronunciations should list");
+            .expect("pronunciations should list")
+            .expect("project should exist");
         let fingerprint = current
             .segments
             .iter()
@@ -3603,10 +3893,12 @@ mod tests {
             .map(|segment| segment_render_input(&current, segment, &pronunciations).2)
             .unwrap_or_default();
         insert_speech_record(store, record_id).await;
-        store
+        let released = store
             .complete_render(claim, record_id.to_string(), fingerprint)
             .await
-            .expect("render should complete")
+            .expect("render should complete");
+        assert_eq!(released.owner, claim.scope, "takes are the project's");
+        released.speech_record_ids
     }
 
     async fn render_now(
@@ -3616,7 +3908,11 @@ mod tests {
         record_id: &str,
     ) {
         store
-            .enqueue_render(project_id.to_string(), Some(vec![segment_id.to_string()]))
+            .enqueue_render(
+                project_id.to_string(),
+                Some(vec![segment_id.to_string()]),
+                &RecordScope::anonymous(),
+            )
             .await
             .expect("enqueue should succeed")
             .expect("project should exist");
@@ -3633,7 +3929,7 @@ mod tests {
     async fn audio_goes_stale_on_edits_and_survives_reorder() {
         let (store, root) = new_store("studio-render-state").await;
         let created = store
-            .create_project(narration("Harbour"))
+            .create_project(narration("Harbour"), &TenantScope::anonymous())
             .await
             .expect("project should be created");
         let (first, second) = (
@@ -3653,7 +3949,11 @@ mod tests {
         );
 
         let reordered = store
-            .reorder_segments(created.id.clone(), vec![second.clone(), first.clone()])
+            .reorder_segments(
+                created.id.clone(),
+                vec![second.clone(), first.clone()],
+                &RecordScope::anonymous(),
+            )
             .await
             .expect("reorder should succeed")
             .expect("project should exist");
@@ -3666,12 +3966,14 @@ mod tests {
             Some("take-1")
         );
 
+        let local = RecordScope::anonymous();
         let edit = |text: &str| {
             store.update_segment(
                 created.id.clone(),
                 first.clone(),
                 Some(text.to_string()),
                 None,
+                &local,
             )
         };
         let edited = edit("The harbour woke early.").await.unwrap().unwrap();
@@ -3693,6 +3995,7 @@ mod tests {
                     speaker: Some(Some(speaker.to_string())),
                     ..UpdateStudioProjectRecord::default()
                 },
+                &local,
             )
         };
         let revoiced = set_speaker("am_adam").await.unwrap().unwrap();
@@ -3711,6 +4014,7 @@ mod tests {
                     replacement_text: "har-bur".to_string(),
                     locale: None,
                 },
+                &RecordScope::anonymous(),
             )
             .await
             .unwrap()
@@ -3718,7 +4022,7 @@ mod tests {
         let current = project(&store, &created.id).await;
         assert_eq!(state_of(&current, &first), StudioSegmentRenderState::Stale);
         store
-            .delete_project_pronunciation(created.id.clone(), rule.id)
+            .delete_project_pronunciation(created.id.clone(), rule.id, &RecordScope::anonymous())
             .await
             .unwrap();
         let current = project(&store, &created.id).await;
@@ -3738,6 +4042,7 @@ mod tests {
                     speaker: Some("bm_george".to_string()),
                     saved_voice_id: None,
                 })),
+                &RecordScope::anonymous(),
             )
             .await
             .unwrap()
@@ -3747,7 +4052,13 @@ mod tests {
             StudioSegmentRenderState::Stale
         );
         let project_voice = store
-            .update_segment(created.id.clone(), first.clone(), None, Some(None))
+            .update_segment(
+                created.id.clone(),
+                first.clone(),
+                None,
+                Some(None),
+                &RecordScope::anonymous(),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -3757,14 +4068,23 @@ mod tests {
         );
         assert_eq!(project_voice.segments[1].speaker, None);
 
-        let (summaries, _) = store.list_projects_page(10, None).await.unwrap();
+        let (summaries, _) = store
+            .list_projects_page(10, None, &RecordScope::anonymous())
+            .await
+            .unwrap();
         let summary = &summaries[0];
         assert_eq!(summary.segment_count, 2);
         assert_eq!(summary.rendered_segment_count, 1);
         assert_eq!(summary.stale_segment_count, 0);
         assert_eq!(summary.audio_duration_secs, 2.5);
-        let created_empty = store.create_project(narration("Empty")).await.unwrap();
-        let (summaries, _) = store.list_projects_page(10, None).await.unwrap();
+        let created_empty = store
+            .create_project(narration("Empty"), &TenantScope::anonymous())
+            .await
+            .unwrap();
+        let (summaries, _) = store
+            .list_projects_page(10, None, &RecordScope::anonymous())
+            .await
+            .unwrap();
         let empty = summaries
             .iter()
             .find(|summary| summary.id == created_empty.id)
@@ -3777,14 +4097,17 @@ mod tests {
     #[tokio::test]
     async fn render_queue_runs_in_order_and_cancel_leaves_the_running_paragraph() {
         let (store, root) = new_store("studio-render-queue").await;
-        let created = store.create_project(narration("Queue")).await.unwrap();
+        let created = store
+            .create_project(narration("Queue"), &TenantScope::anonymous())
+            .await
+            .unwrap();
         let (first, second) = (
             created.segments[0].id.clone(),
             created.segments[1].id.clone(),
         );
 
         let job = store
-            .enqueue_render(created.id.clone(), None)
+            .enqueue_render(created.id.clone(), None, &RecordScope::anonymous())
             .await
             .unwrap()
             .unwrap();
@@ -3797,7 +4120,7 @@ mod tests {
         );
         assert!(
             store
-                .enqueue_render(created.id.clone(), None)
+                .enqueue_render(created.id.clone(), None, &RecordScope::anonymous())
                 .await
                 .is_err(),
             "nothing is left to queue"
@@ -3806,7 +4129,11 @@ mod tests {
         let claim = store.claim_next_render().await.unwrap().unwrap();
         assert_eq!(claim.segment_id, first);
         let cancelled = store
-            .cancel_render_job(created.id.clone(), job.id.clone())
+            .cancel_render_job(
+                created.id.clone(),
+                job.id.clone(),
+                &RecordScope::anonymous(),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -3838,9 +4165,12 @@ mod tests {
     #[tokio::test]
     async fn a_restart_requeues_the_paragraph_of_an_active_job() {
         let (store, root) = new_store("studio-render-restart").await;
-        let created = store.create_project(narration("Restart")).await.unwrap();
+        let created = store
+            .create_project(narration("Restart"), &TenantScope::anonymous())
+            .await
+            .unwrap();
         store
-            .enqueue_render(created.id.clone(), None)
+            .enqueue_render(created.id.clone(), None, &RecordScope::anonymous())
             .await
             .unwrap();
         let claim = store.claim_next_render().await.unwrap().unwrap();
@@ -3855,13 +4185,16 @@ mod tests {
     #[tokio::test]
     async fn failures_finish_the_job_as_failed_and_an_edit_clears_them() {
         let (store, root) = new_store("studio-render-failure").await;
-        let created = store.create_project(narration("Failure")).await.unwrap();
+        let created = store
+            .create_project(narration("Failure"), &TenantScope::anonymous())
+            .await
+            .unwrap();
         let (first, second) = (
             created.segments[0].id.clone(),
             created.segments[1].id.clone(),
         );
         let job = store
-            .enqueue_render(created.id.clone(), None)
+            .enqueue_render(created.id.clone(), None, &RecordScope::anonymous())
             .await
             .unwrap()
             .unwrap();
@@ -3874,8 +4207,9 @@ mod tests {
         assert!(store.claim_next_render().await.unwrap().is_none());
 
         let jobs = store
-            .list_project_render_jobs(created.id.clone())
+            .list_project_render_jobs(created.id.clone(), &RecordScope::anonymous())
             .await
+            .unwrap()
             .unwrap();
         let finished = jobs
             .iter()
@@ -3901,6 +4235,7 @@ mod tests {
                 first.clone(),
                 Some("New words.".to_string()),
                 None,
+                &RecordScope::anonymous(),
             )
             .await
             .unwrap()
@@ -3917,11 +4252,11 @@ mod tests {
     async fn a_missing_model_fails_the_rest_of_the_job_at_once() {
         let (store, root) = new_store("studio-render-job-failure").await;
         let created = store
-            .create_project(narration("Missing model"))
+            .create_project(narration("Missing model"), &TenantScope::anonymous())
             .await
             .unwrap();
         let job = store
-            .enqueue_render(created.id.clone(), None)
+            .enqueue_render(created.id.clone(), None, &RecordScope::anonymous())
             .await
             .unwrap()
             .unwrap();
@@ -3934,8 +4269,9 @@ mod tests {
 
         assert!(store.claim_next_render().await.unwrap().is_none());
         let jobs = store
-            .list_project_render_jobs(created.id.clone())
+            .list_project_render_jobs(created.id.clone(), &RecordScope::anonymous())
             .await
+            .unwrap()
             .unwrap();
         let finished = jobs
             .iter()
@@ -3952,7 +4288,10 @@ mod tests {
     #[tokio::test]
     async fn replaced_and_orphaned_takes_are_released() {
         let (store, root) = new_store("studio-render-release").await;
-        let created = store.create_project(narration("Takes")).await.unwrap();
+        let created = store
+            .create_project(narration("Takes"), &TenantScope::anonymous())
+            .await
+            .unwrap();
         let (first, second) = (
             created.segments[0].id.clone(),
             created.segments[1].id.clone(),
@@ -3960,7 +4299,11 @@ mod tests {
         render_now(&store, &created.id, &first, "take-1").await;
 
         store
-            .enqueue_render(created.id.clone(), Some(vec![first.clone()]))
+            .enqueue_render(
+                created.id.clone(),
+                Some(vec![first.clone()]),
+                &RecordScope::anonymous(),
+            )
             .await
             .unwrap();
         let claim = store.claim_next_render().await.unwrap().unwrap();
@@ -3970,23 +4313,40 @@ mod tests {
         );
 
         store
-            .enqueue_render(created.id.clone(), Some(vec![second.clone()]))
+            .enqueue_render(
+                created.id.clone(),
+                Some(vec![second.clone()]),
+                &RecordScope::anonymous(),
+            )
             .await
             .unwrap();
         let claim = store.claim_next_render().await.unwrap().unwrap();
         let deleted = store
-            .delete_segment(created.id.clone(), second.clone())
+            .delete_segment(
+                created.id.clone(),
+                second.clone(),
+                &RecordScope::anonymous(),
+            )
             .await
             .unwrap()
             .unwrap();
-        assert!(deleted.released_speech_record_ids.is_empty());
+        assert!(deleted.released.speech_record_ids.is_empty());
         assert_eq!(
             complete(&store, &claim, "take-3").await,
             vec!["take-3".to_string()]
         );
 
-        let released = store.delete_project(created.id.clone()).await.unwrap();
-        assert_eq!(released, Some(vec!["take-2".to_string()]));
+        let released = store
+            .delete_project(created.id.clone(), &RecordScope::anonymous())
+            .await
+            .unwrap();
+        assert_eq!(
+            released,
+            Some(ReleasedStudioAudio {
+                owner: TenantScope::anonymous(),
+                speech_record_ids: vec!["take-2".to_string()],
+            })
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -3994,7 +4354,10 @@ mod tests {
     #[tokio::test]
     async fn audio_from_before_fingerprints_is_stamped_once() {
         let (store, root) = new_store("studio-render-stamp").await;
-        let created = store.create_project(narration("Legacy")).await.unwrap();
+        let created = store
+            .create_project(narration("Legacy"), &TenantScope::anonymous())
+            .await
+            .unwrap();
         let first = created.segments[0].id.clone();
         insert_speech_record(&store, "legacy-take").await;
         let db = store.db.connection().await.unwrap();
@@ -4017,6 +4380,7 @@ mod tests {
                     speaker: Some(Some("am_adam".to_string())),
                     ..UpdateStudioProjectRecord::default()
                 },
+                &RecordScope::anonymous(),
             )
             .await
             .unwrap()

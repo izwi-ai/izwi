@@ -5010,7 +5010,7 @@ async fn studio_render_jobs_are_server_owned_and_export_refuses_unrendered_audio
     assert_eq!(read_json(meta).await["default_export_format"], "wav");
     assert!(state
         .studio_store
-        .get_project_meta(project_id.clone())
+        .get_project_meta(project_id.clone(), &RecordScope::anonymous())
         .await
         .unwrap()
         .is_none());

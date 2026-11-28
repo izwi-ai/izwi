@@ -363,6 +363,7 @@ pub mod studio_projects {
         pub speaker: Option<String>,
         pub saved_voice_id: Option<String>,
         pub speed: Option<f64>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -383,6 +384,7 @@ pub mod studio_project_segments {
         pub saved_voice_id: Option<String>,
         pub speech_record_id: Option<String>,
         pub updated_at: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -399,6 +401,7 @@ pub mod studio_project_folders {
         pub name: String,
         pub parent_id: Option<String>,
         pub sort_order: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -415,6 +418,7 @@ pub mod studio_project_meta {
         pub default_export_format: String,
         pub last_render_job_id: Option<String>,
         pub last_rendered_at: Option<i64>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -432,6 +436,7 @@ pub mod studio_project_pronunciations {
         pub locale: Option<String>,
         pub created_at: i64,
         pub updated_at: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -447,6 +452,7 @@ pub mod studio_project_snapshots {
         pub created_at: i64,
         pub label: Option<String>,
         pub project_json: String,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -464,6 +470,7 @@ pub mod studio_project_render_jobs {
         pub status: String,
         pub error_message: Option<String>,
         pub queued_segment_ids_json: String,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }

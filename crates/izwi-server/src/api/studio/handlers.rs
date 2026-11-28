@@ -1,27 +1,28 @@
 use axum::{
     body::Body,
-    extract::{Json, Path, Query, State},
+    extract::{Extension, Json, Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
+use crate::api::request_context::RequestContext;
 use crate::error::{ApiError, ApiJson};
 use crate::speech_history_store::{SpeechRouteKind, StoredSpeechAudio};
 use crate::state::AppState;
 use crate::studio_project_store::{
     segment_render_input, NewStudioProjectFolderRecord, NewStudioProjectPronunciationRecord,
     NewStudioProjectRecord, NewStudioProjectSegment, NewStudioProjectSnapshotRecord,
-    StudioProjectChange, StudioProjectExportFormat, StudioProjectFolderRecord,
+    ReleasedStudioAudio, StudioProjectChange, StudioProjectExportFormat, StudioProjectFolderRecord,
     StudioProjectListCursor, StudioProjectMetaRecord, StudioProjectPronunciationRecord,
     StudioProjectRecord, StudioProjectRenderJobRecord, StudioProjectRenderJobStatus,
     StudioProjectSegmentRecord, StudioProjectSnapshotRecord, StudioProjectSummary,
     StudioProjectVoiceMode, StudioSegmentVoiceOverride, UpdateStudioProjectRecord,
     UpsertStudioProjectMetaRecord,
 };
-use crate::tenancy::RecordScope;
+use crate::tenancy::{self, RecordScope};
 use izwi_audio_codec::{AudioFormat, EncoderOptions};
 use izwi_core::audio::resample_mono_high_quality;
 use izwi_core::parse_tts_model_variant;
@@ -208,13 +209,14 @@ pub struct UpdateStudioProjectRenderJobRequest {
 
 pub async fn list_studio_projects(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(query): Query<CursorPaginationQuery>,
 ) -> Result<Json<StudioProjectListResponse>, ApiError> {
     let limit = query.resolved_limit(PROJECT_LIST_LIMIT, 500);
     let cursor = query.decode_cursor::<StudioProjectListCursor>()?;
     let (projects, next_cursor) = state
         .studio_store
-        .list_projects_page(limit, cursor)
+        .list_projects_page(limit, cursor, &RecordScope::own(&ctx))
         .await
         .map_err(map_store_error)?;
     let has_more = next_cursor.is_some();
@@ -230,10 +232,11 @@ pub async fn list_studio_projects(
 
 pub async fn list_studio_project_folders(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
 ) -> Result<Json<StudioProjectFolderListResponse>, ApiError> {
     let folders = state
         .studio_store
-        .list_folders()
+        .list_folders(&RecordScope::own(&ctx))
         .await
         .map_err(map_store_error)?;
     Ok(Json(StudioProjectFolderListResponse { folders }))
@@ -241,16 +244,20 @@ pub async fn list_studio_project_folders(
 
 pub async fn create_studio_project_folder(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<CreateStudioProjectFolderRequest>,
 ) -> Result<Json<StudioProjectFolderRecord>, ApiError> {
     let name = required_trimmed(Some(req.name.as_str()), "name")?;
     let folder = state
         .studio_store
-        .create_folder(NewStudioProjectFolderRecord {
-            name,
-            parent_id: normalize_optional_trimmed(req.parent_id),
-            sort_order: req.sort_order,
-        })
+        .create_folder(
+            NewStudioProjectFolderRecord {
+                name,
+                parent_id: normalize_optional_trimmed(req.parent_id),
+                sort_order: req.sort_order,
+            },
+            &tenancy::owner(&ctx),
+        )
         .await
         .map_err(map_store_error)?;
     Ok(Json(folder))
@@ -258,11 +265,13 @@ pub async fn create_studio_project_folder(
 
 pub async fn get_studio_project_meta(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
 ) -> Result<Json<StudioProjectMetaRecord>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     if let Some(meta) = state
         .studio_store
-        .get_project_meta(project_id.clone())
+        .get_project_meta(project_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
     {
@@ -270,7 +279,7 @@ pub async fn get_studio_project_meta(
     }
     state
         .studio_store
-        .get_project(project_id.clone())
+        .get_project(project_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -286,6 +295,7 @@ pub async fn get_studio_project_meta(
 
 pub async fn upsert_studio_project_meta(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<UpsertStudioProjectMetaRequest>,
 ) -> Result<Json<StudioProjectMetaRecord>, ApiError> {
@@ -325,6 +335,7 @@ pub async fn upsert_studio_project_meta(
                 last_render_job_id: last_render_job_id_update,
                 last_rendered_at: last_rendered_at_update,
             },
+            &RecordScope::reachable(&ctx),
         )
         .await
         .map_err(map_store_error)?
@@ -334,18 +345,21 @@ pub async fn upsert_studio_project_meta(
 
 pub async fn list_studio_project_pronunciations(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
 ) -> Result<Json<StudioProjectPronunciationListResponse>, ApiError> {
     let entries = state
         .studio_store
-        .list_project_pronunciations(project_id)
+        .list_project_pronunciations(project_id, &RecordScope::reachable(&ctx))
         .await
-        .map_err(map_store_error)?;
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
     Ok(Json(StudioProjectPronunciationListResponse { entries }))
 }
 
 pub async fn create_studio_project_pronunciation(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<CreateStudioProjectPronunciationRequest>,
 ) -> Result<Json<StudioProjectPronunciationRecord>, ApiError> {
@@ -361,6 +375,7 @@ pub async fn create_studio_project_pronunciation(
                 replacement_text,
                 locale: normalize_optional_trimmed(req.locale),
             },
+            &RecordScope::reachable(&ctx),
         )
         .await
         .map_err(map_store_error)?
@@ -370,11 +385,16 @@ pub async fn create_studio_project_pronunciation(
 
 pub async fn delete_studio_project_pronunciation(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, pronunciation_id)): Path<(String, String)>,
 ) -> Result<Json<DeleteStudioProjectPronunciationResponse>, ApiError> {
     let deleted = state
         .studio_store
-        .delete_project_pronunciation(project_id, pronunciation_id.clone())
+        .delete_project_pronunciation(
+            project_id,
+            pronunciation_id.clone(),
+            &RecordScope::reachable(&ctx),
+        )
         .await
         .map_err(map_store_error)?;
     if !deleted {
@@ -390,18 +410,21 @@ pub async fn delete_studio_project_pronunciation(
 
 pub async fn list_studio_project_snapshots(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
 ) -> Result<Json<StudioProjectSnapshotListResponse>, ApiError> {
     let snapshots = state
         .studio_store
-        .list_project_snapshots(project_id)
+        .list_project_snapshots(project_id, &RecordScope::reachable(&ctx))
         .await
-        .map_err(map_store_error)?;
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
     Ok(Json(StudioProjectSnapshotListResponse { snapshots }))
 }
 
 pub async fn create_studio_project_snapshot(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<CreateStudioProjectSnapshotRequest>,
 ) -> Result<Json<StudioProjectSnapshotRecord>, ApiError> {
@@ -412,6 +435,7 @@ pub async fn create_studio_project_snapshot(
             NewStudioProjectSnapshotRecord {
                 label: normalize_optional_trimmed(req.label),
             },
+            &RecordScope::reachable(&ctx),
         )
         .await
         .map_err(map_store_error)?
@@ -419,40 +443,75 @@ pub async fn create_studio_project_snapshot(
     Ok(Json(snapshot))
 }
 
+/// Restore a snapshot. Every saved voice it names must be one the
+/// project's tenant can use, as when the project's voice is changed.
 pub async fn restore_studio_project_snapshot(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, snapshot_id)): Path<(String, String)>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
-    let project = state
+    let scope = RecordScope::reachable(&ctx);
+    let not_found = || ApiError::not_found("Studio project snapshot not found");
+    let snapshot = state
         .studio_store
-        .restore_project_snapshot(project_id, snapshot_id)
+        .get_project_snapshot(project_id.clone(), snapshot_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
-        .ok_or_else(|| ApiError::not_found("Studio project snapshot not found"))?;
+        .ok_or_else(not_found)?;
+    let voices = project_scope(&snapshot)?;
+    let saved_voice_ids = std::iter::once(&snapshot.saved_voice_id)
+        .chain(
+            snapshot
+                .segments
+                .iter()
+                .map(|segment| &segment.saved_voice_id),
+        )
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    for voice_id in saved_voice_ids {
+        let in_reach = state
+            .saved_voice_store
+            .get_voice(voice_id.clone(), &voices)
+            .await
+            .map_err(map_saved_voice_store_error)?
+            .is_some();
+        if !in_reach {
+            return Err(ApiError::not_found("Saved voice not found"));
+        }
+    }
+    let project = state
+        .studio_store
+        .restore_project_snapshot(project_id, snapshot_id, &scope)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(not_found)?;
     Ok(Json(project))
 }
 
 pub async fn list_studio_project_render_jobs(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
 ) -> Result<Json<StudioProjectRenderJobListResponse>, ApiError> {
     let jobs = state
         .studio_store
-        .list_project_render_jobs(project_id)
+        .list_project_render_jobs(project_id, &RecordScope::reachable(&ctx))
         .await
-        .map_err(map_store_error)?;
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
     Ok(Json(StudioProjectRenderJobListResponse { jobs }))
 }
 
 pub async fn create_studio_project_render_job(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<CreateStudioProjectRenderJobRequest>,
 ) -> Result<Json<StudioProjectRenderJobRecord>, ApiError> {
     let segment_ids = req.segment_ids.filter(|ids| !ids.is_empty());
     let job = state
         .studio_store
-        .enqueue_render(project_id, segment_ids)
+        .enqueue_render(project_id, segment_ids, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -463,6 +522,7 @@ pub async fn create_studio_project_render_job(
 /// The server runs render jobs; a client can only cancel one.
 pub async fn update_studio_project_render_job(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, job_id)): Path<(String, String)>,
     ApiJson(req): ApiJson<UpdateStudioProjectRenderJobRequest>,
 ) -> Result<Json<StudioProjectRenderJobRecord>, ApiError> {
@@ -473,7 +533,7 @@ pub async fn update_studio_project_render_job(
     }
     let job = state
         .studio_store
-        .cancel_render_job(project_id, job_id)
+        .cancel_render_job(project_id, job_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project render job not found"))?;
@@ -482,6 +542,7 @@ pub async fn update_studio_project_render_job(
 
 pub async fn create_studio_project(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<CreateStudioProjectRequest>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
     let req = normalize_create_request(req);
@@ -494,10 +555,11 @@ pub async fn create_studio_project(
             StudioProjectVoiceMode::BuiltIn
         }
     });
+    let owner = tenancy::owner(&ctx);
 
     validate_project_voice_state(
         &state,
-        &STUDIO_VOICE_SCOPE,
+        &RecordScope::Tenant(owner.clone()),
         model_id.as_str(),
         voice_mode,
         req.speaker.as_deref(),
@@ -518,32 +580,35 @@ pub async fn create_studio_project(
 
     let project = state
         .studio_store
-        .create_project(NewStudioProjectRecord {
-            name: req
-                .name
-                .unwrap_or_else(|| default_project_name(source_text.as_str())),
-            source_filename: req.source_filename,
-            source_text,
-            model_id: Some(model_id.clone()),
-            voice_mode,
-            speaker: project_speaker.clone(),
-            saved_voice_id: project_saved_voice_id.clone(),
-            speed: req.speed.map(f64::from),
-            segments: chunks
-                .into_iter()
-                .enumerate()
-                .map(|(position, text)| NewStudioProjectSegment {
-                    position,
-                    text,
-                    // Keep segment settings unset at creation so project-level
-                    // model/voice defaults continue to apply globally.
-                    model_id: None,
-                    voice_mode: None,
-                    speaker: None,
-                    saved_voice_id: None,
-                })
-                .collect(),
-        })
+        .create_project(
+            NewStudioProjectRecord {
+                name: req
+                    .name
+                    .unwrap_or_else(|| default_project_name(source_text.as_str())),
+                source_filename: req.source_filename,
+                source_text,
+                model_id: Some(model_id.clone()),
+                voice_mode,
+                speaker: project_speaker.clone(),
+                saved_voice_id: project_saved_voice_id.clone(),
+                speed: req.speed.map(f64::from),
+                segments: chunks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(position, text)| NewStudioProjectSegment {
+                        position,
+                        text,
+                        // Keep segment settings unset at creation so project-level
+                        // model/voice defaults continue to apply globally.
+                        model_id: None,
+                        voice_mode: None,
+                        speaker: None,
+                        saved_voice_id: None,
+                    })
+                    .collect(),
+            },
+            &owner,
+        )
         .await
         .map_err(map_store_error)?;
 
@@ -552,11 +617,12 @@ pub async fn create_studio_project(
 
 pub async fn get_studio_project(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
     let project = state
         .studio_store
-        .get_project(project_id)
+        .get_project(project_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -565,11 +631,12 @@ pub async fn get_studio_project(
 
 pub async fn get_studio_project_segment(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, segment_id)): Path<(String, String)>,
 ) -> Result<Json<StudioProjectSegmentRecord>, ApiError> {
     let project = state
         .studio_store
-        .get_project(project_id)
+        .get_project(project_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -583,12 +650,14 @@ pub async fn get_studio_project_segment(
 
 pub async fn update_studio_project(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<UpdateStudioProjectRequest>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     let existing = state
         .studio_store
-        .get_project(project_id.clone())
+        .get_project(project_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -618,7 +687,7 @@ pub async fn update_studio_project(
     if voice_changed {
         validate_project_voice_state(
             &state,
-            &STUDIO_VOICE_SCOPE,
+            &project_scope(&existing)?,
             next_model_id.as_str(),
             next_voice_mode,
             next_speaker.as_deref(),
@@ -659,6 +728,7 @@ pub async fn update_studio_project(
                 )),
                 speed,
             },
+            &scope,
         )
         .await
         .map_err(map_store_error)?
@@ -669,6 +739,7 @@ pub async fn update_studio_project(
 
 pub async fn update_studio_project_segment(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, segment_id)): Path<(String, String)>,
     ApiJson(req): ApiJson<UpdateStudioProjectSegmentRequest>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
@@ -690,9 +761,10 @@ pub async fn update_studio_project_segment(
         ));
     }
 
+    let scope = RecordScope::reachable(&ctx);
     let project = state
         .studio_store
-        .get_project(project_id.clone())
+        .get_project(project_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -734,7 +806,7 @@ pub async fn update_studio_project_segment(
             .or_else(|| project.saved_voice_id.clone());
         validate_project_voice_state(
             &state,
-            &STUDIO_VOICE_SCOPE,
+            &project_scope(&project)?,
             resolved_model_id.as_str(),
             voice_mode,
             resolved_speaker.as_deref(),
@@ -753,7 +825,7 @@ pub async fn update_studio_project_segment(
 
     let project = state
         .studio_store
-        .update_segment(project_id, segment_id, text_update, voice_update)
+        .update_segment(project_id, segment_id, text_update, voice_update, &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project segment not found"))?;
@@ -762,15 +834,17 @@ pub async fn update_studio_project_segment(
 
 pub async fn create_studio_project_segment(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<CreateStudioProjectSegmentRequest>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
     let text = required_trimmed(Some(req.text.as_str()), "text")?;
     let after_segment_id = normalize_optional_trimmed(req.after_segment_id);
 
+    let scope = RecordScope::reachable(&ctx);
     let existing = state
         .studio_store
-        .get_project(project_id.clone())
+        .get_project(project_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -789,7 +863,7 @@ pub async fn create_studio_project_segment(
 
     let project = state
         .studio_store
-        .insert_segment(project_id, after_segment_id, text)
+        .insert_segment(project_id, after_segment_id, text, &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -799,6 +873,7 @@ pub async fn create_studio_project_segment(
 
 pub async fn split_studio_project_segment(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, segment_id)): Path<(String, String)>,
     ApiJson(req): ApiJson<SplitStudioProjectSegmentRequest>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
@@ -807,7 +882,13 @@ pub async fn split_studio_project_segment(
 
     let project = state
         .studio_store
-        .split_segment(project_id, segment_id, before_text, after_text)
+        .split_segment(
+            project_id,
+            segment_id,
+            before_text,
+            after_text,
+            &RecordScope::reachable(&ctx),
+        )
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project segment not found"))?;
@@ -817,11 +898,12 @@ pub async fn split_studio_project_segment(
 
 pub async fn merge_studio_project_segment_with_next(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, segment_id)): Path<(String, String)>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
     let change = state
         .studio_store
-        .merge_segment_with_next(project_id, segment_id)
+        .merge_segment_with_next(project_id, segment_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project segment could not be merged"))?;
@@ -831,6 +913,7 @@ pub async fn merge_studio_project_segment_with_next(
 
 pub async fn reorder_studio_project_segments(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<ReorderStudioProjectSegmentsRequest>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
@@ -841,7 +924,11 @@ pub async fn reorder_studio_project_segments(
     }
     let project = state
         .studio_store
-        .reorder_segments(project_id, req.ordered_segment_ids)
+        .reorder_segments(
+            project_id,
+            req.ordered_segment_ids,
+            &RecordScope::reachable(&ctx),
+        )
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -850,6 +937,7 @@ pub async fn reorder_studio_project_segments(
 
 pub async fn bulk_delete_studio_project_segments(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
     ApiJson(req): ApiJson<BulkDeleteStudioProjectSegmentsRequest>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
@@ -860,7 +948,7 @@ pub async fn bulk_delete_studio_project_segments(
     }
     let change = state
         .studio_store
-        .delete_segments(project_id, req.segment_ids)
+        .delete_segments(project_id, req.segment_ids, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -869,11 +957,12 @@ pub async fn bulk_delete_studio_project_segments(
 
 pub async fn delete_studio_project_segment(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, segment_id)): Path<(String, String)>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
     let change = state
         .studio_store
-        .delete_segment(project_id, segment_id)
+        .delete_segment(project_id, segment_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project segment not found"))?;
@@ -884,18 +973,20 @@ pub async fn delete_studio_project_segment(
 /// Queue one segment, rendered or not ("render again").
 pub async fn render_studio_project_segment(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, segment_id)): Path<(String, String)>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     state
         .studio_store
-        .enqueue_render(project_id.clone(), Some(vec![segment_id]))
+        .enqueue_render(project_id.clone(), Some(vec![segment_id]), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
     state.studio_render_wake.notify_one();
     let project = state
         .studio_store
-        .get_project(project_id)
+        .get_project(project_id, &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -904,11 +995,12 @@ pub async fn render_studio_project_segment(
 
 pub async fn get_studio_project_segment_audio(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path((project_id, segment_id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let project = state
         .studio_store
-        .get_project(project_id)
+        .get_project(project_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -920,7 +1012,7 @@ pub async fn get_studio_project_segment_audio(
         .speech_record_id
         .clone()
         .ok_or_else(|| ApiError::not_found("This paragraph has no audio yet."))?;
-    let audio = load_segment_audio(&state, &record_id)
+    let audio = load_segment_audio(&state, &project, &record_id)
         .await?
         .ok_or_else(|| ApiError::not_found("This paragraph has no audio yet."))?;
     Ok(audio_response(audio, false))
@@ -928,6 +1020,7 @@ pub async fn get_studio_project_segment_audio(
 
 pub async fn get_studio_project_audio(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
     Query(query): Query<ProjectAudioQuery>,
 ) -> Result<Response, ApiError> {
@@ -938,17 +1031,19 @@ pub async fn get_studio_project_audio(
             "`pause_ms` can be at most {MAX_EXPORT_PAUSE_MS}."
         )));
     }
+    let scope = RecordScope::reachable(&ctx);
     let project = state
         .studio_store
-        .get_project(project_id.clone())
+        .get_project(project_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
     let pronunciations = state
         .studio_store
-        .list_project_pronunciations(project_id)
+        .list_project_pronunciations(project_id, &scope)
         .await
-        .map_err(map_store_error)?;
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
 
     let segments_for_export = match parse_segment_filter(query.segment_ids.as_deref()) {
         Some(filter) => {
@@ -1011,7 +1106,7 @@ pub async fn get_studio_project_audio(
     let mut takes = Vec::with_capacity(segments_for_export.len());
     for segment in &segments_for_export {
         let record_id = segment.speech_record_id.as_deref().unwrap_or_default();
-        let audio = load_segment_audio(&state, record_id)
+        let audio = load_segment_audio(&state, &project, record_id)
             .await?
             .ok_or_else(|| {
                 ApiError::bad_request(format!(
@@ -1125,15 +1220,18 @@ fn wav_sample_rate(bytes: &[u8]) -> Result<u32, ApiError> {
 }
 
 /// A segment's audio: a Studio record, or a text-to-speech record for
-/// projects rendered before Studio had its own.
+/// projects rendered before Studio had its own; either of the project's
+/// tenant's.
 async fn load_segment_audio(
     state: &AppState,
+    project: &StudioProjectRecord,
     record_id: &str,
 ) -> Result<Option<StoredSpeechAudio>, ApiError> {
+    let records = project_scope(project)?;
     for route_kind in [SpeechRouteKind::Studio, SpeechRouteKind::TextToSpeech] {
         if let Some(audio) = state
             .speech_history_store
-            .get_audio(route_kind, record_id.to_string(), &RecordScope::All)
+            .get_audio(route_kind, record_id.to_string(), &records)
             .await
             .map_err(map_speech_store_error)?
         {
@@ -1148,21 +1246,18 @@ async fn apply_project_change(
     state: &AppState,
     change: StudioProjectChange,
 ) -> StudioProjectRecord {
-    release_studio_audio(state, change.released_speech_record_ids).await;
+    release_studio_audio(state, change.released).await;
     change.project
 }
 
 /// Delete Studio audio no segment references. Text-to-speech records from
 /// before Studio had its own stay in that history, where they're listed.
-pub(super) async fn release_studio_audio(state: &AppState, record_ids: Vec<String>) {
-    for record_id in record_ids {
+pub(super) async fn release_studio_audio(state: &AppState, released: ReleasedStudioAudio) {
+    let records = RecordScope::Tenant(released.owner);
+    for record_id in released.speech_record_ids {
         if let Err(err) = state
             .speech_history_store
-            .delete_record(
-                SpeechRouteKind::Studio,
-                record_id.clone(),
-                &RecordScope::All,
-            )
+            .delete_record(SpeechRouteKind::Studio, record_id.clone(), &records)
             .await
         {
             tracing::warn!(record_id = %record_id, error = %err, "Failed to delete released Studio audio");
@@ -1172,11 +1267,12 @@ pub(super) async fn release_studio_audio(state: &AppState, record_ids: Vec<Strin
 
 pub async fn delete_studio_project(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(project_id): Path<String>,
 ) -> Result<Json<DeleteStudioProjectResponse>, ApiError> {
     let released = state
         .studio_store
-        .delete_project(project_id.clone())
+        .delete_project(project_id.clone(), &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -1216,10 +1312,15 @@ fn normalize_segment_update_request(
     req
 }
 
-/// The saved voices Studio speaks. Studio projects have no tenant yet, so
-/// Studio (its routes and its render worker) resolves saved voices across
-/// every tenant until its own records are kept per tenant.
-pub(super) const STUDIO_VOICE_SCOPE: RecordScope = RecordScope::All;
+/// The scope of a project's tenant, whoever edits it: the saved voices the
+/// project may speak are the ones that tenant can use (its own and the
+/// shared ones), and the speech records of its audio are that tenant's.
+fn project_scope(project: &StudioProjectRecord) -> Result<RecordScope, ApiError> {
+    project
+        .owner()
+        .map(RecordScope::Tenant)
+        .map_err(map_store_error)
+}
 
 /// Checks the model can speak the project's voice: a built-in speaker, or a
 /// saved voice among those `voices` reaches whose recording is still there.
