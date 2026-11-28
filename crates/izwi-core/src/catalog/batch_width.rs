@@ -63,6 +63,7 @@ pub(crate) const CUDA_DEFAULT_WIDTH: usize = 8;
 /// | LFM2 / LFM2.5 / LFM3 | 8 | 8 | 32 | `lfm25_decode_matches_across_batch_widths_on_*`, `lfm25_batch_width_scaling_*` |
 /// | Qwen3.5 | 2 | 8 | 32 | `qwen35_decode_width_parity_and_throughput_*` |
 /// | Qwen3.6, Qwen3.8 | 2 | 2 | 32 | H100 greedy parity and serving matrix (support matrix) |
+/// | Inkling 2 | 2 | 2 | 32 | H100 (real weights): rows batch through the whole-step CUDA graphs, each width's first step checked against the standard batched decode; the expert and row kernels sum a row in a fixed order whatever rows share a call. Throughput grew 5.2x from 1 to 8 streams before the width was raised |
 /// | Qwen3, Qwen3-MoE, Gemma3 | 2 | 2 | 8 | No checkpoint measured |
 /// | Fish Audio Drama 3 (TTS) | 1 | 1 | 8 | Defaults until its row-invariance and throughput evidence |
 /// | Qwen3-ASR, VibeVoice-ASR, Parakeet, Nemotron ASR (decode only) | 2 | 2 | 32 | Unmeasured past 8. H100 (`e8f189691`): Qwen3-ASR and VibeVoice-ASR scaled 2.4–2.9x from 1 to 8 streams, then stayed flat at the width (Qwen3-ASR ~82 audio-s/s); each decode step runs all rows per launch |
@@ -89,6 +90,7 @@ pub(crate) const fn certified_decode_width(family: ModelFamily, backend: Backend
             | ModelFamily::Qwen38Chat
             | ModelFamily::Lfm2Chat
             | ModelFamily::Lfm3Chat
+            | ModelFamily::Inkling2Chat
             | ModelFamily::Qwen3Asr
             | ModelFamily::VibeVoiceAsr
             | ModelFamily::ParakeetAsr

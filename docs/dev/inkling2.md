@@ -167,11 +167,15 @@ capture bit for bit against the eager body on its first two steps; any
 failure turns the graphs off for the process. Where they run, a step
 replaces the one-row stretch graphs.
 
-They are a request, off by default, because nothing has run on a GPU: the
-CUDA build is type-checked, and the same body run eagerly on Metal (no
-capture) decodes the tokens the standard batched decode gives
-(`graphed_steps_decode_what_the_standard_batch_decodes_on_metal`). Load
-admission prices their device memory (640 MiB) when asked for.
+They are on by default on CUDA. On an H100 with the published weights every
+width a serving run reached (1 to 8 rows) passed its check, and they batch
+the rows of a step, which the one-row stretch graphs did not: 30 tok/s at 8
+streams against 12.7. The same body run eagerly on Metal (no capture)
+decodes the tokens the standard batched decode gives
+(`graphed_steps_decode_what_the_standard_batch_decodes_on_metal`). Inkling 2
+decodes up to 32 rows a step on CUDA (`certified_decode_width`). Load
+admission prices the graphs' device memory (1.25 GiB: every padded width up
+to 32 rows retains about 8.5 MB a row, plus the pool).
 
 ## Attention core
 

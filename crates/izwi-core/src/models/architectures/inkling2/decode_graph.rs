@@ -52,11 +52,13 @@ const MIB: u64 = 1024 * 1024;
 /// What the graphs may hold. A kept graph retains its stable inputs (the
 /// stacked convolution histories, about 3.8 MB a row at the published
 /// geometry, and the step buffers) and its outputs (the next histories and
-/// `width x vocab` F32 logits, 0.8 MB a row); the pool holds the widest
-/// step's working set, with the experts' scratch.
+/// `width x vocab` F32 logits, 0.8 MB a row), about 8.5 MB a row: every
+/// padded width up to the CUDA width of 32 rows (1 to 32, 108 rows) takes
+/// about 0.9 GiB. The pool holds the widest step's working set, with the
+/// experts' and the attention splits' scratch.
 pub(crate) const STEP_GRAPH_LIMITS: ShapeGraphLimits = ShapeGraphLimits {
     max_graphs: 12,
-    retained_bytes: 384 * MIB,
+    retained_bytes: 1024 * MIB,
     pool_bytes: 256 * MIB,
 };
 
