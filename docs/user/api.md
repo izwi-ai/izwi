@@ -36,7 +36,7 @@ When `izwi serve` is running:
 | `/v1/jobs/*` | Preview | Durable batch runtime job trace, artifact, cancel, and retry APIs. |
 | `/v1/media*` | Preview | Local media lifecycle APIs with runtime asset registration for uploads. |
 | `/v1/metrics/batch-runtime` | Preview | Durable batch runtime queue, job, stage, and worker telemetry. |
-| `/v1/admin/*` | Preview | Local model-management APIs. Bind carefully on shared hosts. |
+| `/v1/admin/*` | Preview | Local model-management APIs and the tenant scope repair. Bind carefully on shared hosts. |
 | WebSocket realtime routes | Preview | Browser-facing low-latency protocols that may evolve. |
 | `/v1/realtime`, `/v1/realtime/client_secrets` | Preview | OpenAI Realtime API (GA) over WebSocket, served by local models. |
 | `/v1/realtime/media-stream` | Preview | A phone call as a telephony media stream, run as a `/v1/realtime` session. |
@@ -1754,6 +1754,13 @@ revived, so submit a new job instead. Stages and artifacts include IDs,
 capability/model metadata, attempt counts, timing/error fields, media/text
 asset references, and storage keys when available.
 
+A job belongs to the tenant it works for: the tenant whose request created
+it, or the record's tenant for a record's job. Another tenant's job id
+answers `404` on every route above, like an id that names nothing, and
+nothing is cancelled or retried for it. An admin, including the local user
+of a single-user install, reaches every tenant's job. See
+[Multi-tenant servers](/multi-tenant).
+
 A stage is one whole transcription or synthesis job. One that runs longer
 than `IZWI_BATCH_STAGE_TIMEOUT_SECS` (six hours by default, counted from the
 stage's start; `0` disables the limit) is cancelled and retried or failed
@@ -2293,6 +2300,33 @@ Download progress SSE payload:
 ```
 
 Progress `status` can be `downloading`, `completed`, `error`, or `cancelled`.
+
+### Tenant Scope Repair
+
+`POST /v1/admin/tenant-scopes/repair` gives the records still in the
+`anonymous` scope the tenant they already name, as the upgrade to tenant
+scopes did: durable jobs by the tenant their request names, stored artifacts
+by their metadata, and the speech records, transcriptions, text and input
+media a durable job wrote by that job. Run it once every node on a shared
+database runs this release, to place what a node of an earlier release
+wrote ([Multi-tenant servers](/multi-tenant#upgrade-every-node-together)).
+It runs in one transaction, changes nothing on a second run, and answers the
+rows each table moved:
+
+```json
+{
+  "repaired": {
+    "media_assets": 0,
+    "runtime_jobs": 3,
+    "speech_history_records": 2,
+    "text_assets": 1,
+    "transcription_records": 0
+  }
+}
+```
+
+Only an admin may call it (a principal with the `admin` role, or the local
+user of a server that trusts no gateway key); anyone else gets `403`.
 
 ## Realtime WebSocket APIs
 

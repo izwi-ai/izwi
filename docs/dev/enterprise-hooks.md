@@ -126,6 +126,41 @@ acts for that principal:
 - The old `X-Izwi-Gateway-Tenant` header names no tenant on a server. `IZWI_TRUST_GATEWAY_TENANT_HEADER` is
   deprecated; set without a trusted key, the server refuses to start.
 
+## Records and tenants
+
+Every first-party record the server stores belongs to the tenant scope of the principal that made it: chat,
+voice profiles, sessions and observations, onboarding, transcriptions, diarizations, speech history, saved voices
+and consents, Studio projects and folders, media uploads, durable jobs, files and batches
+([Multi-tenant servers](../user/multi-tenant.md) lists the routes). The scope is `anonymous` for the local
+anonymous principal, and otherwise the lowercase hex SHA-256 of the principal's namespace: `tenant:<tenant_id>`,
+or `principal:<id>` for a principal with no tenant. `izwi_hooks::TenantScope::for_tenant(id)` and
+`TenantScope::for_principal(&principal)` compute it, so an implementation never copies the rule. The
+`tenant_id` the server names in media provider metadata (see [Stored records](#stored-records)) is the same
+value.
+
+- A principal lists, counts and searches only its own scope, and creates records in it.
+- A record of another scope answers `404`, the same answer as an id that names nothing, never `403`. The
+  check runs before the route changes, cancels or deletes anything.
+- Work the server does later for a record (a durable stage, a Studio render) acts in that record's scope, and
+  a WebSocket keeps the scope of the caller that opened it.
+- Records stored before records had a scope are `anonymous`, the local anonymous principal's, unless they
+  named their tenant (durable jobs, artifacts, and what a durable job wrote).
+
+Roles:
+
+- **`admin`** (the literal role) reaches every tenant's records by id on every first-party record route: read,
+  download, update, delete, cancel, rerun and retry. Its lists, counts and searches stay in its own scope, and
+  what it adds to another tenant's record (a message, a rerun, a paragraph) belongs to that record's tenant.
+  It also reaches every `/v1/media` object, and only it may create shared voices (`"shared": true`), change
+  the install's analytics preference and call `POST /v1/admin/tenant-scopes/repair` (anyone else gets `403`).
+  A gateway's signed identity carries its roles, so a principal the gateway gives `admin` is an admin
+  on the server too. Give the role only to operator credentials.
+- **The local anonymous principal** (the no-op hook's caller) is an admin only on a server that trusts no
+  gateway key (`IZWI_TRUSTED_GATEWAY_KEY_REFS` unset), where it owns every record, as on a single node. With a
+  trusted key configured it has no admin rights.
+- The other `/v1/admin` routes (models, storage) have no role gate on the server; gate them with the policy
+  hook (`route_group` `model_admin`).
+
 ## WebSocket sessions
 
 A WebSocket's request is not over when its `101` is written. For `/v1/realtime`, `/v1/realtime/media-stream`,
