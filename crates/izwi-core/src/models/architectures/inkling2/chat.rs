@@ -19,7 +19,8 @@ use super::config::CONV_STATES_PER_APPLICATION;
 use super::decode_graph::{CacheKey, GraphCache, GraphKey, GraphRowsContext, Inkling2StepGraph};
 use super::drafter::Inkling2Drafter;
 use super::prompt::{
-    forced_call, json_reply, render_prompt, CONTENT_TEXT, IMAGE_SLOT, JSON_REPLY_GRAMMAR,
+    forced_call, json_reply, opens_text, render_prompt, CONTENT_TEXT, IMAGE_SLOT,
+    JSON_REPLY_GRAMMAR,
 };
 use super::reply::{Inkling2Reply, Inkling2ReplyTokens};
 use super::state::{
@@ -85,7 +86,7 @@ pub fn decode_graph_device_bytes(backend: BackendKind) -> u64 {
         && !crate::kernels::cuda::stretch_graphs::decode_graphs_switched_off()
         && ExpertBackendRequest::from_env().wants_device(backend);
     let stretch = if on { DECODE_GRAPH_DEVICE_BYTES } else { 0 };
-    // The whole-step graphs, when asked for, need the experts there too.
+    // The whole-step graphs, when on, need the experts there too.
     let step = if ExpertBackendRequest::from_env().wants_device(backend) {
         super::decode_graph::step_graph_device_bytes(backend)
     } else {
@@ -990,6 +991,8 @@ impl Inkling2ChatModel {
                     .map(|vision| format!("{:?}", vision.projection_dtype())),
             },
             "max_context_tokens": self.max_context_tokens,
+            "row_kernels": self.device_kind() == BackendKind::Cuda
+                && super::trunk::fused_rows_on(),
             "step_graphs": match &self.step_graph {
                 Ok(graph) => graph.diagnostics(),
                 Err(reason) => serde_json::json!({ "off": reason }),
@@ -1044,7 +1047,7 @@ impl Inkling2ChatModel {
                 "an Inkling 2 prompt with images is prepared with its images".to_string(),
             ));
         }
-        render_prompt(messages, &config.request, &[], json_reply(config))?.encode(&self.tokenizer)
+        render_prompt(messages, &config.request, &[], opens_text(config))?.encode(&self.tokenizer)
     }
 
     /// Whether this checkpoint takes images.
@@ -1107,7 +1110,7 @@ impl Inkling2ChatModel {
                     .to_device(&candle_core::Device::Cpu)?,
             );
         }
-        let prompt_ids = render_prompt(messages, &config.request, &slots, json_reply(config))?
+        let prompt_ids = render_prompt(messages, &config.request, &slots, opens_text(config))?
             .encode(&self.tokenizer)?;
         let image_features = Tensor::cat(&features, 0)?;
         let slot_id = self.config.image_token_id;
@@ -1373,7 +1376,11 @@ impl Inkling2ChatModel {
             generated_ids: Vec::new(),
             sampler: ChatSampler::new(sampling, prompt_ids)
                 .with_json_object_constraint(self.grammar_tokenizer.clone(), turn_ends),
-            reply: Inkling2Reply::new(self.reply_tokens.clone(), forced.as_ref(), json_text),
+            reply: Inkling2Reply::new(
+                self.reply_tokens.clone(),
+                forced.as_ref(),
+                opens_text(config),
+            ),
             max_new_tokens: max_new_tokens.max(1),
             finished: false,
             position: attached,

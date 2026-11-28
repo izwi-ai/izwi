@@ -163,6 +163,19 @@ pub fn json_reply(config: &ChatGenerationConfig) -> bool {
     config.constrain_json_object && config.request.response_prefix.is_empty()
 }
 
+/// Whether the prompt opens the model's text message: for a JSON reply, and
+/// for a turn with thinking switched off and no tools. At thinking effort 0
+/// the model still writes a short thinking message first, which can use up a
+/// small output budget (a chat title's); with tools it keeps the choice of
+/// calling one.
+pub fn opens_text(config: &ChatGenerationConfig) -> bool {
+    let request = &config.request;
+    json_reply(config)
+        || (request.enable_thinking == Some(false)
+            && request.tools.is_empty()
+            && request.response_prefix.is_empty())
+}
+
 /// Grammar of a JSON reply after the text message the prompt opens.
 pub const JSON_REPLY_GRAMMAR: &str = "start: json_0\njson_0: %json {\"type\":\"object\"}\n";
 
@@ -396,13 +409,13 @@ pub fn forced_call(request: &ChatRequestConfig) -> Result<Option<ForcedCall>> {
 /// Renders a conversation. `image_slots` holds the image-token count of
 /// every image the user and tool messages carry, in order; each takes the
 /// place of one image placeholder in their text. With none, placeholders are
-/// plain text. With `json_reply` the prompt opens the model's text message,
-/// which the sampler then holds to one JSON object.
+/// plain text. With `open_text` ([`opens_text`]) the prompt opens the model's
+/// text message, without thinking.
 pub fn render_prompt(
     messages: &[ChatMessage],
     request: &ChatRequestConfig,
     image_slots: &[usize],
-    json_reply: bool,
+    open_text: bool,
 ) -> Result<Inkling2Prompt> {
     if messages.is_empty() {
         return Err(Error::InvalidInput(
@@ -420,7 +433,7 @@ pub fn render_prompt(
     }
     let effort = format!(
         "Thinking effort level: {}",
-        effort_text(thinking_effort(request, json_reply))
+        effort_text(thinking_effort(request, open_text))
     );
     let mut effort_written = false;
     // Names of the calls the latest assistant turn made, for the tool
@@ -486,7 +499,7 @@ pub fn render_prompt(
         prompt.text(name);
         prompt.special(CONTENT_TOOL_JSON);
         prompt.text(json);
-    } else if json_reply {
+    } else if open_text {
         prompt.special(MESSAGE_MODEL);
         prompt.special(CONTENT_TEXT);
     }
@@ -669,6 +682,33 @@ mod tests {
         assert!(json_reply(&config));
         config.request.response_prefix = "<tool_call>\n{\"name\": \"".into();
         assert!(!json_reply(&config));
+    }
+
+    #[test]
+    fn thinking_off_opens_the_text_message_unless_tools_are_offered() {
+        let mut config = ChatGenerationConfig::default();
+        assert!(!opens_text(&config));
+        config.request.enable_thinking = Some(false);
+        assert!(opens_text(&config));
+        let messages = [ChatMessage {
+            role: ChatRole::User,
+            content: "Name this chat.".into(),
+        }];
+        let rendered = render_prompt(&messages, &config.request, &[], opens_text(&config))
+            .unwrap()
+            .rendered();
+        assert!(rendered.ends_with(&format!("{END_MESSAGE}{MESSAGE_MODEL}{CONTENT_TEXT}")));
+        assert!(rendered.contains("Thinking effort level: 0<|end_message|>"));
+
+        // With tools the model keeps the choice of a call.
+        config.request.tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "f", "parameters": {"type": "object"}}
+        })];
+        assert!(!opens_text(&config));
+        config.request.tools.clear();
+        config.request.enable_thinking = None;
+        assert!(!opens_text(&config));
     }
 
     #[test]

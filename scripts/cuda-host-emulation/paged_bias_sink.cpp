@@ -64,13 +64,37 @@ static void __syncthreads() {
 
 #include "../../crates/izwi-core/src/kernels/cuda/paged_bias_sink.cu"
 
-template <class F> static void launch(unsigned blocks, unsigned threads, F f) {
+template <class F> static void launch(unsigned blocks, unsigned splits, unsigned threads, F f) {
   blockDim = {threads, 1, 1};
-  for (unsigned b = 0; b < blocks; ++b) {
-    blockIdx = {b, 0, 0};
+  for (unsigned y = 0; y < splits; ++y) for (unsigned b = 0; b < blocks; ++b) {
+    blockIdx = {b, y, 0};
     std::vector<std::thread> pool;
     for (unsigned t = 0; t < threads; ++t) pool.emplace_back([&, t] { threadIdx = {t, 0, 0}; f(); });
     for (auto& thread : pool) thread.join();
+  }
+}
+
+// The launcher: the splits the longest context the tables can hold takes
+// (`paged_bias_sink::splits`), a block per (row, head, split), then the merge.
+template <class KV, class Kernel>
+static void attend(Kernel kernel, const float* queries, const float* profiles, const float* sinks, const KV* keys,
+                   const KV* values, const unsigned* metadata, float* out, int rows, int span, int heads, int kv_heads,
+                   int page_tokens, int max_blocks, int key_dim, int value_dim, int extent, int capacity_pages,
+                   unsigned window, float scale, unsigned lanes) {
+  unsigned longest = (unsigned)(max_blocks * page_tokens);
+  if (window != 0 && window < longest) longest = window;
+  const unsigned chunk = pbs_split_keys(longest, lanes);
+  const int max_splits = chunk == 0 ? 1 : (int)((longest + chunk - 1) / chunk);
+  std::vector<float> scratch((size_t)rows * heads * max_splits * (value_dim + 2), NAN);
+  launch(rows * heads, max_splits, lanes, [&] {
+    kernel(queries, profiles, sinks, keys, values, metadata, out, scratch.data(), rows, span, heads, kv_heads, page_tokens,
+           max_blocks, key_dim, value_dim, extent, capacity_pages, window, scale, max_splits);
+  });
+  if (max_splits > 1) {
+    launch(rows * heads, 1, lanes, [&] {
+      izwi_pbs_merge(sinks, metadata, scratch.data(), out, rows, span, heads, kv_heads, page_tokens, max_blocks, value_dim,
+                     capacity_pages, window, max_splits);
+    });
   }
 }
 
@@ -117,10 +141,9 @@ template <class KV, class Kernel> static int run(const Case& c, const char* dtyp
   for (auto& s : sinks) s = 3.0f * unit();
   const float scale = 1.0f / std::sqrt((float)c.key_dim);
   std::vector<float> out((size_t)rows * c.heads * c.value_dim, NAN);
-  launch(rows * c.heads, c.lanes, [&] {
-    kernel(queries.data(), profiles.data(), sinks.data(), keys.data(), values.data(), metadata.data(), out.data(), rows, c.span,
-           c.heads, c.kv_heads, c.page_tokens, max_blocks, c.key_dim, c.value_dim, c.extent, c.capacity_pages, c.window, scale);
-  });
+  attend(kernel, queries.data(), profiles.data(), sinks.data(), keys.data(), values.data(), metadata.data(), out.data(), rows,
+         c.span, c.heads, c.kv_heads, c.page_tokens, max_blocks, c.key_dim, c.value_dim, c.extent, c.capacity_pages, c.window,
+         scale, c.lanes);
 
   // Independent evaluation: the visible keys and values gathered dense,
   // every score computed, one softmax over the scores and the sink.
@@ -166,11 +189,9 @@ template <class KV, class Kernel> static int run(const Case& c, const char* dtyp
     one[0] = t.context - later; one[1] = t.offset;
     for (size_t b = 0; b < t.blocks.size(); ++b) one[2 + b] = t.blocks[b];
     std::vector<float> alone((size_t)c.heads * c.value_dim, NAN);
-    launch(c.heads, c.lanes, [&] {
-      kernel(queries.data() + (size_t)row * c.heads * c.key_dim, profiles.data() + (size_t)row * c.heads * c.extent,
-             sinks.data() + (size_t)row * c.heads, keys.data(), values.data(), one.data(), alone.data(), 1, 1, c.heads, c.kv_heads,
-             c.page_tokens, max_blocks, c.key_dim, c.value_dim, c.extent, c.capacity_pages, c.window, scale);
-    });
+    attend(kernel, queries.data() + (size_t)row * c.heads * c.key_dim, profiles.data() + (size_t)row * c.heads * c.extent,
+           sinks.data() + (size_t)row * c.heads, keys.data(), values.data(), one.data(), alone.data(), 1, 1, c.heads, c.kv_heads,
+           c.page_tokens, max_blocks, c.key_dim, c.value_dim, c.extent, c.capacity_pages, c.window, scale, c.lanes);
     differing += std::memcmp(alone.data(), out.data() + (size_t)row * c.heads * c.value_dim, alone.size() * 4) != 0;
   }
   const bool ok = worst <= 1e-5 * peak && peak > 1e-3 && differing == 0;
@@ -210,10 +231,8 @@ static int replay(const char* path) {
       for (size_t i = 0; i < k.size(); ++i) store(k[i], keys[i]);
       for (size_t i = 0; i < v.size(); ++i) store(v[i], values[i]);
       std::vector<float> out(expected.size(), NAN);
-      launch(rows * heads, lanes, [&] {
-        kernel(queries.data(), profiles.data(), sinks.data(), k.data(), v.data(), metadata.data(), out.data(), rows, span, heads,
-               kv_heads, page_tokens, max_blocks, key_dim, value_dim, extent, capacity_pages, window, scale);
-      });
+      attend(kernel, queries.data(), profiles.data(), sinks.data(), k.data(), v.data(), metadata.data(), out.data(), rows, span,
+             heads, kv_heads, page_tokens, max_blocks, key_dim, value_dim, extent, capacity_pages, window, scale, lanes);
       int n = 0;
       for (size_t i = 0; i < out.size(); ++i) n += std::memcmp(&out[i], &expected[i], 4) != 0;
       return n;
@@ -236,6 +255,13 @@ int main(int argc, char** argv) {
   // 20 pages of eight tokens: contexts past one stride of 32 lanes.
   const std::vector<Table> longer = {
       {{12, 3, 17, 0, 9, 5, 14, 1, 19, 7, 2}, 5, 83}, {{4, 16, 8, 11, 6}, 0, 40}, {{13}, 7, 1}};
+  // 64 pages of eight tokens and 48 of 128: contexts of several and of
+  // many splits (ranges wider than the minimum).
+  std::vector<Table> many = {{{}, 3, 400}, {{}, 0, 65}};
+  for (unsigned p = 0; p < 51; ++p) many[0].blocks.push_back((p * 37u) % 64u);
+  for (unsigned p = 0; p < 9; ++p) many[1].blocks.push_back((p * 11u + 5u) % 64u);
+  std::vector<Table> huge = {{{}, 17, 5100}};
+  for (unsigned p = 0; p < 40; ++p) huge[0].blocks.push_back((p * 29u) % 48u);
   const std::vector<Case> cases = {
       {"gqa ragged", 6, 2, 20, 12, 5, 4, 12, 1, 0, 32, ragged},
       {"gqa ragged window", 6, 2, 20, 12, 16, 4, 12, 1, 6, 32, ragged},
@@ -245,6 +271,9 @@ int main(int argc, char** argv) {
       {"prefill span window", 4, 2, 8, 8, 6, 8, 20, 9, 6, 32, {{{12, 3, 17, 0, 9, 5}, 5, 43}}},
       {"sixteen lanes", 4, 2, 24, 300, 30, 8, 20, 1, 0, 16, longer},
       {"one token", 24, 8, 16, 16, 8, 4, 12, 1, 0, 32, {{{5}, 3, 1}}},
+      {"many splits", 4, 2, 16, 16, 24, 8, 64, 1, 0, 32, many},
+      {"many splits window", 4, 2, 16, 16, 24, 8, 64, 3, 300, 32, many},
+      {"wide splits", 2, 1, 8, 8, 16, 128, 48, 1, 0, 32, huge},
   };
   int failures = 0;
   for (const Case& c : cases) {

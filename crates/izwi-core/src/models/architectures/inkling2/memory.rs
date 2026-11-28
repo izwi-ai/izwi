@@ -8,7 +8,7 @@
 //!   padded rows. The large matrices (`precision::is_projection`) are held
 //!   in the backend's projection dtype: F32 on the CPU, F16 on Metal (bar a
 //!   matrix whose input width is not a multiple of 16; the published model
-//!   has none), F32 on CUDA or BF16 when asked for. Everything else is F32. The routers' weights and biases are
+//!   has none), BF16 on CUDA (F32 when asked for). Everything else is F32. The routers' weights and biases are
 //!   host F32.
 //! * The MTP head is not loaded.
 //!

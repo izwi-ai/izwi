@@ -1098,7 +1098,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Choice,
         "auto",
         Load,
-        "Selects the dtype of Inkling 2's large dense matrices: auto or f32 (F32 everywhere), f16 (Metal: halves them, decode products faster, prefill spans over 16 rows slower), or bf16 (CUDA: the stored bytes, with projection activations rounded to BF16).",
+        "Selects the dtype of Inkling 2's large dense matrices: auto (BF16 on CUDA, F32 elsewhere), f32 (F32 everywhere), f16 (Metal: halves them, decode products faster, prefill spans over 16 rows slower), or bf16 (CUDA: the stored bytes, with projection activations rounded to BF16).",
     ),
     CoreEnvVar::new(
         "IZWI_INKLING2_DRAFTER",
@@ -1115,6 +1115,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Selects Inkling 2's attention core for decode steps and spans of up to 16 tokens: auto (the fused paged kernel with position bias and sink on Metal and CUDA once it passes its load-time check, composed from gathered keys and values on the CPU), on (the fused kernel wherever it passes), or off (always composed). Wider prefill spans are always composed.",
     ),
     CoreEnvVar::new(
+        "IZWI_INKLING2_FUSED_ROWS",
+        Choice,
+        "on",
+        Load,
+        "Inkling 2's CUDA row kernels: RMS norms, L2 clips, the short convolutions, the depth-residual reads, the loop's message gates (up to 16 rows) and the relative-bias profiles, one launch each instead of several composed tensor operations: on or off. Off CUDA the composed form runs.",
+    ),
+    CoreEnvVar::new(
         "IZWI_INKLING2_MOE_BACKEND",
         Choice,
         "auto",
@@ -1124,9 +1131,9 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     CoreEnvVar::new(
         "IZWI_INKLING2_STEP_GRAPHS",
         Choice,
-        "off",
+        "on",
         Load,
-        "Asks for whole-step CUDA graphs of Inkling 2's decode steps (one token per row, up to 64 rows, the experts on the device, the fused attention, no drafter): on or off. Each width's first step is checked against the standard batched decode; a failure turns them off.",
+        "Whole-step CUDA graphs of Inkling 2's decode steps (one token per row, up to 64 rows, the experts on the device, the fused attention, no drafter), which also batch the rows of a step: on or off. Each width's first step is checked against the standard batched decode; a failure turns them off.",
     ),
     CoreEnvVar::new(
         "IZWI_KEEP_NEMO_ARCHIVES",

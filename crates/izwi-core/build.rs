@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/kernels/cuda/moe_relu2.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/moe_gelu.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/moe_packed.cu");
+    println!("cargo:rerun-if-changed=src/kernels/cuda/inkling2_rows.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/paged_bias_sink.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/row_gemv.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/residual_norm.cu");
@@ -64,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "src/kernels/cuda/moe_relu2.cu",
             "src/kernels/cuda/moe_gelu.cu",
             "src/kernels/cuda/moe_packed.cu",
+            "src/kernels/cuda/inkling2_rows.cu",
             "src/kernels/cuda/paged_bias_sink.cu",
             "src/kernels/cuda/row_gemv.cu",
             "src/kernels/cuda/residual_norm.cu",

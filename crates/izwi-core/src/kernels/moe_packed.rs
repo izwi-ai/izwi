@@ -114,12 +114,18 @@ impl PackedWeights {
     }
 }
 
+/// Most values in a row the device kernels take (each lane of a warp holds
+/// up to four 32-value chunks of a row).
+pub const MAX_ROW: usize = 4096;
+
 /// Whether the kernels take this geometry.
 pub fn supported(hidden: usize, inter: usize, experts: usize, top_k: usize) -> bool {
     hidden > 0
         && inter > 0
         && hidden.is_multiple_of(32)
         && inter.is_multiple_of(32)
+        && hidden <= MAX_ROW
+        && inter <= MAX_ROW
         && (1..=MAX_EXPERTS).contains(&experts)
         && (1..=MAX_TOP_K.min(experts)).contains(&top_k)
 }
@@ -427,7 +433,14 @@ mod cuda_impl {
     use super::{PackedFormat, PackedWeights};
 
     const MODULE: &str = "izwi_moe_packed";
+    /// Threads of a routing block (one warp a token) and of a combine block.
     const THREADS: u32 = 128;
+    /// Threads of a projection block: 8 warps, one output channel each.
+    const PROJECTION_THREADS: u32 = 256;
+    /// Output channels a projection block serves.
+    const CHANNELS_PER_BLOCK: usize = 8;
+    /// Threads of the grouping kernel (one block).
+    const GROUP_THREADS: u32 = 512;
 
     fn view<'a, T: CudaDType>(
         storage: &'a Storage,
@@ -441,6 +454,12 @@ mod cuda_impl {
             candle_core::bail!("packed MoE {name} must be contiguous")
         };
         Ok(cuda.as_cuda_slice::<T>()?.slice(start..end))
+    }
+
+    /// Whether `tensor` starts 16 bytes into its allocation, as the kernels'
+    /// 16-byte loads need (allocations themselves are aligned further).
+    fn aligned16(tensor: &Tensor) -> bool {
+        (tensor.layout().start_offset() * tensor.dtype().size_in_bytes()).is_multiple_of(16)
     }
 
     fn wrap(slice: CudaSlice<f32>, device: &CudaDevice, shape: Shape) -> Tensor {
@@ -463,12 +482,27 @@ mod cuda_impl {
         })
     }
 
-    fn config(grid: (u32, u32)) -> LaunchConfig {
+    fn config(grid: (u32, u32), threads: u32) -> LaunchConfig {
         LaunchConfig {
             grid_dim: (grid.0, grid.1, 1),
-            block_dim: (THREADS, 1, 1),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         }
+    }
+
+    /// Shared memory a projection block may take without opting in.
+    const SHARED_BYTES: usize = 48 * 1024;
+    /// Most pairs a staged tile holds (`MPK_TILE`).
+    const MAX_TILE: usize = 8;
+    /// Floats a staged 32-value chunk takes (`MPK_PADDED`).
+    const PADDED_CHUNK: usize = 36;
+
+    /// The pairs a projection stages at once for rows of `cols` values, and
+    /// the shared memory they take.
+    fn tile(cols: usize) -> (usize, u32) {
+        let row_bytes = cols / 32 * PADDED_CHUNK * 4;
+        let pairs = (SHARED_BYTES / row_bytes).clamp(1, MAX_TILE);
+        (pairs, (pairs * row_bytes) as u32)
     }
 
     pub(super) fn route(
@@ -499,7 +533,11 @@ mod cuda_impl {
             i32_arg(top_k, "top_k")?,
             route_scale
         );
-        let launch = config((u32_grid(tokens.div_ceil(THREADS as usize), "tokens")?, 1));
+        let tokens_per_block = (THREADS / 32) as usize;
+        let launch = config(
+            (u32_grid(tokens.div_ceil(tokens_per_block), "tokens")?, 1),
+            THREADS,
+        );
         // SAFETY: argument order matches `izwi_mpk_route`.
         unsafe { builder.launch(launch) }.w()?;
         Ok(wrap(out, device, Shape::from((tokens, 2 * top_k))))
@@ -519,6 +557,11 @@ mod cuda_impl {
         let (experts, rows, _) = gate_up.dims3()?;
         let inter = rows / 2;
         let pairs = tokens * slots;
+        if tokens == 0 {
+            return Tensor::zeros((0, hidden), candle_core::DType::F32, x.device());
+        }
+        // The activations are read 16 bytes at a time.
+        let x = if aligned16(x) { x.clone() } else { x.copy()? };
         let gate_up_tensors = [
             gate_up.codes.contiguous()?,
             gate_up.scales.contiguous()?,
@@ -529,24 +572,42 @@ mod cuda_impl {
             down.scales.contiguous()?,
             down.factors.contiguous()?,
         ];
+        if !aligned16(&gate_up_tensors[0]) || !aligned16(&down_tensors[0]) {
+            candle_core::bail!("packed MoE codes must start on a 16-byte boundary")
+        }
         let (xs, _) = x.storage_and_layout();
         let (rs, _) = routing.storage_and_layout();
-        let xv = view::<f32>(&xs, x, "x")?;
+        let xv = view::<f32>(&xs, &x, "x")?;
         let rv = view::<f32>(&rs, routing, "routing")?;
         let ptx = super::super::cuda::cuda_ptx_moe_packed();
-        let (slots_i, hidden_i, inter_i, experts_i) = (
+        let (tokens_i, slots_i, hidden_i, inter_i, experts_i) = (
+            i32_arg(tokens, "tokens")?,
             i32_arg(slots, "slots")?,
             i32_arg(hidden, "hidden")?,
             i32_arg(inter, "inter")?,
             i32_arg(experts, "experts")?,
         );
-        // SAFETY: the up kernel writes every routed pair's activations, the
-        // down kernel every pair's row, the combine every (token, channel).
+        // SAFETY: the grouping kernel writes every offset, the order of
+        // every pair in range and the active list with its count; the up
+        // kernel writes the activations of those pairs, the down kernel
+        // their rows, which are all the combine reads of `partial`; the
+        // combine writes every (token, channel).
+        let groups = unsafe { device.alloc::<i32>(2 * (experts + 1) + pairs)? };
         let act = unsafe { device.alloc::<f32>(pairs * inter)? };
         let partial = unsafe { device.alloc::<f32>(pairs * hidden)? };
         let out = unsafe { device.alloc::<f32>(tokens * hidden)? };
-        let pairs_grid = u32_grid(pairs, "pairs")?;
+        // At most one block per expert with a pair.
+        let expert_blocks = u32_grid(pairs.min(experts), "experts")?;
 
+        {
+            let function = device.get_or_load_custom_func("izwi_mpk_group", MODULE, ptx)?;
+            let mut builder = function.builder();
+            builder.arg(&rv);
+            builder.arg(&groups);
+            candle_core::builder_arg!(builder, tokens_i, slots_i, experts_i);
+            // SAFETY: argument order matches `izwi_mpk_group`.
+            unsafe { builder.launch(config((1, 1), GROUP_THREADS)) }.w()?;
+        }
         {
             let name = match gate_up.format {
                 PackedFormat::Nvfp4 => "izwi_mpk_up_nvfp4",
@@ -561,18 +622,31 @@ mod cuda_impl {
             let function = device.get_or_load_custom_func(name, MODULE, ptx)?;
             let mut builder = function.builder();
             builder.arg(&xv);
-            builder.arg(&rv);
+            builder.arg(&groups);
             builder.arg(&cv);
             builder.arg(&sv);
             builder.arg(&fv);
             builder.arg(&act);
+            let (pairs_per_tile, shared) = tile(hidden);
             candle_core::builder_arg!(
-                builder, slots_i, hidden_i, inter_i, experts_i, gate_cap, up_cap
+                builder,
+                tokens_i,
+                slots_i,
+                hidden_i,
+                inter_i,
+                experts_i,
+                i32_arg(pairs_per_tile, "tile")?,
+                gate_cap,
+                up_cap
             );
-            let launch = config((
-                pairs_grid,
-                u32_grid(inter.div_ceil(THREADS as usize), "inter")?,
-            ));
+            let mut launch = config(
+                (
+                    expert_blocks,
+                    u32_grid(inter.div_ceil(CHANNELS_PER_BLOCK), "inter")?,
+                ),
+                PROJECTION_THREADS,
+            );
+            launch.shared_mem_bytes = shared;
             // SAFETY: argument order matches `izwi_mpk_up_*`.
             unsafe { builder.launch(launch) }.w()?;
         }
@@ -590,16 +664,29 @@ mod cuda_impl {
             let function = device.get_or_load_custom_func(name, MODULE, ptx)?;
             let mut builder = function.builder();
             builder.arg(&act);
-            builder.arg(&rv);
+            builder.arg(&groups);
             builder.arg(&cv);
             builder.arg(&sv);
             builder.arg(&fv);
             builder.arg(&partial);
-            candle_core::builder_arg!(builder, slots_i, hidden_i, inter_i, experts_i);
-            let launch = config((
-                pairs_grid,
-                u32_grid(hidden.div_ceil(THREADS as usize), "hidden")?,
-            ));
+            let (pairs_per_tile, shared) = tile(inter);
+            candle_core::builder_arg!(
+                builder,
+                tokens_i,
+                slots_i,
+                hidden_i,
+                inter_i,
+                experts_i,
+                i32_arg(pairs_per_tile, "tile")?
+            );
+            let mut launch = config(
+                (
+                    expert_blocks,
+                    u32_grid(hidden.div_ceil(CHANNELS_PER_BLOCK), "hidden")?,
+                ),
+                PROJECTION_THREADS,
+            );
+            launch.shared_mem_bytes = shared;
             // SAFETY: argument order matches `izwi_mpk_down_*`.
             unsafe { builder.launch(launch) }.w()?;
         }
@@ -608,11 +695,14 @@ mod cuda_impl {
         builder.arg(&partial);
         builder.arg(&rv);
         builder.arg(&out);
-        candle_core::builder_arg!(builder, slots_i, hidden_i);
-        let launch = config((
-            u32_grid(tokens, "tokens")?,
-            u32_grid(hidden.div_ceil(THREADS as usize), "hidden")?,
-        ));
+        candle_core::builder_arg!(builder, slots_i, hidden_i, experts_i);
+        let launch = config(
+            (
+                u32_grid(tokens, "tokens")?,
+                u32_grid(hidden.div_ceil(THREADS as usize), "hidden")?,
+            ),
+            THREADS,
+        );
         // SAFETY: argument order matches `izwi_mpk_combine`.
         unsafe { builder.launch(launch) }.w()?;
         Ok(wrap(out, device, Shape::from((tokens, hidden))))
@@ -1332,7 +1422,7 @@ mod cuda_tests {
         let (hidden, inter, experts_count, top_k) = (2304usize, 1152usize, 128usize, 8usize);
         let cpu = Device::Cpu;
         for format in [PackedFormat::Nvfp4, PackedFormat::Mxfp8] {
-            for tokens in [1usize, 3, 40] {
+            for tokens in [1usize, 3, 40, 96] {
                 let gate_up_cpu =
                     random_weights(format, experts_count, 2 * inter, hidden, 11, &cpu);
                 let down_cpu = random_weights(format, experts_count, hidden, inter, 23, &cpu);
@@ -1403,6 +1493,123 @@ mod cuda_tests {
                     worst <= 1e-4 * scale,
                     "{format:?} at {tokens} tokens: error {worst} at scale {scale}"
                 );
+            }
+        }
+    }
+
+    /// A token's output has the same bits alone and inside a batch, and a
+    /// slot whose expert id is out of range adds nothing.
+    #[test]
+    fn cuda_packed_experts_do_not_depend_on_the_batch() {
+        let Some(device) = crate::kernels::cuda::cuda_test_device() else {
+            return;
+        };
+        let (hidden, inter, experts_count, top_k, tokens) =
+            (2304usize, 1152usize, 128usize, 8usize, 24usize);
+        let cpu = Device::Cpu;
+        for format in [PackedFormat::Nvfp4, PackedFormat::Mxfp8] {
+            let to = |weights: &PackedWeights| PackedWeights {
+                format,
+                codes: weights.codes.to_device(&device).unwrap(),
+                scales: weights.scales.to_device(&device).unwrap(),
+                factors: weights.factors.to_device(&device).unwrap(),
+            };
+            let gate_up = to(&random_weights(
+                format,
+                experts_count,
+                2 * inter,
+                hidden,
+                31,
+                &cpu,
+            ));
+            let down = to(&random_weights(
+                format,
+                experts_count,
+                hidden,
+                inter,
+                37,
+                &cpu,
+            ));
+            let x =
+                Tensor::from_vec(noise(tokens * hidden, 41), (tokens, hidden), &device).unwrap();
+            let logits = Tensor::from_vec(
+                noise(tokens * experts_count, 43),
+                (tokens, experts_count),
+                &device,
+            )
+            .unwrap();
+            let bias = Tensor::from_vec(noise(experts_count, 47), experts_count, &device).unwrap();
+            let routing = route(&logits, &bias, top_k, 8.0).unwrap();
+            let bits = |tensor: &Tensor| -> Vec<u32> {
+                tensor
+                    .flatten_all()
+                    .unwrap()
+                    .to_device(&cpu)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect()
+            };
+            let batch = bits(&experts(&x, &routing, &gate_up, &down, 4.0, 25.0).unwrap());
+            for token in [0usize, 7, tokens - 1] {
+                let alone = experts(
+                    &x.narrow(0, token, 1).unwrap(),
+                    &routing.narrow(0, token, 1).unwrap(),
+                    &gate_up,
+                    &down,
+                    4.0,
+                    25.0,
+                )
+                .unwrap();
+                assert_eq!(
+                    bits(&alone),
+                    batch[token * hidden..][..hidden],
+                    "{format:?} token {token}"
+                );
+            }
+            // Token 0 with its first slot out of range: the other slots only.
+            let mut routes = routing.to_device(&cpu).unwrap().to_vec2::<f32>().unwrap();
+            routes[0][0] = -1.0;
+            let broken = Tensor::new(routes[0].clone(), &cpu)
+                .unwrap()
+                .reshape((1, 2 * top_k))
+                .unwrap();
+            routes[0][top_k] = 0.0;
+            let zeroed = Tensor::new(routes[0].clone(), &cpu)
+                .unwrap()
+                .reshape((1, 2 * top_k))
+                .unwrap();
+            let x0 = x.narrow(0, 0, 1).unwrap();
+            let skipped = experts(
+                &x0,
+                &broken.to_device(&device).unwrap(),
+                &gate_up,
+                &down,
+                4.0,
+                25.0,
+            )
+            .unwrap();
+            let host_skipped = bits(&skipped);
+            assert!(host_skipped.iter().all(|b| f32::from_bits(*b).is_finite()));
+            // The CPU reference, which zeroes such a slot's partial, agrees.
+            let want = experts(
+                &x0.to_device(&cpu).unwrap(),
+                &zeroed,
+                &random_weights(format, experts_count, 2 * inter, hidden, 31, &cpu),
+                &random_weights(format, experts_count, hidden, inter, 37, &cpu),
+                4.0,
+                25.0,
+            )
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+            let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
+            for (got, want) in host_skipped.iter().zip(&want) {
+                assert!((f32::from_bits(*got) - want).abs() <= 1e-4 * scale);
             }
         }
     }

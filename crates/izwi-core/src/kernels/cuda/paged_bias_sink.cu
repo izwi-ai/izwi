@@ -21,13 +21,21 @@
 // rows too wide for 32 lanes of shared memory). Lane l owns the keys at
 // distances l, l + lanes, ... nearest first and runs an online softmax over
 // them alone; after one barrier every lane merges the lane states with the
-// sink in lane order and writes its share of the output. A row's arithmetic
-// depends on its own context only, so its output has the same bits whichever
-// rows share the launch, and the grid depends on no length read on the host.
+// sink in lane order and writes its share of the output.
+//
+// A row that sees more than 64 keys splits them into ranges of distances
+// (`pbs_split_keys`: at least 64 keys, at most 64 ranges, a multiple of the
+// lane count each). Block (row, head, split) runs the lanes over its range
+// and folds them in lane order into the range's maximum, sum and
+// accumulators; `izwi_pbs_merge` then folds the ranges in order after the
+// sink and divides. A row's arithmetic depends on its own context only, so
+// its output has the same bits whichever rows share the launch, and the grid
+// depends on no length read on the host.
 //
 // Every multiply-add is an explicit fmaf and the exponential is built from
 // them, so the host reference (`paged_bias_sink::reference`) reproduces the
-// kernel operation for operation.
+// kernel operation for operation (`paged_bias_sink::reference_split` for the
+// ranges).
 //
 // Metadata is `[context[T] | first_page_offset[T] | table[T x max_blocks]]`
 // for T = rows / span block tables. Each table serves `span` consecutive
@@ -101,6 +109,114 @@ __device__ __forceinline__ float pbs_dot(const float* __restrict__ q, const KV* 
   return ab + ce;
 }
 
+// Keys a split of a row's context covers (a multiple of the lane count), or
+// the whole context when it is short: `PBS_SPLIT_MIN_KEYS` keys a split at
+// least, at most `PBS_MAX_SPLITS` splits (`paged_bias_sink::split_keys`).
+#define PBS_SPLIT_MIN_KEYS 64u
+#define PBS_MAX_SPLITS 64u
+
+__device__ __forceinline__ unsigned int pbs_split_keys(unsigned int visible, unsigned int lanes) {
+  if (visible <= PBS_SPLIT_MIN_KEYS) return visible;
+  const unsigned int even = (visible + PBS_MAX_SPLITS - 1u) / PBS_MAX_SPLITS;
+  const unsigned int rounded = (even + lanes - 1u) / lanes * lanes;
+  return rounded > PBS_SPLIT_MIN_KEYS ? rounded : PBS_SPLIT_MIN_KEYS;
+}
+
+// Where a (row, head) reads: its table's packed metadata, whether the table
+// is valid, and the keys its query sees.
+struct PbsRow {
+  int row_head, kv_head;
+  unsigned int context, visible, first_page_offset;
+  const unsigned int* blocks;
+  bool valid;
+};
+
+__device__ __forceinline__ PbsRow pbs_row(int row_head, const unsigned int* __restrict__ metadata,
+                                          int rows, int span, int heads, int kv_heads,
+                                          int page_tokens, int max_blocks, int capacity_pages,
+                                          unsigned int window) {
+  PbsRow r;
+  r.row_head = row_head;
+  const int row = row_head / heads;
+  const int head = row_head - row * heads;
+  r.kv_head = head / (heads / kv_heads);
+  const int tables = rows / span;
+  const int table = row / span;
+  // Tokens of the table's context that come after this row's query.
+  const unsigned int later = (unsigned int)(span - 1 - (row - table * span));
+  const unsigned int table_context = metadata[table];
+  r.first_page_offset = metadata[tables + table];
+  r.blocks = metadata + 2 * (unsigned long long)tables + (unsigned long long)table * max_blocks;
+  // Leave zeros if a caller bypasses the host's plan validation. Every
+  // condition is the same for all lanes of the block.
+  bool valid = page_tokens > 0 && max_blocks > 0 && capacity_pages > 0 &&
+               table_context > later && r.first_page_offset < (unsigned int)page_tokens;
+  if (valid) {
+    const unsigned long long pages =
+        ((unsigned long long)table_context + r.first_page_offset + page_tokens - 1) /
+        (unsigned long long)page_tokens;
+    valid = pages <= (unsigned long long)max_blocks;
+    for (unsigned long long page = 0; valid && page < pages; ++page) {
+      valid = r.blocks[page] < (unsigned int)capacity_pages;
+    }
+  }
+  r.valid = valid;
+  r.context = valid ? table_context - later : 0u;
+  r.visible = (window != 0u && window < r.context) ? window : r.context;
+  return r;
+}
+
+// One lane's online softmax over its keys at distances begin + lane,
+// begin + lane + lanes, ... below `end`, nearest first; its maximum, sum and
+// accumulators land in `state`.
+template <typename KV>
+__device__ __forceinline__ void pbs_lane(const PbsRow& r, const float* __restrict__ q,
+                                         const float* __restrict__ profile,
+                                         const KV* __restrict__ keys,
+                                         const KV* __restrict__ values, float* state,
+                                         unsigned int begin, unsigned int end, int lane, int lanes,
+                                         int kv_heads, int page_tokens, int key_dim,
+                                         int value_dim, int extent, float scale) {
+  float* acc = state + 2;
+  for (int dim = 0; dim < value_dim; ++dim) acc[dim] = 0.0f;
+  float lane_max = -INFINITY;
+  float lane_sum = 0.0f;
+  for (unsigned int distance = begin + (unsigned int)lane; distance < end;
+       distance += (unsigned int)lanes) {
+    const unsigned int token = r.first_page_offset + (r.context - 1u - distance);
+    const unsigned int logical_page = token / (unsigned int)page_tokens;
+    const unsigned long long slot =
+        (unsigned long long)r.blocks[logical_page] * page_tokens +
+        (token - logical_page * (unsigned int)page_tokens);
+    const unsigned long long kv_row = slot * kv_heads + r.kv_head;
+    const float dot = pbs_dot(q, keys, kv_row * key_dim, key_dim);
+    const float bias = distance < (unsigned int)extent ? profile[distance] : 0.0f;
+    const float score = fmaf(dot, scale, bias);
+    float previous_weight = 1.0f;
+    float token_weight = 1.0f;
+    if (score > lane_max) {
+      previous_weight = pbs_exp(lane_max - score);
+      lane_max = score;
+    } else {
+      token_weight = pbs_exp(score - lane_max);
+    }
+    lane_sum = fmaf(lane_sum, previous_weight, token_weight);
+    const unsigned long long value_base = kv_row * value_dim;
+    for (int dim = 0; dim < value_dim; ++dim) {
+      const float weighted = pbs_load(values, value_base + dim) * token_weight;
+      acc[dim] = fmaf(acc[dim], previous_weight, weighted);
+    }
+  }
+  state[0] = lane_max;
+  state[1] = lane_sum;
+}
+
+// A row whose context fits one split: the lanes over the whole context, then
+// the sink first and the lanes in order, divided. With splits, the block of
+// split s folds its lanes in order into the split's state (maximum, sum,
+// accumulators) in `scratch`; `izwi_pbs_merge_*` folds the splits.
+// Grid (rows * heads, splits for the longest context the tables can hold),
+// `lanes` threads.
 template <typename KV>
 __device__ void pbs_attend(
     const float* __restrict__ queries,
@@ -110,6 +226,7 @@ __device__ void pbs_attend(
     const KV* __restrict__ values,
     const unsigned int* __restrict__ metadata,
     float* __restrict__ output,
+    float* __restrict__ scratch,
     int rows,
     int span,
     int heads,
@@ -121,126 +238,156 @@ __device__ void pbs_attend(
     int extent,
     int capacity_pages,
     unsigned int window,
-    float scale) {
+    float scale,
+    int max_splits) {
   // Lane states: [max, sum, accumulator[value_dim]] per lane.
   extern __shared__ float pbs_shared[];
   const int lanes = (int)blockDim.x;
   const int lane = (int)threadIdx.x;
   const int row_head = (int)blockIdx.x;
+  const int split = (int)blockIdx.y;
   if (row_head >= rows * heads || lanes > PBS_MAX_LANES) {
     return;
   }
-  const int row = row_head / heads;
-  const int head = row_head - row * heads;
-  const int kv_head = head / (heads / kv_heads);
-  const int tables = rows / span;
-  const int table = row / span;
-  // Tokens of the table's context that come after this row's query.
-  const unsigned int later = (unsigned int)(span - 1 - (row - table * span));
-  const unsigned int table_context = metadata[table];
-  const unsigned int first_page_offset = metadata[tables + table];
-  const unsigned int* blocks =
-      metadata + 2 * (unsigned long long)tables + (unsigned long long)table * max_blocks;
-
-  // Leave zeros if a caller bypasses the host's plan validation. Every
-  // condition is the same for all lanes of the block.
-  bool valid = page_tokens > 0 && max_blocks > 0 && capacity_pages > 0 &&
-               table_context > later &&
-               first_page_offset < (unsigned int)page_tokens;
-  if (valid) {
-    const unsigned long long pages =
-        ((unsigned long long)table_context + first_page_offset + page_tokens - 1) /
-        (unsigned long long)page_tokens;
-    valid = pages <= (unsigned long long)max_blocks;
-    for (unsigned long long page = 0; valid && page < pages; ++page) {
-      valid = blocks[page] < (unsigned int)capacity_pages;
-    }
-  }
-
+  const PbsRow r = pbs_row(row_head, metadata, rows, span, heads, kv_heads, page_tokens,
+                           max_blocks, capacity_pages, window);
+  const unsigned int chunk = pbs_split_keys(r.visible, (unsigned int)lanes);
+  const unsigned int splits = chunk == 0u ? 1u : (r.visible + chunk - 1u) / chunk;
   const int stride = value_dim + 2;
   float* state = pbs_shared + (unsigned long long)lane * stride;
-  float* acc = state + 2;
-  for (int dim = 0; dim < value_dim; ++dim) {
-    acc[dim] = 0.0f;
-  }
-  float lane_max = -INFINITY;
-  float lane_sum = 0.0f;
-  if (valid) {
-    const unsigned int context = table_context - later;
-    const unsigned int visible = (window != 0u && window < context) ? window : context;
-    const float* q = queries + (unsigned long long)row_head * key_dim;
-    const float* profile = profiles + (unsigned long long)row_head * extent;
-    for (unsigned int distance = (unsigned int)lane; distance < visible;
-         distance += (unsigned int)lanes) {
-      const unsigned int token = first_page_offset + (context - 1u - distance);
-      const unsigned int logical_page = token / (unsigned int)page_tokens;
-      const unsigned long long slot =
-          (unsigned long long)blocks[logical_page] * page_tokens +
-          (token - logical_page * (unsigned int)page_tokens);
-      const unsigned long long kv_row = slot * kv_heads + kv_head;
-      const float dot = pbs_dot(q, keys, kv_row * key_dim, key_dim);
-      const float bias = distance < (unsigned int)extent ? profile[distance] : 0.0f;
-      const float score = fmaf(dot, scale, bias);
-      float previous_weight = 1.0f;
-      float token_weight = 1.0f;
-      if (score > lane_max) {
-        previous_weight = pbs_exp(lane_max - score);
-        lane_max = score;
-      } else {
-        token_weight = pbs_exp(score - lane_max);
-      }
-      lane_sum = fmaf(lane_sum, previous_weight, token_weight);
-      const unsigned long long value_base = kv_row * value_dim;
-      for (int dim = 0; dim < value_dim; ++dim) {
-        const float weighted = pbs_load(values, value_base + dim) * token_weight;
-        acc[dim] = fmaf(acc[dim], previous_weight, weighted);
-      }
-    }
-  }
-  state[0] = lane_max;
-  state[1] = lane_sum;
-  __syncthreads();
-
   float* out = output + (unsigned long long)row_head * value_dim;
-  if (!valid) {
+
+  if (!r.valid || splits <= 1u) {
+    if (split != 0) return;
+    if (!r.valid) {
+      for (int dim = lane; dim < value_dim; dim += lanes) out[dim] = 0.0f;
+      return;
+    }
+    pbs_lane(r, queries + (unsigned long long)row_head * key_dim,
+             profiles + (unsigned long long)row_head * extent, keys, values, state, 0u,
+             r.visible, lane, lanes, kv_heads, page_tokens, key_dim, value_dim, extent, scale);
+    __syncthreads();
+    // The sink first, then the lanes in order.
+    const float sink = sinks[row_head];
+    float top = sink;
+    for (int l = 0; l < lanes; ++l) {
+      const float other = pbs_shared[(unsigned long long)l * stride];
+      if (other > top) top = other;
+    }
+    float weights[PBS_MAX_LANES];
+    float total = pbs_exp(sink - top);
+    for (int l = 0; l < lanes; ++l) {
+      const float* other = pbs_shared + (unsigned long long)l * stride;
+      weights[l] = pbs_exp(other[0] - top);
+      total = fmaf(other[1], weights[l], total);
+    }
     for (int dim = lane; dim < value_dim; dim += lanes) {
-      out[dim] = 0.0f;
+      float sum = 0.0f;
+      for (int l = 0; l < lanes; ++l) {
+        sum = fmaf(pbs_shared[(unsigned long long)l * stride + 2 + dim], weights[l], sum);
+      }
+      out[dim] = sum / total;
     }
     return;
   }
-  // The sink first, then the lanes in order.
-  const float sink = sinks[row_head];
-  float top = sink;
+
+  if ((unsigned int)split >= splits) return;
+  const unsigned int begin = (unsigned int)split * chunk;
+  const unsigned int end = begin + chunk < r.visible ? begin + chunk : r.visible;
+  pbs_lane(r, queries + (unsigned long long)row_head * key_dim,
+           profiles + (unsigned long long)row_head * extent, keys, values, state, begin, end,
+           lane, lanes, kv_heads, page_tokens, key_dim, value_dim, extent, scale);
+  __syncthreads();
+  // The split's lanes in order, without the sink.
+  float top = -INFINITY;
   for (int l = 0; l < lanes; ++l) {
     const float other = pbs_shared[(unsigned long long)l * stride];
     if (other > top) top = other;
   }
   float weights[PBS_MAX_LANES];
-  float total = pbs_exp(sink - top);
+  float total = 0.0f;
   for (int l = 0; l < lanes; ++l) {
     const float* other = pbs_shared + (unsigned long long)l * stride;
     weights[l] = pbs_exp(other[0] - top);
     total = fmaf(other[1], weights[l], total);
+  }
+  float* split_state =
+      scratch + ((unsigned long long)row_head * max_splits + split) * (unsigned long long)stride;
+  if (lane == 0) {
+    split_state[0] = top;
+    split_state[1] = total;
   }
   for (int dim = lane; dim < value_dim; dim += lanes) {
     float sum = 0.0f;
     for (int l = 0; l < lanes; ++l) {
       sum = fmaf(pbs_shared[(unsigned long long)l * stride + 2 + dim], weights[l], sum);
     }
+    split_state[2 + dim] = sum;
+  }
+}
+
+// The splits of a row whose context took more than one: the sink first,
+// then the splits in order, divided. Grid (rows * heads), `lanes` threads.
+__device__ void pbs_merge(const float* __restrict__ sinks,
+                          const unsigned int* __restrict__ metadata,
+                          const float* __restrict__ scratch, float* __restrict__ output,
+                          int rows, int span, int heads, int kv_heads, int page_tokens,
+                          int max_blocks, int value_dim, int capacity_pages,
+                          unsigned int window, int max_splits) {
+  const int lanes = (int)blockDim.x;
+  const int lane = (int)threadIdx.x;
+  const int row_head = (int)blockIdx.x;
+  if (row_head >= rows * heads) return;
+  const PbsRow r = pbs_row(row_head, metadata, rows, span, heads, kv_heads, page_tokens,
+                           max_blocks, capacity_pages, window);
+  const unsigned int chunk = pbs_split_keys(r.visible, (unsigned int)lanes);
+  const unsigned int splits = chunk == 0u ? 1u : (r.visible + chunk - 1u) / chunk;
+  if (!r.valid || splits <= 1u) return;
+  const int stride = value_dim + 2;
+  const float* states = scratch + (unsigned long long)row_head * max_splits * stride;
+  const float sink = sinks[row_head];
+  float top = sink;
+  for (unsigned int s = 0; s < splits; ++s) {
+    const float other = states[(unsigned long long)s * stride];
+    if (other > top) top = other;
+  }
+  float total = pbs_exp(sink - top);
+  for (unsigned int s = 0; s < splits; ++s) {
+    const float* state = states + (unsigned long long)s * stride;
+    total = fmaf(state[1], pbs_exp(state[0] - top), total);
+  }
+  float* out = output + (unsigned long long)row_head * value_dim;
+  for (int dim = lane; dim < value_dim; dim += lanes) {
+    float sum = 0.0f;
+    for (unsigned int s = 0; s < splits; ++s) {
+      const float* state = states + (unsigned long long)s * stride;
+      sum = fmaf(state[2 + dim], pbs_exp(state[0] - top), sum);
+    }
     out[dim] = sum / total;
   }
+}
+
+extern "C" __global__ void izwi_pbs_merge(const float* sinks, const unsigned int* metadata,
+                                          const float* scratch, float* output, int rows, int span,
+                                          int heads, int kv_heads, int page_tokens, int max_blocks,
+                                          int value_dim, int capacity_pages, unsigned int window,
+                                          int max_splits) {
+  pbs_merge(sinks, metadata, scratch, output, rows, span, heads, kv_heads, page_tokens,
+            max_blocks, value_dim, capacity_pages, window, max_splits);
 }
 
 #define IZWI_DEFINE_PAGED_BIAS_SINK(suffix, KV)                                  \
   extern "C" __global__ void izwi_paged_bias_sink_##suffix(                      \
       const float* queries, const float* profiles, const float* sinks,           \
       const KV* keys, const KV* values, const unsigned int* metadata,            \
-      float* output, int rows, int span, int heads, int kv_heads,                \
-      int page_tokens, int max_blocks, int key_dim, int value_dim, int extent,   \
-      int capacity_pages, unsigned int window, float scale) {                    \
+      float* output, float* scratch, int rows, int span, int heads,              \
+      int kv_heads, int page_tokens, int max_blocks, int key_dim,                \
+      int value_dim, int extent, int capacity_pages, unsigned int window,        \
+      float scale, int max_splits) {                                             \
     pbs_attend<KV>(queries, profiles, sinks, keys, values, metadata, output,     \
-                   rows, span, heads, kv_heads, page_tokens, max_blocks,         \
-                   key_dim, value_dim, extent, capacity_pages, window, scale);   \
+                   scratch, rows, span, heads, kv_heads, page_tokens,            \
+                   max_blocks, key_dim, value_dim, extent, capacity_pages,       \
+                   window, scale, max_splits);                                   \
   }
 
 IZWI_DEFINE_PAGED_BIAS_SINK(f32, float)
