@@ -290,6 +290,18 @@ pub(crate) fn paged_geometry(
 /// `paged_bias_sink_timing_fused_versus_eager_on_metal`).
 pub(crate) const FUSED_ATTENTION_MAX_SPAN: usize = 16;
 
+/// The widest span the fused kernel serves on `device`: every span on CUDA,
+/// where the kernel splits a long context across blocks and the composed
+/// form would build `[span x context]` index and mask tensors on the host
+/// for every layer application; [`FUSED_ATTENTION_MAX_SPAN`] elsewhere.
+pub(crate) fn fused_attention_max_span(device: &candle_core::Device) -> usize {
+    if device.is_cuda() {
+        usize::MAX
+    } else {
+        FUSED_ATTENTION_MAX_SPAN
+    }
+}
+
 /// Whether the model has sliding-window and full-attention applications.
 fn has_both_kinds(config: &Inkling2Config) -> bool {
     let windowed = config
@@ -701,7 +713,7 @@ impl Inkling2Context for Inkling2PagedContext<'_> {
         window: Option<usize>,
         first: usize,
     ) -> Result<Option<Tensor>> {
-        if !self.fused || queries.dim(1)? > FUSED_ATTENTION_MAX_SPAN {
+        if !self.fused || queries.dim(1)? > fused_attention_max_span(queries.device()) {
             return Ok(None);
         }
         let (cache, ordinal, prepared) = self.target(application, first)?;

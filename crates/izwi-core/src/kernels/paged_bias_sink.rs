@@ -43,6 +43,12 @@
 //! - The merge starts from the sink (maximum = sink, sum = 1 before
 //!   rescaling, no value) and folds the lanes in lane order, then divides.
 //!
+//! The CUDA kernel splits a context of more than [`SPLIT_MIN_KEYS`] keys
+//! into ranges of distances ([`split_keys`]), runs the lanes over each range
+//! in its own block, folds each range's lanes in lane order without the sink,
+//! then folds the ranges in order after the sink; [`reference_split`] is that
+//! arithmetic. Metal and the CPU run one pass ([`reference`]).
+//!
 //! A row's arithmetic depends on its own context, window and extent only, so
 //! a row has the same bits alone, in a batch and as a prefill row, and
 //! whatever its table's first page is. Against a dense evaluation in another
@@ -62,6 +68,33 @@ pub const MAX_VALUE_DIM: usize = 496;
 /// hold every backend to, for a dense evaluation of the same stored keys and
 /// values.
 pub const TOLERANCE: f64 = 1e-5;
+
+/// Keys at least in a split of a long context on CUDA, and the most splits.
+pub const SPLIT_MIN_KEYS: usize = 64;
+pub const MAX_SPLITS: usize = 64;
+
+/// Keys a CUDA split of a context of `visible` keys covers: the whole
+/// context up to [`SPLIT_MIN_KEYS`], else at least that many and at most
+/// [`MAX_SPLITS`] splits, a multiple of `lanes` (so each lane keeps its keys
+/// of the one-pass order). `pbs_split_keys` in the source.
+pub fn split_keys(visible: usize, lanes: usize) -> usize {
+    if visible <= SPLIT_MIN_KEYS {
+        return visible;
+    }
+    visible
+        .div_ceil(MAX_SPLITS)
+        .div_ceil(lanes)
+        .saturating_mul(lanes)
+        .max(SPLIT_MIN_KEYS)
+}
+
+/// The CUDA splits of a context of `visible` keys.
+pub fn splits(visible: usize, lanes: usize) -> usize {
+    match split_keys(visible, lanes) {
+        0 => 1,
+        chunk => visible.div_ceil(chunk),
+    }
+}
 
 /// Lanes for a value row of `value_dim`: 32 while the lane states fit a
 /// Metal thread group's 32 KiB of shared memory, 16 for wider rows, `None`
@@ -244,6 +277,53 @@ where
     K: Copy + Sync,
     f32: From<K>,
 {
+    reference_with(
+        geometry, queries, profiles, sinks, keys, values, metadata, false,
+    )
+}
+
+/// [`reference`] with the CUDA kernel's splits of long contexts (see the
+/// module docs): its arithmetic on the host, operation for operation.
+pub fn reference_split<K>(
+    geometry: &Geometry,
+    queries: &[f32],
+    profiles: &[f32],
+    sinks: &[f32],
+    keys: &[K],
+    values: &[K],
+    metadata: &[u32],
+) -> Result<Vec<f32>>
+where
+    K: Copy + Sync,
+    f32: From<K>,
+{
+    reference_with(
+        geometry, queries, profiles, sinks, keys, values, metadata, true,
+    )
+}
+
+/// One lane pass's states: each lane's maximum, sum and accumulators.
+struct LaneStates {
+    maxima: [f32; MAX_LANES],
+    sums: [f32; MAX_LANES],
+    accumulators: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reference_with<K>(
+    geometry: &Geometry,
+    queries: &[f32],
+    profiles: &[f32],
+    sinks: &[f32],
+    keys: &[K],
+    values: &[K],
+    metadata: &[u32],
+    split: bool,
+) -> Result<Vec<f32>>
+where
+    K: Copy + Sync,
+    f32: From<K>,
+{
     let g = *geometry;
     let lanes = g.validate(metadata)?;
     let rows_heads = g.rows * g.heads;
@@ -275,61 +355,127 @@ where
                 .map_or(context, |window| context.min(window as usize));
             let q = &queries[row_head * g.key_dim..][..g.key_dim];
             let profile = &profiles[row_head * g.extent..][..g.extent];
-
-            let mut maxima = [f32::NEG_INFINITY; MAX_LANES];
-            let mut sums = [0f32; MAX_LANES];
-            let mut accumulators = vec![0f32; lanes * g.value_dim];
-            // Walking the distances in order visits each lane's keys in the
-            // lane's own order; the lanes never mix before the merge.
-            for distance in 0..visible {
-                let lane = distance % lanes;
-                let token = first_page_offset + (context - 1 - distance);
-                let slot =
-                    blocks[token / g.page_tokens] as usize * g.page_tokens + token % g.page_tokens;
-                let kv_row = slot * g.kv_heads + kv_head;
-                let bias = if distance < g.extent {
-                    profile[distance]
-                } else {
-                    0.0
+            // The lanes over the distances `range`, each lane's keys in the
+            // lane's own order; the lanes never mix before a merge.
+            let pass = |range: std::ops::Range<usize>| -> LaneStates {
+                let mut states = LaneStates {
+                    maxima: [f32::NEG_INFINITY; MAX_LANES],
+                    sums: [0f32; MAX_LANES],
+                    accumulators: vec![0f32; lanes * g.value_dim],
                 };
-                let score = fma(
-                    dot(q, &keys[kv_row * g.key_dim..][..g.key_dim]),
-                    g.scale,
-                    bias,
-                );
-                let (mut previous_weight, mut token_weight) = (1f32, 1f32);
-                if score > maxima[lane] {
-                    previous_weight = det_exp(maxima[lane] - score);
-                    maxima[lane] = score;
-                } else {
-                    token_weight = det_exp(score - maxima[lane]);
+                for distance in range {
+                    let lane = distance % lanes;
+                    let token = first_page_offset + (context - 1 - distance);
+                    let slot = blocks[token / g.page_tokens] as usize * g.page_tokens
+                        + token % g.page_tokens;
+                    let kv_row = slot * g.kv_heads + kv_head;
+                    let bias = if distance < g.extent {
+                        profile[distance]
+                    } else {
+                        0.0
+                    };
+                    let score = fma(
+                        dot(q, &keys[kv_row * g.key_dim..][..g.key_dim]),
+                        g.scale,
+                        bias,
+                    );
+                    let (maximum, sum) = (&mut states.maxima[lane], &mut states.sums[lane]);
+                    let (mut previous_weight, mut token_weight) = (1f32, 1f32);
+                    if score > *maximum {
+                        previous_weight = det_exp(*maximum - score);
+                        *maximum = score;
+                    } else {
+                        token_weight = det_exp(score - *maximum);
+                    }
+                    *sum = fma(*sum, previous_weight, token_weight);
+                    let value = &values[kv_row * g.value_dim..][..g.value_dim];
+                    let accumulator = &mut states.accumulators[lane * g.value_dim..][..g.value_dim];
+                    for (acc, v) in accumulator.iter_mut().zip(value) {
+                        *acc = fma(*acc, previous_weight, f32::from(*v) * token_weight);
+                    }
                 }
-                sums[lane] = fma(sums[lane], previous_weight, token_weight);
-                let value = &values[kv_row * g.value_dim..][..g.value_dim];
-                let accumulator = &mut accumulators[lane * g.value_dim..][..g.value_dim];
-                for (acc, v) in accumulator.iter_mut().zip(value) {
-                    *acc = fma(*acc, previous_weight, f32::from(*v) * token_weight);
+                states
+            };
+
+            let sink = sinks[row_head];
+            let splits = if split { splits(visible, lanes) } else { 1 };
+            if splits <= 1 {
+                // The sink first, then the lanes in order.
+                let states = pass(0..visible);
+                let mut top = sink;
+                for lane_max in &states.maxima[..lanes] {
+                    if *lane_max > top {
+                        top = *lane_max;
+                    }
                 }
+                let mut weights = [0f32; MAX_LANES];
+                let mut total = det_exp(sink - top);
+                for lane in 0..lanes {
+                    weights[lane] = det_exp(states.maxima[lane] - top);
+                    total = fma(states.sums[lane], weights[lane], total);
+                }
+                for (dim, out) in out.iter_mut().enumerate() {
+                    let mut sum = 0f32;
+                    for lane in 0..lanes {
+                        sum = fma(
+                            states.accumulators[lane * g.value_dim + dim],
+                            weights[lane],
+                            sum,
+                        );
+                    }
+                    *out = sum / total;
+                }
+                return;
             }
 
-            // The sink first, then the lanes in order.
-            let sink = sinks[row_head];
+            // Each split's lanes in order without the sink, then the sink
+            // first and the splits in order.
+            let chunk = split_keys(visible, lanes);
+            let mut split_states = Vec::with_capacity(splits);
+            for index in 0..splits {
+                let begin = index * chunk;
+                let states = pass(begin..(begin + chunk).min(visible));
+                let mut top = f32::NEG_INFINITY;
+                for lane_max in &states.maxima[..lanes] {
+                    if *lane_max > top {
+                        top = *lane_max;
+                    }
+                }
+                let mut weights = [0f32; MAX_LANES];
+                let mut total = 0f32;
+                for lane in 0..lanes {
+                    weights[lane] = det_exp(states.maxima[lane] - top);
+                    total = fma(states.sums[lane], weights[lane], total);
+                }
+                let accumulators = (0..g.value_dim)
+                    .map(|dim| {
+                        let mut sum = 0f32;
+                        for lane in 0..lanes {
+                            sum = fma(
+                                states.accumulators[lane * g.value_dim + dim],
+                                weights[lane],
+                                sum,
+                            );
+                        }
+                        sum
+                    })
+                    .collect::<Vec<_>>();
+                split_states.push((top, total, accumulators));
+            }
             let mut top = sink;
-            for lane_max in &maxima[..lanes] {
-                if *lane_max > top {
-                    top = *lane_max;
+            for (maximum, _, _) in &split_states {
+                if *maximum > top {
+                    top = *maximum;
                 }
             }
-            let mut weights = [0f32; MAX_LANES];
             let mut total = det_exp(sink - top);
-            for lane in 0..lanes {
-                weights[lane] = det_exp(maxima[lane] - top);
-                total = fma(sums[lane], weights[lane], total);
+            for (maximum, sum, _) in &split_states {
+                total = fma(*sum, det_exp(*maximum - top), total);
             }
             for (dim, out) in out.iter_mut().enumerate() {
                 let mut sum = 0f32;
-                for lane in 0..lanes {
-                    sum = fma(accumulators[lane * g.value_dim + dim], weights[lane], sum);
+                for (maximum, _, accumulators) in &split_states {
+                    sum = fma(accumulators[dim], det_exp(*maximum - top), sum);
                 }
                 *out = sum / total;
             }
@@ -598,7 +744,8 @@ pub fn self_check(device: &Device, kv_dtype: DType) -> Result<SelfCheck> {
     Ok(check)
 }
 
-/// One launch: a block per (row, head), [`lanes`] threads.
+/// A block per (row, head, split), [`lanes`] threads, then (when a context
+/// can take more than one split) a block per (row, head) to fold the splits.
 #[cfg(feature = "cuda")]
 mod cuda_impl {
     use candle_core::cuda_backend::cudarc::driver::{CudaView, LaunchConfig, PushKernelArg};
@@ -653,8 +800,24 @@ mod cuda_impl {
         let sv = view::<f32>(&ss, spec.sinks, "sinks")?;
         let mv = view::<u32>(&ms, metadata, "metadata")?;
         let count = g.rows * g.heads * g.value_dim;
-        // SAFETY: every block writes its (row, head)'s whole value row.
+        // The splits the longest context the tables can hold takes; the grid
+        // depends on no length read on the host.
+        let longest = g.max_blocks * g.page_tokens;
+        let longest = g
+            .window
+            .map_or(longest, |window| longest.min(window as usize));
+        let max_splits = super::splits(longest, lanes).max(1);
+        // SAFETY: every (row, head)'s whole value row is written, by its one
+        // pass or by the merge of its splits; a split's state is written by
+        // its block before the merge reads it.
         let out = unsafe { device.alloc::<f32>(count)? };
+        let scratch = unsafe {
+            device.alloc::<f32>(if max_splits > 1 {
+                g.rows * g.heads * max_splits * (g.value_dim + 2)
+            } else {
+                1
+            })?
+        };
         let name = match spec.keys.dtype() {
             DType::F32 => "izwi_paged_bias_sink_f32",
             DType::F16 => "izwi_paged_bias_sink_f16",
@@ -695,6 +858,7 @@ mod cuda_impl {
         }
         builder.arg(&mv);
         builder.arg(&out);
+        builder.arg(&scratch);
         candle_core::builder_arg!(
             builder,
             int(g.rows)?,
@@ -708,10 +872,11 @@ mod cuda_impl {
             int(g.extent)?,
             int(g.capacity_pages)?,
             g.window_arg(),
-            g.scale
+            g.scale,
+            int(max_splits)?
         );
         let launch = LaunchConfig {
-            grid_dim: (int(g.rows * g.heads)? as u32, 1, 1),
+            grid_dim: (int(g.rows * g.heads)? as u32, max_splits as u32, 1),
             block_dim: (lanes as u32, 1, 1),
             // Each lane's maximum, sum and value accumulators.
             shared_mem_bytes: (lanes * (g.value_dim + 2) * std::mem::size_of::<f32>()) as u32,
@@ -720,6 +885,35 @@ mod cuda_impl {
         // validated the tables against the storage this call reads.
         unsafe { builder.launch(launch) }.w()?;
         drop(builder);
+        if max_splits > 1 {
+            let merge = device.get_or_load_custom_func("izwi_pbs_merge", MODULE, ptx)?;
+            let mut builder = merge.builder();
+            builder.arg(&sv);
+            builder.arg(&mv);
+            builder.arg(&scratch);
+            builder.arg(&out);
+            candle_core::builder_arg!(
+                builder,
+                int(g.rows)?,
+                int(g.queries_per_table)?,
+                int(g.heads)?,
+                int(g.kv_heads)?,
+                int(g.page_tokens)?,
+                int(g.max_blocks)?,
+                int(g.value_dim)?,
+                int(g.capacity_pages)?,
+                g.window_arg(),
+                int(max_splits)?
+            );
+            let launch = LaunchConfig {
+                grid_dim: (int(g.rows * g.heads)? as u32, 1, 1),
+                block_dim: (lanes as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: argument order matches `izwi_pbs_merge`; it reads the
+            // split states the launch before it wrote on the same stream.
+            unsafe { builder.launch(launch) }.w()?;
+        }
         Ok(Tensor::from_storage(
             Storage::Cuda(CudaStorage::wrap_cuda_slice(out, device.clone())),
             Shape::from((g.rows, g.heads, g.value_dim)),
@@ -1753,6 +1947,87 @@ pub(crate) mod tests {
         assert_eq!(lanes(MAX_VALUE_DIM + 1), None);
     }
 
+    /// The CUDA splits of long contexts against the one pass: the same bits
+    /// where no row splits, within [`TOLERANCE`] where rows do.
+    #[test]
+    fn split_reference_agrees_with_the_one_pass() {
+        assert_eq!(split_keys(64, 32), 64);
+        assert_eq!(splits(64, 32), 1);
+        assert_eq!((split_keys(65, 32), splits(65, 32)), (64, 2));
+        assert_eq!((split_keys(4096, 32), splits(4096, 32)), (64, 64));
+        assert_eq!((split_keys(5100, 32), splits(5100, 32)), (96, 54));
+        assert_eq!((split_keys(32768, 16), splits(32768, 16)), (512, 64));
+        let mut split_rows = 0;
+        for scene in scenes() {
+            let tables = scene.tables.len();
+            let max_blocks = scene.tables.iter().map(|t| t.0.len()).max().unwrap();
+            let mut metadata = vec![0u32; tables * (2 + max_blocks)];
+            for (index, (pages, offset, context)) in scene.tables.iter().enumerate() {
+                metadata[index] = *context;
+                metadata[tables + index] = *offset;
+                metadata[2 * tables + index * max_blocks..][..pages.len()].copy_from_slice(pages);
+            }
+            let geometry = Geometry {
+                rows: scene.rows(),
+                queries_per_table: scene.span,
+                heads: scene.heads,
+                kv_heads: scene.kv_heads,
+                key_dim: scene.key_dim,
+                value_dim: scene.value_dim,
+                extent: scene.extent,
+                page_tokens: scene.page_tokens,
+                max_blocks,
+                capacity_pages: scene.pages,
+                window: scene.window,
+                scale: scene.scale(),
+            };
+            let lanes = geometry.validate(&metadata).unwrap();
+            let slots = scene.pages * scene.page_tokens * scene.kv_heads;
+            let keys = xorshift_values(slots * scene.key_dim, 401, 1.0);
+            let values = xorshift_values(slots * scene.value_dim, 402, 1.0);
+            let inputs = inputs(&scene);
+            let run = |split: bool| {
+                reference_with(
+                    &geometry,
+                    &inputs.queries,
+                    &inputs.profiles,
+                    &inputs.sinks,
+                    &keys,
+                    &values,
+                    &metadata,
+                    split,
+                )
+                .unwrap()
+            };
+            let (one, split) = (run(false), run(true));
+            for row in 0..geometry.rows {
+                let table = row / scene.span;
+                let context = metadata[table] as usize - (scene.span - 1 - row % scene.span);
+                let visible = scene
+                    .window
+                    .map_or(context, |window| context.min(window as usize));
+                let len = scene.heads * scene.value_dim;
+                let (a, b) = (&one[row * len..][..len], &split[row * len..][..len]);
+                if splits(visible, lanes) <= 1 {
+                    assert_eq!(bits(a), bits(b), "`{}` row {row}", scene.name);
+                } else {
+                    split_rows += 1;
+                    let peak = a.iter().fold(1e-6f64, |m, v| m.max(f64::from(v.abs())));
+                    let worst = a
+                        .iter()
+                        .zip(b)
+                        .fold(0f64, |m, (x, y)| m.max(f64::from((x - y).abs())));
+                    assert!(
+                        worst / peak <= TOLERANCE,
+                        "`{}` row {row}: {worst:e}",
+                        scene.name
+                    );
+                }
+            }
+        }
+        assert!(split_rows > 0, "no scene splits a context");
+    }
+
     /// Writes every scene for `scripts/cuda-host-emulation/paged_bias_sink.cpp`,
     /// which replays them through the CUDA kernel bodies and requires this
     /// reference's bits. Keys and values are multiples of 1/32, exact in
@@ -1799,7 +2074,7 @@ pub(crate) mod tests {
             let keys = coarse(slots * scene.key_dim, 301);
             let values = coarse(slots * scene.value_dim, 302);
             let inputs = inputs(scene);
-            let expected = reference(
+            let expected = reference_split(
                 &geometry,
                 &inputs.queries,
                 &inputs.profiles,

@@ -178,11 +178,19 @@ admission prices their device memory (640 MiB) when asked for.
 `kernels::paged_bias_sink` attends over the paged arena with the position
 bias and the sink in one kernel (host reference, Metal, CUDA), so a decode
 step neither gathers the context into dense tensors nor uploads host-built
-masks. The model uses it for decode steps and spans of up to 16 tokens on
-Metal and CUDA, after a load-time check against the host reference
-(`IZWI_INKLING2_FUSED_ATTENTION`: `auto`, `on`, `off`; the diagnostics
-report which core runs and why). Wider prefill spans are composed from
-gathered keys and values as before, and the CPU composes by default.
+masks. The model uses it for decode steps and prefill spans, after a
+load-time check against the host reference (`IZWI_INKLING2_FUSED_ATTENTION`:
+`auto`, `on`, `off`; the diagnostics report which core runs and why): every
+span on CUDA, spans of up to 16 tokens on Metal. Wider Metal spans are
+composed from gathered keys and values as before, and the CPU composes by
+default.
+
+On CUDA a row that sees more than 64 keys splits them into ranges of
+distances (at least 64 keys each, at most 64 ranges, `split_keys`), each
+range in its own block, and a second kernel folds the ranges in order after
+the sink; `reference_split` is that arithmetic on the host, which the CUDA
+emulator matches bit for bit. Rows of up to 64 keys, and Metal, keep the one
+pass of `reference`.
 
 Measured on an M1 Pro at the published geometry (24 heads over 8, F16 keys,
 one layer application, milliseconds per call with 48 calls queued):

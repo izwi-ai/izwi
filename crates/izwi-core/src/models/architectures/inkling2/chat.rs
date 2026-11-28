@@ -56,8 +56,8 @@ pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 32_768;
 /// Selects where the experts run: `auto` (on the device on CUDA, on the host
 /// elsewhere), `host`, or `device`.
 pub const EXPERT_BACKEND_ENV: &str = "IZWI_INKLING2_MOE_BACKEND";
-/// Selects the attention core of decode steps and short spans
-/// (`state::FUSED_ATTENTION_MAX_SPAN`): `auto` (the fused paged kernel on
+/// Selects the attention core of decode steps and prefill spans
+/// (`state::fused_attention_max_span`): `auto` (the fused paged kernel on
 /// Metal and CUDA once it passes its load-time check, the composed form on
 /// the CPU), `on` (the fused kernel wherever it passes) or `off` (always
 /// composed).
