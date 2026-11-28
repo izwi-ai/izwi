@@ -285,6 +285,23 @@ fn incremental_decode_matches_one_span() {
     assert!(golden.tokens.len() > 2 * window);
 }
 
+/// Composed attention over a span in chunks of queries (one query a chunk
+/// here) gives the logits of one chunk.
+#[test]
+fn composed_attention_in_query_chunks_matches_one_chunk() {
+    let golden = golden();
+    let trunk = tiny_trunk(&Device::Cpu);
+    let run = || {
+        let mut state = trunk.new_state().unwrap();
+        let hidden = trunk.forward(&golden.tokens, &mut state, None).unwrap();
+        values(&trunk.logits(&hidden).unwrap())
+    };
+    let whole = run();
+    let chunked = super::trunk::with_composed_score_budget(1, run);
+    let error = max_error(&chunked, &whole);
+    assert!(error <= 1e-5, "logit error {error}");
+}
+
 /// A cloned state continues exactly as the original.
 #[test]
 fn a_state_snapshot_restores_exactly() {

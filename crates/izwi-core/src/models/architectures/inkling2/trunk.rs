@@ -69,6 +69,36 @@ pub fn fused_rows_on() -> bool {
     })
 }
 
+/// Scores a composed attention call holds at once (`heads x queries x
+/// keys`, F32): a long prefill span runs its queries in chunks of this
+/// many scores, about 128 MB, so a 16k-token context does not need several
+/// gigabytes of scores, indices and masks per layer application.
+const COMPOSED_SCORE_ELEMENTS: usize = 1 << 25;
+
+#[cfg(test)]
+thread_local! {
+    static SCORE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`COMPOSED_SCORE_ELEMENTS`], or a test's own budget.
+fn composed_score_elements() -> usize {
+    #[cfg(test)]
+    if let Some(budget) = SCORE_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
+    COMPOSED_SCORE_ELEMENTS
+}
+
+/// Runs `f` with composed attention holding `budget` scores at once on this
+/// thread.
+#[cfg(test)]
+pub(crate) fn with_composed_score_budget<T>(budget: usize, f: impl FnOnce() -> T) -> T {
+    SCORE_BUDGET.with(|cell| cell.set(Some(budget)));
+    let out = f();
+    SCORE_BUDGET.with(|cell| cell.set(None));
+    out
+}
+
 /// Most rows a message gate takes through its row kernel. Each row reads
 /// the gate's whole down projection, so a prefill span runs the composed
 /// matrix products instead.
@@ -1395,50 +1425,73 @@ impl Inkling2Trunk {
             ));
         }
 
-        // Per (query, key): the bank column to read, whether the bias
-        // applies, and whether the key is visible.
-        let mut columns = Vec::with_capacity(seq * held_now);
-        let mut inside = Vec::with_capacity(seq * held_now);
-        let mut hidden_mask = Vec::with_capacity(seq * held_now);
-        for query in 0..seq {
-            let query_position = (first + query) as i64;
-            for key in 0..held_now {
-                let distance = query_position - (oldest + key) as i64;
-                let visible =
-                    distance >= 0 && g.window.is_none_or(|window| distance < window as i64);
-                let biased = distance >= 0 && distance < g.rel_extent as i64;
-                columns.push(distance.clamp(0, g.rel_extent as i64 - 1) as u32);
-                inside.push(if biased { 1.0f32 } else { 0.0 });
-                hidden_mask.push(if visible { 0.0f32 } else { f32::NEG_INFINITY });
-            }
-        }
-        let shape = (1, seq, held_now);
-        let columns = Tensor::from_vec(columns, shape, &self.device)?
-            .broadcast_as((g.heads, seq, held_now))?
-            .contiguous()?;
-        let inside = Tensor::from_vec(inside, shape, &self.device)?;
-        let hidden_mask = Tensor::from_vec(hidden_mask, shape, &self.device)?;
-        let bias = profiles.gather(&columns, 2)?.broadcast_mul(&inside)?;
-
+        // Each KV head's query heads in one product against its keys and
+        // values, which are not copied per query head: `[kv_heads, groups *
+        // rows, dim]` (head `h` reads KV head `h / groups`).
         let groups = g.heads / g.kv_heads;
-        let per_head = |kv: &Tensor| -> Result<Tensor> {
-            Ok(kv
-                .transpose(0, 1)?
-                .unsqueeze(1)?
-                .broadcast_as((g.kv_heads, groups, held_now, g.head_dim))?
-                .reshape((g.heads, held_now, g.head_dim))?)
-        };
-        let key_heads = per_head(&keys)?;
-        let value_heads = per_head(&values)?;
-        let scores = (queries.matmul(&key_heads.transpose(1, 2)?.contiguous()?)? * scale)?;
-        let scores = (scores + bias)?.broadcast_add(&hidden_mask)?;
-        let probabilities =
-            softmax(&Tensor::cat(&[&scores, sinks], 2)?, 2)?.narrow(2, 0, held_now)?;
-        Ok(probabilities
+        let key_heads = keys.transpose(0, 1)?.transpose(1, 2)?.contiguous()?;
+        let value_heads = values.transpose(0, 1)?.contiguous()?;
+        // The span's queries in chunks whose scores stay near
+        // `COMPOSED_SCORE_ELEMENTS`; a query's arithmetic does not depend on
+        // the chunk.
+        let chunk_rows = (composed_score_elements() / (g.heads * held_now).max(1)).clamp(1, seq);
+        let mut outputs = Vec::with_capacity(seq.div_ceil(chunk_rows));
+        for start in (0..seq).step_by(chunk_rows) {
+            let rows = chunk_rows.min(seq - start);
+            // Per (query, key): the bank column to read, whether the bias
+            // applies, and whether the key is visible.
+            let mut columns = Vec::with_capacity(rows * held_now);
+            let mut inside = Vec::with_capacity(rows * held_now);
+            let mut hidden_mask = Vec::with_capacity(rows * held_now);
+            for query in start..start + rows {
+                let query_position = (first + query) as i64;
+                for key in 0..held_now {
+                    let distance = query_position - (oldest + key) as i64;
+                    let visible =
+                        distance >= 0 && g.window.is_none_or(|window| distance < window as i64);
+                    let biased = distance >= 0 && distance < g.rel_extent as i64;
+                    columns.push(distance.clamp(0, g.rel_extent as i64 - 1) as u32);
+                    inside.push(if biased { 1.0f32 } else { 0.0 });
+                    hidden_mask.push(if visible { 0.0f32 } else { f32::NEG_INFINITY });
+                }
+            }
+            let shape = (1, rows, held_now);
+            let columns = Tensor::from_vec(columns, shape, &self.device)?
+                .broadcast_as((g.heads, rows, held_now))?
+                .contiguous()?;
+            let inside = Tensor::from_vec(inside, shape, &self.device)?;
+            let hidden_mask = Tensor::from_vec(hidden_mask, shape, &self.device)?;
+            let bias = profiles
+                .narrow(1, start, rows)?
+                .contiguous()?
+                .gather(&columns, 2)?
+                .broadcast_mul(&inside)?;
+            let grouped = queries.narrow(1, start, rows)?.contiguous()?.reshape((
+                g.kv_heads,
+                groups * rows,
+                g.head_dim,
+            ))?;
+            let scores = (grouped
+                .matmul(&key_heads)?
+                .reshape((g.heads, rows, held_now))?
+                * scale)?;
+            let scores = (scores + bias)?.broadcast_add(&hidden_mask)?;
+            let probabilities = softmax(
+                &Tensor::cat(&[&scores, &sinks.narrow(1, start, rows)?], 2)?,
+                2,
+            )?
+            .narrow(2, 0, held_now)?
             .contiguous()?
-            .matmul(&value_heads)?
-            .transpose(0, 1)?
-            .reshape((seq, g.query_width()))?)
+            .reshape((g.kv_heads, groups * rows, held_now))?;
+            outputs.push(
+                probabilities
+                    .matmul(&value_heads)?
+                    .reshape((g.heads, rows, g.head_dim))?
+                    .transpose(0, 1)?
+                    .reshape((rows, g.query_width()))?,
+            );
+        }
+        Ok(Tensor::cat(&outputs, 0)?)
     }
 
     /// The pure stage after the attention core: the gated output projection
