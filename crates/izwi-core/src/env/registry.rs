@@ -1124,9 +1124,9 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     CoreEnvVar::new(
         "IZWI_INKLING2_STEP_GRAPHS",
         Choice,
-        "off",
+        "on",
         Load,
-        "Asks for whole-step CUDA graphs of Inkling 2's decode steps (one token per row, up to 64 rows, the experts on the device, the fused attention, no drafter): on or off. Each width's first step is checked against the standard batched decode; a failure turns them off.",
+        "Whole-step CUDA graphs of Inkling 2's decode steps (one token per row, up to 64 rows, the experts on the device, the fused attention, no drafter), which also batch the rows of a step: on or off. Each width's first step is checked against the standard batched decode; a failure turns them off.",
     ),
     CoreEnvVar::new(
         "IZWI_KEEP_NEMO_ARCHIVES",

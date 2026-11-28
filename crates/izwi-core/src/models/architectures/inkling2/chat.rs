@@ -86,7 +86,7 @@ pub fn decode_graph_device_bytes(backend: BackendKind) -> u64 {
         && !crate::kernels::cuda::stretch_graphs::decode_graphs_switched_off()
         && ExpertBackendRequest::from_env().wants_device(backend);
     let stretch = if on { DECODE_GRAPH_DEVICE_BYTES } else { 0 };
-    // The whole-step graphs, when asked for, need the experts there too.
+    // The whole-step graphs, when on, need the experts there too.
     let step = if ExpertBackendRequest::from_env().wants_device(backend) {
         super::decode_graph::step_graph_device_bytes(backend)
     } else {

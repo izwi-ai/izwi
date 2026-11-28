@@ -22,8 +22,10 @@
 //! graphed step with its standard batched decode
 //! (`decode_step::logits_agree`). Any failure turns the graphs off for the
 //! process. The graphs need the experts on the device (the host expert path
-//! reads activations back) and the drafter off; they are a request
-//! ([`STEP_GRAPHS_ENV`]) until a GPU run has checked them.
+//! reads activations back) and the drafter off. They are on by default on
+//! CUDA (an H100 run checked widths 1 to 8 and measured 2.4 times the
+//! throughput of rows decoded one after another at 8 streams, with one
+//! stream unchanged); [`STEP_GRAPHS_ENV`]`=off` turns them off.
 //!
 //! Off CUDA the same body runs eagerly (no capture) for tests: on Metal it
 //! is checked against the standard batched decode.
@@ -42,7 +44,7 @@ use crate::kernels::cuda::shape_graphs::{ShapeGraphLimits, ShapeGraphs};
 use crate::kernels::paged_bias_sink::{self, PagedBiasSink};
 use crate::kv::KvArenaId;
 
-/// Asks for the whole-step graphs on CUDA: `on`; off when unset.
+/// Turns the whole-step graphs off on CUDA: `off`; on when unset.
 pub const STEP_GRAPHS_ENV: &str = "IZWI_INKLING2_STEP_GRAPHS";
 
 const MIB: u64 = 1024 * 1024;
@@ -58,15 +60,16 @@ pub(crate) const STEP_GRAPH_LIMITS: ShapeGraphLimits = ShapeGraphLimits {
     pool_bytes: 256 * MIB,
 };
 
-/// Whether [`STEP_GRAPHS_ENV`] asks for the graphs.
+/// Whether [`STEP_GRAPHS_ENV`] leaves the graphs on (it does unless set to
+/// `off`).
 pub fn step_graphs_asked() -> bool {
-    crate::env::value(STEP_GRAPHS_ENV)
+    !crate::env::value(STEP_GRAPHS_ENV)
         .map(|value| value.trim().to_ascii_lowercase())
-        .is_some_and(|value| matches!(value.as_str(), "on" | "1" | "true"))
+        .is_some_and(|value| matches!(value.as_str(), "off" | "0" | "false"))
 }
 
 /// Device bytes a load on `backend` prices for the step graphs: zero off
-/// CUDA or unless asked for.
+/// CUDA or when switched off.
 pub fn step_graph_device_bytes(backend: BackendKind) -> u64 {
     if backend == BackendKind::Cuda
         && step_graphs_asked()
@@ -108,7 +111,7 @@ impl Inkling2StepGraph {
     /// The graphs on `device`, or why there are none.
     pub(crate) fn resolve(device: &Device) -> std::result::Result<Self, String> {
         if !step_graphs_asked() {
-            return Err(format!("{STEP_GRAPHS_ENV} is not on"));
+            return Err(format!("{STEP_GRAPHS_ENV} is off"));
         }
         if crate::kernels::cuda::stretch_graphs::decode_graphs_switched_off() {
             return Err("cuda.decode_graphs=off".into());

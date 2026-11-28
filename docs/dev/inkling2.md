@@ -145,8 +145,8 @@ Not implemented yet: fused convolution kernels.
 
 `decode_graph.rs` captures a whole decode step (one token of each of up to
 64 rows, from the token embeddings to the logits) per padded width and
-replays it, when `IZWI_INKLING2_STEP_GRAPHS=on` on CUDA with the experts on
-the device, the fused attention, and no drafter. The body is the batched
+replays it on CUDA with the experts on the device, the fused attention, and
+no drafter (on by default; `IZWI_INKLING2_STEP_GRAPHS=off` turns them off). The body is the batched
 decode with every per-step value on the device: per cache a U32 step buffer
 holds each row's flat key/value slot and the block table the fused kernel
 reads; keys and values are written by device slot; the token ids, the log
