@@ -1921,7 +1921,7 @@ Voice-mode persisted state:
 | `GET`, `DELETE` | `/v1/voice/observations` | List or clear remembered observations. `limit` controls list size. |
 | `DELETE` | `/v1/voice/observations/{observation_id}` | Forget one observation. |
 | `GET` | `/v1/voice/sessions` | List voice sessions. |
-| `POST` | `/v1/voice/sessions` | Create a persisted session shell. Defaults to the default profile, `modular` mode, and the profile system prompt. |
+| `POST` | `/v1/voice/sessions` | Create a persisted session shell. Defaults to the caller's profile, `modular` mode, and the profile system prompt. |
 | `GET` | `/v1/voice/sessions/{session_id}` | Fetch a session with turns. |
 | `PATCH` | `/v1/voice/sessions/{session_id}` | Update `system_prompt` and/or set `ended: true`. |
 | `DELETE` | `/v1/voice/sessions/{session_id}` | Delete a session and its stored turns. |
@@ -1930,6 +1930,21 @@ Voice-mode persisted state:
 | `GET` | `/v1/voice/sessions/{session_id}/export?format=json\|text` | Export session metadata, turn metadata, and a transcript view. |
 
 Observational memory is applied to modular voice conversations. Updates are stored locally and can be cleared by the user.
+
+Each tenant has one voice profile of its own, made with the default name and
+prompt on first use; the local user of a single-user install keeps
+`voice_profile_default`. The profile routes, the remembered observations and a
+new session all act on the caller's profile: a `profile_id` that names any
+other profile answers `404`, and so does another tenant's observation id.
+Sessions and their turns belong to the caller's tenant. A tenant lists only
+its own sessions, and another tenant's session id answers `404` on every
+session route, like an id that names nothing: the session, its turns, update,
+end, export and delete. Deleting a session also deletes the agent's memory of
+it. An admin, including the local user of a single-user install, reaches every
+tenant's session by id but lists only its own. `/v1/voice/realtime/ws` and a
+persisted `/v1/realtime` session keep their profile, session, turns, the
+agent's memory and observations in the tenant of the caller that opened the
+socket.
 
 ### Media
 
@@ -1994,8 +2009,14 @@ Small first-party UI state APIs:
 |--------|------|----------|
 | `GET` | `/v1/onboarding` | `{ completed, completed_at, analytics_opt_in }` |
 | `POST` | `/v1/onboarding/complete` | Marks onboarding complete and returns state. |
+| `POST` | `/v1/onboarding/reset` | Shows first-run setup again; the analytics choice stays. |
 | `GET` | `/v1/preferences` | `{ analytics_opt_in }` |
-| `PUT` | `/v1/preferences/analytics` | Body `{ "opt_in": true }`; returns preferences. |
+| `PUT` | `/v1/preferences/analytics` | Body `{ "opt_in": true }`; returns preferences. Admin only. |
+
+Each tenant completes and resets first-run setup on its own. The analytics
+choice is the install's: every caller reads it (also as `analytics_opt_in` in
+the onboarding state), and only an admin, such as the local user of a
+single-user install, changes it; anyone else gets `403`.
 
 ## Operator APIs
 

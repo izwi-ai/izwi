@@ -6,6 +6,8 @@ use axum::{
 use crate::state::AppState;
 
 mod handlers;
+#[cfg(test)]
+mod tenancy_tests;
 
 pub fn router() -> Router<AppState> {
     Router::new()

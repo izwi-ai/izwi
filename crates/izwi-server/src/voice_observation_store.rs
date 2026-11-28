@@ -1,13 +1,16 @@
 use anyhow::{anyhow, Context};
+use izwi_hooks::TenantScope;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryResult, TransactionTrait,
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryResult, TransactionTrait, Value,
 };
 use serde::Serialize;
 
 use crate::db::{raw, write_transaction_options, StoreDatabase};
 use crate::entity::voice_observations;
+use crate::error::StoreError;
 use crate::ids::new_uuid;
+use crate::tenancy::RecordScope;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceObservation {
@@ -48,27 +51,40 @@ impl VoiceObservationStore {
         Self { db }
     }
 
+    /// The profile's remembered observations, as far as `scope` reaches.
     pub async fn list_active(
         &self,
         profile_id: String,
         limit: usize,
+        scope: &RecordScope,
     ) -> anyhow::Result<Vec<VoiceObservation>> {
         let db = self.db.connection().await?;
         let limit = i64::try_from(limit.max(1)).context("Voice observation limit exceeds i64")?;
+        let mut values: Vec<Value> = vec![profile_id.into(), limit.into()];
+        let in_scope = scope.and_condition("tenant_scope", &mut values);
         let rows = db
             .query_all_raw(raw::statement(
                 db,
-                OBSERVATIONS_ACTIVE_SQL,
-                vec![profile_id.into(), limit.into()],
+                format!(
+                    "{OBSERVATION_SELECT_SQL}
+    WHERE profile_id = ?1
+      AND forgotten_at IS NULL{in_scope}
+    ORDER BY confidence DESC, updated_at DESC, created_at DESC
+    LIMIT ?2"
+                ),
+                values,
             )?)
             .await
             .context("Failed to list voice observations")?;
         rows.iter().map(map_observation).collect()
     }
 
+    /// Remember `candidates` on `owner`'s profile `profile_id`; the
+    /// observations take the profile's scope.
     pub async fn upsert_candidates(
         &self,
         profile_id: String,
+        owner: &TenantScope,
         source_turn_id: Option<String>,
         source_user_text: Option<String>,
         source_assistant_text: Option<String>,
@@ -79,6 +95,18 @@ impl VoiceObservationStore {
             .begin_with_options(write_transaction_options())
             .await
             .context("Failed to start voice observation transaction")?;
+        let owns_profile = tx
+            .query_one_raw(raw::statement(
+                &tx,
+                "SELECT 1 FROM voice_profiles WHERE id = ?1 AND tenant_scope = ?2",
+                vec![profile_id.clone().into(), owner.as_str().into()],
+            )?)
+            .await
+            .context("Failed to load voice profile")?
+            .is_some();
+        if !owns_profile {
+            return Err(StoreError::not_found("Voice profile not found").into());
+        }
         let mut persisted = Vec::new();
         let now = now_unix_millis_i64();
 
@@ -156,9 +184,10 @@ impl VoiceObservationStore {
                         times_seen,
                         created_at,
                         updated_at,
-                        forgotten_at
+                        forgotten_at,
+                        tenant_scope
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10, NULL)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10, NULL, ?11)
                     "#,
                     vec![
                         observation_id.clone().into(),
@@ -171,6 +200,7 @@ impl VoiceObservationStore {
                         sanitize_optional_text(source_user_text.as_deref(), 16000).into(),
                         sanitize_optional_text(source_assistant_text.as_deref(), 16000).into(),
                         now.into(),
+                        owner.as_str().into(),
                     ],
                 )?)
                 .await
@@ -189,28 +219,43 @@ impl VoiceObservationStore {
         Ok(persisted)
     }
 
-    pub async fn forget_observation(&self, observation_id: String) -> anyhow::Result<bool> {
+    /// Forget the observation `observation_id` if it is the profile's and in
+    /// `scope`; whether it was.
+    pub async fn forget_observation(
+        &self,
+        observation_id: String,
+        profile_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<bool> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
-        let result = voice_observations::Entity::update_many()
+        let forget = voice_observations::Entity::update_many()
             .col_expr(voice_observations::Column::ForgottenAt, Expr::value(now))
             .col_expr(voice_observations::Column::UpdatedAt, Expr::value(now))
             .filter(voice_observations::Column::Id.eq(observation_id))
-            .filter(voice_observations::Column::ForgottenAt.is_null())
+            .filter(voice_observations::Column::ProfileId.eq(profile_id))
+            .filter(voice_observations::Column::ForgottenAt.is_null());
+        let result = in_scope(forget, scope)
             .exec(db)
             .await
             .context("Failed to forget voice observation")?;
         Ok(result.rows_affected > 0)
     }
 
-    pub async fn clear_profile(&self, profile_id: String) -> anyhow::Result<usize> {
+    /// Forget every observation of the profile in `scope`; how many.
+    pub async fn clear_profile(
+        &self,
+        profile_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<usize> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
-        let result = voice_observations::Entity::update_many()
+        let clear = voice_observations::Entity::update_many()
             .col_expr(voice_observations::Column::ForgottenAt, Expr::value(now))
             .col_expr(voice_observations::Column::UpdatedAt, Expr::value(now))
             .filter(voice_observations::Column::ProfileId.eq(profile_id))
-            .filter(voice_observations::Column::ForgottenAt.is_null())
+            .filter(voice_observations::Column::ForgottenAt.is_null());
+        let result = in_scope(clear, scope)
             .exec(db)
             .await
             .context("Failed to clear voice observations")?;
@@ -221,8 +266,9 @@ impl VoiceObservationStore {
         &self,
         profile_id: String,
         limit: usize,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<String>> {
-        let observations = self.list_active(profile_id, limit).await?;
+        let observations = self.list_active(profile_id, limit, scope).await?;
         if observations.is_empty() {
             return Ok(None);
         }
@@ -241,7 +287,7 @@ impl VoiceObservationStore {
     }
 }
 
-const OBSERVATIONS_ACTIVE_SQL: &str = r#"
+const OBSERVATION_SELECT_SQL: &str = r#"
     SELECT
         id,
         profile_id,
@@ -256,29 +302,15 @@ const OBSERVATIONS_ACTIVE_SQL: &str = r#"
         updated_at,
         forgotten_at
     FROM voice_observations
-    WHERE profile_id = ?1
-      AND forgotten_at IS NULL
-    ORDER BY confidence DESC, updated_at DESC, created_at DESC
-    LIMIT ?2
 "#;
 
-const OBSERVATION_BY_ID_SQL: &str = r#"
-    SELECT
-        id,
-        profile_id,
-        category,
-        summary,
-        confidence,
-        source_turn_id,
-        source_user_text,
-        source_assistant_text,
-        times_seen,
-        created_at,
-        updated_at,
-        forgotten_at
-    FROM voice_observations
-    WHERE id = ?1
-"#;
+/// `query` kept to the observations in `scope`.
+fn in_scope<Q: QueryFilter>(query: Q, scope: &RecordScope) -> Q {
+    match scope.tenant() {
+        Some(tenant) => query.filter(voice_observations::Column::TenantScope.eq(tenant.as_str())),
+        None => query,
+    }
+}
 
 async fn fetch_observation<C>(
     conn: &C,
@@ -290,7 +322,7 @@ where
     let row = conn
         .query_one_raw(raw::statement(
             conn,
-            OBSERVATION_BY_ID_SQL,
+            format!("{OBSERVATION_SELECT_SQL} WHERE id = ?1"),
             vec![observation_id.into()],
         )?)
         .await
@@ -390,12 +422,18 @@ mod tests {
         std::env::set_var("IZWI_MEDIA_DIR", &media_dir);
 
         let voice_store = VoiceStore::initialize().expect("voice store");
-        let profile = voice_store.get_default_profile().await.expect("profile");
+        let owner = TenantScope::anonymous();
+        let scope = RecordScope::anonymous();
+        let profile = voice_store
+            .get_or_create_profile(&owner)
+            .await
+            .expect("profile");
         let observation_store = VoiceObservationStore::initialize().expect("observation store");
 
         let inserted = observation_store
             .upsert_candidates(
                 profile.id.clone(),
+                &owner,
                 Some("turn-1".to_string()),
                 Some("Call me Lennex".to_string()),
                 Some("Sure, Lennex.".to_string()),
@@ -412,6 +450,7 @@ mod tests {
         let updated = observation_store
             .upsert_candidates(
                 profile.id.clone(),
+                &owner,
                 Some("turn-2".to_string()),
                 Some("Call me Lennex".to_string()),
                 None,
@@ -426,20 +465,55 @@ mod tests {
         assert_eq!(updated.len(), 1);
 
         let observations = observation_store
-            .list_active(profile.id.clone(), 10)
+            .list_active(profile.id.clone(), 10, &scope)
             .await
             .expect("list");
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].times_seen, 2);
 
+        // Another tenant neither remembers on this profile nor reads it.
+        let other = TenantScope::for_tenant("acme");
+        assert!(observation_store
+            .upsert_candidates(
+                profile.id.clone(),
+                &other,
+                None,
+                Some("Call me Wile".to_string()),
+                None,
+                vec![CandidateObservation {
+                    category: "preference".to_string(),
+                    summary: "User prefers to be called Wile".to_string(),
+                    confidence: 0.9,
+                }],
+            )
+            .await
+            .is_err());
+        let other = RecordScope::Tenant(other);
+        assert!(observation_store
+            .list_active(profile.id.clone(), 10, &other)
+            .await
+            .expect("list")
+            .is_empty());
+        assert!(!observation_store
+            .forget_observation(observations[0].id.clone(), profile.id.clone(), &other)
+            .await
+            .expect("forget"));
+        assert_eq!(
+            observation_store
+                .clear_profile(profile.id.clone(), &other)
+                .await
+                .expect("clear"),
+            0
+        );
+
         let cleared = observation_store
-            .clear_profile(profile.id.clone())
+            .clear_profile(profile.id.clone(), &scope)
             .await
             .expect("clear");
         assert_eq!(cleared, 1);
 
         let empty = observation_store
-            .list_active(profile.id, 10)
+            .list_active(profile.id, 10, &scope)
             .await
             .expect("list after clear");
         assert!(empty.is_empty());

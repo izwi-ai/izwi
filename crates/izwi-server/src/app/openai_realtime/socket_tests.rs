@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::audio::{base64, pcm16_bytes};
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 
 pub(crate) type Client =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -541,7 +542,7 @@ async fn persisted_sessions_record_their_turns_in_the_voice_history() {
     let sessions_before = server
         .state
         .voice_store
-        .list_sessions(100)
+        .list_sessions(100, &RecordScope::anonymous())
         .await
         .expect("sessions")
         .len();
@@ -569,14 +570,14 @@ async fn persisted_sessions_record_their_turns_in_the_voice_history() {
         let sessions = server
             .state
             .voice_store
-            .list_sessions(100)
+            .list_sessions(100, &RecordScope::anonymous())
             .await
             .expect("sessions");
         if sessions.len() > sessions_before {
             let session = server
                 .state
                 .voice_store
-                .get_session(sessions[0].id.clone())
+                .get_session(sessions[0].id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("session")
                 .expect("stored");

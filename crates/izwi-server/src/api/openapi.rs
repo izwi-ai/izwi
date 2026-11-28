@@ -893,7 +893,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Voice",
         "Get voice profile",
-        "Fetch voice profile settings.",
+        "Fetch the caller's voice profile settings (each tenant has its own profile).",
         preview_response(),
     );
     add_operation(
@@ -902,7 +902,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "patch",
         "Voice",
         "Update voice profile",
-        "Update voice profile settings.",
+        "Update the caller's voice profile settings.",
         preview_response(),
     );
     add_operation(
@@ -920,7 +920,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Voice",
         "List voice observations",
-        "List voice memory observations.",
+        "List what the caller's voice profile remembers.",
         preview_response(),
     );
     add_operation(
@@ -929,7 +929,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "delete",
         "Voice",
         "Clear voice observations",
-        "Clear voice memory observations.",
+        "Clear what the caller's voice profile remembers.",
         preview_response(),
     );
     add_operation_with_params(
@@ -948,7 +948,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Voice",
         "List voice sessions",
-        "List persisted voice sessions.",
+        "List the caller's own persisted voice sessions. Another tenant's session id answers 404 on every session route; an admin reaches any by id.",
         preview_response(),
     );
     add_operation(
@@ -1071,7 +1071,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Preferences",
         "Get onboarding state",
-        "Fetch first-run onboarding state.",
+        "Fetch the caller's first-run onboarding state, with the install's analytics choice.",
         preview_response(),
     );
     add_operation(
@@ -1080,7 +1080,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "post",
         "Preferences",
         "Complete onboarding",
-        "Mark first-run onboarding complete.",
+        "Mark the caller's first-run onboarding complete.",
         preview_response(),
     );
     add_operation(
@@ -1098,7 +1098,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Preferences",
         "Get preferences",
-        "Fetch user preferences.",
+        "Fetch the install's preferences.",
         preview_response(),
     );
     add_operation(
@@ -1107,7 +1107,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "put",
         "Preferences",
         "Update analytics preference",
-        "Update analytics opt-in preference.",
+        "Update the install's analytics opt-in preference. Admin only: anyone else gets 403.",
         preview_response(),
     );
 

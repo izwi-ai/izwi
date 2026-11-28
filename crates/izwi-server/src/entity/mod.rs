@@ -87,6 +87,7 @@ pub mod voice_profiles {
         pub observational_memory_enabled: i64,
         pub created_at: i64,
         pub updated_at: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -104,6 +105,7 @@ pub mod voice_sessions {
         pub created_at: i64,
         pub updated_at: i64,
         pub ended_at: Option<i64>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -134,6 +136,8 @@ pub mod voice_turns {
         pub speaker: Option<String>,
         pub created_at: i64,
         pub updated_at: i64,
+        /// The session's scope, copied when the turn is written.
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -157,6 +161,8 @@ pub mod voice_observations {
         pub created_at: i64,
         pub updated_at: i64,
         pub forgotten_at: Option<i64>,
+        /// The profile's scope, copied when the observation is written.
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -170,6 +176,7 @@ pub mod onboarding_state {
         pub id: String,
         pub completed_at: Option<i64>,
         pub analytics_opt_in: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }

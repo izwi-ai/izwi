@@ -291,6 +291,8 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     );
     let profile_for_history = profile.clone();
     let config_instructions = config.instructions.clone();
+    // The history is the records of the tenant that opened the socket.
+    let history_owner = voices.own.clone();
     let mut session = Session {
         state: state.clone(),
         correlation_id,
@@ -322,6 +324,7 @@ pub(crate) async fn run_session<Tx, Rx, E>(
                 state.clone(),
                 profile_for_history.clone(),
                 config_instructions.clone(),
+                history_owner.clone(),
             )
         }),
         last_activity: Instant::now(),
