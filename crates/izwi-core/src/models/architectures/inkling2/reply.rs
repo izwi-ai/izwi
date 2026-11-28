@@ -107,14 +107,14 @@ enum Owed {
 
 impl Inkling2Reply {
     /// A reply that starts at the model's own header, inside the call a
-    /// forced tool choice opened, or (`json_text`) inside the text message
-    /// the prompt opened for a JSON reply.
-    pub fn new(tokens: Inkling2ReplyTokens, forced: Option<&ForcedCall>, json_text: bool) -> Self {
+    /// forced tool choice opened, or (`text_open`) inside the text message
+    /// the prompt opened (`prompt::opens_text`).
+    pub fn new(tokens: Inkling2ReplyTokens, forced: Option<&ForcedCall>, text_open: bool) -> Self {
         Self {
             tokens,
             section: match forced {
                 Some(ForcedCall::Named { json, .. }) => Section::ToolCall(json.clone()),
-                None if json_text => Section::Text,
+                None if text_open => Section::Text,
                 _ => Section::Idle,
             },
             decoder: IncrementalDecoder::new(false),
