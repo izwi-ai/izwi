@@ -1,6 +1,8 @@
 //! Durable runtime job management routes.
 
 mod handlers;
+#[cfg(test)]
+pub(crate) mod tenancy_tests;
 
 pub(crate) use handlers::cancel_active_audio_jobs_for_model;
 

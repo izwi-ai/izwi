@@ -124,8 +124,9 @@ pub async fn retry_job(
     Ok(Json(load_job_trace(&state, &job_id).await?))
 }
 
-/// Load a job the caller's tenant owns; another tenant's job (including its
-/// `request_json`) is reported as missing.
+/// Load a job in the caller's reach: its tenant's own, or any job for an
+/// admin. Another tenant's job (including its `request_json`) answers the
+/// same `404` as a missing one, before anything is cancelled or retried.
 async fn load_owned_job(
     state: &AppState,
     ctx: &RequestContext,
@@ -133,23 +134,10 @@ async fn load_owned_job(
 ) -> Result<RuntimeJob, ApiError> {
     state
         .batch_runtime_store
-        .get_job(job_id)
+        .get_job_in_reach(job_id, &RecordScope::reachable(ctx))
         .await
         .map_err(map_store_error)?
-        .filter(|job| job_owned_by(job, ctx))
         .ok_or_else(|| ApiError::not_found("Runtime job not found"))
-}
-
-/// Jobs record their tenant only as the server-authored
-/// `request_json.tenant_key` (the scheduling key; `None` for the anonymous
-/// local principal). Jobs without one belong to the anonymous tenant, and a
-/// malformed key belongs to nobody.
-fn job_owned_by(job: &RuntimeJob, ctx: &RequestContext) -> bool {
-    match job.request_json.get("tenant_key") {
-        None => ctx.tenant_key().is_none(),
-        Some(value) => serde_json::from_value::<Option<[u8; 32]>>(value.clone())
-            .is_ok_and(|tenant_key| tenant_key == ctx.tenant_key()),
-    }
 }
 
 pub(crate) async fn cancel_active_audio_jobs_for_model(

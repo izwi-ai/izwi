@@ -3445,10 +3445,13 @@ async fn runtime_job_routes_hide_jobs_owned_by_another_tenant() {
         ..ServeRuntimeConfig::default()
     };
 
-    // The same store seen by the anonymous principal: the job is missing.
-    let mut anonymous_state = owner_state.clone();
-    anonymous_state.enterprise_hooks = EnterpriseHooks::noop();
-    let anonymous = create_router(anonymous_state, &serve_config);
+    // The same store seen by another tenant: the job is missing.
+    let mut other = Principal::local_anonymous();
+    other.id = "tenant-b-user".to_string();
+    other.tenant_id = Some("tenant-b".to_string());
+    let mut other_state = owner_state.clone();
+    other_state.enterprise_hooks.auth = Arc::new(FixedPrincipalAuth(other));
+    let other = create_router(other_state, &serve_config);
     for (method, suffix) in [
         (Method::GET, ""),
         (Method::GET, "/artifacts"),
@@ -3456,14 +3459,7 @@ async fn runtime_job_routes_hide_jobs_owned_by_another_tenant() {
         (Method::POST, "/retry"),
     ] {
         let path = format!("/v1/jobs/{}{suffix}", job.id);
-        assert_route_status(
-            anonymous.clone(),
-            method,
-            &path,
-            None,
-            StatusCode::NOT_FOUND,
-        )
-        .await;
+        assert_route_status(other.clone(), method, &path, None, StatusCode::NOT_FOUND).await;
     }
     let unchanged = owner_state
         .batch_runtime_store
@@ -3472,6 +3468,14 @@ async fn runtime_job_routes_hide_jobs_owned_by_another_tenant() {
         .expect("job lookup")
         .expect("job exists");
     assert_eq!(unchanged.status, RuntimeJobStatus::Queued);
+
+    // The local anonymous principal of a plain server is the admin: it
+    // reaches every tenant's job by id.
+    let mut anonymous_state = owner_state.clone();
+    anonymous_state.enterprise_hooks = EnterpriseHooks::noop();
+    let anonymous = create_router(anonymous_state, &serve_config);
+    let path = format!("/v1/jobs/{}", job.id);
+    assert_route_status(anonymous, Method::GET, &path, None, StatusCode::OK).await;
 
     let owner = create_router(owner_state, &serve_config);
     let trace = send_request(
