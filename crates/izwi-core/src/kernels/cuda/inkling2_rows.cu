@@ -167,14 +167,14 @@ struct IrStates {
 // pass over the states gathers every state's sum of squares and its dot
 // products with the queries (each warp's xor butterfly, then the warps in
 // order after one barrier); a score is the normalising factor times the dot
-// product of the raw row. Grid (rows), 256 threads; states <= 16, queries
+// product of the raw row. Grid (rows), 1024 threads; states <= 16, queries
 // <= 4.
 #define IR_DEPTH_SUMS (IR_MAX_STATES * (1 + IR_MAX_QUERIES))
 extern "C" __global__ void ink_depth_read(IrStates states, int count,
                                           const float* __restrict__ queries, int n_queries,
                                           float* __restrict__ out, int hidden, float eps,
                                           float scale) {
-  __shared__ float sums[8][IR_DEPTH_SUMS];
+  __shared__ float sums[32][IR_DEPTH_SUMS];
   __shared__ float inv[IR_MAX_STATES];
   __shared__ float weights[IR_MAX_STATES * IR_MAX_QUERIES];
   const int r = (int)blockIdx.x;
@@ -248,7 +248,7 @@ extern "C" __global__ void ink_depth_read(IrStates states, int count,
 // `rank`), out = (hidden - tanh(forget . g) * hidden) + tanh(gain . g) *
 // message. `down` is [2 * hidden, rank], `forget` and `gain` [rank, hidden]
 // (the composed form's transposed weights).
-#define IR_GATE_SLICES 8
+#define IR_GATE_SLICES 32
 
 // Partial g of each of IR_GATE_SLICES slices of the joined input:
 // partials[r, slice, j]. Block (r, slice), 256 threads; rank <= 256 divides
@@ -291,8 +291,9 @@ extern "C" __global__ void ink_message_gate_low(const float* __restrict__ hidden
   }
 }
 
-// out for 256 channels of row r: g from the slices' partials in slice
-// order, then the gate. Grid (rows, ceil(width / 256)), 256 threads.
+// out for 64 channels of row r: g from the slices' partials in slice
+// order, then the gate. Grid (rows, ceil(width / 64)), 64 threads; rank <=
+// 64 (the threads that sum the partials).
 extern "C" __global__ void ink_message_gate_out(const float* __restrict__ hidden, int hidden_stride,
                                                 const float* __restrict__ message, int message_stride,
                                                 const float* __restrict__ forget,

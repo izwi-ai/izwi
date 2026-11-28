@@ -15,7 +15,7 @@ pub const MAX_STATES: usize = 16;
 /// Most query rows a depth-residual read takes.
 pub const MAX_QUERIES: usize = 4;
 /// Most message-gate ranks (it must also divide 256).
-pub const MAX_RANK: usize = 256;
+pub const MAX_RANK: usize = 64;
 
 /// A tensor as rows of its last dimension: `(rows, width, row stride in
 /// elements)`, when the last dimension is contiguous and the leading ones
@@ -424,7 +424,11 @@ mod cuda_impl {
     const MODULE: &str = "izwi_inkling2_rows";
     const THREADS: u32 = 256;
     /// Slices of a message gate's joined input (`IR_GATE_SLICES`).
-    const GATE_SLICES: usize = 8;
+    const GATE_SLICES: usize = 32;
+    /// Threads of a message gate's output block (64 channels).
+    const GATE_THREADS: u32 = 64;
+    /// Threads of a depth-residual read's block.
+    const DEPTH_THREADS: u32 = 1024;
 
     /// The elements of `tensor` from its first through `extent` of them.
     fn view<'a>(storage: &'a Storage, tensor: &Tensor, extent: usize) -> Result<CudaView<'a, f32>> {
@@ -706,9 +710,14 @@ mod cuda_impl {
         candle_core::builder_arg!(builder, int(n_queries, "queries")?);
         builder.arg(&out);
         candle_core::builder_arg!(builder, int(hidden, "hidden")?, eps, scale);
+        let launch = LaunchConfig {
+            grid_dim: (grid(rows, "rows")?, 1, 1),
+            block_dim: (DEPTH_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
         // SAFETY: argument order matches `ink_depth_read`; the states'
         // storage guards outlive the launch.
-        unsafe { builder.launch(config(grid(rows, "rows")?, 1)) }.w()?;
+        unsafe { builder.launch(launch) }.w()?;
         drop(views);
         Ok(wrap(out, device, rows * n_queries * hidden))
     }
@@ -771,10 +780,18 @@ mod cuda_impl {
         builder.arg(&partials);
         builder.arg(&out);
         candle_core::builder_arg!(builder, width_i, rank_i);
-        let blocks = grid(width.div_ceil(THREADS as usize), "channels")?;
+        let launch = LaunchConfig {
+            grid_dim: (
+                grid(rows, "rows")?,
+                grid(width.div_ceil(GATE_THREADS as usize), "channels")?,
+                1,
+            ),
+            block_dim: (GATE_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
         // SAFETY: argument order matches `ink_message_gate_out`; it reads the
         // partials the launch before it wrote on the same stream.
-        unsafe { builder.launch(config(grid(rows, "rows")?, blocks)) }.w()?;
+        unsafe { builder.launch(launch) }.w()?;
         Ok(wrap(out, device, rows * width))
     }
 
