@@ -114,12 +114,18 @@ impl PackedWeights {
     }
 }
 
+/// Most values in a row the device kernels take (each lane of a warp holds
+/// up to four 32-value chunks of a row).
+pub const MAX_ROW: usize = 4096;
+
 /// Whether the kernels take this geometry.
 pub fn supported(hidden: usize, inter: usize, experts: usize, top_k: usize) -> bool {
     hidden > 0
         && inter > 0
         && hidden.is_multiple_of(32)
         && inter.is_multiple_of(32)
+        && hidden <= MAX_ROW
+        && inter <= MAX_ROW
         && (1..=MAX_EXPERTS).contains(&experts)
         && (1..=MAX_TOP_K.min(experts)).contains(&top_k)
 }
@@ -484,6 +490,21 @@ mod cuda_impl {
         }
     }
 
+    /// Shared memory a projection block may take without opting in.
+    const SHARED_BYTES: usize = 48 * 1024;
+    /// Most pairs a staged tile holds (`MPK_TILE`).
+    const MAX_TILE: usize = 8;
+    /// Floats a staged 32-value chunk takes (`MPK_PADDED`).
+    const PADDED_CHUNK: usize = 36;
+
+    /// The pairs a projection stages at once for rows of `cols` values, and
+    /// the shared memory they take.
+    fn tile(cols: usize) -> (usize, u32) {
+        let row_bytes = cols / 32 * PADDED_CHUNK * 4;
+        let pairs = (SHARED_BYTES / row_bytes).clamp(1, MAX_TILE);
+        (pairs, (pairs * row_bytes) as u32)
+    }
+
     pub(super) fn route(
         logits: &Tensor,
         bias: &Tensor,
@@ -606,16 +627,26 @@ mod cuda_impl {
             builder.arg(&sv);
             builder.arg(&fv);
             builder.arg(&act);
+            let (pairs_per_tile, shared) = tile(hidden);
             candle_core::builder_arg!(
-                builder, tokens_i, slots_i, hidden_i, inter_i, experts_i, gate_cap, up_cap
+                builder,
+                tokens_i,
+                slots_i,
+                hidden_i,
+                inter_i,
+                experts_i,
+                i32_arg(pairs_per_tile, "tile")?,
+                gate_cap,
+                up_cap
             );
-            let launch = config(
+            let mut launch = config(
                 (
                     expert_blocks,
                     u32_grid(inter.div_ceil(CHANNELS_PER_BLOCK), "inter")?,
                 ),
                 PROJECTION_THREADS,
             );
+            launch.shared_mem_bytes = shared;
             // SAFETY: argument order matches `izwi_mpk_up_*`.
             unsafe { builder.launch(launch) }.w()?;
         }
@@ -638,14 +669,24 @@ mod cuda_impl {
             builder.arg(&sv);
             builder.arg(&fv);
             builder.arg(&partial);
-            candle_core::builder_arg!(builder, tokens_i, slots_i, hidden_i, inter_i, experts_i);
-            let launch = config(
+            let (pairs_per_tile, shared) = tile(inter);
+            candle_core::builder_arg!(
+                builder,
+                tokens_i,
+                slots_i,
+                hidden_i,
+                inter_i,
+                experts_i,
+                i32_arg(pairs_per_tile, "tile")?
+            );
+            let mut launch = config(
                 (
                     expert_blocks,
                     u32_grid(hidden.div_ceil(CHANNELS_PER_BLOCK), "hidden")?,
                 ),
                 PROJECTION_THREADS,
             );
+            launch.shared_mem_bytes = shared;
             // SAFETY: argument order matches `izwi_mpk_down_*`.
             unsafe { builder.launch(launch) }.w()?;
         }

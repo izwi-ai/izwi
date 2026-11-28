@@ -8,8 +8,9 @@
 // threads (`threadIdx` is thread-local); `__syncthreads()` is a barrier
 // across them; `__shfl_xor_sync` exchanges values through a block-wide array
 // between two barriers (every thread of the block reaches the kernels'
-// shuffles together); `__shared__` arrays are function statics (blocks run
-// one after another); shared `atomicAdd` is a host atomic. It checks the
+// shuffles together); the shared arrays, the dynamic one included, are
+// globals (blocks run one after another); shared `atomicAdd` is a host
+// atomic. It checks the
 // kernels' arithmetic and indexing, not their behaviour on a GPU.
 //
 //   clang++ -std=c++17 -O1 -o <scratch>/moe_packed scripts/cuda-host-emulation/moe_packed.cpp
@@ -30,7 +31,7 @@ static Idx blockIdx, blockDim;
 #define __device__
 #define __forceinline__ inline
 #define __restrict__
-#define __shared__ static
+#define __shared__
 struct uint4 { unsigned x, y, z, w; };
 struct float4 { float x, y, z, w; };
 static int min(int a, int b) { return a < b ? a : b; }
@@ -57,6 +58,10 @@ template <class T> static T __shfl_xor_sync(unsigned, T value, int offset) {
   return out;
 }
 static int atomicAdd(int* address, int value) { return __atomic_fetch_add(address, value, __ATOMIC_SEQ_CST); }
+// The projections' dynamic shared memory: 8 pairs of rows up to 4096 values.
+float mpk_tile[8 * 128 * 36];
+// The launcher's tile: the pairs whose staged rows fit 48 KiB, at most 8.
+static int tile_of(int cols) { int pairs = 48 * 1024 / (cols / 32 * 36 * 4); return pairs < 1 ? 1 : pairs > 8 ? 8 : pairs; }
 
 #include "../../crates/izwi-core/src/kernels/cuda/moe_packed.cu"
 
@@ -88,11 +93,11 @@ static std::vector<float> run(bool nvfp4, int tokens, int slots, int hidden, int
   launch(1, 1, 64, [&] { izwi_mpk_group(routing.data(), groups.data(), tokens, slots, experts); });
   const unsigned blocks = (unsigned)min(pairs, experts);
   if (nvfp4) {
-    launch(blocks, (inter + 7) / 8, 256, [&] { izwi_mpk_up_nvfp4(x.data(), groups.data(), gu.codes.data(), gu.scales.data(), factors.data(), act.data(), tokens, slots, hidden, inter, experts, 4.0f, 25.0f); });
-    launch(blocks, (hidden + 7) / 8, 256, [&] { izwi_mpk_down_nvfp4(act.data(), groups.data(), dn.codes.data(), dn.scales.data(), factors.data(), partial.data(), tokens, slots, hidden, inter, experts); });
+    launch(blocks, (inter + 7) / 8, 256, [&] { izwi_mpk_up_nvfp4(x.data(), groups.data(), gu.codes.data(), gu.scales.data(), factors.data(), act.data(), tokens, slots, hidden, inter, experts, tile_of(hidden), 4.0f, 25.0f); });
+    launch(blocks, (hidden + 7) / 8, 256, [&] { izwi_mpk_down_nvfp4(act.data(), groups.data(), dn.codes.data(), dn.scales.data(), factors.data(), partial.data(), tokens, slots, hidden, inter, experts, tile_of(inter)); });
   } else {
-    launch(blocks, (inter + 7) / 8, 256, [&] { izwi_mpk_up_mxfp8(x.data(), groups.data(), gu.codes.data(), gu.scales.data(), factors.data(), act.data(), tokens, slots, hidden, inter, experts, 4.0f, 25.0f); });
-    launch(blocks, (hidden + 7) / 8, 256, [&] { izwi_mpk_down_mxfp8(act.data(), groups.data(), dn.codes.data(), dn.scales.data(), factors.data(), partial.data(), tokens, slots, hidden, inter, experts); });
+    launch(blocks, (inter + 7) / 8, 256, [&] { izwi_mpk_up_mxfp8(x.data(), groups.data(), gu.codes.data(), gu.scales.data(), factors.data(), act.data(), tokens, slots, hidden, inter, experts, tile_of(hidden), 4.0f, 25.0f); });
+    launch(blocks, (hidden + 7) / 8, 256, [&] { izwi_mpk_down_mxfp8(act.data(), groups.data(), dn.codes.data(), dn.scales.data(), factors.data(), partial.data(), tokens, slots, hidden, inter, experts, tile_of(inter)); });
   }
   launch(tokens, (hidden + 127) / 128, 128, [&] { izwi_mpk_combine(partial.data(), routing.data(), y.data(), slots, hidden, experts); });
   return y;
@@ -103,7 +108,7 @@ int main() {
   // A small layer (one sweep), and one whose rows take two sweeps and whose
   // experts take more than one tile of pairs.
   struct Shape { int hidden, inter, experts, slots, tokens; };
-  const Shape shapes[] = {{96, 64, 9, 3, 5}, {1088, 64, 5, 3, 14}};
+  const Shape shapes[] = {{96, 64, 9, 3, 5}, {1088, 64, 5, 3, 14}, {2304, 64, 4, 2, 11}};
   for (const Shape& shape : shapes) for (int nvfp4 = 1; nvfp4 >= 0; --nvfp4) {
     const int hidden = shape.hidden, inter = shape.inter, experts = shape.experts, slots = shape.slots, tokens = shape.tokens;
     state = 77 + nvfp4 + hidden;

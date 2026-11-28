@@ -17,13 +17,14 @@
 // of the routed (token, slot) pairs by expert, the gate/up and down
 // projections, and the weighted combine. The projections give each output
 // channel of an expert one warp. A row is read in chunks of 32 values (16
-// bytes of NVFP4 codes or 32 of MXFP8 values): lane l reads chunks l, l + 32,
-// ... with 16-byte loads, folds each chunk's block sums into one partial per
-// pair in chunk order, and the warp adds the 32 partials with an xor
-// butterfly. The pairs routed to an expert share its weight reads: a block
-// of 8 warps (8 channels) stages the activations of up to 8 pairs in shared
-// memory, one sweep of 32 chunks at a time, and each warp applies its chunk
-// of the row to all of them.
+// bytes of NVFP4 codes or 32 of MXFP8 values): lane l holds chunks l, l + 32,
+// ... in registers, loaded with 16-byte loads before anything else, folds
+// each chunk's block sums into one partial per pair in chunk order, and the
+// warp adds the 32 partials with an xor butterfly. The pairs routed to an
+// expert share its weight reads: a block of 8 warps (8 channels) stages the
+// whole activation rows of a tile of pairs in shared memory at once, and
+// each warp applies its held chunks to every pair of every tile, so a weight
+// row is read once per block however many pairs the expert has.
 //
 // Activations and every sum are F32, and a pair's arithmetic depends only on
 // its own activations and expert: the same in a decode step of one row, a
@@ -35,15 +36,23 @@
 #define MPK_ROUTE_PER_LANE (MPK_MAX_EXPERTS / 32)
 // Output channels (warps) per block of the projection kernels.
 #define MPK_WARPS 8
-// Routed pairs per shared activation tile.
+// Most routed pairs per shared activation tile (the launcher sizes the tile
+// to the shared memory a row takes).
 #define MPK_TILE 8
-// Values a lane reads from a row at a time, and chunks per sweep (one a lane).
+// Values a lane reads from a row at a time, and most chunks a lane holds:
+// rows of up to 32 * 32 * 4 = 4096 values.
 #define MPK_CHUNK 32
-#define MPK_SWEEP 32
+#define MPK_LANE_CHUNKS 4
 // Floats per chunk in shared memory: 32 values and 4 of padding, so the
 // lanes' 16-byte reads of their chunks fall in different banks.
 #define MPK_PADDED 36
-#define MPK_TILE_ROW (MPK_SWEEP * MPK_PADDED)
+
+// The routing histogram of the grouping kernel, and the dynamic shared
+// memory of the projections: `tile` whole activation rows, chunk c of pair p
+// at p * chunks * MPK_PADDED + c * MPK_PADDED.
+__shared__ int mpk_count[MPK_MAX_EXPERTS];
+__shared__ int mpk_cursor[MPK_MAX_EXPERTS];
+extern __shared__ float mpk_tile[];
 
 __device__ __forceinline__ float mpk_e4m3(unsigned b) {
   const unsigned e = (b >> 3) & 15;
@@ -155,8 +164,8 @@ extern "C" __global__ void izwi_mpk_route(const float* __restrict__ logits,
 extern "C" __global__ void izwi_mpk_group(const float* __restrict__ routing,
                                           int* __restrict__ groups,
                                           int tokens, int slots, int experts) {
-  __shared__ int count[MPK_MAX_EXPERTS];
-  __shared__ int cursor[MPK_MAX_EXPERTS];
+  int* count = mpk_count;
+  int* cursor = mpk_cursor;
   const int pairs = tokens * slots;
   int* offsets = groups;
   int* order = groups + experts + 1;
@@ -186,201 +195,286 @@ extern "C" __global__ void izwi_mpk_group(const float* __restrict__ routing,
   }
 }
 
-// Stages sweep `sweep` (chunks sweep * 32 ..) of the activation rows of the
-// `tile` pairs order[first ..] in shared memory: pair p's chunk c at
-// tile[p * MPK_TILE_ROW + c * MPK_PADDED]. A pair's row is the token's
-// (`by_token`, the input of the gate/up projection) or its own (the
-// activations of the down projection).
-__device__ __forceinline__ void mpk_stage(float* tile, const float* __restrict__ src,
+// Stages the whole activation rows of the `pairs` pairs order[first ..] in
+// shared memory. A pair's row is the token's (`by_token`, the input of the
+// gate/up projection) or its own (the activations of the down projection).
+__device__ __forceinline__ void mpk_stage(const float* __restrict__ src,
                                           const int* __restrict__ order, int first, int pairs,
-                                          int sweep, int chunks, int cols, int slots, bool by_token) {
-  const int quads = MPK_SWEEP * (MPK_CHUNK / 4);
+                                          int chunks, int cols, int slots, bool by_token) {
+  const int quads = chunks * (MPK_CHUNK / 4);
   for (int f = (int)threadIdx.x; f < pairs * quads; f += (int)blockDim.x) {
     const int p = f / quads, q = f % quads;
     const int c = q / (MPK_CHUNK / 4), w = (q % (MPK_CHUNK / 4)) * 4;
-    if (sweep * MPK_SWEEP + c >= chunks) continue;
     const int pair = order[first + p];
     const int64_t row = by_token ? pair / slots : pair;
-    const float4 v = *reinterpret_cast<const float4*>(
-        src + row * cols + (int64_t)(sweep * MPK_SWEEP + c) * MPK_CHUNK + w);
-    *reinterpret_cast<float4*>(tile + p * MPK_TILE_ROW + c * MPK_PADDED + w) = v;
+    const float4 v = *reinterpret_cast<const float4*>(src + row * cols + (int64_t)c * MPK_CHUNK + w);
+    *reinterpret_cast<float4*>(mpk_tile + (p * chunks + c) * MPK_PADDED + w) = v;
   }
 }
 
-// A lane's staged chunk of pair p.
-__device__ __forceinline__ void mpk_chunk_of(const float* tile, int p, int lane, float* x) {
-  const float4* x4 = reinterpret_cast<const float4*>(tile + p * MPK_TILE_ROW + lane * MPK_PADDED);
-#pragma unroll
-  for (int k = 0; k < MPK_CHUNK / 4; ++k) {
-    const float4 v = x4[k];
-    x[4 * k] = v.x;
-    x[4 * k + 1] = v.y;
-    x[4 * k + 2] = v.z;
-    x[4 * k + 3] = v.w;
-  }
-}
+// One lane's chunk of an NVFP4 row: 16 code bytes and its two block scales.
+struct MpkNvfp4 {
+  uint4 q;
+  float s0, s1;
+};
 
-// Chunk c of NVFP4 row `row` (16 code bytes, two block scales) applied to
-// the staged pairs: per 16-value block the code sum in element order, then
-// acc = fma(block sum, block scale, acc).
-__device__ __forceinline__ void mpk_nvfp4_chunk(const unsigned char* __restrict__ codes,
-                                                const unsigned char* __restrict__ scales,
-                                                int64_t row, int cols, int c, const float* tile,
-                                                int lane, int pairs, float* acc) {
-  const uint4 q = *reinterpret_cast<const uint4*>(codes + row * (cols / 2) + (int64_t)c * 16);
+// One lane's chunk of an MXFP8 row: 32 value bytes and its block scale.
+struct MpkMxfp8 {
+  uint4 q0, q1;
+  float s;
+};
+
+__device__ __forceinline__ void mpk_load(MpkNvfp4& w, const unsigned char* __restrict__ codes,
+                                         const unsigned char* __restrict__ scales, int64_t row,
+                                         int cols, int c) {
+  w.q = *reinterpret_cast<const uint4*>(codes + row * (cols / 2) + (int64_t)c * 16);
   const unsigned char* s = scales + row * (cols / 16) + 2 * c;
-  const float s0 = mpk_e4m3(s[0]), s1 = mpk_e4m3(s[1]);
-  const unsigned words[4] = {q.x, q.y, q.z, q.w};
+  w.s0 = mpk_e4m3(s[0]);
+  w.s1 = mpk_e4m3(s[1]);
+}
+
+__device__ __forceinline__ void mpk_load(MpkMxfp8& w, const unsigned char* __restrict__ codes,
+                                         const unsigned char* __restrict__ scales, int64_t row,
+                                         int cols, int c) {
+  const unsigned char* base = codes + row * cols + (int64_t)c * 32;
+  w.q0 = *reinterpret_cast<const uint4*>(base);
+  w.q1 = *reinterpret_cast<const uint4*>(base + 16);
+  w.s = scalbnf(1.0f, (int)scales[row * (cols / 32) + c] - 127);
+}
+
+__device__ __forceinline__ unsigned mpk_byte(unsigned word, int k) { return (word >> (8 * (k & 3))) & 0xFFu; }
+
+// A held chunk decoded: its 32 weights and block scales (two blocks of 16
+// for NVFP4, one of 32 for MXFP8).
+struct MpkDecoded {
   float w[MPK_CHUNK];
+  float s0, s1;
+};
+
+__device__ __forceinline__ void mpk_decode(const MpkNvfp4& c, MpkDecoded& d) {
+  const unsigned words[4] = {c.q.x, c.q.y, c.q.z, c.q.w};
 #pragma unroll
   for (int k = 0; k < 16; ++k) {
-    const unsigned byte = (words[k >> 2] >> (8 * (k & 3))) & 0xFFu;
-    w[2 * k] = mpk_e2m1(byte & 15u);
-    w[2 * k + 1] = mpk_e2m1(byte >> 4);
+    const unsigned byte = mpk_byte(words[k >> 2], k);
+    d.w[2 * k] = mpk_e2m1(byte & 15u);
+    d.w[2 * k + 1] = mpk_e2m1(byte >> 4);
   }
-#pragma unroll
-  for (int p = 0; p < MPK_TILE; ++p) {
-    if (p < pairs) {
-      float x[MPK_CHUNK];
-      mpk_chunk_of(tile, p, lane, x);
-      float d = 0.0f;
-#pragma unroll
-      for (int k = 0; k < 16; ++k) d = fmaf(w[k], x[k], d);
-      const float a = fmaf(d, s0, acc[p]);
-      d = 0.0f;
-#pragma unroll
-      for (int k = 16; k < 32; ++k) d = fmaf(w[k], x[k], d);
-      acc[p] = fmaf(d, s1, a);
-    }
-  }
+  d.s0 = c.s0;
+  d.s1 = c.s1;
 }
 
-// Chunk c of MXFP8 row `row` (32 value bytes, one block scale): the block
-// sum in element order, then acc = fma(block sum, 2^(s - 127), acc).
-__device__ __forceinline__ void mpk_mxfp8_chunk(const unsigned char* __restrict__ codes,
-                                                const unsigned char* __restrict__ scales,
-                                                int64_t row, int cols, int c, const float* tile,
-                                                int lane, int pairs, float* acc) {
-  const unsigned char* base = codes + row * cols + (int64_t)c * 32;
-  const uint4 q0 = *reinterpret_cast<const uint4*>(base);
-  const uint4 q1 = *reinterpret_cast<const uint4*>(base + 16);
-  const float scale = scalbnf(1.0f, (int)scales[row * (cols / 32) + c] - 127);
-  const unsigned words[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-  float w[MPK_CHUNK];
+__device__ __forceinline__ void mpk_decode(const MpkMxfp8& c, MpkDecoded& d) {
+  const unsigned words[8] = {c.q0.x, c.q0.y, c.q0.z, c.q0.w, c.q1.x, c.q1.y, c.q1.z, c.q1.w};
 #pragma unroll
-  for (int k = 0; k < 32; ++k) w[k] = mpk_e4m3((words[k >> 2] >> (8 * (k & 3))) & 0xFFu);
-#pragma unroll
-  for (int p = 0; p < MPK_TILE; ++p) {
-    if (p < pairs) {
-      float x[MPK_CHUNK];
-      mpk_chunk_of(tile, p, lane, x);
-      float d = 0.0f;
-#pragma unroll
-      for (int k = 0; k < 32; ++k) d = fmaf(w[k], x[k], d);
-      acc[p] = fmaf(d, scale, acc[p]);
-    }
-  }
+  for (int k = 0; k < 32; ++k) d.w[k] = mpk_e4m3(mpk_byte(words[k >> 2], k));
+  d.s0 = c.s;
+  d.s1 = 0.0f;
 }
+
+// acc = fma(block sum, block scale, acc) over the chunk's blocks in order,
+// each block summed in element order; x is the pair's staged chunk.
+__device__ __forceinline__ float mpk_apply(const MpkDecoded& d, int blocks, const float* x, float acc) {
+  const float4* x4 = reinterpret_cast<const float4*>(x);
+  if (blocks == 2) {
+#pragma unroll
+    for (int block = 0; block < 2; ++block) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int f = 0; f < 4; ++f) {
+        const float4 v = x4[block * 4 + f];
+        const float* w = d.w + block * 16 + 4 * f;
+        sum = fmaf(w[0], v.x, sum);
+        sum = fmaf(w[1], v.y, sum);
+        sum = fmaf(w[2], v.z, sum);
+        sum = fmaf(w[3], v.w, sum);
+      }
+      acc = fmaf(sum, block == 0 ? d.s0 : d.s1, acc);
+    }
+    return acc;
+  }
+  float sum = 0.0f;
+#pragma unroll
+  for (int f = 0; f < 8; ++f) {
+    const float4 v = x4[f];
+    const float* w = d.w + 4 * f;
+    sum = fmaf(w[0], v.x, sum);
+    sum = fmaf(w[1], v.y, sum);
+    sum = fmaf(w[2], v.z, sum);
+    sum = fmaf(w[3], v.w, sum);
+  }
+  return fmaf(sum, d.s0, acc);
+}
+
+__device__ __forceinline__ int mpk_blocks(const MpkNvfp4&) { return 2; }
+__device__ __forceinline__ int mpk_blocks(const MpkMxfp8&) { return 1; }
 
 // act[pair, i] = softcap(gate, gate_cap) * sigmoid(gate) * softcap(up, up_cap)
 // with gate = row 2i . x and up = row 2i + 1 . x of the pair's expert (stored
-// rows interleave gate and up), each times the expert's factor.
-// Grid (min(pairs, experts), ceil(inter / 8)), 256 threads; block b serves
-// the b-th active expert.
-#define MPK_UP(NAME, CHUNK)                                                                       \
-  extern "C" __global__ void NAME(const float* __restrict__ x, const int* __restrict__ groups,    \
-                                  const unsigned char* __restrict__ codes,                       \
-                                  const unsigned char* __restrict__ scales,                      \
-                                  const float* __restrict__ factors, float* __restrict__ act,    \
-                                  int tokens, int slots, int hidden, int inter, int experts,     \
-                                  float gate_cap, float up_cap) {                                \
-    __shared__ float tile[MPK_TILE * MPK_TILE_ROW];                                              \
-    const int* offsets = groups;                                                                 \
-    const int* order = groups + experts + 1;                                                     \
-    const int* active = order + tokens * slots;                                                  \
-    if ((int)blockIdx.x >= active[experts]) return;                                              \
-    const int expert = active[blockIdx.x];                                                       \
-    const int lane = (int)(threadIdx.x & 31u);                                                   \
-    const int i = (int)blockIdx.y * MPK_WARPS + (int)(threadIdx.x >> 5);                          \
-    const bool live = i < inter;                                                                 \
-    const int chunks = hidden / MPK_CHUNK;                                                       \
-    const int64_t gate_row = (int64_t)expert * 2 * inter + 2 * (live ? i : 0);                   \
-    const float factor = factors[expert];                                                        \
-    const int first = offsets[expert], count = offsets[expert + 1] - first;                      \
-    for (int base = 0; base < count; base += MPK_TILE) {                                         \
-      const int pairs = min(MPK_TILE, count - base);                                             \
-      float gate[MPK_TILE], up[MPK_TILE];                                                        \
-      _Pragma("unroll") for (int p = 0; p < MPK_TILE; ++p) gate[p] = up[p] = 0.0f;               \
-      for (int sweep = 0; sweep * MPK_SWEEP < chunks; ++sweep) {                                 \
-        __syncthreads();                                                                         \
-        mpk_stage(tile, x, order, first + base, pairs, sweep, chunks, hidden, slots, true);      \
-        __syncthreads();                                                                         \
-        const int c = sweep * MPK_SWEEP + lane;                                                  \
-        if (live && c < chunks) {                                                                \
-          CHUNK(codes, scales, gate_row, hidden, c, tile, lane, pairs, gate);                    \
-          CHUNK(codes, scales, gate_row + 1, hidden, c, tile, lane, pairs, up);                  \
-        }                                                                                        \
-      }                                                                                          \
-      _Pragma("unroll") for (int p = 0; p < MPK_TILE; ++p) {                                     \
-        if (p < pairs) {                                                                         \
-          const float g = mpk_warp_sum(gate[p]) * factor;                                        \
-          const float u = mpk_warp_sum(up[p]) * factor;                                          \
-          if (live && lane == 0) {                                                               \
-            act[(int64_t)order[first + base + p] * inter + i] =                                  \
-                mpk_softcap(g, gate_cap) * (1.0f / (1.0f + expf(-g))) * mpk_softcap(u, up_cap);  \
-          }                                                                                      \
-        }                                                                                        \
-      }                                                                                          \
-    }                                                                                            \
+// rows interleave gate and up), each times the expert's factor. Each lane
+// decodes its held chunks one at a time and applies each to every pair of
+// the tile; a pair's partial still takes the chunks in order.
+// Grid (min(pairs, experts), ceil(inter / 8)), 256 threads, `tile` *
+// hidden / 32 * MPK_PADDED floats of dynamic shared memory; block b serves
+// the b-th active expert. hidden <= 4096.
+template <class Chunk>
+__device__ __forceinline__ void mpk_up(const float* __restrict__ x, const int* __restrict__ groups,
+                                       const unsigned char* __restrict__ codes,
+                                       const unsigned char* __restrict__ scales,
+                                       const float* __restrict__ factors, float* __restrict__ act,
+                                       int tokens, int slots, int hidden, int inter, int experts,
+                                       int tile, float gate_cap, float up_cap) {
+  const int* offsets = groups;
+  const int* order = groups + experts + 1;
+  const int* active = order + tokens * slots;
+  if ((int)blockIdx.x >= active[experts]) return;
+  const int expert = active[blockIdx.x];
+  const int lane = (int)(threadIdx.x & 31u);
+  const int i = (int)blockIdx.y * MPK_WARPS + (int)(threadIdx.x >> 5);
+  const bool live = i < inter;
+  const int chunks = hidden / MPK_CHUNK;
+  const int64_t gate_row = (int64_t)expert * 2 * inter + 2 * (live ? i : 0);
+  Chunk gate_w[MPK_LANE_CHUNKS], up_w[MPK_LANE_CHUNKS];
+#pragma unroll
+  for (int k = 0; k < MPK_LANE_CHUNKS; ++k) {
+    const int c = lane + 32 * k;
+    if (live && c < chunks) {
+      mpk_load(gate_w[k], codes, scales, gate_row, hidden, c);
+      mpk_load(up_w[k], codes, scales, gate_row + 1, hidden, c);
+    }
   }
+  const float factor = factors[expert];
+  const int first = offsets[expert], count = offsets[expert + 1] - first;
+  for (int base = 0; base < count; base += tile) {
+    const int pairs = min(tile, count - base);
+    __syncthreads();
+    mpk_stage(x, order, first + base, pairs, chunks, hidden, slots, true);
+    __syncthreads();
+    float gate[MPK_TILE], up[MPK_TILE];
+#pragma unroll
+    for (int p = 0; p < MPK_TILE; ++p) gate[p] = up[p] = 0.0f;
+    // One decoded chunk live at a time (the held chunks are local memory).
+#pragma unroll 1
+    for (int k = 0; k < MPK_LANE_CHUNKS; ++k) {
+      const int c = lane + 32 * k;
+      if (live && c < chunks) {
+        MpkDecoded g, u;
+        mpk_decode(gate_w[k], g);
+        mpk_decode(up_w[k], u);
+#pragma unroll 1
+        for (int p = 0; p < pairs; ++p) {
+          const float* xc = mpk_tile + (p * chunks + c) * MPK_PADDED;
+          gate[p] = mpk_apply(g, mpk_blocks(gate_w[k]), xc, gate[p]);
+          up[p] = mpk_apply(u, mpk_blocks(up_w[k]), xc, up[p]);
+        }
+      }
+    }
+#pragma unroll 1
+    for (int p = 0; p < pairs; ++p) {
+      const float g = mpk_warp_sum(gate[p]) * factor;
+      const float u = mpk_warp_sum(up[p]) * factor;
+      if (live && lane == 0) {
+        act[(int64_t)order[first + base + p] * inter + i] =
+            mpk_softcap(g, gate_cap) * (1.0f / (1.0f + expf(-g))) * mpk_softcap(u, up_cap);
+      }
+    }
+  }
+}
 
-MPK_UP(izwi_mpk_up_nvfp4, mpk_nvfp4_chunk)
-MPK_UP(izwi_mpk_up_mxfp8, mpk_mxfp8_chunk)
+extern "C" __global__ void izwi_mpk_up_nvfp4(const float* __restrict__ x, const int* __restrict__ groups,
+                                             const unsigned char* __restrict__ codes,
+                                             const unsigned char* __restrict__ scales,
+                                             const float* __restrict__ factors, float* __restrict__ act,
+                                             int tokens, int slots, int hidden, int inter, int experts,
+                                             int tile, float gate_cap, float up_cap) {
+  mpk_up<MpkNvfp4>(x, groups, codes, scales, factors, act, tokens, slots, hidden, inter, experts,
+                   tile, gate_cap, up_cap);
+}
+
+extern "C" __global__ void izwi_mpk_up_mxfp8(const float* __restrict__ x, const int* __restrict__ groups,
+                                             const unsigned char* __restrict__ codes,
+                                             const unsigned char* __restrict__ scales,
+                                             const float* __restrict__ factors, float* __restrict__ act,
+                                             int tokens, int slots, int hidden, int inter, int experts,
+                                             int tile, float gate_cap, float up_cap) {
+  mpk_up<MpkMxfp8>(x, groups, codes, scales, factors, act, tokens, slots, hidden, inter, experts,
+                   tile, gate_cap, up_cap);
+}
 
 // partial[pair, h] = (down row h of the pair's expert . act[pair]) * factor.
-// Grid (min(pairs, experts), ceil(hidden / 8)), 256 threads.
-#define MPK_DOWN(NAME, CHUNK)                                                                     \
-  extern "C" __global__ void NAME(const float* __restrict__ act, const int* __restrict__ groups,  \
-                                  const unsigned char* __restrict__ codes,                       \
-                                  const unsigned char* __restrict__ scales,                      \
-                                  const float* __restrict__ factors,                             \
-                                  float* __restrict__ partial, int tokens, int slots, int hidden, \
-                                  int inter, int experts) {                                      \
-    __shared__ float tile[MPK_TILE * MPK_TILE_ROW];                                              \
-    const int* offsets = groups;                                                                 \
-    const int* order = groups + experts + 1;                                                     \
-    const int* active = order + tokens * slots;                                                  \
-    if ((int)blockIdx.x >= active[experts]) return;                                              \
-    const int expert = active[blockIdx.x];                                                       \
-    const int lane = (int)(threadIdx.x & 31u);                                                   \
-    const int h = (int)blockIdx.y * MPK_WARPS + (int)(threadIdx.x >> 5);                          \
-    const bool live = h < hidden;                                                                \
-    const int chunks = inter / MPK_CHUNK;                                                        \
-    const int64_t row = (int64_t)expert * hidden + (live ? h : 0);                               \
-    const float factor = factors[expert];                                                        \
-    const int first = offsets[expert], count = offsets[expert + 1] - first;                      \
-    for (int base = 0; base < count; base += MPK_TILE) {                                         \
-      const int pairs = min(MPK_TILE, count - base);                                             \
-      float acc[MPK_TILE];                                                                       \
-      _Pragma("unroll") for (int p = 0; p < MPK_TILE; ++p) acc[p] = 0.0f;                        \
-      for (int sweep = 0; sweep * MPK_SWEEP < chunks; ++sweep) {                                 \
-        __syncthreads();                                                                         \
-        mpk_stage(tile, act, order, first + base, pairs, sweep, chunks, inter, slots, false);    \
-        __syncthreads();                                                                         \
-        const int c = sweep * MPK_SWEEP + lane;                                                  \
-        if (live && c < chunks) CHUNK(codes, scales, row, inter, c, tile, lane, pairs, acc);     \
-      }                                                                                          \
-      _Pragma("unroll") for (int p = 0; p < MPK_TILE; ++p) {                                     \
-        if (p < pairs) {                                                                         \
-          const float total = mpk_warp_sum(acc[p]) * factor;                                     \
-          if (live && lane == 0) partial[(int64_t)order[first + base + p] * hidden + h] = total; \
-        }                                                                                        \
-      }                                                                                          \
-    }                                                                                            \
+// Grid (min(pairs, experts), ceil(hidden / 8)), 256 threads, `tile` * inter /
+// 32 * MPK_PADDED floats of dynamic shared memory. inter <= 4096.
+template <class Chunk>
+__device__ __forceinline__ void mpk_down(const float* __restrict__ act, const int* __restrict__ groups,
+                                         const unsigned char* __restrict__ codes,
+                                         const unsigned char* __restrict__ scales,
+                                         const float* __restrict__ factors,
+                                         float* __restrict__ partial, int tokens, int slots,
+                                         int hidden, int inter, int experts, int tile) {
+  const int* offsets = groups;
+  const int* order = groups + experts + 1;
+  const int* active = order + tokens * slots;
+  if ((int)blockIdx.x >= active[experts]) return;
+  const int expert = active[blockIdx.x];
+  const int lane = (int)(threadIdx.x & 31u);
+  const int h = (int)blockIdx.y * MPK_WARPS + (int)(threadIdx.x >> 5);
+  const bool live = h < hidden;
+  const int chunks = inter / MPK_CHUNK;
+  const int64_t row = (int64_t)expert * hidden + (live ? h : 0);
+  Chunk held[MPK_LANE_CHUNKS];
+#pragma unroll
+  for (int k = 0; k < MPK_LANE_CHUNKS; ++k) {
+    const int c = lane + 32 * k;
+    if (live && c < chunks) mpk_load(held[k], codes, scales, row, inter, c);
   }
+  const float factor = factors[expert];
+  const int first = offsets[expert], count = offsets[expert + 1] - first;
+  for (int base = 0; base < count; base += tile) {
+    const int pairs = min(tile, count - base);
+    __syncthreads();
+    mpk_stage(act, order, first + base, pairs, chunks, inter, slots, false);
+    __syncthreads();
+    float acc[MPK_TILE];
+#pragma unroll
+    for (int p = 0; p < MPK_TILE; ++p) acc[p] = 0.0f;
+#pragma unroll 1
+    for (int k = 0; k < MPK_LANE_CHUNKS; ++k) {
+      const int c = lane + 32 * k;
+      if (live && c < chunks) {
+        MpkDecoded w;
+        mpk_decode(held[k], w);
+#pragma unroll 1
+        for (int p = 0; p < pairs; ++p) {
+          acc[p] = mpk_apply(w, mpk_blocks(held[k]), mpk_tile + (p * chunks + c) * MPK_PADDED, acc[p]);
+        }
+      }
+    }
+#pragma unroll 1
+    for (int p = 0; p < pairs; ++p) {
+      const float total = mpk_warp_sum(acc[p]) * factor;
+      if (live && lane == 0) partial[(int64_t)order[first + base + p] * hidden + h] = total;
+    }
+  }
+}
 
-MPK_DOWN(izwi_mpk_down_nvfp4, mpk_nvfp4_chunk)
-MPK_DOWN(izwi_mpk_down_mxfp8, mpk_mxfp8_chunk)
+extern "C" __global__ void izwi_mpk_down_nvfp4(const float* __restrict__ act, const int* __restrict__ groups,
+                                               const unsigned char* __restrict__ codes,
+                                               const unsigned char* __restrict__ scales,
+                                               const float* __restrict__ factors,
+                                               float* __restrict__ partial, int tokens, int slots,
+                                               int hidden, int inter, int experts, int tile) {
+  mpk_down<MpkNvfp4>(act, groups, codes, scales, factors, partial, tokens, slots, hidden, inter,
+                     experts, tile);
+}
+
+extern "C" __global__ void izwi_mpk_down_mxfp8(const float* __restrict__ act, const int* __restrict__ groups,
+                                               const unsigned char* __restrict__ codes,
+                                               const unsigned char* __restrict__ scales,
+                                               const float* __restrict__ factors,
+                                               float* __restrict__ partial, int tokens, int slots,
+                                               int hidden, int inter, int experts, int tile) {
+  mpk_down<MpkMxfp8>(act, groups, codes, scales, factors, partial, tokens, slots, hidden, inter,
+                     experts, tile);
+}
 
 // y[token, h] = sum over slots, in slot order, of weight * partial, over
 // the slots whose expert id is in range.
