@@ -1759,6 +1759,15 @@ pub(crate) mod tests {
     /// values, and each row alone has the bits it has in the batch.
     pub(crate) fn check_device(device: &Device, dtype: DType) {
         for scene in scenes() {
+            // The CUDA arena holds keys and values of one width only; the
+            // CUDA emulator covers the kernel with unequal widths.
+            if device.is_cuda() && scene.key_dim != scene.value_dim {
+                eprintln!(
+                    "paged bias/sink `{}`: skipped on CUDA (key width {} != value width {})",
+                    scene.name, scene.key_dim, scene.value_dim
+                );
+                continue;
+            }
             let stored = store(&scene, device, dtype, None);
             let inputs = inputs(&scene);
             let got = decode_scene(&scene, &stored, device, &inputs);
