@@ -3207,6 +3207,7 @@ async fn durable_speech_listener_disconnect_does_not_cancel_running_job() {
             id.clone(),
             SpeechHistoryProcessingStatus::Processing,
             None,
+            &crate::tenancy::RecordScope::All,
         )
         .await
         .unwrap();
@@ -3245,7 +3246,11 @@ async fn durable_speech_listener_disconnect_does_not_cancel_running_job() {
     assert_eq!(
         state
             .speech_history_store
-            .get_record(SpeechRouteKind::TextToSpeech, id)
+            .get_record(
+                SpeechRouteKind::TextToSpeech,
+                id,
+                &crate::tenancy::RecordScope::All
+            )
             .await
             .unwrap()
             .unwrap()
@@ -3254,6 +3259,11 @@ async fn durable_speech_listener_disconnect_does_not_cancel_running_job() {
     );
 }
 
+/// A record's journal replays only its owner's job: the fixture's record is
+/// the local user's but its job names another tenant, so even the local
+/// admin, who reaches the record, gets the same `404` as for an id that
+/// names nothing (it answered `403`). Tenants replaying each other's records
+/// are covered in `speech_history/tenancy_tests.rs`.
 #[tokio::test]
 async fn durable_speech_replay_rejects_other_tenant() {
     let (state, _root) = test_state("durable_speech_other_tenant", false);
@@ -3269,7 +3279,7 @@ async fn durable_speech_replay_rejects_other_tenant() {
         Method::GET,
         &format!("/v1/text-to-speech/{id}/events"),
         None,
-        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
     )
     .await;
 }

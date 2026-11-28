@@ -1536,6 +1536,7 @@ async fn long_takes_continue_across_stage_attempts() {
         .get_take(
             crate::speech_history_store::SpeechRouteKind::TextToSpeech,
             &take_id,
+            &crate::tenancy::RecordScope::All,
         )
         .await
         .unwrap()

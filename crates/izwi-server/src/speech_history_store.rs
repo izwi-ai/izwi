@@ -1,10 +1,15 @@
 //! Persistent speech generation history storage backed by SQLite.
+//!
+//! Every record belongs to the tenant that created it ([`TenantScope`]):
+//! request-facing reads, updates and deletes take a [`RecordScope`], and a
+//! record outside it is reported as missing. The work a record's own job,
+//! stage or stream does afterwards writes by record id.
 
 use anyhow::{anyhow, Context};
 use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider, TenantScope};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryResult, Set,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryResult, Set, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -19,6 +24,7 @@ use crate::{
     persistence::{
         delete_media_object, persist_audio_object, read_media_object, tenant_media_metadata,
     },
+    tenancy::RecordScope,
 };
 
 /// Incremental mono PCM16 WAV spool. Drop removes partial output on any failure,
@@ -416,6 +422,9 @@ pub struct SpeechHistoryRecord {
     /// it; never the codes themselves.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub editable: bool,
+    /// The tenant that owns the record.
+    #[serde(skip)]
+    pub tenant_scope: String,
 }
 
 /// One voice of a take, as its record keeps it: the speaker, and the saved
@@ -525,6 +534,9 @@ struct SpeechAudioLocation {
     reference: SpeechAudioReference,
     audio_mime_type: String,
     audio_filename: Option<String>,
+    /// The record owner's scope, which its legacy media object is stored
+    /// under.
+    tenant_scope: String,
 }
 
 #[derive(Debug, Clone)]
@@ -533,6 +545,7 @@ struct SpeechAudioRow {
     reference: Option<SpeechAudioReference>,
     audio_mime_type: String,
     audio_filename: Option<String>,
+    tenant_scope: String,
 }
 
 #[derive(Clone)]
@@ -610,22 +623,26 @@ impl SpeechHistoryStore {
                 limit,
                 cursor,
                 &SpeechHistoryListFilter::default(),
+                &RecordScope::All,
             )
             .await?;
         Ok((page.records, page.next_cursor))
     }
 
+    /// One page of `scope`'s records of `route_kind` matching `filter`,
+    /// newest first, with the total of `scope`'s that match.
     pub async fn list_records_filtered(
         &self,
         route_kind: SpeechRouteKind,
         limit: usize,
         cursor: Option<SpeechHistoryRecordListCursor>,
         filter: &SpeechHistoryListFilter,
+        scope: &RecordScope,
     ) -> anyhow::Result<SpeechHistoryPage> {
         let db = self.db.connection().await?;
         let page_limit = limit.clamp(1, 500);
         let fetch_limit = i64::try_from(page_limit + 1).unwrap_or(501);
-        let filter_values = speech_history_filter_values(route_kind, filter);
+        let mut filter_values = speech_history_filter_values(route_kind, filter);
 
         let mut values = filter_values.clone();
         values.push(
@@ -636,8 +653,15 @@ impl SpeechHistoryStore {
         );
         values.push(cursor.map(|cursor| cursor.id).into());
         values.push(fetch_limit.into());
+        // The scope binds after every other value, so their numbers stand.
+        let page_in_scope = scope.and_condition("tenant_scope", &mut values);
+        let count_in_scope = scope.and_condition("tenant_scope", &mut filter_values);
         let rows = db
-            .query_all_raw(raw::statement(db, SPEECH_HISTORY_PAGE_SQL, values)?)
+            .query_all_raw(raw::statement(
+                db,
+                format!("{SPEECH_HISTORY_PAGE_SQL}{page_in_scope}{SPEECH_HISTORY_PAGE_ORDER_SQL}"),
+                values,
+            )?)
             .await
             .context("Failed to list speech history records")?;
 
@@ -656,7 +680,11 @@ impl SpeechHistoryStore {
         };
 
         let total = db
-            .query_one_raw(raw::statement(db, SPEECH_HISTORY_COUNT_SQL, filter_values)?)
+            .query_one_raw(raw::statement(
+                db,
+                format!("{SPEECH_HISTORY_COUNT_SQL}{count_in_scope}"),
+                filter_values,
+            )?)
             .await
             .context("Failed to count speech history records")?
             .map(|row| row.try_get_by_index::<i64>(0))
@@ -671,29 +699,36 @@ impl SpeechHistoryStore {
         })
     }
 
+    /// The record `record_id` of `route_kind`, if it is in `scope`.
     pub async fn get_record(
         &self,
         route_kind: SpeechRouteKind,
         record_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<SpeechHistoryRecord>> {
         let db = self.db.connection().await?;
-        fetch_record_without_audio(db, route_kind, &record_id).await
+        fetch_record_without_audio(db, route_kind, &record_id, scope).await
     }
 
     /// The record `record_id` of `route_kind` as a take a request continues:
-    /// its model, its status and its kept codes.
+    /// its model, its status and its kept codes, if it is in `scope`.
     pub async fn get_take(
         &self,
         route_kind: SpeechRouteKind,
         record_id: &str,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StoredSpeechTake>> {
         let db = self.db.connection().await?;
+        let mut values: Vec<Value> = vec![route_kind.as_db_value().into(), record_id.into()];
+        let owned = scope.and_condition("tenant_scope", &mut values);
         let row = db
             .query_one_raw(raw::statement(
                 db,
-                "SELECT model_id, processing_status, generated_codes_json \
-                 FROM speech_history_records WHERE route_kind = ?1 AND id = ?2",
-                vec![route_kind.as_db_value().into(), record_id.into()],
+                format!(
+                    "SELECT model_id, processing_status, generated_codes_json \
+                     FROM speech_history_records WHERE route_kind = ?1 AND id = ?2{owned}"
+                ),
+                values,
             )?)
             .await
             .context("Failed to load speech take")?;
@@ -709,21 +744,27 @@ impl SpeechHistoryStore {
         .transpose()
     }
 
+    /// The audio of record `record_id`, if the record is in `scope`.
     pub async fn get_audio(
         &self,
         route_kind: SpeechRouteKind,
         record_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StoredSpeechAudio>> {
         let db = self.db.connection().await?;
-        let Some(location) = fetch_audio_location(db, route_kind, &record_id).await? else {
+        let Some(location) = fetch_audio_location(db, route_kind, &record_id, scope).await? else {
             return Ok(None);
         };
         let audio_bytes = match &location.reference {
             SpeechAudioReference::LegacyPath(path) => {
-                read_media_object(&self.media_storage, path, HookMetadata::new())
-                    .await
-                    .context("Failed to read speech history media")?
-                    .bytes
+                read_media_object(
+                    &self.media_storage,
+                    path,
+                    tenant_media_metadata(&location.tenant_scope),
+                )
+                .await
+                .context("Failed to read speech history media")?
+                .bytes
             }
             SpeechAudioReference::Opaque { id, tenant } => {
                 let artifact = self
@@ -747,20 +788,23 @@ impl SpeechHistoryStore {
         }))
     }
 
+    /// The audio of record `record_id` as a stream, if the record is in
+    /// `scope`.
     pub async fn get_audio_stream(
         &self,
         route_kind: SpeechRouteKind,
         record_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StoredSpeechAudioStream>> {
         let db = self.db.connection().await?;
-        let Some(location) = fetch_audio_location(db, route_kind, &record_id).await? else {
+        let Some(location) = fetch_audio_location(db, route_kind, &record_id, scope).await? else {
             return Ok(None);
         };
         let audio = match &location.reference {
             SpeechAudioReference::LegacyPath(path) => crate::persistence::read_media_stream(
                 &self.media_storage,
                 path,
-                HookMetadata::new(),
+                tenant_media_metadata(&location.tenant_scope),
             )
             .await
             .context("Failed to read speech history media")?,
@@ -900,6 +944,7 @@ impl SpeechHistoryStore {
                 references_json: Set(take_references_json(&record.take)?),
                 seed: Set(record.take.seed.map(seed_to_db)),
                 parent_take_id: Set(record.take.parent_take_id.clone()),
+                tenant_scope: Set(owner.as_str().to_string()),
             })
             .exec(db)
             .await
@@ -915,9 +960,14 @@ impl SpeechHistoryStore {
             return Err(err).context("Failed to insert speech history record");
         }
 
-        fetch_record_without_audio(db, route_kind, &record_id)
-            .await?
-            .ok_or_else(|| anyhow!("Failed to fetch created speech history record"))
+        fetch_record_without_audio(
+            db,
+            route_kind,
+            &record_id,
+            &RecordScope::Tenant(owner.clone()),
+        )
+        .await?
+        .ok_or_else(|| anyhow!("Failed to fetch created speech history record"))
     }
 
     pub async fn bind_runtime_attempt(
@@ -951,18 +1001,27 @@ impl SpeechHistoryStore {
         if result.rows_affected == 0 {
             return Ok(None);
         }
-        fetch_record_without_audio(db, route_kind, &record_id).await
+        fetch_record_without_audio(db, route_kind, &record_id, &RecordScope::All).await
     }
 
+    /// Set the processing status of record `record_id`, if it is in `scope`.
     pub async fn update_processing_status(
         &self,
         route_kind: SpeechRouteKind,
         record_id: String,
         status: SpeechHistoryProcessingStatus,
         processing_error: Option<String>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<SpeechHistoryRecord>> {
-        self.update_processing_status_inner(route_kind, record_id, None, status, processing_error)
-            .await
+        self.update_processing_status_inner(
+            route_kind,
+            record_id,
+            None,
+            status,
+            processing_error,
+            scope,
+        )
+        .await
     }
 
     /// Fail persisted speech projections that cannot be resumed after startup.
@@ -1052,6 +1111,7 @@ impl SpeechHistoryStore {
             Some(attempt),
             status,
             processing_error,
+            &RecordScope::All,
         )
         .await
     }
@@ -1082,6 +1142,7 @@ impl SpeechHistoryStore {
         attempt: Option<&RuntimeProjectionAttempt>,
         status: SpeechHistoryProcessingStatus,
         processing_error: Option<String>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<SpeechHistoryRecord>> {
         let db = self.db.connection().await?;
         let sanitized_error = sanitize_optional_text(processing_error.as_deref(), 1_200);
@@ -1110,7 +1171,7 @@ impl SpeechHistoryStore {
                     now_unix_millis_i64(),
                 ));
         }
-        let result = update
+        let result = in_scope(update, scope)
             .exec(db)
             .await
             .context("Failed to update speech history processing status")?;
@@ -1119,7 +1180,7 @@ impl SpeechHistoryStore {
             return Ok(None);
         }
 
-        fetch_record_without_audio(db, route_kind, &record_id).await
+        fetch_record_without_audio(db, route_kind, &record_id, scope).await
     }
 
     /// Completes `owner`'s record `record_id`; audio it stores is
@@ -1198,16 +1259,17 @@ impl SpeechHistoryStore {
             "route_kind".to_string(),
             route_kind.as_db_value().to_string(),
         );
-        let previous_audio_storage_path = match fetch_audio_location(db, route_kind, &record_id)
-            .await?
-            .map(|location| location.reference)
-        {
-            Some(SpeechAudioReference::LegacyPath(path)) => Some(path),
-            Some(SpeechAudioReference::Opaque { .. }) => anyhow::bail!(
-                "Opaque speech history audio replacement requires atomic artifact settlement"
-            ),
-            None => None,
-        };
+        let previous_audio_storage_path =
+            match fetch_audio_location(db, route_kind, &record_id, &RecordScope::All)
+                .await?
+                .map(|location| location.reference)
+            {
+                Some(SpeechAudioReference::LegacyPath(path)) => Some(path),
+                Some(SpeechAudioReference::Opaque { .. }) => anyhow::bail!(
+                    "Opaque speech history audio replacement requires atomic artifact settlement"
+                ),
+                None => None,
+            };
         let owns_next_audio_object = preexisting_audio_storage_path.is_none();
         let next_audio_storage_path = match preexisting_audio_storage_path {
             Some(path) => path,
@@ -1370,16 +1432,19 @@ impl SpeechHistoryStore {
             .await;
         }
 
-        fetch_record_without_audio(db, route_kind, &record_id).await
+        fetch_record_without_audio(db, route_kind, &record_id, &RecordScope::All).await
     }
 
+    /// Delete record `record_id` and its audio. `false` when no record of
+    /// `route_kind` in `scope` has that id.
     pub async fn delete_record(
         &self,
         route_kind: SpeechRouteKind,
         record_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<bool> {
         let db = self.db.connection().await?;
-        let Some(audio_row) = fetch_audio_row(db, route_kind, &record_id).await? else {
+        let Some(audio_row) = fetch_audio_row(db, route_kind, &record_id, scope).await? else {
             return Ok(false);
         };
         let audio_storage_path = match audio_row.reference {
@@ -1393,12 +1458,13 @@ impl SpeechHistoryStore {
             }
             None => None,
         };
-        let result = speech_history_records::Entity::delete_many()
+        let delete = speech_history_records::Entity::delete_many()
             .filter(speech_history_records::Column::RouteKind.eq(route_kind.as_db_value()))
             .filter(speech_history_records::Column::Id.eq(record_id))
             .filter(speech_history_records::Column::AudioStoragePath.eq(audio_row.raw_storage_path))
             .filter(speech_history_records::Column::AudioMediaAssetId.is_null())
-            .filter(speech_history_records::Column::AudioArtifactTenant.is_null())
+            .filter(speech_history_records::Column::AudioArtifactTenant.is_null());
+        let result = in_scope(delete, scope)
             .exec(db)
             .await
             .context("Failed to delete speech history record")?;
@@ -1407,12 +1473,22 @@ impl SpeechHistoryStore {
             delete_media_object(
                 &self.media_storage,
                 audio_storage_path.as_deref(),
-                HookMetadata::new(),
+                tenant_media_metadata(&audio_row.tenant_scope),
             )
             .await?;
         }
 
         Ok(result.rows_affected > 0)
+    }
+}
+
+/// `query` kept to the records in `scope`.
+fn in_scope<Q: QueryFilter>(query: Q, scope: &RecordScope) -> Q {
+    match scope.tenant() {
+        Some(tenant) => {
+            query.filter(speech_history_records::Column::TenantScope.eq(tenant.as_str()))
+        }
+        None => query,
     }
 }
 
@@ -1465,6 +1541,7 @@ macro_rules! speech_history_filter {
             OR EXISTS (
                 SELECT 1 FROM saved_voices v
                 WHERE v.id = speech_history_records.saved_voice_id
+                  AND (v.tenant_scope = speech_history_records.tenant_scope OR v.shared <> 0)
                   AND LOWER(v.name) LIKE LOWER(?2) ESCAPE '\'
             )
         )
@@ -1479,8 +1556,8 @@ macro_rules! speech_history_filter {
     };
 }
 
-/// ?1-?5 filter (see speech_history_filter_values), ?6/?7 cursor (or NULL),
-/// ?8 limit.
+/// ?1-?5 filter (see speech_history_filter_values), ?6/?7 cursor (or NULL);
+/// then the caller's scope condition, then [`SPEECH_HISTORY_PAGE_ORDER_SQL`].
 const SPEECH_HISTORY_PAGE_SQL: &str = concat!(
     r#"
     SELECT
@@ -1505,12 +1582,16 @@ const SPEECH_HISTORY_PAGE_SQL: &str = concat!(
     FROM speech_history_records"#,
     speech_history_filter!(),
     r#"
-        AND (?6 IS NULL OR created_at < ?6 OR (created_at = ?6 AND id < ?7))
-    ORDER BY created_at DESC, id DESC
-    LIMIT ?8
-"#
+        AND (?6 IS NULL OR created_at < ?6 OR (created_at = ?6 AND id < ?7))"#
 );
 
+/// Limit ?8.
+const SPEECH_HISTORY_PAGE_ORDER_SQL: &str = r#"
+    ORDER BY created_at DESC, id DESC
+    LIMIT ?8
+"#;
+
+/// Filter ?1-?5; then the caller's scope condition.
 const SPEECH_HISTORY_COUNT_SQL: &str = concat!(
     "SELECT COUNT(1) FROM speech_history_records",
     speech_history_filter!()
@@ -1548,21 +1629,26 @@ const SPEECH_HISTORY_RECORD_COLUMNS: &str = r#"
     parent_take_id,
     references_json,
     seed,
-    (generated_codes_json IS NOT NULL) AS editable
+    (generated_codes_json IS NOT NULL) AS editable,
+    tenant_scope
 "#;
 
 async fn fetch_record_without_audio(
     db: &sea_orm::DatabaseConnection,
     route_kind: SpeechRouteKind,
     record_id: &str,
+    scope: &RecordScope,
 ) -> anyhow::Result<Option<SpeechHistoryRecord>> {
+    let mut values: Vec<Value> = vec![route_kind.as_db_value().into(), record_id.into()];
+    let owned = scope.and_condition("tenant_scope", &mut values);
     let row = db
         .query_one_raw(raw::statement(
             db,
             format!(
-                "SELECT {SPEECH_HISTORY_RECORD_COLUMNS} FROM speech_history_records WHERE route_kind = ?1 AND id = ?2"
+                "SELECT {SPEECH_HISTORY_RECORD_COLUMNS} FROM speech_history_records \
+                 WHERE route_kind = ?1 AND id = ?2{owned}"
             ),
-            vec![route_kind.as_db_value().into(), record_id.into()],
+            values,
         )?)
         .await
         .context("Failed to load speech history record")?;
@@ -1573,13 +1659,15 @@ async fn fetch_audio_location(
     db: &sea_orm::DatabaseConnection,
     route_kind: SpeechRouteKind,
     record_id: &str,
+    scope: &RecordScope,
 ) -> anyhow::Result<Option<SpeechAudioLocation>> {
-    let row = fetch_audio_row(db, route_kind, record_id).await?;
+    let row = fetch_audio_row(db, route_kind, record_id, scope).await?;
     Ok(row.and_then(|row| {
         row.reference.map(|reference| SpeechAudioLocation {
             reference,
             audio_mime_type: row.audio_mime_type,
             audio_filename: row.audio_filename,
+            tenant_scope: row.tenant_scope,
         })
     }))
 }
@@ -1588,17 +1676,22 @@ async fn fetch_audio_row(
     db: &sea_orm::DatabaseConnection,
     route_kind: SpeechRouteKind,
     record_id: &str,
+    scope: &RecordScope,
 ) -> anyhow::Result<Option<SpeechAudioRow>> {
+    let mut values: Vec<Value> = vec![route_kind.as_db_value().into(), record_id.into()];
+    let owned = scope.and_condition("tenant_scope", &mut values);
     let row = db
         .query_one_raw(raw::statement(
             db,
-            r#"
+            format!(
+                r#"
             SELECT audio_storage_path, audio_media_asset_id, audio_artifact_tenant,
-                   audio_mime_type, audio_filename
+                   audio_mime_type, audio_filename, tenant_scope
             FROM speech_history_records
-            WHERE route_kind = ?1 AND id = ?2
-            "#,
-            vec![route_kind.as_db_value().into(), record_id.into()],
+            WHERE route_kind = ?1 AND id = ?2{owned}
+            "#
+            ),
+            values,
         )?)
         .await
         .context("Failed to load speech history media reference")?;
@@ -1625,11 +1718,13 @@ async fn fetch_audio_row(
     };
     let audio_mime_type: String = row.try_get_by_index(3)?;
     let audio_filename: Option<String> = row.try_get_by_index(4)?;
+    let tenant_scope: String = row.try_get_by_index(5)?;
     Ok(Some(SpeechAudioRow {
         raw_storage_path,
         reference,
         audio_mime_type,
         audio_filename,
+        tenant_scope,
     }))
 }
 
@@ -1723,6 +1818,7 @@ fn map_speech_history_record(row: &QueryResult) -> anyhow::Result<SpeechHistoryR
             .context("Invalid speech take references")?,
         seed: row.try_get_by_index::<Option<i64>>(23)?.map(seed_from_db),
         editable: row.try_get_by_index::<Option<bool>>(24)?.unwrap_or(false),
+        tenant_scope: row.try_get_by_index(25)?,
     })
 }
 
@@ -1976,7 +2072,11 @@ mod tests {
         spool.append_pcm(&emitted[..4]).await.unwrap();
         spool.append_pcm(&emitted[4..]).await.unwrap();
         assert!(store
-            .get_audio(SpeechRouteKind::TextToSpeech, pending.id.clone())
+            .get_audio(
+                SpeechRouteKind::TextToSpeech,
+                pending.id.clone(),
+                &RecordScope::All
+            )
             .await
             .unwrap()
             .is_none());
@@ -1997,7 +2097,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let audio = store
-            .get_audio(SpeechRouteKind::TextToSpeech, pending.id)
+            .get_audio(SpeechRouteKind::TextToSpeech, pending.id, &RecordScope::All)
             .await
             .unwrap()
             .unwrap();
@@ -2089,7 +2189,13 @@ mod tests {
             let store = store.clone();
             async move {
                 store
-                    .list_records_filtered(SpeechRouteKind::TextToSpeech, 10, None, &filter)
+                    .list_records_filtered(
+                        SpeechRouteKind::TextToSpeech,
+                        10,
+                        None,
+                        &filter,
+                        &RecordScope::All,
+                    )
                     .await
                     .expect("list")
             }
@@ -2204,6 +2310,7 @@ mod tests {
                 2,
                 None,
                 &SpeechHistoryListFilter::default(),
+                &RecordScope::All,
             )
             .await
             .expect("page");
@@ -2409,7 +2516,11 @@ mod tests {
         assert_eq!(pending.parent_take_id.as_deref(), Some(plain.id.as_str()));
         assert!(!pending.editable);
         let unfinished = store
-            .get_take(SpeechRouteKind::TextToSpeech, &pending.id)
+            .get_take(
+                SpeechRouteKind::TextToSpeech,
+                &pending.id,
+                &RecordScope::All,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -2444,7 +2555,11 @@ mod tests {
         assert_eq!(json["parent_take_id"], plain.id.as_str());
         assert!(json.get("generated_codes_json").is_none());
         let take = store
-            .get_take(SpeechRouteKind::TextToSpeech, &pending.id)
+            .get_take(
+                SpeechRouteKind::TextToSpeech,
+                &pending.id,
+                &RecordScope::All,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -2456,7 +2571,11 @@ mod tests {
         );
         // Another route's records are not this route's takes.
         assert!(store
-            .get_take(SpeechRouteKind::VoiceCloning, &pending.id)
+            .get_take(
+                SpeechRouteKind::VoiceCloning,
+                &pending.id,
+                &RecordScope::All
+            )
             .await
             .unwrap()
             .is_none());
@@ -2477,7 +2596,11 @@ mod tests {
         );
 
         let audio = store
-            .get_audio(SpeechRouteKind::TextToSpeech, created.id.clone())
+            .get_audio(
+                SpeechRouteKind::TextToSpeech,
+                created.id.clone(),
+                &RecordScope::All,
+            )
             .await
             .expect("audio should load")
             .expect("audio should exist");
@@ -2497,6 +2620,7 @@ mod tests {
                 created.id.clone(),
                 SpeechHistoryProcessingStatus::Failed,
                 Some("boom".to_string()),
+                &RecordScope::All,
             )
             .await
             .expect("status should update")
@@ -2508,11 +2632,15 @@ mod tests {
         assert_eq!(failed.processing_error.as_deref(), Some("boom"));
 
         assert!(store
-            .delete_record(SpeechRouteKind::TextToSpeech, created.id.clone())
+            .delete_record(
+                SpeechRouteKind::TextToSpeech,
+                created.id.clone(),
+                &RecordScope::All
+            )
             .await
             .expect("record should delete"));
         assert!(store
-            .get_record(SpeechRouteKind::TextToSpeech, created.id)
+            .get_record(SpeechRouteKind::TextToSpeech, created.id, &RecordScope::All)
             .await
             .expect("record lookup should succeed")
             .is_none());
@@ -2538,7 +2666,11 @@ mod tests {
             .await
             .expect("pending record should create");
         assert!(store
-            .get_audio(SpeechRouteKind::TextToSpeech, pending.id.clone())
+            .get_audio(
+                SpeechRouteKind::TextToSpeech,
+                pending.id.clone(),
+                &RecordScope::All
+            )
             .await
             .expect("audio lookup should succeed")
             .is_none());
@@ -2579,7 +2711,7 @@ mod tests {
         assert_eq!(completed.input_text, "Completed text");
 
         let audio = store
-            .get_audio(SpeechRouteKind::TextToSpeech, pending.id)
+            .get_audio(SpeechRouteKind::TextToSpeech, pending.id, &RecordScope::All)
             .await
             .expect("audio should load")
             .expect("audio should exist");
@@ -2634,18 +2766,22 @@ mod tests {
             .expect("record should exist");
 
         let db = store.db.connection().await.expect("database should open");
-        let persisted =
-            fetch_audio_location(db, SpeechRouteKind::TextToSpeech, pending.id.as_str())
-                .await
-                .expect("storage reference lookup should succeed")
-                .expect("storage reference should exist");
+        let persisted = fetch_audio_location(
+            db,
+            SpeechRouteKind::TextToSpeech,
+            pending.id.as_str(),
+            &RecordScope::All,
+        )
+        .await
+        .expect("storage reference lookup should succeed")
+        .expect("storage reference should exist");
         assert_eq!(
             persisted.reference,
             SpeechAudioReference::LegacyPath(storage_path.clone())
         );
 
         let stored = store
-            .get_audio(SpeechRouteKind::TextToSpeech, pending.id)
+            .get_audio(SpeechRouteKind::TextToSpeech, pending.id, &RecordScope::All)
             .await
             .expect("stored audio should load")
             .expect("stored audio should exist");
@@ -2744,13 +2880,21 @@ mod tests {
         drop(store);
         let reopened = SpeechHistoryStore::initialize().unwrap();
         let loaded = reopened
-            .get_audio(SpeechRouteKind::TextToSpeech, pending.id.clone())
+            .get_audio(
+                SpeechRouteKind::TextToSpeech,
+                pending.id.clone(),
+                &RecordScope::All,
+            )
             .await
             .unwrap()
             .unwrap();
         assert_eq!(loaded.audio_bytes, bytes);
         let mut streamed = reopened
-            .get_audio_stream(SpeechRouteKind::TextToSpeech, pending.id.clone())
+            .get_audio_stream(
+                SpeechRouteKind::TextToSpeech,
+                pending.id.clone(),
+                &RecordScope::All,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -2776,7 +2920,11 @@ mod tests {
         .await
         .unwrap();
         assert!(reopened
-            .get_audio(SpeechRouteKind::TextToSpeech, pending.id.clone())
+            .get_audio(
+                SpeechRouteKind::TextToSpeech,
+                pending.id.clone(),
+                &RecordScope::All
+            )
             .await
             .is_err());
         db.execute_raw(
@@ -2790,7 +2938,11 @@ mod tests {
         .await
         .unwrap();
         assert!(reopened
-            .get_audio_stream(SpeechRouteKind::TextToSpeech, pending.id.clone())
+            .get_audio_stream(
+                SpeechRouteKind::TextToSpeech,
+                pending.id.clone(),
+                &RecordScope::All
+            )
             .await
             .is_err());
         db.execute_raw(
@@ -2804,7 +2956,11 @@ mod tests {
         .await
         .unwrap();
         assert!(reopened
-            .get_audio_stream(SpeechRouteKind::TextToSpeech, pending.id.clone())
+            .get_audio_stream(
+                SpeechRouteKind::TextToSpeech,
+                pending.id.clone(),
+                &RecordScope::All
+            )
             .await
             .is_err());
         db.execute_raw(
@@ -2828,7 +2984,7 @@ mod tests {
             .await
             .is_err());
         assert!(reopened
-            .delete_record(SpeechRouteKind::TextToSpeech, pending.id)
+            .delete_record(SpeechRouteKind::TextToSpeech, pending.id, &RecordScope::All)
             .await
             .unwrap());
         assert!(matches!(
@@ -2882,7 +3038,11 @@ mod tests {
             "stale completion audio should be deleted"
         );
         assert!(store
-            .get_audio(SpeechRouteKind::TextToSpeech, pending.id.clone())
+            .get_audio(
+                SpeechRouteKind::TextToSpeech,
+                pending.id.clone(),
+                &RecordScope::All
+            )
             .await
             .expect("audio lookup")
             .is_none());
@@ -2905,7 +3065,11 @@ mod tests {
         assert_eq!(regular_file_count(&media_dir), 1);
         assert_eq!(
             store
-                .get_audio(SpeechRouteKind::TextToSpeech, pending.id.clone())
+                .get_audio(
+                    SpeechRouteKind::TextToSpeech,
+                    pending.id.clone(),
+                    &RecordScope::All
+                )
                 .await
                 .expect("audio lookup")
                 .expect("completed audio")
@@ -2938,7 +3102,7 @@ mod tests {
             .expect("expired failure should be ignored")
             .is_none());
         let unchanged = store
-            .get_record(SpeechRouteKind::TextToSpeech, pending.id)
+            .get_record(SpeechRouteKind::TextToSpeech, pending.id, &RecordScope::All)
             .await
             .expect("record lookup")
             .expect("record");
@@ -2999,7 +3163,7 @@ mod tests {
             .is_none());
         assert_eq!(regular_file_count(&media_dir), 0);
         let unchanged = store
-            .get_record(SpeechRouteKind::TextToSpeech, pending.id)
+            .get_record(SpeechRouteKind::TextToSpeech, pending.id, &RecordScope::All)
             .await
             .expect("record lookup")
             .expect("record");
@@ -3058,7 +3222,7 @@ mod tests {
             let id = id.clone();
             async move {
                 store
-                    .get_record(SpeechRouteKind::TextToSpeech, id)
+                    .get_record(SpeechRouteKind::TextToSpeech, id, &RecordScope::All)
                     .await
                     .expect("lookup")
                     .expect("record")
@@ -3144,7 +3308,7 @@ mod tests {
             Some(1)
         );
         let stale = store
-            .get_record(SpeechRouteKind::TextToSpeech, stale.id)
+            .get_record(SpeechRouteKind::TextToSpeech, stale.id, &RecordScope::All)
             .await
             .expect("stale lookup")
             .expect("stale record");
@@ -3157,7 +3321,11 @@ mod tests {
             .as_deref()
             .is_some_and(|message| message.contains("server restart")));
         let resumable = store
-            .get_record(SpeechRouteKind::TextToSpeech, resumable.id.clone())
+            .get_record(
+                SpeechRouteKind::TextToSpeech,
+                resumable.id.clone(),
+                &RecordScope::All,
+            )
             .await
             .expect("resumable lookup")
             .expect("resumable record");
@@ -3186,7 +3354,11 @@ mod tests {
             Some(crate::batch_runtime::types::RuntimeCancellationState::Requested)
         );
         let cancelling = store
-            .get_record(SpeechRouteKind::TextToSpeech, resumable.id.clone())
+            .get_record(
+                SpeechRouteKind::TextToSpeech,
+                resumable.id.clone(),
+                &RecordScope::All,
+            )
             .await
             .expect("cancelling projection lookup")
             .expect("cancelling projection");
@@ -3202,7 +3374,11 @@ mod tests {
             Some(0)
         );
         let still_cancelling = store
-            .get_record(SpeechRouteKind::TextToSpeech, resumable.id)
+            .get_record(
+                SpeechRouteKind::TextToSpeech,
+                resumable.id,
+                &RecordScope::All,
+            )
             .await
             .expect("post-reconciliation lookup")
             .expect("post-reconciliation record");

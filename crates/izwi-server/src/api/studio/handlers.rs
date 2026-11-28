@@ -1133,7 +1133,7 @@ async fn load_segment_audio(
     for route_kind in [SpeechRouteKind::Studio, SpeechRouteKind::TextToSpeech] {
         if let Some(audio) = state
             .speech_history_store
-            .get_audio(route_kind, record_id.to_string())
+            .get_audio(route_kind, record_id.to_string(), &RecordScope::All)
             .await
             .map_err(map_speech_store_error)?
         {
@@ -1158,7 +1158,11 @@ pub(super) async fn release_studio_audio(state: &AppState, record_ids: Vec<Strin
     for record_id in record_ids {
         if let Err(err) = state
             .speech_history_store
-            .delete_record(SpeechRouteKind::Studio, record_id.clone())
+            .delete_record(
+                SpeechRouteKind::Studio,
+                record_id.clone(),
+                &RecordScope::All,
+            )
             .await
         {
             tracing::warn!(record_id = %record_id, error = %err, "Failed to delete released Studio audio");

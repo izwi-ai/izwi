@@ -37,12 +37,13 @@ impl BatchRuntimeStore {
     pub async fn create_job(&self, input: NewRuntimeJob) -> anyhow::Result<RuntimeJob> {
         let db = self.db.connection().await?;
         let tx = db.begin_with_options(write_transaction_options()).await?;
+        // The job is the tenant's its request names, whatever its kind.
+        let tenant_scope = request_tenant_scope(&input.request_json)?;
         let admission_tenant = if input.job_kind == RuntimeJobKind::TtsSpeech {
-            let tenant = request_tenant_scope(&input.request_json)?;
             if !is_terminal_job_status(input.status) {
-                self.check_tts_admission(&tx, &tenant).await?;
+                self.check_tts_admission(&tx, &tenant_scope).await?;
             }
-            Some(tenant)
+            Some(tenant_scope.clone())
         } else {
             None
         };
@@ -85,9 +86,10 @@ impl BatchRuntimeStore {
                 idempotency_key,
                 correlation_id,
                 cancellation_reason,
-                admission_tenant
+                admission_tenant,
+                tenant_scope
             )
-            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, NULL, NULL, 0, ?17, ?18, ?19, ?20, NULL, ?21)
+            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, NULL, NULL, 0, ?17, ?18, ?19, ?20, NULL, ?21, ?22)
             "#,
             vec![
                 id.clone().into(),
@@ -111,6 +113,7 @@ impl BatchRuntimeStore {
                 opt_string(input.idempotency_key),
                 opt_string(input.correlation_id),
                 opt_string(admission_tenant),
+                tenant_scope.into(),
             ],
         )?)
         .await

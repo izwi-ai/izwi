@@ -267,6 +267,7 @@ async fn update_route_projection_for_retry(
                     record_id.to_string(),
                     SpeechHistoryProcessingStatus::Pending,
                     None,
+                    &RecordScope::reachable(ctx),
                 )
                 .await
                 .map_err(map_store_error)?;

@@ -1647,6 +1647,17 @@ Routes:
 | `GET`, `DELETE` | `/v1/{family}/{record_id}` |
 | `GET` | `/v1/{family}/{record_id}/audio` |
 
+Speech history records belong to the caller's tenant. A tenant lists, counts
+and searches only its own (a search matches a saved voice's name only for a
+voice the record's tenant can still use), and another tenant's record id
+answers `404` on every route, like an id that names nothing: the record, its
+audio, `DELETE`, `POST /v1/text-to-speech/{record_id}/cancel` and
+`GET /v1/text-to-speech/{record_id}/events` (which answered `403`). An admin,
+including the local user of a single-user install, reaches every tenant's
+record by id but lists only its own. A durable record, its job and its input
+text are the tenant's that made the request, so `/v1/jobs/{job_id}` shows the
+job to that tenant only.
+
 Non-streaming `/v1/text-to-speech` creates return `202` with a pending history
 record, then run through the durable batch worker. The runtime records the
 input text asset and generated WAV media asset/artifact before projecting the
@@ -1693,8 +1704,9 @@ the next one, in the context of what was already said.
 
   The fields are absent on other models' records and on Drama 3 takes made
   before take editing, which cannot be continued.
-- **Who can name a take.** Any record the route's `GET` returns; records
-  belong to no caller.
+- **Who can name a take.** A record of the route that belongs to the
+  requester's tenant. Another tenant's take answers like a missing one, also
+  for an admin: a take continues only its own tenant's takes.
 
 ```json
 {
@@ -1708,7 +1720,8 @@ the next one, in the context of what was already said.
 
 These are refused before any model loads:
 
-- `404` for an id that is not a record of the request's route;
+- `404` for an id that is not a record of the request's route in the
+  requester's tenant;
 - `400` for a take of another model;
 - `400` for a take that kept no codes: still pending or processing, failed, or
   made before take editing;

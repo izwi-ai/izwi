@@ -302,6 +302,7 @@ pub mod speech_history_records {
         pub references_json: Option<String>,
         pub seed: Option<i64>,
         pub parent_take_id: Option<String>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
