@@ -271,8 +271,8 @@ and proposals kept. Load admission prices the drafter's weights (F32,
 
 `precision.rs` decides the dtype of the large matrices (embedding,
 unembedding, attention projections, the vision tower's linears) and holds
-the one product they go through. Everything is F32 by default.
-`IZWI_INKLING2_DENSE_DTYPE` asks for 16 bits on an accelerator:
+the one product they go through. They are BF16 on CUDA and F32 elsewhere
+by default; `IZWI_INKLING2_DENSE_DTYPE` picks:
 
 - `f16` on Metal: the weights are converted at load (checked per tensor; one
   that does not fit stays F32), activations and accumulation stay F32
@@ -284,12 +284,15 @@ the one product they go through. Everything is F32 by default.
   wider than 16 rows widens each weight for the call, which makes that
   product about a quarter slower than with F32 weights; end-to-end prefill
   time on the real model has not been measured.
-- `bf16` on CUDA: the stored bytes are uploaded as they are and each
-  projection rounds its activations to BF16. That is the reference's own
-  arithmetic, but on the random fixture it flips expert routing and moves
-  logits by whole units, so it stays a request until a product of F32
-  activations with a BF16 weight exists there (`Projection` is the place).
-  Type-checked only.
+- `bf16` on CUDA, the default there (`auto`): the stored bytes are uploaded
+  as they are and each projection rounds its activations to BF16, the
+  reference's own arithmetic. On the random fixture it flips expert routing
+  and moves logits by whole units; on the published weights (H100, 16
+  greedy replies of 256 tokens) it left 7 replies identical to F32 and the
+  others parting after 75 to 740 characters, as much as reordering the
+  trunk's row sums did (8 identical, parting after 138 to 972). It halves
+  the dense bytes a token reads and holds (3.6 against 7.2 GiB).
+  `IZWI_INKLING2_DENSE_DTYPE=f32` keeps F32.
 
 Load admission prices the dense tensors at the dtype they will be held in.
 

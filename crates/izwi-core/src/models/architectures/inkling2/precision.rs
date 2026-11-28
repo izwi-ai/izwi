@@ -6,14 +6,14 @@
 //! (norm gains, scales, the position-bias bank, convolution taps,
 //! depth-residual and message queries, message gates, routers, biases, the
 //! vision tower's class and position embeddings). The large matrices
-//! ([`is_projection`]) are F32 too unless 16 bits are asked for on an
-//! accelerator:
+//! ([`is_projection`]) are BF16 on CUDA, and F32 elsewhere unless F16 is
+//! asked for on Metal:
 //!
 //! | Backend | Projection weights | Product with F32 activations |
 //! |---|---|---|
 //! | CPU | F32 | the plain F32 product |
 //! | Metal | F32; F16 on request | F32 accumulation and result: the dense mat-vec kernel up to 16 rows, the weight widened for the call on wider spans |
-//! | CUDA | F32; BF16 (the stored bytes) on request | BF16: activations rounded to BF16, a BF16 product, the result widened |
+//! | CUDA | BF16 (the stored bytes); F32 on request | BF16: activations rounded to BF16, a BF16 product, the result widened |
 //!
 //! F16 on Metal halves the dense weights (7.2 GiB to 3.6 GiB as published)
 //! with numbers equal to the F32 path's up to summation order, and a decode
@@ -32,19 +32,24 @@
 //!
 //! CUDA has no product of F32 activations with a BF16 weight yet, so BF16
 //! weights there mean rounding the activations of every projection to
-//! BF16. That is the reference's arithmetic, but it is not close to the F32
-//! path: on the random test fixture, whose experts route on near-ties, it
-//! moves logits by whole units (`tests::projection_dtypes_agree_on_metal`
-//! runs the same code on Metal and measures it). Until a mixed-dtype kernel
-//! serves CUDA, BF16 weights are a request ([`DENSE_DTYPE_ENV`]`=bf16`) and
-//! the default stays F32.
+//! BF16. That is the reference's arithmetic. On the random test fixture,
+//! whose experts route on near-ties, it moves logits by whole units
+//! (`tests::projection_dtypes_agree_on_metal` runs the same code on Metal
+//! and measures it). On the published weights (H100, 16 greedy replies of
+//! 256 tokens) BF16 left 7 replies identical to F32 and the others parting
+//! after 75 to 740 characters, as much as reordering the trunk's row sums
+//! did (8 identical, parting after 138 to 972); it holds half the dense
+//! bytes (3.6 against 7.2 GiB), reads half per token and left room for 32
+//! streams where F32 ran out of memory beside another server. It is the
+//! CUDA default; [`DENSE_DTYPE_ENV`]`=f32` keeps F32.
 //!
 //! A [`Projection`] is the one place a product with such a weight is made,
 //! so a fused or batched kernel has one place to go.
 //!
-//! [`DENSE_DTYPE_ENV`]: `auto` or `f32` (everything in F32 on every
-//! backend), `f16` (F16 projection weights on Metal) or `bf16` (BF16
-//! projection weights on CUDA).
+//! [`DENSE_DTYPE_ENV`]: `auto` (BF16 projection weights on CUDA, F32
+//! elsewhere), `f32` (everything in F32 on every backend), `f16` (F16
+//! projection weights on Metal) or `bf16` (BF16 projection weights on
+//! CUDA).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -85,7 +90,8 @@ pub fn projection_dtype(backend: BackendKind) -> DType {
 pub fn projection_dtype_for(backend: BackendKind, raw: Option<&str>) -> DType {
     let asked = raw.map(|raw| raw.trim().to_ascii_lowercase());
     match (backend, asked.as_deref()) {
-        (BackendKind::Cuda, Some("bf16" | "bfloat16")) => DType::BF16,
+        (BackendKind::Cuda, Some("f32" | "fp32" | "float32")) => DType::F32,
+        (BackendKind::Cuda, _) => DType::BF16,
         (BackendKind::Metal, Some("f16" | "fp16" | "float16")) => DType::F16,
         _ => DType::F32,
     }
@@ -342,7 +348,7 @@ mod tests {
     #[test]
     fn each_backend_holds_projections_in_its_own_dtype() {
         assert_eq!(projection_dtype_for(BackendKind::Cpu, None), DType::F32);
-        // Sixteen bits are asked for, on either accelerator.
+        // Sixteen bits are asked for on Metal.
         assert_eq!(projection_dtype_for(BackendKind::Metal, None), DType::F32);
         assert_eq!(
             projection_dtype_for(BackendKind::Metal, Some("auto")),
@@ -354,10 +360,14 @@ mod tests {
         );
         assert_eq!(
             projection_dtype_for(BackendKind::Cuda, Some("f16")),
-            DType::F32
+            DType::BF16
         );
-        // BF16 on CUDA rounds activations, so it is asked for.
-        assert_eq!(projection_dtype_for(BackendKind::Cuda, None), DType::F32);
+        // CUDA holds the stored BF16 unless F32 is asked for.
+        assert_eq!(projection_dtype_for(BackendKind::Cuda, None), DType::BF16);
+        assert_eq!(
+            projection_dtype_for(BackendKind::Cuda, Some("auto")),
+            DType::BF16
+        );
         assert_eq!(
             projection_dtype_for(BackendKind::Cuda, Some("BF16")),
             DType::BF16

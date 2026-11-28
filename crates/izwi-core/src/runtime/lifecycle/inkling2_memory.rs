@@ -158,11 +158,15 @@ mod tests {
         for backend in [BackendKind::Metal, BackendKind::Cuda] {
             assert_eq!(resident(wide, backend) - resident(narrow, backend), saved);
         }
-        // The loader's own choice: sixteen bits are a request everywhere.
+        // The loader's own choice: BF16 on CUDA, F32 elsewhere.
         if crate::env::value(DENSE_DTYPE_ENV).is_none() {
-            for backend in [BackendKind::Cpu, BackendKind::Metal, BackendKind::Cuda] {
+            for backend in [BackendKind::Cpu, BackendKind::Metal] {
                 assert_eq!(Inkling2Footprint::load(&dir, backend).unwrap(), wide);
             }
+            assert_eq!(
+                Inkling2Footprint::load(&dir, BackendKind::Cuda).unwrap(),
+                Inkling2Footprint::of(&config, &checkpoint, DType::BF16)
+            );
         }
     }
 }

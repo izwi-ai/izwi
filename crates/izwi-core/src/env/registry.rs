@@ -1098,7 +1098,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Choice,
         "auto",
         Load,
-        "Selects the dtype of Inkling 2's large dense matrices: auto or f32 (F32 everywhere), f16 (Metal: halves them, decode products faster, prefill spans over 16 rows slower), or bf16 (CUDA: the stored bytes, with projection activations rounded to BF16).",
+        "Selects the dtype of Inkling 2's large dense matrices: auto (BF16 on CUDA, F32 elsewhere), f32 (F32 everywhere), f16 (Metal: halves them, decode products faster, prefill spans over 16 rows slower), or bf16 (CUDA: the stored bytes, with projection activations rounded to BF16).",
     ),
     CoreEnvVar::new(
         "IZWI_INKLING2_DRAFTER",
