@@ -692,9 +692,12 @@ mod tests {
     #[tokio::test]
     async fn realtime_client_secrets_admit_only_the_realtime_socket() {
         let auth = auth();
-        let (key, _) =
-            crate::app::openai_realtime::secrets::mint(serde_json::json!({"type": "realtime"}), 60)
-                .expect("mint");
+        let (key, _) = crate::app::openai_realtime::secrets::mint(
+            serde_json::json!({"type": "realtime"}),
+            60,
+            None,
+        )
+        .expect("mint");
         let protocol = format!("realtime, openai-insecure-api-key.{key}");
         let bearer = format!("Bearer {key}");
         for header in [
@@ -774,9 +777,12 @@ mod tests {
         }
 
         // A realtime client secret is not the gateway's credential.
-        let (secret, _) =
-            crate::app::openai_realtime::secrets::mint(serde_json::json!({"type": "realtime"}), 60)
-                .expect("mint");
+        let (secret, _) = crate::app::openai_realtime::secrets::mint(
+            serde_json::json!({"type": "realtime"}),
+            60,
+            None,
+        )
+        .expect("mint");
         let secret = format!("Bearer {secret}");
         let session = envelope(
             "GET",

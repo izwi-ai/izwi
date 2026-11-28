@@ -154,6 +154,12 @@ pub static GATEWAY_ENV: &[EnvVar] = &[
         "8 (at most the gateway's max in flight)",
         "Concurrent requests per tenant.",
     ),
+    // Enterprise auth hook fallback (gateway_auth_hook.rs)
+    var(
+        "IZWI_GATEWAY_AUTH_HOOK_MAX_IN_FLIGHT",
+        "256",
+        "Enterprise auth hook calls in flight at once for credentials no gateway key matches; more answer 503.",
+    ),
     // Shared approvals and worker transport (izwi-gateway)
     var(
         "IZWI_GATEWAY_SHARED_APPROVALS_PATH",

@@ -41,7 +41,17 @@ const REQUEST_ID_HEADER: &str = "x-request-id";
 /// each tenant's files, batches and jobs apart. The gateway never relays a
 /// client's copy.
 pub const GATEWAY_TENANT_HEADER: &str = "x-izwi-gateway-tenant";
+/// How long the request middleware waits for the auth and policy hooks.
+const MAX_AUTH_HOOK_TIME: Duration = Duration::from_secs(2);
+const MAX_POLICY_HOOK_TIME: Duration = Duration::from_secs(2);
 const MAX_GATEWAY_HEADER_COUNT: usize = 128;
+
+/// A principal the server resolved before its request middleware ran (a
+/// realtime client secret it minted names the principal that minted it).
+/// The middleware takes it instead of asking the auth hook. Only server code
+/// inserts request extensions, so no client can supply one.
+#[derive(Clone, Debug)]
+pub struct PreauthenticatedPrincipal(pub Principal);
 const MAX_GATEWAY_HEADER_BYTES: usize = 32 * 1024;
 const MAX_GATEWAY_HEADER_VALUE_BYTES: usize = 8 * 1024;
 
@@ -101,6 +111,13 @@ impl RequestContext {
 
     pub fn with_trace(mut self, trace: TraceContext) -> Self {
         self.trace = trace;
+        self
+    }
+
+    /// When the request arrived, before authentication: hook time counts
+    /// against the request's budget.
+    pub fn with_received_at(mut self, received_at: Instant) -> Self {
+        self.received_at = received_at;
         self
     }
 
@@ -271,6 +288,7 @@ pub async fn attach_gateway_request_context(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let received_at = Instant::now();
     let correlation_id = match resolve_gateway_correlation_id(&mut req) {
         Ok(correlation_id) => correlation_id,
         Err(generated_id) => {
@@ -288,9 +306,13 @@ pub async fn attach_gateway_request_context(
             "Gateway request headers exceed the configured limit",
         );
     }
+    // Only the gateway names a caller's tenant to its upstreams; no hook or
+    // policy sees a client's copy.
+    req.headers_mut().remove(GATEWAY_TENANT_HEADER);
     // Bootstrap root key first (unchanged backward-compatible path), then the
-    // DS0.5 scoped per-principal directory. Both yield a fully constructed
-    // Principal; quota and concurrency identity derive from it downstream.
+    // DS0.5 scoped per-principal directory, then the enterprise auth hook.
+    // Each yields a fully constructed Principal; quota and concurrency
+    // identity derive from it downstream.
     let principal = match state.perimeter.authenticate(req.headers()) {
         Some(principal) => principal,
         None => match state
@@ -300,11 +322,13 @@ pub async fn attach_gateway_request_context(
         {
             Some(principal) => principal,
             None => {
-                return gateway_rejection_response(
-                    StatusCode::UNAUTHORIZED,
-                    &correlation_id,
-                    "Valid gateway API key required",
-                )
+                let envelope = build_gateway_auth_envelope(&req, &correlation_id);
+                match authenticate_with_auth_hook(&state, req.headers(), &envelope, &correlation_id)
+                    .await
+                {
+                    Ok(principal) => principal,
+                    Err(response) => return response,
+                }
             }
         },
     };
@@ -318,21 +342,32 @@ pub async fn attach_gateway_request_context(
     let request_envelope = build_gateway_request_envelope(&req, &correlation_id);
     let resource = ResourceDescriptor::http_route(req.uri().path());
     let route = RouteInfo::of(&req);
-    let decision = match state
-        .enterprise_hooks
-        .policy
-        .authorize(&AuthorizationRequest {
-            principal: principal.clone(),
-            action: EnterpriseAction::Inference,
-            resource: resource.clone(),
-            request: Some(request_envelope.clone()),
-            metadata: route.metadata(),
-        })
-        .await
+    let decision = match tokio::time::timeout(
+        MAX_POLICY_HOOK_TIME,
+        state
+            .enterprise_hooks
+            .policy
+            .authorize(&AuthorizationRequest {
+                principal: principal.clone(),
+                action: EnterpriseAction::Inference,
+                resource: resource.clone(),
+                request: Some(request_envelope.clone()),
+                metadata: route.metadata(),
+            }),
+    )
+    .await
     {
-        Ok(decision) => decision,
-        Err(err) => {
+        Ok(Ok(decision)) => decision,
+        Ok(Err(err)) => {
             warn!(error = %err, "Enterprise gateway policy hook failed");
+            return gateway_rejection_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &correlation_id,
+                "Gateway authorization service unavailable",
+            );
+        }
+        Err(_) => {
+            warn!("Enterprise gateway policy hook timed out");
             return gateway_rejection_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &correlation_id,
@@ -356,15 +391,13 @@ pub async fn attach_gateway_request_context(
         );
     }
 
-    // Only the gateway names a caller's tenant to its upstreams.
-    req.headers_mut().remove(GATEWAY_TENANT_HEADER);
     let trace = RequestTrace::resolve(&mut req).context;
-    let mut context =
-        RequestContext::new(correlation_id.clone(), principal.clone()).with_trace(trace);
+    let mut context = RequestContext::new(correlation_id.clone(), principal.clone())
+        .with_trace(trace)
+        .with_received_at(received_at);
     let session = open_websocket_session(&req);
     context.session = session.clone();
     let stream_outcome = context.stream_outcome.clone();
-    let received_at = context.received_at;
     req.extensions_mut().insert(context);
     if let Ok(value) = HeaderValue::from_str(&correlation_id) {
         req.headers_mut().insert(REQUEST_ID_HEADER, value);
@@ -464,6 +497,45 @@ fn realtime_client_secret_principal(state: &GatewayState, req: &Request) -> Opti
         .client_secret_principal(req.headers())
 }
 
+/// The principal the enterprise auth hook names for a credential the
+/// perimeter and principal keys did not know, or the response that refuses
+/// the request.
+async fn authenticate_with_auth_hook(
+    state: &GatewayState,
+    headers: &axum::http::HeaderMap,
+    envelope: &RequestEnvelope,
+    correlation_id: &str,
+) -> Result<Principal, Response> {
+    use crate::gateway_auth_hook::AuthHookRejection;
+
+    state
+        .auth_hook
+        .authenticate(
+            &state.enterprise_hooks,
+            headers,
+            envelope,
+            state.perimeter.principal(),
+        )
+        .await
+        .map_err(|rejection| match rejection {
+            AuthHookRejection::Unauthenticated => gateway_rejection_response(
+                StatusCode::UNAUTHORIZED,
+                correlation_id,
+                "Valid gateway API key required",
+            ),
+            AuthHookRejection::ReservedTenant => gateway_rejection_response(
+                StatusCode::FORBIDDEN,
+                correlation_id,
+                "Gateway principal names a reserved tenant",
+            ),
+            AuthHookRejection::Unavailable | AuthHookRejection::Busy => gateway_rejection_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                correlation_id,
+                "Gateway authentication service unavailable",
+            ),
+        })
+}
+
 fn gateway_headers_are_bounded(headers: &axum::http::HeaderMap) -> bool {
     if headers.len() > MAX_GATEWAY_HEADER_COUNT {
         return false;
@@ -487,9 +559,35 @@ fn gateway_headers_are_bounded(headers: &axum::http::HeaderMap) -> bool {
     true
 }
 
+/// Identity headers a client could forge; no hook ever sees them.
+const UNTRUSTED_IDENTITY_HEADERS: &[&str] = &[
+    "x-principal-id",
+    "x-tenant-id",
+    "x-scopes",
+    "x-roles",
+    GATEWAY_TENANT_HEADER,
+];
+
+/// What the policy hook sees: the request without its credential or any
+/// forgeable identity header.
 fn build_gateway_request_envelope(req: &Request, correlation_id: &str) -> RequestEnvelope {
-    const UNTRUSTED_IDENTITY_HEADERS: &[&str] =
-        &["x-principal-id", "x-tenant-id", "x-scopes", "x-roles"];
+    gateway_envelope(req, correlation_id, |name| {
+        name != header::AUTHORIZATION.as_str()
+    })
+}
+
+/// What the auth hook sees: the credential (`Authorization`) and the tenant
+/// a service key acts for (`X-Izwi-Tenant`), but no forgeable identity
+/// header.
+fn build_gateway_auth_envelope(req: &Request, correlation_id: &str) -> RequestEnvelope {
+    gateway_envelope(req, correlation_id, |_| true)
+}
+
+fn gateway_envelope(
+    req: &Request,
+    correlation_id: &str,
+    keep: impl Fn(&str) -> bool,
+) -> RequestEnvelope {
     RequestEnvelope {
         correlation_id: correlation_id.to_string(),
         method: req.method().to_string(),
@@ -498,8 +596,7 @@ fn build_gateway_request_envelope(req: &Request, correlation_id: &str) -> Reques
             .headers()
             .iter()
             .filter(|(name, _)| {
-                name.as_str() != header::AUTHORIZATION.as_str()
-                    && !UNTRUSTED_IDENTITY_HEADERS.contains(&name.as_str())
+                !UNTRUSTED_IDENTITY_HEADERS.contains(&name.as_str()) && keep(name.as_str())
             })
             .map(|(name, value)| HeaderPair {
                 name: name.as_str().to_string(),
@@ -549,35 +646,65 @@ pub async fn attach_enterprise_request_context_with_hooks(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let received_at = Instant::now();
     let trace = RequestTrace::resolve(&mut req).context;
     let correlation_id = resolve_correlation_id(&mut req);
     let request_envelope = build_request_envelope(&req, &correlation_id);
 
-    let principal = match hooks.auth.authenticate(&request_envelope).await {
-        Ok(principal) => principal,
-        Err(err) => {
-            warn!(error = %err, "Enterprise authentication hook rejected request");
-            return rejection_response(auth_failure_status(&err), &correlation_id, err);
-        }
+    let preauthenticated = req
+        .extensions_mut()
+        .remove::<PreauthenticatedPrincipal>()
+        .map(|preauthenticated| preauthenticated.0);
+    let principal = match preauthenticated {
+        Some(principal) => principal,
+        None => match tokio::time::timeout(
+            MAX_AUTH_HOOK_TIME,
+            hooks.auth.authenticate(&request_envelope),
+        )
+        .await
+        {
+            Ok(Ok(principal)) => principal,
+            Ok(Err(err)) => {
+                warn!(error = %err, "Enterprise authentication hook rejected request");
+                return rejection_response(auth_failure_status(&err), &correlation_id, err);
+            }
+            Err(_) => {
+                warn!("Enterprise authentication hook timed out");
+                return response_with_request_id(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &correlation_id,
+                    "authentication service unavailable".to_string(),
+                );
+            }
+        },
     };
 
     let resource = ResourceDescriptor::http_route(req.uri().path());
     let route = RouteInfo::of(&req);
-    let decision = match hooks
-        .policy
-        .authorize(&AuthorizationRequest {
+    let decision = match tokio::time::timeout(
+        MAX_POLICY_HOOK_TIME,
+        hooks.policy.authorize(&AuthorizationRequest {
             principal: principal.clone(),
             action: EnterpriseAction::HttpRequest,
             resource: resource.clone(),
             request: Some(request_envelope.clone()),
             metadata: route.metadata(),
-        })
-        .await
+        }),
+    )
+    .await
     {
-        Ok(decision) => decision,
-        Err(err) => {
+        Ok(Ok(decision)) => decision,
+        Ok(Err(err)) => {
             warn!(error = %err, "Enterprise policy hook failed");
             return rejection_response(policy_failure_status(&err), &correlation_id, err);
+        }
+        Err(_) => {
+            warn!("Enterprise policy hook timed out");
+            return response_with_request_id(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &correlation_id,
+                "authorization service unavailable".to_string(),
+            );
         }
     };
 
@@ -626,8 +753,9 @@ pub async fn attach_enterprise_request_context_with_hooks(
         None
     };
 
-    let mut context =
-        RequestContext::new(correlation_id.clone(), principal.clone()).with_trace(trace);
+    let mut context = RequestContext::new(correlation_id.clone(), principal.clone())
+        .with_trace(trace)
+        .with_received_at(received_at);
     // A WebSocket outlives its upgrade response: its handler holds the
     // permit, where any other response's body does.
     let speech_permit = if speech_connection {
@@ -641,7 +769,6 @@ pub async fn attach_enterprise_request_context_with_hooks(
     let session = open_websocket_session(&req);
     context.session = session.clone();
     let stream_outcome = context.stream_outcome.clone();
-    let received_at = context.received_at;
     req.extensions_mut().insert(context);
 
     if let Ok(value) = HeaderValue::from_str(&correlation_id) {

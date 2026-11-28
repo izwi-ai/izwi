@@ -3741,3 +3741,176 @@ async fn files_batches_and_jobs_pass_through_with_shared_state() {
         assert!(paths.contains_key(served), "{served}");
     }
 }
+
+/// An auth provider that maps bearer tokens to principals and records what
+/// it was shown.
+struct TokenAuth {
+    principals: BTreeMap<String, izwi_hooks::Principal>,
+    seen: Mutex<Vec<izwi_hooks::RequestEnvelope>>,
+}
+
+impl TokenAuth {
+    fn new(principals: &[(&str, izwi_hooks::Principal)]) -> Arc<Self> {
+        Arc::new(Self {
+            principals: principals
+                .iter()
+                .map(|(token, principal)| (token.to_string(), principal.clone()))
+                .collect(),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl izwi_hooks::AuthProvider for TokenAuth {
+    async fn authenticate(
+        &self,
+        request: &izwi_hooks::RequestEnvelope,
+    ) -> HookResult<izwi_hooks::Principal> {
+        self.seen.lock().unwrap().push(request.clone());
+        let token = request
+            .headers
+            .iter()
+            .find(|header| header.name == "authorization")
+            .and_then(|header| header.value.strip_prefix("Bearer "))
+            .ok_or_else(|| HookError::Denied("missing bearer token".into()))?;
+        self.principals
+            .get(token)
+            .cloned()
+            .ok_or_else(|| HookError::Denied("invalid bearer token".into()))
+    }
+}
+
+fn hook_principal(id: &str, tenant: &str, roles: &[&str]) -> izwi_hooks::Principal {
+    izwi_hooks::Principal {
+        id: id.into(),
+        display_name: None,
+        tenant_id: Some(tenant.into()),
+        roles: roles.iter().map(|role| role.to_string()).collect(),
+        attributes: Default::default(),
+    }
+}
+
+fn hooks_with_auth(auth: Arc<TokenAuth>) -> EnterpriseHooks {
+    let mut hooks = EnterpriseHooks::noop();
+    hooks.auth = auth;
+    hooks
+}
+
+#[tokio::test]
+async fn a_runtime_key_from_the_auth_hook_is_admitted_under_its_tenant() {
+    let auth = TokenAuth::new(&[
+        (
+            "izwi_acme_1",
+            hook_principal("key-acme-1", "acme", &["inference"]),
+        ),
+        (
+            "izwi_acme_2",
+            hook_principal("key-acme-2", "acme", &["inference"]),
+        ),
+        (
+            "izwi_globex",
+            hook_principal("key-globex", "globex", &["inference"]),
+        ),
+    ]);
+    let state = unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth))
+        .with_rate_quota_config(GatewayRateQuotaConfig::new(1, 1, 4).unwrap());
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+
+    let first = send_raw(app.clone(), chat_request_with_bearer("izwi_acme_1", 4)).await;
+    assert!(
+        !matches!(
+            first.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        ),
+        "a key the auth hook knows passes the gateway, got {}",
+        first.status()
+    );
+    // Another key of the same tenant spends the same bucket; another tenant
+    // has its own.
+    let same_tenant = send_raw(app.clone(), chat_request_with_bearer("izwi_acme_2", 4)).await;
+    assert_eq!(same_tenant.status(), StatusCode::TOO_MANY_REQUESTS);
+    let other_tenant = send_raw(app, chat_request_with_bearer("izwi_globex", 4)).await;
+    assert_ne!(other_tenant.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn the_auth_hook_sees_the_credential_and_acting_tenant_but_no_forged_identity() {
+    let auth = TokenAuth::new(&[(
+        "izwi_service",
+        hook_principal("svc", "acme", &["inference"]),
+    )]);
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth.clone()));
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+    let mut request = chat_request_with_bearer("izwi_service", 4);
+    for (name, value) in [
+        ("x-izwi-tenant", "acme"),
+        ("x-tenant-id", "forged"),
+        ("x-roles", "admin"),
+        ("x-izwi-gateway-tenant", "forged"),
+    ] {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let _ = send_raw(app, request).await;
+
+    let seen = auth.seen.lock().unwrap();
+    let names: Vec<&str> = seen[0].headers.iter().map(|h| h.name.as_str()).collect();
+    assert!(names.contains(&"authorization"), "{names:?}");
+    assert!(names.contains(&"x-izwi-tenant"), "{names:?}");
+    for forged in ["x-tenant-id", "x-roles", "x-izwi-gateway-tenant"] {
+        assert!(
+            !names.contains(&forged),
+            "{forged} reached the hook: {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn perimeter_keys_never_reach_the_auth_hook() {
+    let auth = TokenAuth::new(&[]);
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth.clone()));
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+    let response = send_raw(app, chat_request_with_bearer(TEST_API_KEY, 4)).await;
+    assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(auth.calls(), 0);
+}
+
+#[tokio::test]
+async fn an_unknown_key_is_refused_with_401_and_a_hook_principal_needs_the_inference_role() {
+    let auth = TokenAuth::new(&[(
+        "izwi_reader",
+        hook_principal("reader", "acme", &["admin:read"]),
+    )]);
+    let state = unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth));
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+
+    let unknown = send_raw(app.clone(), chat_request_with_bearer("izwi_unknown", 4)).await;
+    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unknown
+            .headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer realm=\"izwi-gateway\"")
+    );
+    let reader = send_raw(app, chat_request_with_bearer("izwi_reader", 4)).await;
+    assert_eq!(reader.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_hook_principal_may_not_claim_the_perimeter_tenant() {
+    let auth = TokenAuth::new(&[(
+        "izwi_test_tenant",
+        hook_principal("impostor", "test-tenant", &["inference"]),
+    )]);
+    let state = unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth));
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+    let response = send_raw(app, chat_request_with_bearer("izwi_test_tenant", 4)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}

@@ -31,6 +31,7 @@ The gateway (`izwi-gateway`, or `izwi-server --role gateway`) reads these variab
 | `IZWI_GATEWAY_TENANT_TOKENS_PER_MINUTE` | unset | Per-tenant token rate; unset leaves tokens unlimited. |
 | `IZWI_GATEWAY_MAX_TRACKED_TENANTS` | `16384` | Tenants the rate limiter tracks at once. |
 | `IZWI_GATEWAY_TENANT_MAX_CONCURRENT` | 8 (at most the gateway's max in flight) | Concurrent requests per tenant. |
+| `IZWI_GATEWAY_AUTH_HOOK_MAX_IN_FLIGHT` | `256` | Enterprise auth hook calls in flight at once for credentials no gateway key matches; more answer 503. |
 | `IZWI_GATEWAY_SHARED_APPROVALS_PATH` | unset | Absolute path of a fleet-wide worker approvals file every gateway reads. |
 | `IZWI_GATEWAY_SHARED_APPROVALS_TTL_MS` | `30000` | How often the shared approvals file is re-read (1 s to 1 h). |
 | `IZWI_GATEWAY_WORKER_TLS_CA_REFS` | unset | Comma-separated `file:/absolute/path` private CA roots for worker TLS. |

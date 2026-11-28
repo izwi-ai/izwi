@@ -1144,12 +1144,7 @@ fn build_remote_chat_invocation(
     };
     let request_id = RequestId::new(new_uuid()).map_err(identifier_error)?;
     let attempt_id = AttemptId::new(new_uuid()).map_err(identifier_error)?;
-    let tenant_namespace = context
-        .principal
-        .tenant_id
-        .as_deref()
-        .map(|tenant| format!("tenant:{tenant}"))
-        .unwrap_or_else(|| format!("principal:{}", context.principal.id));
+    let tenant_namespace = crate::api::request_context::principal_namespace(&context.principal);
     let caller = GatewayAttestedCallerContext {
         tenant_id: TenantId::new(hashed_identity("tenant", &tenant_namespace))
             .map_err(identifier_error)?,

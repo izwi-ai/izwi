@@ -207,6 +207,7 @@ struct ClientSecretRequest {
 
 /// `POST /v1/realtime/client_secrets`.
 async fn create_client_secret(
+    Extension(ctx): Extension<RequestContext>,
     Json(request): Json<ClientSecretRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let ttl = match request.expires_after {
@@ -272,7 +273,8 @@ async fn create_client_secret(
     config
         .apply_update(&update, false)
         .map_err(|err| ApiError::bad_request(err.message))?;
-    let (value, expires_at) = secrets::mint(session.clone(), ttl).map_err(ApiError::bad_request)?;
+    let (value, expires_at) = secrets::mint(session.clone(), ttl, Some(ctx.principal.clone()))
+        .map_err(ApiError::bad_request)?;
     config.expires_at = expires_at;
     let mut effective = config.to_json();
     if session_type == "transcription" {

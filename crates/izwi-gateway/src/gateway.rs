@@ -62,6 +62,9 @@ pub struct GatewayState {
     pub lifecycle: ServerLifecycle,
     pub perimeter: GatewayPerimeterConfig,
     pub principal_keys: crate::gateway_principal_keys::GatewayPrincipalDirectory,
+    /// The bounded fallback to the enterprise auth hook for credentials the
+    /// perimeter and principal keys do not know.
+    pub auth_hook: crate::gateway_auth_hook::GatewayAuthHook,
     pub request_timeout_secs: u64,
     request_admission: Arc<Semaphore>,
     rate_quota: GatewayRateQuota,
@@ -112,6 +115,7 @@ impl GatewayState {
             lifecycle: ServerLifecycle::new(),
             perimeter,
             principal_keys: crate::gateway_principal_keys::GatewayPrincipalDirectory::empty(),
+            auth_hook: crate::gateway_auth_hook::GatewayAuthHook::default(),
             request_timeout_secs: request_timeout_secs.max(1),
             request_admission: Arc::new(Semaphore::new(max_in_flight)),
             rate_quota: GatewayRateQuota::new(GatewayRateQuotaConfig::default()),
@@ -266,6 +270,12 @@ impl GatewayState {
         principal_keys: crate::gateway_principal_keys::GatewayPrincipalDirectory,
     ) -> Self {
         self.principal_keys = principal_keys;
+        self
+    }
+
+    /// Bound the auth hook fallback as `auth_hook` says.
+    pub fn with_auth_hook(mut self, auth_hook: crate::gateway_auth_hook::GatewayAuthHook) -> Self {
+        self.auth_hook = auth_hook;
         self
     }
 

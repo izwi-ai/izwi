@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use izwi_hooks::Principal;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -27,6 +28,9 @@ pub(crate) const SUBPROTOCOL_KEY_PREFIX: &str = "openai-insecure-api-key.";
 struct Entry {
     expires_at: u64,
     session: Value,
+    /// Who minted the key: a session it opens acts for that principal, so
+    /// its records and quotas stay the minting tenant's.
+    principal: Option<Principal>,
 }
 
 fn keys() -> &'static Mutex<HashMap<[u8; 32], Entry>> {
@@ -46,8 +50,13 @@ fn now() -> u64 {
 }
 
 /// Mint a key for `session` (the validated session config it binds) that
-/// expires `ttl_secs` from now. Returns the key and its expiry (unix secs).
-pub(crate) fn mint(session: Value, ttl_secs: u64) -> Result<(String, u64), String> {
+/// expires `ttl_secs` from now, for `principal`. Returns the key and its
+/// expiry (unix secs).
+pub(crate) fn mint(
+    session: Value,
+    ttl_secs: u64,
+    principal: Option<Principal>,
+) -> Result<(String, u64), String> {
     let key = format!(
         "ek_{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -65,6 +74,7 @@ pub(crate) fn mint(session: Value, ttl_secs: u64) -> Result<(String, u64), Strin
         Entry {
             expires_at,
             session,
+            principal,
         },
     );
     Ok((key, expires_at))
@@ -115,6 +125,23 @@ pub(crate) fn presented_key<'a>(
     bearer
 }
 
+/// The principal that minted the live ephemeral key a request to `path`
+/// presents, when the key admits the request.
+pub(crate) fn minting_principal<'a>(
+    method: &str,
+    path: &str,
+    headers: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<Principal> {
+    if method != "GET" || !matches!(path, "/v1/realtime" | "/v1/realtime/media-stream") {
+        return None;
+    }
+    let key = presented_key(headers)?;
+    let keys = keys().lock().unwrap_or_else(|poison| poison.into_inner());
+    keys.get(&digest(&key))
+        .filter(|entry| entry.expires_at > now())
+        .and_then(|entry| entry.principal.clone())
+}
+
 /// Whether a request to `path` presents a live ephemeral key, which admits
 /// the realtime socket and its media-stream framing only.
 pub(crate) fn admits<'a>(
@@ -135,7 +162,7 @@ mod tests {
     #[test]
     fn minted_keys_admit_the_realtime_socket_only_until_they_expire() {
         let (key, expires_at) =
-            mint(json!({"type": "realtime", "instructions": "x"}), 60).expect("mint");
+            mint(json!({"type": "realtime", "instructions": "x"}), 60, None).expect("mint");
         assert!(key.starts_with("ek_"));
         assert!(expires_at > now());
         assert_eq!(lookup(&key).expect("live")["instructions"], "x");
@@ -166,5 +193,49 @@ mod tests {
             .expect("entry")
             .expires_at = 0;
         assert!(lookup(&key).is_none());
+    }
+
+    #[test]
+    fn a_key_opens_its_session_as_the_principal_that_minted_it() {
+        let minter = Principal {
+            id: "key-1".into(),
+            display_name: None,
+            tenant_id: Some("acme".into()),
+            roles: vec!["inference".into()],
+            attributes: Default::default(),
+        };
+        let (key, _) = mint(json!({"type": "realtime"}), 60, Some(minter.clone())).expect("mint");
+        let bearer = format!("Bearer {key}");
+        let headers = [("authorization", bearer.as_str())];
+        assert_eq!(
+            minting_principal("GET", "/v1/realtime", headers.iter().copied()),
+            Some(minter)
+        );
+        assert_eq!(
+            minting_principal("GET", "/v1/models", headers.iter().copied()),
+            None,
+            "the key opens nothing else"
+        );
+        let (anonymous, _) = mint(json!({"type": "realtime"}), 60, None).expect("mint");
+        let bearer = format!("Bearer {anonymous}");
+        assert_eq!(
+            minting_principal(
+                "GET",
+                "/v1/realtime",
+                [("authorization", bearer.as_str())].into_iter()
+            ),
+            None
+        );
+        keys()
+            .lock()
+            .expect("keys")
+            .get_mut(&digest(&key))
+            .expect("entry")
+            .expires_at = 0;
+        assert_eq!(
+            minting_principal("GET", "/v1/realtime", headers.iter().copied()),
+            None,
+            "an expired key names nobody"
+        );
     }
 }

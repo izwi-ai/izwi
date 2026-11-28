@@ -139,6 +139,9 @@ pub async fn run_gateway(
         .with_rate_quota_config(rate_quota)
         .with_tenant_concurrency_config(tenant_concurrency)
         .with_principal_keys(principal_keys)
+        .with_auth_hook(
+            crate::gateway_auth_hook::GatewayAuthHook::from_env().map_err(anyhow::Error::msg)?,
+        )
         .with_body_read_timeout(Duration::from_millis(args.gateway_body_read_timeout_ms));
     state.lifecycle.mark_ready();
 

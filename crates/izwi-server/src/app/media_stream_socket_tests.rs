@@ -115,7 +115,7 @@ fn secret(session_type: &str, input: Value) -> Vec<(&'static str, String)> {
     input["turn_detection"] =
         json!({"type": "server_vad", "threshold": 0.01, "silence_duration_ms": 300});
     let session = json!({"type": session_type, "audio": {"input": input}});
-    let (key, _) = crate::app::openai_realtime::secrets::mint(session, 60).expect("mint");
+    let (key, _) = crate::app::openai_realtime::secrets::mint(session, 60, None).expect("mint");
     vec![("authorization", format!("Bearer {key}"))]
 }
 

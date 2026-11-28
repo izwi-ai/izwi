@@ -214,6 +214,11 @@ impl GatewayPerimeterConfig {
         Some(self.principal.clone())
     }
 
+    /// The principal the perimeter key authenticates as.
+    pub fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
     /// Constant-time membership test of `candidate` against every perimeter
     /// credential. Scoped key provisioning uses this to reject material that
     /// would alias a perimeter credential.

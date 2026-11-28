@@ -25,7 +25,7 @@ metadata keys and enum variants it does not know.
 
 | Hook | Called | Where |
 |---|---|---|
-| `AuthProvider` | yes | Every request to the local server. The gateway uses its own API keys instead. |
+| `AuthProvider` | yes | Every request to the local server. On the gateway, every request whose credential no gateway key matches. |
 | `PolicyEngine` | yes | Every request (`HttpRequest` on the local server, `Inference` on the gateway), and every typed action below. |
 | `AuditSink` | yes | Request end, denied requests, WebSocket session end, typed actions, job cancel and retry. |
 | `ObservabilitySink` | yes | Request end (`http_request`) and WebSocket session end (`websocket_session`). |
@@ -39,15 +39,40 @@ metadata keys and enum variants it does not know.
 
 Every request to the local server passes, in order:
 
-1. `AuthProvider::authenticate(RequestEnvelope)`. An error answers `401` (`Denied`), `400` (`Invalid`) or `500`.
+1. `AuthProvider::authenticate(RequestEnvelope)`. An error answers `401` (`Denied`), `400` (`Invalid`) or `500`;
+   a call that takes longer than 2 s answers `503`. A realtime socket opened with a client secret this server
+   minted skips the hook and acts for the principal that minted the secret.
 2. `PolicyEngine::authorize` with action `HttpRequest` and an `HttpRoute` resource whose `id` is the request
-   path. A refusal answers `403` and is audited (`Security`, `Denied`). A hook error answers `403`, `400` or `500`.
+   path. A refusal answers `403` and is audited (`Security`, `Denied`). A hook error answers `403`, `400` or `500`;
+   a call that takes longer than 2 s answers `503`.
 3. The handler.
 4. When the response body ends: one `AuditEvent` (`Request`, `HttpRequest`) and one `ObservabilityEvent`
    (`Request`, name `http_request`) with the same correlation id. They are recorded on their own task and never
    delay the response.
 
-The gateway does the same with its own key check in place of step 1 and action `Inference` in step 2.
+The gateway does the same with its own key check in step 1 and action `Inference` in step 2 (also bounded to
+2 s). Its key check tries, in order, the perimeter key, the principal keys of its boot manifest and a realtime
+client secret it relayed; only when none matches does it ask the enterprise `AuthProvider`:
+
+- A request carrying no credential at all (no `Authorization`, `x-api-key`, cookie or `ek_` subprotocol) answers
+  `401` without calling the hook.
+- The hook sees the request's `Authorization` header and `X-Izwi-Tenant`, the header a trusted service key names
+  the tenant it acts for with. It never sees `x-principal-id`, `x-tenant-id`, `x-scopes`, `x-roles` or a client's
+  `X-Izwi-Gateway-Tenant`; the gateway strips them. The gateway never relays `X-Izwi-Tenant` upstream.
+- The principal it returns must carry the literal role **`inference`**, as every gateway principal must; without
+  it the request answers `403`. Map the data-plane scopes of your keys to this role.
+- Returning `Principal::local_anonymous()` means "no credential" (`401`), which is what the no-op hook does, so a
+  community gateway answers as before.
+- `Denied`, `Invalid` and `NotFound` answer `401` and are remembered for 30 s (keyed by the credential and
+  `X-Izwi-Tenant`), so a refused key does not reach the hook again at once. `Failed` and a call longer than 2 s
+  answer `503`. Never `500`.
+- At most `IZWI_GATEWAY_AUTH_HOOK_MAX_IN_FLIGHT` calls (default 256) run at once; more answer `503`.
+- A principal whose `id` or `tenant_id` contains `/` answers `401`; one that names the perimeter key's tenant
+  (`IZWI_GATEWAY_TENANT_ID`) answers `403`. Attributes whose name starts with `izwi.` are dropped: only Izwi sets
+  them. The gateway adds `izwi.credential_source = auth_hook`.
+- The principal's tenant then works like a manifest principal's: it keys the tenant's rate limits, concurrency
+  and quota calls, is named to izwi-server upstreams, and is remembered with any realtime client secret the
+  principal mints.
 
 `RequestEnvelope` carries the correlation id (`x-request-id`, or a generated one), method, path, headers and
 `remote_addr`: the address of the TCP peer as the listener saw it, without a port, never a forwarded header.

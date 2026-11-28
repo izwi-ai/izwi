@@ -31,6 +31,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod gateway;
+pub mod gateway_auth_hook;
 pub mod gateway_deployments;
 pub mod gateway_fleet;
 pub mod gateway_principal_keys;
