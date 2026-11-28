@@ -549,7 +549,7 @@ async fn create_record_for_mode(
             match begin_durable_idempotency(
                 &state.batch_runtime_store,
                 DurableIdempotencyRequest {
-                    tenant_scope: ctx.tenant_scope(),
+                    tenant_scope: ctx.tenant_scope().to_string(),
                     operation: DURABLE_ASR_IDEMPOTENCY_OPERATION.to_string(),
                     idempotency_key,
                     digest_version: DURABLE_IDEMPOTENCY_DIGEST_VERSION,

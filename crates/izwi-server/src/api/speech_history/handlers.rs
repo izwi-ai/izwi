@@ -997,7 +997,7 @@ async fn create_record(
                 match begin_durable_idempotency(
                     &state.batch_runtime_store,
                     DurableIdempotencyRequest {
-                        tenant_scope: ctx.tenant_scope(),
+                        tenant_scope: ctx.tenant_scope().to_string(),
                         operation: DURABLE_TTS_IDEMPOTENCY_OPERATION.to_string(),
                         idempotency_key,
                         digest_version: DURABLE_IDEMPOTENCY_DIGEST_VERSION,
@@ -1152,7 +1152,7 @@ async fn accept_durable_text_tts_record(
         match begin_durable_idempotency(
             &state.batch_runtime_store,
             DurableIdempotencyRequest {
-                tenant_scope: ctx.tenant_scope(),
+                tenant_scope: ctx.tenant_scope().to_string(),
                 operation: DURABLE_TTS_IDEMPOTENCY_OPERATION.to_string(),
                 idempotency_key,
                 digest_version: DURABLE_IDEMPOTENCY_DIGEST_VERSION,

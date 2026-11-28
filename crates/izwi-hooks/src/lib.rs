@@ -14,6 +14,9 @@
 
 #[cfg(feature = "test-support")]
 pub mod recording;
+mod tenant_scope;
+
+pub use tenant_scope::{TenantScope, ANONYMOUS_TENANT_SCOPE};
 
 use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
@@ -56,6 +59,27 @@ impl Principal {
             roles: vec!["local".to_string()],
             attributes: HookMetadata::new(),
         }
+    }
+
+    /// Whether this is exactly [`Principal::local_anonymous`]: the no-op
+    /// auth hook's caller, who owns a single-user install's records.
+    pub fn is_local_anonymous(&self) -> bool {
+        *self == Self::local_anonymous()
+    }
+
+    /// The name quotas, leases and record scopes derive from:
+    /// `tenant:<tenant_id>`, or `principal:<id>` for a principal with no
+    /// tenant.
+    pub fn namespace(&self) -> String {
+        match &self.tenant_id {
+            Some(tenant) => format!("tenant:{tenant}"),
+            None => format!("principal:{}", self.id),
+        }
+    }
+
+    /// Whether a role of this principal is `role`.
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.iter().any(|candidate| candidate == role)
     }
 }
 

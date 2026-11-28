@@ -18,7 +18,7 @@ use http_body::Body as _;
 use izwi_hooks::{
     AuditCategory, AuditEvent, AuditOutcome, AuthorizationRequest, EnterpriseAction, HeaderPair,
     HookError, HookMetadata, ObservabilityEvent, ObservabilityEventKind, Principal,
-    RequestEnvelope, ResourceDescriptor,
+    RequestEnvelope, ResourceDescriptor, TenantScope,
 };
 use izwi_serving_protocol::{trace::hex, TraceContext, TRACEPARENT_HEADER};
 use std::net::SocketAddr;
@@ -67,6 +67,10 @@ pub struct RequestContext {
     /// open, counts the audio it carries and names why it closed; the
     /// request's audit and the session-end events are recorded when it ends.
     pub session: Option<WebSocketSession>,
+    /// The scope of work done for a tenant with no request behind it
+    /// ([`Self::for_scope`]). Only this process sets it; no hook or request
+    /// can.
+    scope_override: Option<TenantScope>,
 }
 
 /// A slot of the speech quota held by an open speech WebSocket.
@@ -91,6 +95,7 @@ impl RequestContext {
             trace: TraceContext::new_root(),
             speech_connection: None,
             session: None,
+            scope_override: None,
         }
     }
 
@@ -102,7 +107,10 @@ impl RequestContext {
     /// Scheduling identity comes exclusively from the authenticated extension.
     /// Legacy durable jobs and the local anonymous principal share None.
     pub fn tenant_key(&self) -> Option<[u8; 32]> {
-        if self.principal == Principal::local_anonymous() {
+        if let Some(scope) = &self.scope_override {
+            return scope.key();
+        }
+        if self.principal.is_local_anonymous() {
             return None;
         }
         use sha2::{Digest, Sha256};
@@ -120,12 +128,22 @@ impl RequestContext {
         ))
     }
 
-    /// Stable durable-store namespace derived only from authenticated identity.
-    /// Unlike `tenant_key`, the local anonymous principal remains explicitly
-    /// namespaced so its public idempotency keys cannot collide with another
-    /// principal representation.
-    pub fn tenant_scope(&self) -> String {
-        principal_namespace(&self.principal)
+    /// The namespace this caller's stored records live in, derived only from
+    /// authenticated identity: `anonymous` for the local anonymous principal,
+    /// else the digest [`Self::tenant_key`] names. Every durable store keys
+    /// its records by it, so one tenant sees the same records whichever key
+    /// or route it uses.
+    pub fn tenant_scope(&self) -> TenantScope {
+        TenantScope::from_key(self.tenant_key())
+    }
+
+    /// The context of work done for `scope` with no request behind it (a
+    /// queued render, a durable job's stage): it acts as the background
+    /// principal but stores and reads under `scope`.
+    pub fn for_scope(correlation_id: String, scope: TenantScope) -> Self {
+        let mut context = Self::new(correlation_id, background_principal());
+        context.scope_override = Some(scope);
+        context
     }
 
     /// The WebSocket session of this request, for the socket's handler to
@@ -230,9 +248,21 @@ impl StreamOutcome {
 }
 
 pub fn principal_namespace(principal: &Principal) -> String {
-    match &principal.tenant_id {
-        Some(tenant) => format!("tenant:{tenant}"),
-        None => format!("principal:{}", principal.id),
+    principal.namespace()
+}
+
+/// The id of the principal that work without a request acts as.
+pub const BACKGROUND_PRINCIPAL: &str = "izwi-background";
+
+/// The principal of work with no request behind it. A policy sees the
+/// single role `background` and no tenant, and decides what it may do.
+pub fn background_principal() -> Principal {
+    Principal {
+        id: BACKGROUND_PRINCIPAL.to_string(),
+        display_name: Some("Background work".to_string()),
+        tenant_id: None,
+        roles: vec!["background".to_string()],
+        attributes: HookMetadata::new(),
     }
 }
 
@@ -1126,7 +1156,13 @@ mod tests {
         context.principal.id = "another-member".into();
         context.correlation_id = "different-header".into();
         assert_eq!(context.tenant_key(), tenant);
-        assert_eq!(context.tenant_scope(), "tenant:a");
+        assert_eq!(context.tenant_scope(), TenantScope::for_tenant("a"));
+        assert_eq!(context.tenant_scope().key(), tenant);
+        context.principal = Principal::local_anonymous();
+        assert!(context.tenant_scope().is_anonymous());
+        let background = RequestContext::for_scope("job".into(), TenantScope::for_tenant("a"));
+        assert_eq!(background.tenant_key(), tenant);
+        assert_eq!(background.principal.id, BACKGROUND_PRINCIPAL);
     }
 
     use super::*;

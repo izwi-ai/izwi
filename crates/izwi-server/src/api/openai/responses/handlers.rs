@@ -169,7 +169,7 @@ pub async fn create_response(
                 model: model_variant.dir_name().to_string(),
                 metadata: req.metadata,
                 store: req.store,
-                tenant_scope: ctx.tenant_scope(),
+                tenant_scope: ctx.tenant_scope().to_string(),
                 input_items,
                 tool_format,
                 opened_in_prompt,
@@ -222,7 +222,7 @@ pub async fn create_response(
         &state,
         StoredResponseRecord {
             id: response_id,
-            tenant_scope: ctx.tenant_scope(),
+            tenant_scope: ctx.tenant_scope().to_string(),
             created_at,
             status: "completed".to_string(),
             model: model_variant.dir_name().to_string(),
@@ -303,7 +303,7 @@ fn function_call_item(call: &StoredFunctionCall) -> ResponseOutputItem {
 /// Whether the caller's tenant owns a stored response. Another tenant's
 /// record is reported as missing, so ids do not leak across tenants.
 fn owned_by(record: &StoredResponseRecord, ctx: &RequestContext) -> bool {
-    record.tenant_scope == ctx.tenant_scope()
+    record.tenant_scope == ctx.tenant_scope().as_str()
 }
 
 fn response_not_found() -> ApiError {
@@ -1567,7 +1567,7 @@ mod tests {
         let (owner, other) = (context("tenant-a"), context("tenant-b"));
         let mut record = response_record("resp-a");
         record.status = "in_progress".to_string();
-        record.tenant_scope = owner.0.tenant_scope();
+        record.tenant_scope = owner.0.tenant_scope().to_string();
         state.store_response_record(record).await;
         let id = || Path("resp-a".to_string());
         let status = |err: ApiError| err.status;

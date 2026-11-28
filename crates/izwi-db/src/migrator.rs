@@ -54,6 +54,7 @@ impl Schema {
                 (17, "uploaded and server-written files"),
                 (18, "batches and their finished lines"),
                 (19, "transcription transcript style"),
+                (20, "durable tenant scopes as digests"),
             ],
             Self::Fleet => &[
                 (1, "fleet coordination"),
@@ -251,6 +252,9 @@ async fn apply_migration<C: ConnectionTrait>(
         }
         (Schema::App, 19) => {
             ensure_column(db, &TRANSCRIPTION_STYLE_COLUMN).await?;
+        }
+        (Schema::App, 20) => {
+            rekey_durable_tenant_scopes(db).await?;
         }
         (Schema::App, 13) => {
             if backend == DbBackend::Postgres {
@@ -1023,6 +1027,68 @@ const QUOTA_USAGE_BACKFILL: &[&str] = &[
     "INSERT INTO runtime_quota_usage (quota_kind, scope, used) SELECT 'provider_write', tenant_scope, COUNT(*) FROM provider_write_reservations WHERE 1 = 1 GROUP BY tenant_scope ON CONFLICT (quota_kind, scope) DO NOTHING",
     "INSERT INTO runtime_quota_usage (quota_kind, scope, used) SELECT 'provider_write', '', COUNT(*) FROM provider_write_reservations WHERE 1 = 1 ON CONFLICT (quota_kind, scope) DO NOTHING",
 ];
+
+/// Migration 20: durable idempotency keys and their per-tenant counts move
+/// from the readable principal namespace (`tenant:<id>`,
+/// `principal:local-anonymous`) to the digest every other durable store keys
+/// a tenant by ([`izwi_hooks::TenantScope`]). Only values with a `:` change,
+/// so running it again changes nothing. Where two old scopes name one tenant
+/// (its direct scope and a gateway's nested one) and both hold the same key,
+/// the row already moved wins; the counts are recounted from the rows.
+async fn rekey_durable_tenant_scopes<C: ConnectionTrait>(db: &C) -> anyhow::Result<()> {
+    let rows = db
+        .query_all_raw(raw::statement(
+            db,
+            "SELECT DISTINCT tenant_scope FROM durable_idempotency_keys_v2 WHERE tenant_scope LIKE ?1",
+            vec!["%:%".into()],
+        )?)
+        .await?;
+    for row in rows {
+        let old: String = row.try_get("", "tenant_scope")?;
+        let new = rekeyed_tenant_scope(&old);
+        db.execute_raw(raw::statement(
+            db,
+            "UPDATE durable_idempotency_keys_v2 SET tenant_scope = ?1 WHERE tenant_scope = ?2 \
+             AND NOT EXISTS (SELECT 1 FROM durable_idempotency_keys_v2 AS kept \
+             WHERE kept.tenant_scope = ?1 AND kept.operation = durable_idempotency_keys_v2.operation \
+             AND kept.idempotency_key = durable_idempotency_keys_v2.idempotency_key)",
+            vec![new.as_str().into(), old.as_str().into()],
+        )?)
+        .await?;
+        db.execute_raw(raw::statement(
+            db,
+            "DELETE FROM durable_idempotency_keys_v2 WHERE tenant_scope = ?1",
+            vec![old.as_str().into()],
+        )?)
+        .await?;
+    }
+    db.execute_unprepared(
+        "DELETE FROM runtime_quota_usage WHERE quota_kind = 'durable_idempotency'",
+    )
+    .await?;
+    for statement in &QUOTA_USAGE_BACKFILL[..2] {
+        db.execute_unprepared(statement).await?;
+    }
+    Ok(())
+}
+
+/// The digest scope of a readable one. A gateway's nested scope
+/// (`tenant:<upstream>/gateway:<digest>`) already embeds the digest the
+/// tenant now has.
+fn rekeyed_tenant_scope(old: &str) -> String {
+    if old == "principal:local-anonymous" {
+        return izwi_hooks::ANONYMOUS_TENANT_SCOPE.to_string();
+    }
+    if let Some(embedded) = old
+        .rsplit_once("/gateway:")
+        .and_then(|(_, digest)| izwi_hooks::TenantScope::parse(digest))
+    {
+        return embedded.as_str().to_string();
+    }
+    izwi_hooks::TenantScope::for_namespace(old)
+        .as_str()
+        .to_string()
+}
 
 /// Migration 3: pending artifact cleanup intents are counted in
 /// `runtime_quota_usage` from now on; seed the counts from the intents that
@@ -1975,6 +2041,7 @@ pub(crate) fn postgres_schema_sql() -> String {
     }
     // Migration 19.
     push(&add_column(&TRANSCRIPTION_STYLE_COLUMN));
+    // Migration 20 only re-keys rows; an empty schema has none.
     push(SCHEMA_MIGRATIONS_DDL);
     for (version, name) in Schema::App.migrations() {
         push(&format!(
@@ -2240,6 +2307,119 @@ mod tests {
             assert!(table_has_column(db, column.table, column.column)
                 .await
                 .unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_at_migration_19_moves_idempotency_keys_to_digest_scopes() {
+        let database = TestDatabase::new().await;
+        let store = database.database();
+        let db = store.connection().await.expect("connection");
+        let acme = izwi_hooks::TenantScope::for_tenant("acme");
+        let nested = format!("tenant:principal:local-anonymous/gateway:{acme}");
+        for (scope, key) in [
+            ("principal:local-anonymous", "local"),
+            ("tenant:acme", "direct"),
+            (nested.as_str(), "relayed"),
+            // The same key reached the server directly and through the
+            // gateway: one row survives.
+            (nested.as_str(), "direct"),
+            (acme.as_str(), "already-moved"),
+            ("principal:ops", "ops"),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO durable_idempotency_keys_v2 (tenant_scope, operation, \
+                 idempotency_key, created_at, updated_at, expires_at, digest_version, \
+                 request_digest, state, reservation_token) VALUES ('{scope}', 'speech', \
+                 '{key}', 1, 1, 9999999999999, 1, 'digest', 'committed', 'token')"
+            ))
+            .await
+            .expect("legacy idempotency row inserts");
+        }
+        db.execute_unprepared(
+            "INSERT INTO runtime_quota_usage (quota_kind, scope, used) VALUES \
+             ('durable_idempotency', 'tenant:acme', 1), \
+             ('provider_write', 'tenant:acme', 7) \
+             ON CONFLICT (quota_kind, scope) DO NOTHING",
+        )
+        .await
+        .expect("legacy counts insert");
+
+        for _ in 0..2 {
+            db.execute_unprepared(
+                "DELETE FROM schema_migrations WHERE component = 'app' AND version = 20",
+            )
+            .await
+            .expect("version row deletes");
+            Migrator::up(db).await.expect("the database upgrades");
+
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT COUNT(*) FROM durable_idempotency_keys_v2 WHERE tenant_scope LIKE '%:%'"
+                )
+                .await,
+                0,
+                "no readable scope is left"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT COUNT(*) FROM durable_idempotency_keys_v2 WHERE tenant_scope = 'anonymous'"
+                )
+                .await,
+                1
+            );
+            assert_eq!(
+                count(
+                    db,
+                    &format!(
+                        "SELECT COUNT(*) FROM durable_idempotency_keys_v2 WHERE tenant_scope = '{acme}'"
+                    )
+                )
+                .await,
+                3,
+                "the direct, relayed and already-moved keys share the tenant's scope"
+            );
+            let ops = izwi_hooks::TenantScope::for_namespace("principal:ops");
+            assert_eq!(
+                count(
+                    db,
+                    &format!(
+                        "SELECT COUNT(*) FROM durable_idempotency_keys_v2 WHERE tenant_scope = '{ops}'"
+                    )
+                )
+                .await,
+                1
+            );
+            assert_eq!(
+                count(
+                    db,
+                    &format!(
+                        "SELECT used FROM runtime_quota_usage WHERE quota_kind = 'durable_idempotency' AND scope = '{acme}'"
+                    )
+                )
+                .await,
+                3,
+                "counts are recounted from the rows"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT used FROM runtime_quota_usage WHERE quota_kind = 'durable_idempotency' AND scope = ''"
+                )
+                .await,
+                5
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT used FROM runtime_quota_usage WHERE quota_kind = 'provider_write' AND scope = 'tenant:acme'"
+                )
+                .await,
+                7,
+                "other quota kinds are left alone"
+            );
         }
     }
 

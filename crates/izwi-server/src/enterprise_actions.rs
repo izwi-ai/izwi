@@ -38,8 +38,7 @@ tokio::task_local! {
     static ACTOR: Actor;
 }
 
-/// The id of the principal that work without a request acts as.
-pub(crate) const BACKGROUND_PRINCIPAL: &str = "izwi-background";
+pub(crate) use izwi_gateway::api::request_context::BACKGROUND_PRINCIPAL;
 
 /// Who an action is taken for.
 #[derive(Clone, Debug)]
@@ -61,13 +60,7 @@ impl Actor {
     /// single role `background` and no tenant, and decides what it may do.
     pub(crate) fn background() -> Self {
         Self {
-            principal: Principal {
-                id: BACKGROUND_PRINCIPAL.to_string(),
-                display_name: Some("Background work".to_string()),
-                tenant_id: None,
-                roles: vec!["background".to_string()],
-                attributes: HookMetadata::new(),
-            },
+            principal: izwi_gateway::api::request_context::background_principal(),
             correlation_id: None,
         }
     }
