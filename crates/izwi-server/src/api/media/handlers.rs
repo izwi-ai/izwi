@@ -110,20 +110,15 @@ pub async fn list_media(
     Ok(Json(ListMediaResponse { media }))
 }
 
+/// The root the server's local media provider stores under; a provider that
+/// is not local has none to walk.
 fn listable_media_root(state: &AppState) -> Result<PathBuf, ApiError> {
-    match state.persistence.as_ref() {
-        Some(persistence) => persistence
-            .local_media_root()
-            .cloned()
-            .ok_or_else(|| ApiError {
-                status: StatusCode::NOT_IMPLEMENTED,
-                message:
-                    "GET /v1/media listing is only available for local media storage providers"
-                        .to_string(),
-                detail: None,
-            }),
-        None => Ok(storage_layout::resolve_media_root()),
-    }
+    state.local_media_root.clone().ok_or_else(|| ApiError {
+        status: StatusCode::NOT_IMPLEMENTED,
+        message: "GET /v1/media listing is only available for local media storage providers"
+            .to_string(),
+        detail: None,
+    })
 }
 
 pub async fn create_media(

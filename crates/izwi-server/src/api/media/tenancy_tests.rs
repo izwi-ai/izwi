@@ -10,7 +10,6 @@ use serde_json::{json, Value};
 use crate::api::openai::files::tests::{bytes, json as read_json, TestServer};
 use crate::saved_voice_store::{NewSavedVoice, NewVoiceConsent};
 use crate::tenancy::RecordScope;
-use crate::test_support::env_lock;
 
 fn wav() -> Vec<u8> {
     let tone: Vec<f32> = (0..1_600)
@@ -80,18 +79,11 @@ async fn assert_out_of_reach(server: &TestServer, method: Method, tenant: &str, 
     );
 }
 
-/// The paths the admin's `GET /v1/media` lists: a walk of the media root.
-/// A test server's state does not keep its media root, which the list
-/// resolves from the environment, so the walk runs with the server's root
-/// set there.
+/// The paths the admin's `GET /v1/media` lists: a walk of the root the
+/// server's media provider was built with (the test server's own, whatever
+/// `IZWI_MEDIA_DIR` says by now).
 async fn admin_root_listing(server: &TestServer) -> Vec<String> {
-    let response = {
-        let _guard = env_lock();
-        std::env::set_var("IZWI_MEDIA_DIR", server.root.join("media"));
-        let response = server.call(Method::GET, "/v1/media", "anonymous").await;
-        std::env::remove_var("IZWI_MEDIA_DIR");
-        response
-    };
+    let response = server.call(Method::GET, "/v1/media", "anonymous").await;
     assert_eq!(response.status(), StatusCode::OK);
     read_json(response).await["media"]
         .as_array()

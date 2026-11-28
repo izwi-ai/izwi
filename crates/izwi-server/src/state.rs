@@ -454,8 +454,9 @@ pub struct AppState {
     /// (`IZWI_TRUSTED_GATEWAY_KEY_REFS`). Empty: no gateway is trusted, and
     /// the local anonymous principal owns everything, as on a single node.
     pub trusted_gateway_keys: Arc<[izwi_gateway::gateway_identity::GatewayIdentityKey]>,
-    /// Startup-resolved persistence providers. Older unit helpers may omit this.
-    pub persistence: Option<PersistenceContext>,
+    /// The directory the local media provider was built with, resolved once
+    /// with it; `None` when the startup-resolved media provider is not local.
+    pub local_media_root: Option<std::path::PathBuf>,
     /// Server lifecycle state used by readiness and liveness probes.
     pub lifecycle: ServerLifecycle,
     /// Concurrency limiter to prevent resource exhaustion
@@ -550,9 +551,9 @@ impl AppState {
         let batch_runtime_store = Arc::new(BatchRuntimeStore::initialize_with_database(
             store_database.clone(),
         ));
-        let media_storage: Arc<dyn MediaStorageProvider> = Arc::new(
-            LocalMediaStorageProvider::new(storage_layout::resolve_media_root()),
-        );
+        let local_media_root = storage_layout::resolve_media_root();
+        let media_storage: Arc<dyn MediaStorageProvider> =
+            Arc::new(LocalMediaStorageProvider::new(local_media_root.clone()));
         let artifact_store = Arc::new(ArtifactStore::new(
             batch_runtime_store.clone(),
             media_storage.clone(),
@@ -582,7 +583,7 @@ impl AppState {
             runtime,
             enterprise_hooks,
             trusted_gateway_keys: Arc::from(Vec::new()),
-            persistence: None,
+            local_media_root: Some(local_media_root),
             lifecycle: ServerLifecycle::new(),
             request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests)),
             request_global_capacity: max_concurrent_requests,
@@ -707,7 +708,7 @@ impl AppState {
             runtime,
             enterprise_hooks,
             trusted_gateway_keys: Arc::from(Vec::new()),
-            persistence: Some(persistence),
+            local_media_root: persistence.local_media_root().cloned(),
             lifecycle: ServerLifecycle::new(),
             request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests)),
             request_global_capacity: max_concurrent_requests,
