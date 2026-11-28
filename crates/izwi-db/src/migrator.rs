@@ -4,7 +4,7 @@ use crate::voice_defaults::{
 use crate::{current_timestamp_millis, raw, write_transaction_options};
 use anyhow::Context;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Migrator;
 
@@ -262,7 +262,8 @@ async fn apply_migration<C: ConnectionTrait>(
                 ensure_column(db, &record_tenant_scope_column(*table)).await?;
             }
             ensure_column(db, &SAVED_VOICE_SHARED_COLUMN).await?;
-            backfill_record_tenant_scopes(db).await?;
+            // Rows that already name their tenant keep it.
+            repair_record_tenant_scopes(db).await?;
             for statement in RECORD_TENANT_SCOPE_INDEXES {
                 db.execute_unprepared(&dialect_ddl(backend, statement))
                     .await?;
@@ -1165,13 +1166,32 @@ const RECORD_TENANT_SCOPE_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_runtime_jobs_tenant ON runtime_jobs(tenant_scope, created_at DESC);",
 ];
 
-/// Migration 21: rows that already name their tenant keep it. Artifacts
-/// keep it in their metadata, durable jobs in their request, and the speech
-/// records and text a durable job wrote come from that job. A value that is
-/// not a scope leaves its row with the local principal; nothing here can
-/// fail the migration on one malformed row.
-async fn backfill_record_tenant_scopes<C: ConnectionTrait>(db: &C) -> anyhow::Result<()> {
-    use izwi_hooks::TenantScope;
+/// Rows a tenant-scope repair moved out of `anonymous`, by table.
+pub type RecordTenantScopeRepair = BTreeMap<&'static str, u64>;
+
+/// Give each row still in `anonymous` the tenant it already names, and
+/// count the rows each table moved. Durable jobs take the tenant their
+/// request's `tenant_key` names (or a speech job's admission tenant),
+/// artifacts the tenant in their metadata, and the speech records,
+/// transcriptions, text and input media a durable job wrote take that
+/// job's. A value that is not a scope leaves its row with the local
+/// principal, so one malformed row fails nothing. Only `anonymous` rows
+/// change, so running it again moves nothing.
+///
+/// Migration 21 runs it once, when it adds the column. A node of an earlier
+/// release that writes to the same database afterwards stores every row in
+/// `anonymous`; run it again (`POST /v1/admin/tenant-scopes/repair`) to
+/// place the rows such a node wrote that name their tenant.
+pub async fn repair_record_tenant_scopes<C: ConnectionTrait>(
+    db: &C,
+) -> anyhow::Result<RecordTenantScopeRepair> {
+    use izwi_hooks::{TenantScope, ANONYMOUS_TENANT_SCOPE};
+
+    let mut moved = RecordTenantScopeRepair::new();
+    moved.insert("runtime_jobs", 0);
+    for (table, _) in RECORD_TENANT_SCOPE_BACKFILL {
+        moved.insert(*table, 0);
+    }
 
     // Durable jobs: `request_json.tenant_key` (32 bytes) or the admission
     // tenant of a speech job.
@@ -1179,7 +1199,7 @@ async fn backfill_record_tenant_scopes<C: ConnectionTrait>(db: &C) -> anyhow::Re
         .query_all_raw(raw::statement(
             db,
             "SELECT id, request_json, admission_tenant FROM runtime_jobs WHERE tenant_scope = ?1",
-            vec![izwi_hooks::ANONYMOUS_TENANT_SCOPE.into()],
+            vec![ANONYMOUS_TENANT_SCOPE.into()],
         )?)
         .await?;
     for job in jobs {
@@ -1191,12 +1211,18 @@ async fn backfill_record_tenant_scopes<C: ConnectionTrait>(db: &C) -> anyhow::Re
             .and_then(tenant_key_scope)
             .or_else(|| admission.as_deref().and_then(TenantScope::parse));
         if let Some(scope) = scope.filter(|scope| !scope.is_anonymous()) {
-            db.execute_raw(raw::statement(
-                db,
-                "UPDATE runtime_jobs SET tenant_scope = ?1 WHERE id = ?2",
-                vec![scope.as_str().into(), id.into()],
-            )?)
-            .await?;
+            let result = db
+                .execute_raw(raw::statement(
+                    db,
+                    "UPDATE runtime_jobs SET tenant_scope = ?1 WHERE id = ?2 AND tenant_scope = ?3",
+                    vec![
+                        scope.as_str().into(),
+                        id.into(),
+                        ANONYMOUS_TENANT_SCOPE.into(),
+                    ],
+                )?)
+                .await?;
+            *moved.entry("runtime_jobs").or_default() += result.rows_affected();
         }
     }
 
@@ -1204,8 +1230,8 @@ async fn backfill_record_tenant_scopes<C: ConnectionTrait>(db: &C) -> anyhow::Re
     let artifacts = db
         .query_all_raw(raw::statement(
             db,
-            "SELECT id, metadata_json FROM media_assets WHERE asset_kind = ?1",
-            vec!["opaque_artifact".into()],
+            "SELECT id, metadata_json FROM media_assets WHERE asset_kind = ?1 AND tenant_scope = ?2",
+            vec!["opaque_artifact".into(), ANONYMOUS_TENANT_SCOPE.into()],
         )?)
         .await?;
     for artifact in artifacts {
@@ -1216,19 +1242,26 @@ async fn backfill_record_tenant_scopes<C: ConnectionTrait>(db: &C) -> anyhow::Re
             TenantScope::parse(value.pointer("/artifact_store/tenant_id")?.as_str()?)
         });
         if let Some(scope) = scope.filter(|scope| !scope.is_anonymous()) {
-            db.execute_raw(raw::statement(
-                db,
-                "UPDATE media_assets SET tenant_scope = ?1 WHERE id = ?2",
-                vec![scope.as_str().into(), id.into()],
-            )?)
-            .await?;
+            let result = db
+                .execute_raw(raw::statement(
+                    db,
+                    "UPDATE media_assets SET tenant_scope = ?1 WHERE id = ?2 AND tenant_scope = ?3",
+                    vec![
+                        scope.as_str().into(),
+                        id.into(),
+                        ANONYMOUS_TENANT_SCOPE.into(),
+                    ],
+                )?)
+                .await?;
+            *moved.entry("media_assets").or_default() += result.rows_affected();
         }
     }
 
-    for statement in RECORD_TENANT_SCOPE_BACKFILL {
-        db.execute_unprepared(statement).await?;
+    for (table, statement) in RECORD_TENANT_SCOPE_BACKFILL {
+        let result = db.execute_unprepared(statement).await?;
+        *moved.entry(*table).or_default() += result.rows_affected();
     }
-    Ok(())
+    Ok(moved)
 }
 
 /// The scope a durable request's `tenant_key` (32 bytes, as a JSON array or
@@ -1249,13 +1282,28 @@ fn tenant_key_scope(request_json: &str) -> Option<izwi_hooks::TenantScope> {
 }
 
 /// Migration 21: speech records with artifact audio, and what a durable job
-/// wrote, take the tenant those already name.
-const RECORD_TENANT_SCOPE_BACKFILL: &[&str] = &[
-    "UPDATE speech_history_records SET tenant_scope = audio_artifact_tenant WHERE tenant_scope = 'anonymous' AND audio_artifact_tenant IS NOT NULL AND audio_artifact_tenant <> '' AND audio_artifact_tenant <> 'anonymous' AND LENGTH(audio_artifact_tenant) = 64",
-    "UPDATE speech_history_records SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.route_record_id = speech_history_records.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.route_record_id = speech_history_records.id AND jobs.tenant_scope <> 'anonymous')",
-    "UPDATE transcription_records SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.route_record_id = transcription_records.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.route_record_id = transcription_records.id AND jobs.tenant_scope <> 'anonymous')",
-    "UPDATE text_assets SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.input_text_asset_id = text_assets.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.input_text_asset_id = text_assets.id AND jobs.tenant_scope <> 'anonymous')",
-    "UPDATE media_assets SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.input_media_asset_id = media_assets.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.input_media_asset_id = media_assets.id AND jobs.tenant_scope <> 'anonymous')",
+/// wrote, take the tenant those already name; each with the table it moves.
+const RECORD_TENANT_SCOPE_BACKFILL: &[(&str, &str)] = &[
+    (
+        "speech_history_records",
+        "UPDATE speech_history_records SET tenant_scope = audio_artifact_tenant WHERE tenant_scope = 'anonymous' AND audio_artifact_tenant IS NOT NULL AND audio_artifact_tenant <> '' AND audio_artifact_tenant <> 'anonymous' AND LENGTH(audio_artifact_tenant) = 64",
+    ),
+    (
+        "speech_history_records",
+        "UPDATE speech_history_records SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.route_record_id = speech_history_records.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.route_record_id = speech_history_records.id AND jobs.tenant_scope <> 'anonymous')",
+    ),
+    (
+        "transcription_records",
+        "UPDATE transcription_records SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.route_record_id = transcription_records.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.route_record_id = transcription_records.id AND jobs.tenant_scope <> 'anonymous')",
+    ),
+    (
+        "text_assets",
+        "UPDATE text_assets SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.input_text_asset_id = text_assets.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.input_text_asset_id = text_assets.id AND jobs.tenant_scope <> 'anonymous')",
+    ),
+    (
+        "media_assets",
+        "UPDATE media_assets SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.input_media_asset_id = media_assets.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.input_media_asset_id = media_assets.id AND jobs.tenant_scope <> 'anonymous')",
+    ),
 ];
 
 /// The digest scope of a readable one. A gateway's nested scope
@@ -2733,6 +2781,81 @@ mod tests {
             .execute_unprepared(&voice("v3", acme.as_str(), "narrator"))
             .await
             .is_err());
+    }
+
+    /// A node of an earlier release on a migrated database stores every row
+    /// in `anonymous`. The repair gives the rows that name their tenant that
+    /// tenant, counts them per table, leaves the rest with the local
+    /// principal, and moves nothing when it runs again.
+    #[tokio::test]
+    async fn the_tenant_scope_repair_places_rows_an_older_node_wrote() {
+        let database = TestDatabase::new().await;
+        let store = database.database();
+        let db = store.connection().await.expect("connection");
+        let acme = izwi_hooks::TenantScope::for_tenant("acme");
+        let key: Vec<u8> = acme.key().expect("digest").to_vec();
+        // acme's durable TTS job with its speech record and input text, its
+        // ASR job with its transcription and input media, and an artifact
+        // it stored; a job and a chat thread of the local principal's.
+        for statement in [
+            "INSERT INTO text_assets (id, created_at, updated_at, raw_text, normalized_text, character_count) VALUES ('text-1', 1, 1, 'hello', 'hello', 5)".to_string(),
+            "INSERT INTO speech_history_records (id, created_at, route_kind, input_text, generation_time_ms, audio_mime_type, audio_storage_path) VALUES ('speech-1', 1, 'text_to_speech', 'hello', 1.0, 'audio/wav', '')".to_string(),
+            "INSERT INTO transcription_records (id, created_at, processing_time_ms, audio_mime_type, audio_storage_path, transcription) VALUES ('transcript-1', 1, 1.0, 'audio/wav', 'uploads/t.wav', 'hello')".to_string(),
+            "INSERT INTO media_assets (id, created_at, updated_at, asset_kind, storage_namespace, storage_key, content_type, size_bytes) VALUES ('input-1', 1, 1, 'original', 'media', 'k/in', 'audio/wav', 1)".to_string(),
+            format!(
+                "INSERT INTO runtime_jobs (id, created_at, updated_at, job_kind, status, route_record_kind, route_record_id, input_text_asset_id, request_json) VALUES ('job-1', 1, 1, 'tts_speech', 'completed', 'text_to_speech', 'speech-1', 'text-1', '{{\"tenant_key\":{key:?}}}')"
+            ),
+            format!(
+                "INSERT INTO runtime_jobs (id, created_at, updated_at, job_kind, status, route_record_kind, route_record_id, input_media_asset_id, request_json) VALUES ('job-2', 1, 1, 'asr_transcription', 'completed', 'transcription', 'transcript-1', 'input-1', '{{\"tenant_key\":{key:?}}}')"
+            ),
+            format!(
+                "INSERT INTO media_assets (id, created_at, updated_at, asset_kind, storage_namespace, storage_key, content_type, size_bytes, metadata_json) VALUES ('artifact-1', 1, 1, 'opaque_artifact', 'artifact_store_v1', 'k/1', 'application/octet-stream', 1, '{{\"artifact_store\":{{\"tenant_id\":\"{acme}\"}}}}')"
+            ),
+            "INSERT INTO runtime_jobs (id, created_at, updated_at, job_kind, status, request_json) VALUES ('job-3', 1, 1, 'tts_speech', 'completed', '{\"tenant_key\":null}')".to_string(),
+            "INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES ('thread-1', 'Chat', 1, 1)".to_string(),
+        ] {
+            db.execute_unprepared(&statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+
+        let moved = repair_record_tenant_scopes(db).await.expect("repair");
+        assert_eq!(
+            moved,
+            RecordTenantScopeRepair::from([
+                ("media_assets", 2),
+                ("runtime_jobs", 2),
+                ("speech_history_records", 1),
+                ("text_assets", 1),
+                ("transcription_records", 1),
+            ])
+        );
+        for (table, id) in [
+            ("runtime_jobs", "job-1"),
+            ("runtime_jobs", "job-2"),
+            ("speech_history_records", "speech-1"),
+            ("transcription_records", "transcript-1"),
+            ("text_assets", "text-1"),
+            ("media_assets", "input-1"),
+            ("media_assets", "artifact-1"),
+        ] {
+            let sql = format!(
+                "SELECT COUNT(*) FROM {table} WHERE id = '{id}' AND tenant_scope = '{acme}'"
+            );
+            assert_eq!(count(db, &sql).await, 1, "{table} {id} is acme's");
+        }
+        for (table, id) in [("runtime_jobs", "job-3"), ("chat_threads", "thread-1")] {
+            let sql = format!(
+                "SELECT COUNT(*) FROM {table} WHERE id = '{id}' AND tenant_scope = 'anonymous'"
+            );
+            assert_eq!(count(db, &sql).await, 1, "{table} {id} stays local");
+        }
+
+        let again = repair_record_tenant_scopes(db)
+            .await
+            .expect("second repair");
+        assert!(again.values().all(|moved| *moved == 0), "{again:?}");
+        assert_eq!(again.len(), moved.len(), "every table is reported");
     }
 
     #[tokio::test]

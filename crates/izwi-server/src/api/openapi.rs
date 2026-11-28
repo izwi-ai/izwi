@@ -458,6 +458,19 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "Where models are stored, the free and total space of that volume, and the disk downloaded models use.",
         json_schema_response("AdminStorageResponse", "Model storage"),
     );
+    add_operation(
+        paths,
+        "/v1/admin/tenant-scopes/repair",
+        "post",
+        "Admin",
+        "Repair record tenant scopes",
+        "Give the records still in the `anonymous` scope the tenant they already name, as migration 21 did: durable jobs take the tenant their request names, artifacts the tenant in their metadata, and the speech records, transcriptions, text and input media a durable job wrote take that job's. For rows a node of an earlier release wrote to a shared database. Idempotent; answers `{\"repaired\": {table: rows}}`. Admin only (`403` otherwise).",
+        response_with_statuses(&[
+            ("200", "Rows moved out of `anonymous`, by table"),
+            ("403", "The caller is not an admin"),
+            ("500", "Server error"),
+        ]),
+    );
 
     add_collection(
         paths,
@@ -3410,6 +3423,7 @@ mod tests {
             "Regenerate",
             "Render",
             "Reorder",
+            "Repair",
             "Replace",
             "Reset",
             "Restore",

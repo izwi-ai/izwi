@@ -1,4 +1,5 @@
-//! Bounded repair of states a crash left inconsistent.
+//! Bounded repair of states a crash left inconsistent, and of the record
+//! tenant scopes a node of an earlier release left behind.
 
 use super::*;
 
@@ -312,5 +313,26 @@ impl BatchRuntimeStore {
             .context("Failed to commit runtime reconciliation transaction")?;
 
         Ok(report)
+    }
+}
+
+impl BatchRuntimeStore {
+    /// Give the records still in `anonymous` the tenant they already name,
+    /// in one transaction, as migration 21 did when it added the column
+    /// ([`crate::db::migrator::repair_record_tenant_scopes`]). Running it
+    /// again moves nothing. The rows each table moved.
+    pub async fn repair_record_tenant_scopes(
+        &self,
+    ) -> anyhow::Result<crate::db::migrator::RecordTenantScopeRepair> {
+        let db = self.db.connection().await?;
+        let tx = db
+            .begin_with_options(write_transaction_options())
+            .await
+            .context("Failed to start the tenant scope repair transaction")?;
+        let moved = crate::db::migrator::repair_record_tenant_scopes(&tx).await?;
+        tx.commit()
+            .await
+            .context("Failed to commit the tenant scope repair transaction")?;
+        Ok(moved)
     }
 }
