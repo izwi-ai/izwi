@@ -182,12 +182,13 @@ to 32 rows retains about 8.5 MB a row, plus the pool).
 `kernels::paged_bias_sink` attends over the paged arena with the position
 bias and the sink in one kernel (host reference, Metal, CUDA), so a decode
 step neither gathers the context into dense tensors nor uploads host-built
-masks. The model uses it for decode steps and prefill spans, after a
-load-time check against the host reference (`IZWI_INKLING2_FUSED_ATTENTION`:
-`auto`, `on`, `off`; the diagnostics report which core runs and why): every
-span on CUDA, spans of up to 16 tokens on Metal. Wider Metal spans are
-composed from gathered keys and values as before, and the CPU composes by
-default.
+masks. The model uses it for decode steps and spans of up to 16 tokens on
+Metal and CUDA, after a load-time check against the host reference
+(`IZWI_INKLING2_FUSED_ATTENTION`: `auto`, `on`, `off`; the diagnostics
+report which core runs and why). Wider prefill spans are composed from
+gathered keys and values as before (on an H100 the kernel over a 232-token
+span took 6 ms a call, and a 2,068-token prompt's first token came after
+5.2 s against 4.1 s composed), and the CPU composes by default.
 
 On CUDA a row that sees more than 64 keys splits them into ranges of
 distances (at least 64 keys each, at most 64 ranges, `split_keys`), each

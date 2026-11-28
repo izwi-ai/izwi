@@ -1112,7 +1112,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Choice,
         "auto",
         Load,
-        "Selects Inkling 2's attention core for decode steps and prefill spans (every span on CUDA, up to 16 tokens on Metal): auto (the fused paged kernel with position bias and sink on Metal and CUDA once it passes its load-time check, composed from gathered keys and values on the CPU), on (the fused kernel wherever it passes), or off (always composed). Wider Metal spans are composed.",
+        "Selects Inkling 2's attention core for decode steps and spans of up to 16 tokens: auto (the fused paged kernel with position bias and sink on Metal and CUDA once it passes its load-time check, composed from gathered keys and values on the CPU), on (the fused kernel wherever it passes), or off (always composed). Wider prefill spans are always composed.",
     ),
     CoreEnvVar::new(
         "IZWI_INKLING2_FUSED_ROWS",

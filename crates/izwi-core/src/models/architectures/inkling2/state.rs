@@ -288,19 +288,11 @@ pub(crate) fn paged_geometry(
 /// and 256 queries it is up to a third slower than the composed form, which
 /// does a span's queries in one matrix product (`physical.rs`,
 /// `paged_bias_sink_timing_fused_versus_eager_on_metal`).
+/// On an H100 with the published weights the same holds for CUDA: a
+/// 2,068-token prompt's first token came after 5.2 s with every span through
+/// the kernel against 4.1 s with spans over 16 composed (the kernel took 6 ms
+/// a call over a 232-token span, 48% of a profiled prefill).
 pub(crate) const FUSED_ATTENTION_MAX_SPAN: usize = 16;
-
-/// The widest span the fused kernel serves on `device`: every span on CUDA,
-/// where the kernel splits a long context across blocks and the composed
-/// form would build `[span x context]` index and mask tensors on the host
-/// for every layer application; [`FUSED_ATTENTION_MAX_SPAN`] elsewhere.
-pub(crate) fn fused_attention_max_span(device: &candle_core::Device) -> usize {
-    if device.is_cuda() {
-        usize::MAX
-    } else {
-        FUSED_ATTENTION_MAX_SPAN
-    }
-}
 
 /// Whether the model has sliding-window and full-attention applications.
 fn has_both_kinds(config: &Inkling2Config) -> bool {
@@ -713,7 +705,7 @@ impl Inkling2Context for Inkling2PagedContext<'_> {
         window: Option<usize>,
         first: usize,
     ) -> Result<Option<Tensor>> {
-        if !self.fused || queries.dim(1)? > fused_attention_max_span(queries.device()) {
+        if !self.fused || queries.dim(1)? > FUSED_ATTENTION_MAX_SPAN {
             return Ok(None);
         }
         let (cache, ordinal, prepared) = self.target(application, first)?;
