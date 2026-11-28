@@ -259,7 +259,8 @@ resource has no `id`). Creating and updating records is not governed yet, and
 
 Every object the server writes through the media storage provider names the tenant scope that owns it in
 `MediaWriteRequest.metadata["tenant_id"]`. Reads and deletes name it the same way wherever the server knows the
-owner (`/v1/media`, `/v1/files`, saved voices and consents, and cleanups of objects it just wrote).
+owner (`/v1/media`, `/v1/files`, saved voices and consents, transcription and diarization audio, and cleanups of
+objects it just wrote).
 
 ## What the hooks do not see yet
 

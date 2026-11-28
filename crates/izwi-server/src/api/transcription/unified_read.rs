@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::Response,
     Json,
@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
+use crate::api::request_context::RequestContext;
 use crate::diarization_store::{
     DiarizationRecordListCursor, DiarizationRecordSummary, StoredDiarizationAudio,
 };
 use crate::error::ApiError;
 use crate::speech_text_list::{SpeechTextListFilter, PROCESSING_STATUSES};
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 use crate::transcription_store::{
     StoredTranscriptionAudio, TranscriptionRecordListCursor, TranscriptionRecordMode,
     TranscriptionRecordSummary,
@@ -103,10 +105,13 @@ struct CombinedSummaryItem {
     value: Value,
 }
 
+/// The caller's own jobs: totals and searches count only those.
 pub async fn list_jobs(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(query): Query<UnifiedJobListQuery>,
 ) -> Result<Json<UnifiedJobListResponse>, ApiError> {
+    let scope = RecordScope::own(&ctx);
     let pagination = CursorPaginationQuery {
         limit: query.limit,
         cursor: query.cursor.clone(),
@@ -123,6 +128,7 @@ pub async fn list_jobs(
                 limit,
                 pagination.decode_cursor::<TranscriptionRecordListCursor>()?,
                 &filter,
+                &scope,
             )
             .await?
         }
@@ -133,6 +139,7 @@ pub async fn list_jobs(
                 limit,
                 pagination.decode_cursor::<TranscriptionRecordListCursor>()?,
                 &filter,
+                &scope,
             )
             .await?
         }
@@ -140,7 +147,7 @@ pub async fn list_jobs(
             let cursor = pagination.decode_cursor::<DiarizationRecordListCursor>()?;
             let page = state
                 .diarization_store
-                .list_records_filtered(limit, cursor, &filter)
+                .list_records_filtered(limit, cursor, &filter, &scope)
                 .await
                 .map_err(map_store_error)?;
             UnifiedJobListResponse {
@@ -170,12 +177,12 @@ pub async fn list_jobs(
 
             let transcriptions = state
                 .transcription_store
-                .list_records_filtered(None, limit, transcription_cursor, &filter)
+                .list_records_filtered(None, limit, transcription_cursor, &filter, &scope)
                 .await
                 .map_err(map_store_error)?;
             let diarizations = state
                 .diarization_store
-                .list_records_filtered(limit, diarization_cursor, &filter)
+                .list_records_filtered(limit, diarization_cursor, &filter, &scope)
                 .await
                 .map_err(map_store_error)?;
             let (transcription_records, transcription_next_cursor) =
@@ -240,10 +247,11 @@ async fn transcription_page_response(
     limit: usize,
     cursor: Option<TranscriptionRecordListCursor>,
     filter: &SpeechTextListFilter,
+    scope: &RecordScope,
 ) -> Result<UnifiedJobListResponse, ApiError> {
     let page = state
         .transcription_store
-        .list_records_filtered(Some(mode), limit, cursor, filter)
+        .list_records_filtered(Some(mode), limit, cursor, filter, scope)
         .await
         .map_err(map_store_error)?;
     Ok(UnifiedJobListResponse {
@@ -259,15 +267,17 @@ async fn transcription_page_response(
 
 pub async fn get_job(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
     Query(query): Query<UnifiedJobQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let kind = parse_job_kind_filter(query.job_kind.as_deref(), true)?;
+    let scope = RecordScope::reachable(&ctx);
     let value = match kind {
         JobKindFilter::Transcription => {
             let record = state
                 .transcription_store
-                .get_record(record_id)
+                .get_record(record_id, &scope)
                 .await
                 .map_err(map_store_error)?
                 .ok_or_else(|| ApiError::not_found("Transcription record not found"))?;
@@ -279,7 +289,7 @@ pub async fn get_job(
         JobKindFilter::SpeakerAttributedAsr => {
             let record = state
                 .transcription_store
-                .get_record(record_id)
+                .get_record(record_id, &scope)
                 .await
                 .map_err(map_store_error)?
                 .ok_or_else(|| ApiError::not_found("Speaker-attributed ASR record not found"))?;
@@ -293,7 +303,7 @@ pub async fn get_job(
         JobKindFilter::Diarization => {
             let record = state
                 .diarization_store
-                .get_record(record_id)
+                .get_record(record_id, &scope)
                 .await
                 .map_err(map_store_error)?
                 .ok_or_else(|| ApiError::not_found("Diarization record not found"))?;
@@ -302,14 +312,14 @@ pub async fn get_job(
         JobKindFilter::All => {
             if let Some(record) = state
                 .transcription_store
-                .get_record(record_id.clone())
+                .get_record(record_id.clone(), &scope)
                 .await
                 .map_err(map_store_error)?
             {
                 map_record_with_kind(transcription_kind(record.transcription_mode), &record)?
             } else if let Some(record) = state
                 .diarization_store
-                .get_record(record_id)
+                .get_record(record_id, &scope)
                 .await
                 .map_err(map_store_error)?
             {
@@ -325,21 +335,24 @@ pub async fn get_job(
 
 pub async fn get_job_audio(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
     Query(query): Query<UnifiedJobQuery>,
 ) -> Result<Response, ApiError> {
     let kind = parse_job_kind_filter(query.job_kind.as_deref(), true)?;
+    let scope = RecordScope::reachable(&ctx);
     match kind {
         JobKindFilter::Transcription => {
             ensure_transcription_audio_kind(
                 &state,
                 record_id.as_str(),
                 TranscriptionRecordMode::Transcription,
+                &scope,
             )
             .await?;
             let audio = state
                 .transcription_store
-                .get_audio(record_id)
+                .get_audio(record_id, &scope)
                 .await
                 .map_err(map_store_error)?
                 .ok_or_else(|| ApiError::not_found("Transcription audio not found"))?;
@@ -350,11 +363,12 @@ pub async fn get_job_audio(
                 &state,
                 record_id.as_str(),
                 TranscriptionRecordMode::SpeakerAttributedAsr,
+                &scope,
             )
             .await?;
             let audio = state
                 .transcription_store
-                .get_audio(record_id)
+                .get_audio(record_id, &scope)
                 .await
                 .map_err(map_store_error)?
                 .ok_or_else(|| ApiError::not_found("Speaker-attributed ASR audio not found"))?;
@@ -363,7 +377,7 @@ pub async fn get_job_audio(
         JobKindFilter::Diarization => {
             let audio = state
                 .diarization_store
-                .get_audio(record_id)
+                .get_audio(record_id, &scope)
                 .await
                 .map_err(map_store_error)?
                 .ok_or_else(|| ApiError::not_found("Diarization audio not found"))?;
@@ -372,14 +386,14 @@ pub async fn get_job_audio(
         JobKindFilter::All => {
             if let Some(audio) = state
                 .transcription_store
-                .get_audio(record_id.clone())
+                .get_audio(record_id.clone(), &scope)
                 .await
                 .map_err(map_store_error)?
             {
                 Ok(transcription_audio_response(audio))
             } else if let Some(audio) = state
                 .diarization_store
-                .get_audio(record_id)
+                .get_audio(record_id, &scope)
                 .await
                 .map_err(map_store_error)?
             {
@@ -493,10 +507,11 @@ async fn ensure_transcription_audio_kind(
     state: &AppState,
     record_id: &str,
     expected_mode: TranscriptionRecordMode,
+    scope: &RecordScope,
 ) -> Result<(), ApiError> {
     let record = state
         .transcription_store
-        .get_record(record_id.to_string())
+        .get_record(record_id.to_string(), scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Speech text job audio not found"))?;

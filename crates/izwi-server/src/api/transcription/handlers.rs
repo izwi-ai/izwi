@@ -34,8 +34,8 @@ use crate::batch_runtime::{
         NewStageOutputArtifact, NewTextAsset, DURABLE_IDEMPOTENCY_DIGEST_VERSION,
     },
     types::{
-        ClaimedStage, QueueClass, RuntimeArtifactKind, RuntimeArtifactRole, RuntimeJobKind,
-        RuntimeJobStatus, StageResourceHints,
+        ClaimedStage, QueueClass, RuntimeArtifactKind, RuntimeArtifactRole, RuntimeJob,
+        RuntimeJobKind, RuntimeJobStatus, StageResourceHints,
     },
     worker::{StageExecutionContext, StageExecutionOutcome, StageExecutor},
 };
@@ -60,7 +60,7 @@ use izwi_core::{
     parse_chat_model_variant, parse_model_variant, AsrProgress, AsrProgressPhase, AsrTaskOptions,
     AsrTranscriptStyle, RuntimeRequestContext, RuntimeService, WindowedAlignment, WorkloadClass,
 };
-use izwi_hooks::{HookMetadata, TenantScope};
+use izwi_hooks::TenantScope;
 
 use super::AUDIO_UPLOAD_LIMIT_BYTES;
 use crate::api::speech_text_upload::{multipart_upload_error, resolve_source_audio_mime_type};
@@ -141,6 +141,12 @@ struct BatchTranscriptionRequest {
     max_speakers: Option<usize>,
     #[serde(default)]
     duration_secs: Option<f64>,
+    /// The tenant the job runs for: the record's owner, as its scheduling
+    /// key (`None` for the anonymous local principal). Server-authored, set
+    /// only on the job, so it is never part of the idempotency digest; a
+    /// job written before it existed belongs to the anonymous tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant_key: Option<[u8; 32]>,
 }
 
 impl BatchTranscriptionRequest {
@@ -158,6 +164,7 @@ impl BatchTranscriptionRequest {
             min_speakers: parsed.min_speakers,
             max_speakers: parsed.max_speakers,
             duration_secs: parsed.duration_secs,
+            tenant_key: None,
         }
     }
 
@@ -276,8 +283,17 @@ struct GeneratedTranscriptionArtifacts {
 
 pub async fn delete_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<DeleteTranscriptionRecordResponse>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
+    // Nothing is cancelled or aborted for a record outside the caller's reach.
+    state
+        .transcription_store
+        .get_record(record_id.clone(), &scope)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found("Transcription record not found"))?;
     cancel_active_transcription_job(
         &state,
         &record_id,
@@ -287,7 +303,7 @@ pub async fn delete_record(
     state.transcription_tasks.abort(&record_id);
     let Some(audio_storage_path) = state
         .transcription_store
-        .delete_record(record_id.clone())
+        .delete_record(record_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
     else {
@@ -380,11 +396,13 @@ async fn cancel_active_transcription_job(
 /// reason; a job that already finished is returned as it is.
 pub async fn cancel_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<TranscriptionRecord>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     let existing = state
         .transcription_store
-        .get_record(record_id.clone())
+        .get_record(record_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Transcription record not found"))?;
@@ -398,7 +416,7 @@ pub async fn cancel_record(
     state.transcription_tasks.abort(&record_id);
     let record = state
         .transcription_store
-        .cancel_record(record_id, TRANSCRIPTION_CANCELLED_ERROR.to_string())
+        .cancel_record(record_id, TRANSCRIPTION_CANCELLED_ERROR.to_string(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Transcription record not found"))?;
@@ -407,15 +425,17 @@ pub async fn cancel_record(
 
 /// Run a finished transcription or speaker-attributed job again on its
 /// stored audio, with the same model, language, timestamps and summary
-/// choice, as a new record (as a diarization rerun does).
+/// choice, as a new record (as a diarization rerun does). The new record
+/// and its job belong to the source record's owner, whoever reran it.
 pub async fn retry_record(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     let source = state
         .transcription_store
-        .get_record(record_id.clone())
+        .get_record(record_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Transcription record not found"))?;
@@ -429,13 +449,13 @@ pub async fn retry_record(
     }
     let audio = state
         .transcription_store
-        .get_audio(record_id)
+        .get_audio(record_id, &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("The job's audio is no longer stored"))?;
     let mut parsed = retry_create_request(&source, audio.audio_bytes);
     prepare_create_request(&mut parsed)?;
-    let owner = tenancy::owner(&ctx);
+    let owner = stored_owner(&source.tenant_scope)?;
     let placeholder = create_pending_record(&state, &mut parsed, &owner).await?;
     if let Err(err) = enqueue_batch_transcription_job(
         &state,
@@ -453,11 +473,18 @@ pub async fn retry_record(
                 placeholder.id.clone(),
                 TranscriptionProcessingStatus::Failed,
                 Some(err.message.clone()),
+                &RecordScope::Tenant(owner),
             )
             .await;
         return Err(err);
     }
     Ok((StatusCode::ACCEPTED, Json(placeholder)).into_response())
+}
+
+/// The owner a record stored: a rerun of it is the same tenant's.
+fn stored_owner(tenant_scope: &str) -> Result<TenantScope, ApiError> {
+    TenantScope::parse(tenant_scope)
+        .ok_or_else(|| ApiError::internal("Transcription record has an invalid tenant scope"))
 }
 
 /// The create request a retry runs: the source record's settings and audio.
@@ -489,6 +516,9 @@ fn retry_create_request(
     }
 }
 
+/// Summarize a record again. The record must be in the caller's reach: the
+/// pending state is written only to such a record, and only then does a
+/// summary task start.
 pub async fn regenerate_summary(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
@@ -505,6 +535,7 @@ pub async fn regenerate_summary(
                 error: None,
                 updated_at: None,
             },
+            &RecordScope::reachable(&ctx),
         )
         .await
         .map_err(map_store_error)?
@@ -547,6 +578,7 @@ async fn create_record_for_mode(
     let mut parsed = parse_create_request(req).await?;
     parsed.record_mode = record_mode;
     prepare_create_request(&mut parsed)?;
+    let owner = tenancy::owner(&ctx);
     let reservation = match idempotency_key {
         Some(_) if parsed.stream => {
             return Err(ApiError::bad_request(
@@ -557,7 +589,7 @@ async fn create_record_for_mode(
             match begin_durable_idempotency(
                 &state.batch_runtime_store,
                 DurableIdempotencyRequest {
-                    tenant_scope: ctx.tenant_scope().to_string(),
+                    tenant_scope: owner.to_string(),
                     operation: DURABLE_ASR_IDEMPOTENCY_OPERATION.to_string(),
                     idempotency_key,
                     digest_version: DURABLE_IDEMPOTENCY_DIGEST_VERSION,
@@ -572,7 +604,10 @@ async fn create_record_for_mode(
                 DurableIdempotencyStart::Replay(replay) => {
                     let record = state
                         .transcription_store
-                        .get_record(replay_record_id(&replay)?)
+                        .get_record(
+                            replay_record_id(&replay)?,
+                            &RecordScope::Tenant(owner.clone()),
+                        )
                         .await
                         .map_err(map_store_error)?
                         .ok_or_else(|| {
@@ -586,7 +621,6 @@ async fn create_record_for_mode(
         }
         None => None,
     };
-    let owner = tenancy::owner(&ctx);
     let placeholder = match create_pending_record(&state, &mut parsed, &owner).await {
         Ok(placeholder) => placeholder,
         Err(err) => {
@@ -616,6 +650,7 @@ async fn create_record_for_mode(
                 placeholder.id.clone(),
                 TranscriptionProcessingStatus::Failed,
                 Some(err.message.clone()),
+                &RecordScope::Tenant(owner),
             )
             .await;
         return Err(err);
@@ -754,11 +789,13 @@ async fn enqueue_batch_transcription_job(
 ) -> Result<(), ApiError> {
     let audio = state
         .transcription_store
-        .get_audio(placeholder.id.clone())
+        .get_audio(placeholder.id.clone(), &RecordScope::Tenant(owner.clone()))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Transcription audio payload not found"))?;
-    let request_snapshot = BatchTranscriptionRequest::from_parsed(parsed);
+    let mut request_snapshot = BatchTranscriptionRequest::from_parsed(parsed);
+    // The job is the record owner's, so `/v1/jobs` shows it to that tenant.
+    request_snapshot.tenant_key = owner.key();
     let request_json = serde_json::to_value(&request_snapshot)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
@@ -949,12 +986,13 @@ async fn execute_batch_asr_stage(
     let request: BatchTranscriptionRequest =
         serde_json::from_value(claimed.job.request_json.clone())
             .context("Failed to decode ASR batch request")?;
+    let owner = TenantScope::from_key(request.tenant_key);
     let mut parsed = request.into_parsed();
     if parsed.duration_secs.is_none() {
         parsed.duration_secs =
             duration_secs_from_millis(claimed.stage.resource_hints.estimated_duration_ms);
     }
-    let canonical_audio = resolve_batch_asr_audio(state, &claimed).await?;
+    let canonical_audio = resolve_batch_asr_audio(state, &claimed, &owner).await?;
 
     let (_record, output_artifact) = process_transcription_record(
         state.clone(),
@@ -1019,8 +1057,8 @@ async fn create_transcript_runtime_artifact(
                 "source": "asr_transcript",
                 "record_id": record_id
             }),
-            // ASR jobs do not carry their tenant yet.
-            tenant_scope: TenantScope::anonymous(),
+            // The transcript is the job's tenant's, like its record.
+            tenant_scope: asr_job_owner(&claimed.job)?,
         })
         .await?;
 
@@ -1060,9 +1098,19 @@ async fn create_transcript_runtime_artifact(
     batch_store.create_artifact(artifact).await
 }
 
+/// The tenant an ASR job runs for: the record owner its request names.
+fn asr_job_owner(job: &RuntimeJob) -> anyhow::Result<TenantScope> {
+    let request: BatchTranscriptionRequest = serde_json::from_value(job.request_json.clone())
+        .context("Failed to decode ASR batch request")?;
+    Ok(TenantScope::from_key(request.tenant_key))
+}
+
+/// The audio an ASR stage transcribes, read as `owner`'s: the job's tenant,
+/// who owns its record and the canonical copy made of the upload.
 async fn resolve_batch_asr_audio(
     state: &AppState,
     claimed: &ClaimedStage,
+    owner: &TenantScope,
 ) -> anyhow::Result<Vec<u8>> {
     let mut legacy_original_only = true;
     for artifact_id in &claimed.stage.input_artifact_ids {
@@ -1081,7 +1129,7 @@ async fn resolve_batch_asr_audio(
             .ok_or_else(|| anyhow::anyhow!("Canonical ASR artifact is missing storage_key"))?;
         return state
             .media_ingest
-            .read_object(storage_key, HookMetadata::new())
+            .read_object(storage_key, tenant_media_metadata(owner.as_str()))
             .await
             .map(|stored| stored.bytes)
             .context("Failed to read canonical ASR input artifact");
@@ -1098,7 +1146,7 @@ async fn resolve_batch_asr_audio(
         .ok_or_else(|| anyhow::anyhow!("ASR batch job is missing route_record_id"))?;
     state
         .transcription_store
-        .get_audio(record_id)
+        .get_audio(record_id, &RecordScope::Tenant(owner.clone()))
         .await?
         .map(|audio| audio.audio_bytes)
         .ok_or_else(|| anyhow::anyhow!("Legacy ASR route audio payload was not found"))
@@ -1246,6 +1294,7 @@ async fn process_transcription_record(
                         record_id,
                         TranscriptionProcessingStatus::Failed,
                         Some(err.message.clone()),
+                        &RecordScope::All,
                     )
                     .await;
             }
@@ -1307,6 +1356,7 @@ async fn process_transcription_record_inner(
                 record_id.clone(),
                 TranscriptionProcessingStatus::Processing,
                 None,
+                &RecordScope::All,
             )
             .await
             .map_err(map_store_error)?
@@ -1334,7 +1384,7 @@ async fn process_transcription_record_inner(
         Some(audio_bytes) => audio_bytes,
         None => {
             transcription_store
-                .get_audio(record_id.clone())
+                .get_audio(record_id.clone(), &RecordScope::All)
                 .await
                 .map_err(map_store_error)?
                 .ok_or_else(|| ApiError::not_found("Transcription audio payload not found"))?
@@ -2312,7 +2362,7 @@ fn spawn_summary_generation_task(
             },
         };
         if let Err(err) = transcription_store
-            .update_summary(record_id.clone(), summary_update)
+            .update_summary(record_id.clone(), summary_update, &RecordScope::All)
             .await
         {
             tracing::warn!(
@@ -2396,6 +2446,7 @@ mod tests {
                 summary_text: None,
                 summary_error: None,
                 summary_updated_at: None,
+                tenant_scope: "anonymous".into(),
             }
         };
         let word = TranscriptionWordRecord {
@@ -2610,6 +2661,30 @@ mod tests {
         let restored = restored.into_parsed();
         assert_eq!(restored.target_language.as_deref(), Some("English"));
         assert_eq!(restored.keywords, vec!["Izwi"]);
+    }
+
+    /// A queued job names the tenant it runs for; the snapshot the
+    /// idempotency digest hashes never does, so a keyed request's digest is
+    /// the one it had before jobs named their tenant.
+    #[test]
+    fn the_job_names_its_tenant_but_the_digest_snapshot_does_not() {
+        let parsed = ParsedTranscriptionCreateRequest::default();
+        let digested =
+            serde_json::to_value(BatchTranscriptionRequest::from_parsed(&parsed)).unwrap();
+        assert!(digested.get("tenant_key").is_none());
+
+        let owner = izwi_hooks::TenantScope::for_tenant("acme");
+        let mut job = BatchTranscriptionRequest::from_parsed(&parsed);
+        job.tenant_key = owner.key();
+        let restored: BatchTranscriptionRequest =
+            serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(
+            izwi_hooks::TenantScope::from_key(restored.tenant_key),
+            owner
+        );
+        // A job queued before jobs named a tenant is the anonymous tenant's.
+        let legacy: BatchTranscriptionRequest = serde_json::from_value(digested).unwrap();
+        assert!(izwi_hooks::TenantScope::from_key(legacy.tenant_key).is_anonymous());
     }
 
     #[test]

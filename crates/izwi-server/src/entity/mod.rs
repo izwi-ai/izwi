@@ -211,6 +211,7 @@ pub mod transcription_records {
         pub target_language: Option<String>,
         pub keywords_json: String,
         pub transcript_style_json: Option<String>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -260,6 +261,7 @@ pub mod diarization_records {
         pub audio_filename: Option<String>,
         pub audio_storage_path: String,
         pub owner_node_id: Option<String>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }

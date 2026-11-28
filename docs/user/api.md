@@ -1517,6 +1517,15 @@ The `job_kind` query parameter is important for shared IDs and for clients that
 want a specific record family. `speaker_attributed_asr` and `saa` select the
 speaker-turn transcript mode.
 
+Speech-to-text jobs and diarizations (here and on `/v1/diarizations`) belong
+to the caller's tenant. A tenant lists, counts and searches only its own, and
+another tenant's record id answers `404` on every route, like an id that names
+nothing. An admin, including the local user of a single-user install, reaches
+every tenant's record by id but lists only its own. A rerun belongs to the
+source record's tenant, whoever starts it. The durable job behind a
+transcription is its record's tenant's, so `/v1/jobs/{job_id}` shows it to
+that tenant only.
+
 For transcription job creation, JSON and multipart requests accept
 `generate_summary`. It defaults to `false`; set it to `true` to generate an AI
 summary automatically after the transcript finishes. Records created without an

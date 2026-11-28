@@ -38,7 +38,7 @@ impl BatchRuntimeStore {
         let db = self.db.connection().await?;
         let tx = db.begin_with_options(write_transaction_options()).await?;
         let admission_tenant = if input.job_kind == RuntimeJobKind::TtsSpeech {
-            let tenant = speech_admission_tenant(&input.request_json)?;
+            let tenant = request_tenant_scope(&input.request_json)?;
             if !is_terminal_job_status(input.status) {
                 self.check_tts_admission(&tx, &tenant).await?;
             }
@@ -297,7 +297,7 @@ impl BatchRuntimeStore {
         }
 
         let admission_tenant = if job.job_kind == RuntimeJobKind::TtsSpeech {
-            let tenant = speech_admission_tenant(&job.request_json)?;
+            let tenant = request_tenant_scope(&job.request_json)?;
             self.check_tts_admission(&tx, &tenant).await?;
             Some(tenant)
         } else {

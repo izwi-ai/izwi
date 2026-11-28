@@ -24,13 +24,14 @@ use crate::diarization_store::{
 };
 use crate::error::{core_api_error, ApiError, ApiJson};
 use crate::state::AppState;
-use crate::tenancy;
+use crate::tenancy::{self, RecordScope};
 use izwi_core::{
     parse_model_variant, resolve_diarization_asr_model_variant, resolve_diarization_llm_variant,
     resolve_diarization_model_variant, resolve_diarization_model_variant_strict,
     validate_diarization_speaker_limits, DiarizationConfig, DiarizationPipelineOptions,
     DiarizationTranscriptResult, JobCancellation, ModelVariant, RuntimeService, WorkloadClass,
 };
+use izwi_hooks::TenantScope;
 use tracing::{info, info_span, warn, Instrument};
 
 use super::AUDIO_UPLOAD_LIMIT_BYTES;
@@ -142,13 +143,14 @@ struct JsonCreateRequest {
 
 pub async fn list_records(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(query): Query<CursorPaginationQuery>,
 ) -> Result<Json<DiarizationRecordListResponse>, ApiError> {
     let limit = query.resolved_limit(HISTORY_LIST_LIMIT, 500);
     let cursor = query.decode_cursor::<DiarizationRecordListCursor>()?;
     let (records, next_cursor) = state
         .diarization_store
-        .list_records_page(limit, cursor)
+        .list_records_page(limit, cursor, &RecordScope::own(&ctx))
         .await
         .map_err(map_store_error)?;
 
@@ -165,11 +167,12 @@ pub async fn list_records(
 
 pub async fn get_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<DiarizationRecord>, ApiError> {
     let record = state
         .diarization_store
-        .get_record(record_id)
+        .get_record(record_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Diarization record not found"))?;
@@ -179,11 +182,12 @@ pub async fn get_record(
 
 pub async fn get_record_audio(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Response, ApiError> {
     let audio = state
         .diarization_store
-        .get_audio(record_id)
+        .get_audio(record_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Diarization audio not found"))?;
@@ -193,11 +197,12 @@ pub async fn get_record_audio(
 
 pub async fn delete_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<DeleteDiarizationRecordResponse>, ApiError> {
     let deleted = state
         .diarization_store
-        .delete_record(record_id.clone())
+        .delete_record(record_id.clone(), &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?;
 
@@ -216,12 +221,17 @@ pub async fn delete_record(
 
 pub async fn update_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
     ApiJson(req): ApiJson<UpdateDiarizationRecordRequest>,
 ) -> Result<Json<DiarizationRecord>, ApiError> {
     let updated = state
         .diarization_store
-        .update_speaker_name_overrides(record_id, req.speaker_name_overrides)
+        .update_speaker_name_overrides(
+            record_id,
+            req.speaker_name_overrides,
+            &RecordScope::reachable(&ctx),
+        )
         .await
         .map_err(map_store_error)?;
 
@@ -229,28 +239,32 @@ pub async fn update_record(
     Ok(Json(record))
 }
 
+/// Diarize a record's audio again as a new record, which belongs to the
+/// source record's owner whoever reran it.
 pub async fn rerun_record(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
     ApiJson(req): ApiJson<RerunDiarizationRecordRequest>,
 ) -> Result<Response, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     let source_record = state
         .diarization_store
-        .get_record(record_id.clone())
+        .get_record(record_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Diarization record not found"))?;
     let source_audio = state
         .diarization_store
-        .get_audio(record_id)
+        .get_audio(record_id, &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Diarization audio not found"))?;
+    let owner = TenantScope::parse(&source_record.tenant_scope)
+        .ok_or_else(|| ApiError::internal("Diarization record has an invalid tenant scope"))?;
 
     let mut rerun_request = build_rerun_create_request(&source_record, source_audio, req);
-    let placeholder =
-        create_pending_record(&state, &mut rerun_request, &tenancy::owner(&ctx)).await?;
+    let placeholder = create_pending_record(&state, &mut rerun_request, &owner).await?;
     spawn_diarization_processing_task(
         state.clone(),
         state.request_timeout_secs,
@@ -264,11 +278,13 @@ pub async fn rerun_record(
 
 pub async fn cancel_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<DiarizationRecord>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     let existing = state
         .diarization_store
-        .get_record(record_id.clone())
+        .get_record(record_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Diarization record not found"))?;
@@ -285,6 +301,7 @@ pub async fn cancel_record(
             record_id.clone(),
             DiarizationProcessingStatus::Failed,
             Some("Cancelled by user.".to_string()),
+            &scope,
         )
         .await
         .map_err(map_store_error)?;
@@ -292,7 +309,7 @@ pub async fn cancel_record(
         // It finished since it was read: report that outcome instead.
         let current = state
             .diarization_store
-            .get_record(record_id)
+            .get_record(record_id, &scope)
             .await
             .map_err(map_store_error)?
             .ok_or_else(|| ApiError::not_found("Diarization record not found"))?;
@@ -334,9 +351,10 @@ pub async fn regenerate_summary(
     Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<DiarizationRecord>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     let existing = state
         .diarization_store
-        .get_record(record_id.clone())
+        .get_record(record_id.clone(), &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Diarization record not found"))?;
@@ -351,6 +369,7 @@ pub async fn regenerate_summary(
                 error: None,
                 updated_at: None,
             },
+            &scope,
         )
         .await
         .map_err(map_store_error)?
@@ -369,7 +388,7 @@ pub async fn regenerate_summary(
 async fn create_pending_record(
     state: &AppState,
     parsed: &mut ParsedDiarizationCreateRequest,
-    owner: &izwi_hooks::TenantScope,
+    owner: &TenantScope,
 ) -> Result<DiarizationRecord, ApiError> {
     reject_granite_diarization_model(parsed.model_id.as_deref())?;
     validate_diarization_model_id(parsed.model_id.as_deref())?;
@@ -548,11 +567,13 @@ fn spawn_diarization_processing_task(
         // Registered before the record turns processing, so a cancel either
         // finds this job or has already made the record terminal.
         let job = state.diarization_jobs.register(&record_id);
+        // The task works on the record it was started for, by id.
         let started = diarization_store
             .update_processing_status(
                 record_id.clone(),
                 DiarizationProcessingStatus::Processing,
                 None,
+                &RecordScope::All,
             )
             .await;
         if matches!(started, Ok(None)) {
@@ -566,7 +587,7 @@ fn spawn_diarization_processing_task(
         let audio = match parsed.decoded_samples.take() {
             Some(samples) => Ok(Some(JobAudio::Samples(samples))),
             None => diarization_store
-                .get_audio(record_id.clone())
+                .get_audio(record_id.clone(), &RecordScope::All)
                 .await
                 .map(|audio| audio.map(|audio| JobAudio::Encoded(audio.audio_bytes))),
         };
@@ -578,6 +599,7 @@ fn spawn_diarization_processing_task(
                         record_id,
                         DiarizationProcessingStatus::Failed,
                         Some("Diarization audio payload not found".to_string()),
+                        &RecordScope::All,
                     )
                     .await;
                 return;
@@ -588,6 +610,7 @@ fn spawn_diarization_processing_task(
                         record_id,
                         DiarizationProcessingStatus::Failed,
                         Some(format!("Failed to read diarization audio payload: {err}")),
+                        &RecordScope::All,
                     )
                     .await;
                 return;
@@ -654,6 +677,7 @@ fn spawn_diarization_processing_task(
                                 record_id,
                                 DiarizationProcessingStatus::Failed,
                                 Some(format!("Failed to save diarization record: {err}")),
+                                &RecordScope::All,
                             )
                             .await;
                     }
@@ -677,6 +701,7 @@ fn spawn_diarization_processing_task(
                         record_id,
                         DiarizationProcessingStatus::Failed,
                         Some(err.message),
+                        &RecordScope::All,
                     )
                     .await;
             }
@@ -1011,7 +1036,7 @@ async fn persist_summary_update(
     update: UpdateDiarizationSummary,
 ) {
     match diarization_store
-        .update_summary(record_id.to_string(), update)
+        .update_summary(record_id.to_string(), update, &RecordScope::All)
         .await
     {
         Ok(Some(_)) => {}
@@ -1382,6 +1407,7 @@ mod tests {
             speaker_name_overrides: BTreeMap::new(),
             audio_mime_type: "audio/wav".to_string(),
             audio_filename: Some("meeting.wav".to_string()),
+            tenant_scope: "anonymous".to_string(),
         }
     }
 
@@ -1666,7 +1692,7 @@ mod tests {
                 for _ in 0..500 {
                     let current = state
                         .diarization_store
-                        .get_record(record.id.clone())
+                        .get_record(record.id.clone(), &RecordScope::All)
                         .await
                         .unwrap()
                         .unwrap();
@@ -1686,7 +1712,7 @@ mod tests {
 
         let source_audio = state
             .diarization_store
-            .get_audio(created.id.clone())
+            .get_audio(created.id.clone(), &RecordScope::All)
             .await
             .unwrap()
             .unwrap();

@@ -32,11 +32,15 @@ pub(crate) struct SpeechHistoryFinalization {
     pub generated_codes_json: Option<String>,
 }
 
-pub(super) fn speech_admission_tenant(request: &serde_json::Value) -> anyhow::Result<String> {
+/// The tenant a durable job's request names in its server-authored
+/// `tenant_key`, as a tenant scope: the key's hex digits, or `anonymous`
+/// when it names none. A job belongs to this tenant, and a speech job is
+/// admitted against its quota.
+pub(super) fn request_tenant_scope(request: &serde_json::Value) -> anyhow::Result<String> {
     match request.get("tenant_key").filter(|value| !value.is_null()) {
         Some(value) => {
             let key: [u8; 32] = serde_json::from_value(value.clone())
-                .context("Invalid server-authored speech tenant identity")?;
+                .context("Invalid server-authored tenant identity")?;
             Ok(key.iter().map(|byte| format!("{byte:02x}")).collect())
         }
         None => Ok("anonymous".into()),
@@ -740,7 +744,7 @@ impl BatchRuntimeStore {
         &self,
         tenant_key: Option<[u8; 32]>,
     ) -> anyhow::Result<()> {
-        let tenant = speech_admission_tenant(&json!({"tenant_key": tenant_key}))?;
+        let tenant = request_tenant_scope(&json!({"tenant_key": tenant_key}))?;
         let db = self.db.connection().await?;
         let tx = db.begin_with_options(write_transaction_options()).await?;
         self.check_tts_admission(&tx, &tenant).await?;

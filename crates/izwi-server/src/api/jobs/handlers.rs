@@ -19,6 +19,7 @@ use crate::{
     error::ApiError,
     speech_history_store::{SpeechHistoryProcessingStatus, SpeechRouteKind},
     state::AppState,
+    tenancy::RecordScope,
     transcription_store::TranscriptionProcessingStatus,
 };
 
@@ -109,7 +110,7 @@ pub async fn retry_job(
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::bad_request("Runtime job has no retryable stages"))?;
-    update_route_projection_for_retry(&state, &retried).await?;
+    update_route_projection_for_retry(&state, &ctx, &retried).await?;
     record_job_audit(
         &state,
         Some(&ctx),
@@ -226,8 +227,11 @@ async fn job_trace(state: &AppState, job: RuntimeJob) -> Result<RuntimeJobTraceR
     })
 }
 
+/// Put the record a retried job projects back to pending. The record is
+/// the caller's job's, and is looked up in the caller's reach as well.
 async fn update_route_projection_for_retry(
     state: &AppState,
+    ctx: &RequestContext,
     job: &RuntimeJob,
 ) -> Result<(), ApiError> {
     match (
@@ -246,6 +250,7 @@ async fn update_route_projection_for_retry(
                     record_id.to_string(),
                     TranscriptionProcessingStatus::Pending,
                     None,
+                    &RecordScope::reachable(ctx),
                 )
                 .await
                 .map_err(map_store_error)?;
