@@ -118,7 +118,12 @@ The served path is the composed trunk on every backend:
   with the host path on one layer of each format and falls back to the host
   when they differ by more than 1e-3 relative. `IZWI_INKLING2_MOE_BACKEND`
   (`auto`, `host`, `device`) overrides the choice; the loaded-model
-  diagnostics report the backend, the reason and the check's error;
+  diagnostics report the backend, the reason and the check's error. The
+  CUDA kernels route each token in one warp, group the routed pairs by
+  expert on the device, and give each output channel of an expert one warp
+  that holds its chunks of the weight row in registers and applies them to
+  the expert's pairs, staged in shared memory a tile at a time; a pair's
+  sums depend on nothing else in the call;
 - on Metal the same kernels exist (ported one for one, fast math off) and
   `IZWI_INKLING2_MOE_BACKEND=device` selects them, with the same load-time
   check. They are not the default there: the upload is a second copy of the
@@ -260,11 +265,14 @@ revision into the model directory), the model:
 
 Tested on the CPU and Metal with the tiny model and drafter: rounds emit the
 tokens one-token steps emit (greedy and seeded sampling), and proposals a
-test chooses are kept exactly up to the first disagreement. A random drafter
-agrees with a random model almost never, so nothing here measures how many
-proposals the published drafter gets accepted or how much faster decoding
-is; that needs the real weights. The diagnostics report rounds, proposals
-and proposals kept. Load admission prices the drafter's weights (F32,
+test chooses are kept exactly up to the first disagreement. On an H100 with
+the published weights and drafter, greedy rounds kept 1.1 to 2.2 of the 7
+drafted tokens, and one stream decoded no faster than without the drafter
+(23.2 against 23.5 ms a token): a round's verify span and seven drafter
+steps cost about what the kept tokens save. With the drafter the
+whole-step graphs are off, so the rows of a continuous batch decode one
+after another (4 streams: 37 against 67 tok/s). It stays a request. The
+diagnostics report rounds, proposals and proposals kept. Load admission prices the drafter's weights (F32,
 1.3 GiB as published) when it is served.
 
 ## Dense weights in 16 bits
@@ -394,6 +402,37 @@ is part of the load's admission figures.
   only the message and the turn end. The shared JSON state machine is not
   used here; it would constrain the message headers as well.
 
+## Performance on CUDA
+
+Measured on an H100 80GB with the published weights, served by `izwi-server`
+with default settings, the benchmark client on the same machine (greedy,
+256 words in and 128 tokens out unless noted; `scripts/bench/run-serving-benchmark.py`):
+
+| | Before (40caf6e4f) | Now |
+| --- | --- | --- |
+| One stream, time per output token | 76.6 ms | 21.0 ms |
+| One stream, first token | 2.0 s | 0.42 s |
+| 4 / 8 / 16 / 32 streams, output tok/s | 12.6 at every count | 72.5 / 88.5 / 97.1 / 96.7 |
+| 2,068-token prompt, first token (1 / 4 at once) | 15.0 / 59.7 s | 3.3 / 13.3 s |
+| 8,224-token prompt, first token / time per token | 60.5 s / 102 ms | 14.4 s / 24.0 ms |
+| 16,437-token prompt, first token / time per token | not run | 31.6 s / 25.8 ms |
+
+What changed, in order of effect: the whole-step graphs batch a step's rows
+(before, rows decoded one after another); the expert kernels route in one
+warp per token and read each weight row once per expert and tile of pairs;
+the trunk's norms, clips, convolutions, depth reads, message gates and
+bias profiles run as one kernel each (about 3,000 launches a token instead
+of 12,000); long attention contexts split across blocks; dense weights are
+BF16; up to 32 rows a step.
+
+A one-stream decode token takes about 17 ms of GPU time: the expert kernels
+5.1 ms (they read their weights at about a tenth of the H100's bandwidth,
+limited by the latency of short blocks), the dense products 3.2 ms, the
+attention 1.5 ms, the message gates 1.9 ms, the depth reads 1.1 ms. The
+expert kernels are 62% of an 8-row step and 79% of prefill, so throughput
+past 16 streams and prefill speed wait on a tiled (tensor-core) expert
+kernel. About 4 ms a token goes to the host between graph replays.
+
 ## Verification
 
 | What | Where | Status |
@@ -412,12 +451,14 @@ is part of the load's admission figures.
 | The split layout: same logits and tokens as one cache, and on a windowed view that has released its early pages; through the runtime, replies equal the single-domain run's | CPU test | passes |
 | Tool calls and JSON replies held to their grammar on random weights | CPU test | passes |
 | A separate worker process serving the synthetic checkpoint over HTTP and through the gateway | CPU process test | passes |
-| Real checkpoint on any backend | a machine with 24 GB+ | not run |
+| Real checkpoint, served | H100 80GB, CUDA | passes: device-expert load check 4.7e-7, fused attention check 2.7e-7, whole-step graphs checked at every width 1 to 32, coherent replies |
 | Device experts inside the served model, on the kernels' CPU reference: load check, logits, greedy tokens equal to the host path | CPU test | passes |
 | The Metal expert kernels against the CPU reference (ids equal, outputs within 3e-7 relative, a token's result bit-identical alone and in a batch), and inside the served model with the load check | Metal tests, M-series Mac | passes |
-| The CUDA expert kernels' source, run on the host one thread at a time against an independent evaluation | `scripts/cuda-host-emulation/moe_packed.cpp` | passes |
+| The CUDA expert kernels' source, run on the host (blocks as threads with emulated shuffles and atomics) against an independent evaluation; tokens alone equal tokens in a batch; out-of-range ids left out | `scripts/cuda-host-emulation/moe_packed.cpp` | passes |
+| The CUDA attention kernel with split contexts against `reference_split`, bit for bit | `scripts/cuda-host-emulation/paged_bias_sink.cpp` with the Rust cases | passes |
 | CUDA build type check with a stand-in `nvcc` | this Mac | passes |
-| Anything on a GPU | | not run |
+| CUDA kernel tests: expert kernels against the CPU reference and batch invariance; row kernels against the composed form; attention against the eager form | H100 80GB | passes |
+| Replies with the row kernels and with BF16 dense against F32 composed (16 greedy prompts) | H100 80GB | rounding-level: 5 to 8 of 16 identical, the rest parting after 75 to 972 characters |
 
 The reference fixture (`tests/fixtures/inkling2_golden`) is a tiny random
 model in the published layout whose activations come from a plain-PyTorch
