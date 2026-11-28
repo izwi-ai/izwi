@@ -3652,6 +3652,7 @@ dependencies = [
  "dirs 7.0.0",
  "izwi-hooks",
  "sea-orm",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

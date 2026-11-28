@@ -81,6 +81,10 @@ pub struct RequestContext {
     /// ([`Self::for_scope`]). Only this process sets it; no hook or request
     /// can.
     scope_override: Option<TenantScope>,
+    /// Whether the caller may reach every tenant's records: a principal with
+    /// the `admin` role, or the local anonymous principal of a server that
+    /// trusts no gateway (a single-user install owns everything).
+    admin: bool,
 }
 
 /// A slot of the speech quota held by an open speech WebSocket.
@@ -106,11 +110,23 @@ impl RequestContext {
             speech_connection: None,
             session: None,
             scope_override: None,
+            admin: false,
         }
     }
 
     pub fn with_trace(mut self, trace: TraceContext) -> Self {
         self.trace = trace;
+        self
+    }
+
+    /// Whether the caller may reach every tenant's records.
+    pub fn is_admin(&self) -> bool {
+        self.admin
+    }
+
+    /// Mark the caller as an admin (or not).
+    pub fn with_admin(mut self, admin: bool) -> Self {
+        self.admin = admin;
         self
     }
 
@@ -394,7 +410,8 @@ pub async fn attach_gateway_request_context(
     let trace = RequestTrace::resolve(&mut req).context;
     let mut context = RequestContext::new(correlation_id.clone(), principal.clone())
         .with_trace(trace)
-        .with_received_at(received_at);
+        .with_received_at(received_at)
+        .with_admin(principal.has_role("admin"));
     let session = open_websocket_session(&req);
     context.session = session.clone();
     let stream_outcome = context.stream_outcome.clone();
@@ -643,6 +660,7 @@ pub async fn attach_enterprise_request_context_with_hooks(
     hooks: &izwi_hooks::EnterpriseHooks,
     speech_capacity: Option<usize>,
     speech_per_tenant: Option<usize>,
+    anonymous_is_admin: bool,
     mut req: Request,
     next: Next,
 ) -> Response {
@@ -753,9 +771,12 @@ pub async fn attach_enterprise_request_context_with_hooks(
         None
     };
 
+    let admin =
+        principal.has_role("admin") || (anonymous_is_admin && principal.is_local_anonymous());
     let mut context = RequestContext::new(correlation_id.clone(), principal.clone())
         .with_trace(trace)
-        .with_received_at(received_at);
+        .with_received_at(received_at)
+        .with_admin(admin);
     // A WebSocket outlives its upgrade response: its handler holds the
     // permit, where any other response's body does.
     let speech_permit = if speech_connection {
@@ -1322,8 +1343,10 @@ mod tests {
                 .route("/", get(echo_context_and_header))
                 .layer(middleware::from_fn(|req, next| async move {
                     let hooks = izwi_hooks::EnterpriseHooks::noop();
-                    attach_enterprise_request_context_with_hooks(&hooks, None, None, req, next)
-                        .await
+                    attach_enterprise_request_context_with_hooks(
+                        &hooks, None, None, true, req, next,
+                    )
+                    .await
                 })),
             Request::builder()
                 .uri("/")
@@ -1375,6 +1398,7 @@ mod tests {
                         &hooks,
                         Some(8),
                         Some(1),
+                        true,
                         req,
                         next,
                     )
@@ -1429,8 +1453,10 @@ mod tests {
             .layer(middleware::from_fn(move |req, next| {
                 let hooks = hooks.clone();
                 async move {
-                    attach_enterprise_request_context_with_hooks(&hooks, None, None, req, next)
-                        .await
+                    attach_enterprise_request_context_with_hooks(
+                        &hooks, None, None, true, req, next,
+                    )
+                    .await
                 }
             }));
         let echo = |supplied: String| {
@@ -1495,8 +1521,10 @@ mod tests {
             .layer(middleware::from_fn(move |req, next| {
                 let hooks = hooks.clone();
                 async move {
-                    attach_enterprise_request_context_with_hooks(&hooks, None, None, req, next)
-                        .await
+                    attach_enterprise_request_context_with_hooks(
+                        &hooks, None, None, true, req, next,
+                    )
+                    .await
                 }
             }));
         (app, received)
@@ -1630,8 +1658,10 @@ mod tests {
             .layer(middleware::from_fn(move |req, next| {
                 let hooks = hooks.clone();
                 async move {
-                    attach_enterprise_request_context_with_hooks(&hooks, None, None, req, next)
-                        .await
+                    attach_enterprise_request_context_with_hooks(
+                        &hooks, None, None, true, req, next,
+                    )
+                    .await
                 }
             }));
         (app, recorder)

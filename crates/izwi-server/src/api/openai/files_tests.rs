@@ -15,8 +15,10 @@ use tower::Service;
 use crate::state::AppState;
 use crate::test_support::env_lock;
 
-/// Authenticates each request as the tenant its `x-test-tenant` names.
-struct HeaderTenantAuth;
+/// Authenticates each request as the tenant its `x-test-tenant` names; the
+/// tenant `anonymous` is the local anonymous principal (the no-op hook's
+/// caller, who owns a single-user install's records).
+pub(crate) struct HeaderTenantAuth;
 
 #[async_trait]
 impl AuthProvider for HeaderTenantAuth {
@@ -27,6 +29,9 @@ impl AuthProvider for HeaderTenantAuth {
             .find(|header| header.name.eq_ignore_ascii_case("x-test-tenant"))
             .map(|header| header.value.clone())
             .unwrap_or_else(|| "default".to_string());
+        if tenant == "anonymous" {
+            return Ok(Principal::local_anonymous());
+        }
         let mut principal = Principal::local_anonymous();
         principal.id = format!("{tenant}-user");
         principal.tenant_id = Some(tenant);

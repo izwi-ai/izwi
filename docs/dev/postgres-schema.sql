@@ -908,6 +908,102 @@ CREATE TABLE IF NOT EXISTS api_batch_requests (
 
 ALTER TABLE transcription_records ADD COLUMN IF NOT EXISTS transcript_style_json TEXT NULL;
 
+ALTER TABLE chat_threads ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE voice_profiles ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE voice_sessions ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE voice_turns ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE voice_observations ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE onboarding_state ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE transcription_records ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE diarization_records ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE speech_history_records ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE saved_voices ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE voice_consents ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE studio_projects ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE studio_project_segments ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE studio_project_folders ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE studio_project_meta ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE studio_project_pronunciations ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE studio_project_snapshots ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE studio_project_render_jobs ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE text_assets ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE runtime_jobs ADD COLUMN IF NOT EXISTS tenant_scope TEXT NOT NULL DEFAULT 'anonymous';
+
+ALTER TABLE saved_voices ADD COLUMN IF NOT EXISTS shared BIGINT NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS idx_chat_threads_tenant_updated ON chat_threads(tenant_scope, updated_at DESC, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_tenant ON chat_messages(tenant_scope);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_profiles_tenant ON voice_profiles(tenant_scope);
+
+CREATE INDEX IF NOT EXISTS idx_voice_sessions_tenant_updated ON voice_sessions(tenant_scope, updated_at DESC, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_voice_turns_tenant ON voice_turns(tenant_scope);
+
+CREATE INDEX IF NOT EXISTS idx_voice_observations_tenant ON voice_observations(tenant_scope);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_onboarding_state_tenant ON onboarding_state(tenant_scope);
+
+CREATE INDEX IF NOT EXISTS idx_transcription_records_tenant_created ON transcription_records(tenant_scope, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_diarization_records_tenant_created ON diarization_records(tenant_scope, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_speech_history_tenant_route_created ON speech_history_records(tenant_scope, route_kind, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_saved_voices_tenant_updated ON saved_voices(tenant_scope, updated_at DESC, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_saved_voices_shared ON saved_voices(shared, updated_at DESC);
+
+DROP INDEX IF EXISTS idx_saved_voices_name_nocase;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_voices_tenant_name_nocase ON saved_voices(tenant_scope, LOWER(name));
+
+CREATE INDEX IF NOT EXISTS idx_voice_consents_tenant_created ON voice_consents(tenant_scope, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_studio_projects_tenant_updated ON studio_projects(tenant_scope, updated_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_studio_project_segments_tenant ON studio_project_segments(tenant_scope);
+
+CREATE INDEX IF NOT EXISTS idx_studio_project_folders_tenant ON studio_project_folders(tenant_scope, parent_id, sort_order);
+
+CREATE INDEX IF NOT EXISTS idx_studio_project_meta_tenant ON studio_project_meta(tenant_scope);
+
+CREATE INDEX IF NOT EXISTS idx_studio_project_pronunciations_tenant ON studio_project_pronunciations(tenant_scope);
+
+CREATE INDEX IF NOT EXISTS idx_studio_project_snapshots_tenant ON studio_project_snapshots(tenant_scope);
+
+CREATE INDEX IF NOT EXISTS idx_studio_project_render_jobs_tenant ON studio_project_render_jobs(tenant_scope, status, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_created ON media_assets(tenant_scope, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_text_assets_tenant_created ON text_assets(tenant_scope, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_runtime_jobs_tenant ON runtime_jobs(tenant_scope, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS schema_migrations (
     component TEXT NOT NULL,
     version BIGINT NOT NULL,
@@ -955,6 +1051,8 @@ INSERT INTO schema_migrations (component, version, name, applied_at) VALUES ('ap
 INSERT INTO schema_migrations (component, version, name, applied_at) VALUES ('app', 19, 'transcription transcript style', 0) ON CONFLICT DO NOTHING;
 
 INSERT INTO schema_migrations (component, version, name, applied_at) VALUES ('app', 20, 'durable tenant scopes as digests', 0) ON CONFLICT DO NOTHING;
+
+INSERT INTO schema_migrations (component, version, name, applied_at) VALUES ('app', 21, 'record tenant scopes', 0) ON CONFLICT DO NOTHING;
 
 INSERT INTO voice_profiles (id, name, system_prompt, observational_memory_enabled, created_at, updated_at) VALUES ('voice_profile_default', 'Primary Voice Profile', 'You are a helpful voice assistant. Reply with concise spoken-friendly language. Avoid markdown. Do not output <think> tags or internal reasoning. Return only the final spoken answer. Keep responses brief unless asked for details.', 1, 0, 0) ON CONFLICT (id) DO NOTHING;
 

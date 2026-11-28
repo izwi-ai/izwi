@@ -50,6 +50,7 @@ mod state;
 mod studio_project_store;
 #[cfg(test)]
 mod test_support;
+pub mod tenancy;
 mod text_preview;
 mod transcription_store;
 mod voice_memory;

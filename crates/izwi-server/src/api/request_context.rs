@@ -62,6 +62,9 @@ pub async fn attach_enterprise_request_context(
         &state.enterprise_hooks,
         Some(state.request_admission_snapshot().global.capacity),
         crate::env_config::tuning().max_speech_requests_per_tenant,
+        // Behind a trusted gateway the local principal is any holder of the
+        // upstream key, not the install's owner.
+        state.trusted_gateway_keys.is_empty(),
         req,
         next,
     )

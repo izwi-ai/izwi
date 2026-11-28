@@ -17,6 +17,7 @@ test-support = ["dep:tempfile"]
 anyhow = { workspace = true }
 dirs = { workspace = true }
 izwi-hooks = { path = "../izwi-hooks" }
+serde_json = { workspace = true }
 sea-orm = { workspace = true, features = [
     "macros",
     "runtime-tokio",

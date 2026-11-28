@@ -606,6 +606,16 @@ pub async fn validate_provider_managed_schema(db: &DatabaseConnection) -> anyhow
         }
     }
 
+    // Every first-party record names its tenant (migration 21).
+    for table in crate::migrator::RECORD_TENANT_SCOPE_TABLES {
+        let columns = load_table_columns(db, table)
+            .await
+            .with_context(|| format!("Failed to inspect enterprise table {table}"))?;
+        if !columns.is_empty() && !columns.contains("tenant_scope") {
+            missing_columns.push(format!("{table}.tenant_scope"));
+        }
+    }
+
     for index in REQUIRED_UNIQUE_INDEXES {
         let columns = load_unique_index_columns(db, index.table, index.name)
             .await
