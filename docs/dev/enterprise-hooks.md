@@ -57,7 +57,7 @@ The policy request's `metadata`, and the metadata of both request-end events, ca
 | Key | Value |
 |---|---|
 | `route` | The route template (`/v1/admin/models/{variant}/load`), or `unmatched` for a request no route matched. |
-| `route_class` | `inference`, `data`, `model_admin`, `metrics` or `public`. |
+| `route_group` | `inference`, `data`, `model_admin`, `metrics` or `public`. |
 
 The request-end events also carry:
 
@@ -71,8 +71,8 @@ The request-end events also carry:
 
 The audit outcome is `Failure` exactly when `error_type` is present.
 
-`route_class` comes from the route template and method alone
-(`crates/izwi-gateway/src/api/route_class.rs`): health detail and metrics are `metrics`; everything under
+`route_group` comes from the route template and method alone
+(`crates/izwi-gateway/src/api/route_group.rs`): health detail and metrics are `metrics`; everything under
 `/v1/admin` is `model_admin`; probes, the API description, the UI and unmatched requests are `public`; WebSockets
 and requests that create work are `inference`; reading, writing and deleting stored records, voices, files and
 settings are `data`.
@@ -88,7 +88,7 @@ A WebSocket's request is not over when its `101` is written. For `/v1/realtime`,
   `websocket_session`), all with the request's correlation id.
 
 A hook that frees a concurrency slot on `http_request` therefore holds the slot for as long as the socket is
-open. The session-end events carry `method`, `path`, `route`, `route_class`, `remote_addr` and:
+open. The session-end events carry `method`, `path`, `route`, `route_group`, `remote_addr` and:
 
 | Key | Value |
 |---|---|

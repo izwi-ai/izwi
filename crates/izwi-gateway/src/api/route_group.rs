@@ -1,13 +1,13 @@
-//! What kind of route a request matched, as the enterprise hooks are told
-//! it (`route_class`). The class comes from the route template and method
-//! alone, so a hook can scope a key to a class without keeping a table of
+//! Which group of routes a request matched, as the enterprise hooks are told
+//! it (`route_group`). The group comes from the route template and method
+//! alone, so a hook can scope a key to a group without keeping a table of
 //! this server's routes.
 
 use axum::http::Method;
 
-/// The class of a route.
+/// The group of a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RouteClass {
+pub enum RouteGroup {
     /// Runs a model: speech, transcription, chat, realtime, batch creation.
     Inference,
     /// Reads, writes or deletes stored records, voices, files and settings.
@@ -20,7 +20,7 @@ pub enum RouteClass {
     Public,
 }
 
-impl RouteClass {
+impl RouteGroup {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Inference => "inference",
@@ -114,8 +114,8 @@ mod tests {
 
     #[test]
     fn routes_are_classified_by_template_and_method() {
-        use RouteClass::*;
-        let cases: &[(&str, Option<&str>, RouteClass)] = &[
+        use RouteGroup::*;
+        let cases: &[(&str, Option<&str>, RouteGroup)] = &[
             ("GET", None, Public),
             ("GET", Some("/livez"), Public),
             ("GET", Some("/openapi.json"), Public),
@@ -161,7 +161,7 @@ mod tests {
         for (method, template, expected) in cases {
             let method: Method = method.parse().unwrap();
             assert_eq!(
-                RouteClass::of(&method, *template),
+                RouteGroup::of(&method, *template),
                 *expected,
                 "{method} {template:?}"
             );

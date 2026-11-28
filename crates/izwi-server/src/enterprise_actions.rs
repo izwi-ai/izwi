@@ -297,7 +297,7 @@ fn hook_failure(hook: &str, error: HookError) -> ApiError {
         HookError::Denied(reason) => ApiError::forbidden(reason),
         HookError::Invalid(reason) => ApiError::bad_request(reason),
         HookError::NotFound(_) | HookError::Failed(_) => {
-            ApiError::internal(format!("The enterprise {hook} hook failed"))
+            ApiError::service_unavailable(format!("The enterprise {hook} hook is unavailable"))
         }
     }
 }
@@ -495,6 +495,7 @@ const RECORD_ROUTES: &[(&str, &str)] = &[
     ("/voice/sessions", "voice_session"),
     ("/voice/observations", "voice_observation"),
     ("/voice/profile", "voice_profile"),
+    ("/onboarding", "onboarding_state"),
     ("/studio/projects", "studio_project"),
     ("/studio/folders", "studio_folder"),
     ("/files", "file"),

@@ -50,7 +50,7 @@ async fn session_end(recorder: &RecordingHooks, route: &'static str) -> AuditEve
     let ended = recorder.audit_where(session_end_on(route)).await;
     assert_eq!(ended.category, AuditCategory::Inference, "{route}");
     assert_eq!(ended.action, EnterpriseAction::Inference, "{route}");
-    assert_eq!(ended.metadata["route_class"], "inference", "{route}");
+    assert_eq!(ended.metadata["route_group"], "inference", "{route}");
     assert!(ended.metadata["duration_ms"].parse::<u64>().is_ok());
     assert!(ended.metadata.contains_key("audio_seconds_out"), "{route}");
     assert_eq!(

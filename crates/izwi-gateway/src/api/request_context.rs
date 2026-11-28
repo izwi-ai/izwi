@@ -1,11 +1,11 @@
-#[path = "route_class.rs"]
-mod route_class;
+#[path = "route_group.rs"]
+mod route_group;
 #[path = "speech_admission.rs"]
 mod speech_admission;
 #[path = "websocket_session.rs"]
 mod websocket_session;
 
-pub use route_class::RouteClass;
+pub use route_group::RouteGroup;
 pub use websocket_session::WebSocketSession;
 
 use axum::extract::Request;
@@ -650,7 +650,7 @@ pub async fn attach_enterprise_request_context_with_hooks(
 #[derive(Clone, Debug)]
 struct RouteInfo {
     template: Option<String>,
-    class: RouteClass,
+    group: RouteGroup,
 }
 
 impl RouteInfo {
@@ -660,8 +660,8 @@ impl RouteInfo {
             .extensions()
             .get::<MatchedPath>()
             .map(|matched| matched.as_str().to_string());
-        let class = RouteClass::of(req.method(), template.as_deref());
-        Self { template, class }
+        let group = RouteGroup::of(req.method(), template.as_deref());
+        Self { template, group }
     }
 
     fn write(&self, metadata: &mut HookMetadata) {
@@ -671,7 +671,7 @@ impl RouteInfo {
                 .clone()
                 .unwrap_or_else(|| UNMATCHED_ROUTE.to_string()),
         );
-        metadata.insert("route_class".to_string(), self.class.as_str().to_string());
+        metadata.insert("route_group".to_string(), self.group.as_str().to_string());
     }
 
     fn metadata(&self) -> HookMetadata {
@@ -1483,7 +1483,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_events_carry_latency_route_class_error_type_and_peer() {
+    async fn request_events_carry_latency_route_group_error_type_and_peer() {
         let (app, recorder) = recorded_app(get(|| async {
             tokio::time::sleep(Duration::from_millis(30)).await;
             (StatusCode::SERVICE_UNAVAILABLE, "busy")
@@ -1505,7 +1505,7 @@ mod tests {
 
         let authorization = &recorder.authorizations()[0];
         assert_eq!(authorization.metadata["route"], "/v1/things/{thing_id}");
-        assert_eq!(authorization.metadata["route_class"], "data");
+        assert_eq!(authorization.metadata["route_group"], "data");
         assert_eq!(
             authorization
                 .request
@@ -1525,7 +1525,7 @@ mod tests {
         for metadata in [&audit.metadata, &event.attributes] {
             assert_eq!(metadata["route"], "/v1/things/{thing_id}");
             assert_eq!(metadata["path"], "/v1/things/42");
-            assert_eq!(metadata["route_class"], "data");
+            assert_eq!(metadata["route_group"], "data");
             assert_eq!(metadata["status"], "503");
             assert_eq!(metadata["error_type"], "unavailable");
             assert_eq!(metadata["remote_addr"], "10.1.2.3");
@@ -1555,7 +1555,7 @@ mod tests {
             .audit_where(|event| request_event(event) && event.metadata["status"] == "404")
             .await;
         assert_eq!(missing.metadata["route"], "unmatched");
-        assert_eq!(missing.metadata["route_class"], "public");
+        assert_eq!(missing.metadata["route_group"], "public");
         assert_eq!(missing.metadata["error_type"], "not_found");
     }
 
