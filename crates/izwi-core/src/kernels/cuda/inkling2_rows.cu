@@ -163,29 +163,55 @@ struct IrStates {
 
 // Depth-residual read of row r: each state's row RMS-normalised (eps), the
 // scores of the `queries` rows against them times `scale`, a softmax over
-// the states per query, and out[r, q] = sum_s weight[s, q] * normed_s.
-// Grid (rows), 256 threads; states <= 16, queries <= 4.
+// the states per query, and out[r, q] = sum_s weight[s, q] * normed_s. One
+// pass over the states gathers every state's sum of squares and its dot
+// products with the queries (each warp's xor butterfly, then the warps in
+// order after one barrier); a score is the normalising factor times the dot
+// product of the raw row. Grid (rows), 256 threads; states <= 16, queries
+// <= 4.
+#define IR_DEPTH_SUMS (IR_MAX_STATES * (1 + IR_MAX_QUERIES))
 extern "C" __global__ void ink_depth_read(IrStates states, int count,
                                           const float* __restrict__ queries, int n_queries,
                                           float* __restrict__ out, int hidden, float eps,
                                           float scale) {
-  __shared__ float shared[32];
+  __shared__ float sums[8][IR_DEPTH_SUMS];
   __shared__ float inv[IR_MAX_STATES];
   __shared__ float weights[IR_MAX_STATES * IR_MAX_QUERIES];
   const int r = (int)blockIdx.x;
+  const int lane = (int)(threadIdx.x & 31u), warp = (int)(threadIdx.x >> 5);
+  const int per = 1 + n_queries;
   for (int s = 0; s < count; ++s) {
     const float* row = states.rows[s] + (int64_t)r * states.strides[s];
-    float squares = 0.0f;
-    for (int i = (int)threadIdx.x; i < hidden; i += (int)blockDim.x) squares = fmaf(row[i], row[i], squares);
-    const float factor = 1.0f / sqrtf(ir_block_sum(squares, shared) / (float)hidden + eps);
-    for (int q = 0; q < n_queries; ++q) {
-      const float* query = queries + (int64_t)q * hidden;
-      float dot = 0.0f;
-      for (int i = (int)threadIdx.x; i < hidden; i += (int)blockDim.x) dot = fmaf(row[i] * factor, query[i], dot);
-      const float score = ir_block_sum(dot, shared) * scale;
-      if (threadIdx.x == 0) weights[s * IR_MAX_QUERIES + q] = score;
+    float part[1 + IR_MAX_QUERIES] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = (int)threadIdx.x; i < hidden; i += (int)blockDim.x) {
+      const float v = row[i];
+      part[0] = fmaf(v, v, part[0]);
+#pragma unroll
+      for (int q = 0; q < IR_MAX_QUERIES; ++q) {
+        if (q < n_queries) part[1 + q] = fmaf(v, queries[(int64_t)q * hidden + i], part[1 + q]);
+      }
     }
-    if (threadIdx.x == 0) inv[s] = factor;
+#pragma unroll
+    for (int k = 0; k < 1 + IR_MAX_QUERIES; ++k) {
+      if (k < per) {
+        const float total = ir_warp_sum(part[k]);
+        if (lane == 0) sums[warp][s * per + k] = total;
+      }
+    }
+  }
+  __syncthreads();
+  const int warps = (int)((blockDim.x + 31u) >> 5);
+  if ((int)threadIdx.x < count) {
+    const int s = (int)threadIdx.x;
+    float squares = 0.0f;
+    for (int w = 0; w < warps; ++w) squares += sums[w][s * per];
+    const float factor = 1.0f / sqrtf(squares / (float)hidden + eps);
+    inv[s] = factor;
+    for (int q = 0; q < n_queries; ++q) {
+      float dot = 0.0f;
+      for (int w = 0; w < warps; ++w) dot += sums[w][s * per + 1 + q];
+      weights[s * IR_MAX_QUERIES + q] = dot * factor * scale;
+    }
   }
   __syncthreads();
   if (threadIdx.x < (unsigned)n_queries) {
@@ -217,22 +243,24 @@ extern "C" __global__ void ink_depth_read(IrStates states, int count,
   }
 }
 
-// A loop message gate of row r: g = down . [norm(hidden), norm(message)]
-// (rank `rank`), out = (hidden - tanh(forget . g) * hidden) + tanh(gain . g)
-// * message. `down` is [2 * hidden, rank], `forget` and `gain` [rank,
-// hidden] (the composed form's transposed weights). Grid (rows), 256
-// threads; rank <= 256 and divides 256.
-extern "C" __global__ void ink_message_gate(const float* __restrict__ hidden, int hidden_stride,
-                                            const float* __restrict__ message, int message_stride,
-                                            const float* __restrict__ down,
-                                            const float* __restrict__ forget,
-                                            const float* __restrict__ gain,
-                                            float* __restrict__ out, int width, int rank,
-                                            float eps) {
+// A loop message gate of row r, in two launches so that the gate's weights
+// are read by many blocks: g = down . [norm(hidden), norm(message)] (rank
+// `rank`), out = (hidden - tanh(forget . g) * hidden) + tanh(gain . g) *
+// message. `down` is [2 * hidden, rank], `forget` and `gain` [rank, hidden]
+// (the composed form's transposed weights).
+#define IR_GATE_SLICES 8
+
+// Partial g of each of IR_GATE_SLICES slices of the joined input:
+// partials[r, slice, j]. Block (r, slice), 256 threads; rank <= 256 divides
+// 256. Each block takes both norms over the whole rows itself.
+extern "C" __global__ void ink_message_gate_low(const float* __restrict__ hidden, int hidden_stride,
+                                                const float* __restrict__ message, int message_stride,
+                                                const float* __restrict__ down,
+                                                float* __restrict__ partials, int width, int rank,
+                                                float eps) {
   __shared__ float shared[32];
-  __shared__ float low[IR_MAX_RANK];
   __shared__ float parts[256];
-  const int r = (int)blockIdx.x;
+  const int r = (int)blockIdx.x, slice = (int)blockIdx.y;
   const float* h = hidden + (int64_t)r * hidden_stride;
   const float* m = message + (int64_t)r * message_stride;
   float hs = 0.0f, ms = 0.0f;
@@ -242,36 +270,57 @@ extern "C" __global__ void ink_message_gate(const float* __restrict__ hidden, in
   }
   const float hn = 1.0f / sqrtf(ir_block_sum(hs, shared) / (float)width + eps);
   const float mn = 1.0f / sqrtf(ir_block_sum(ms, shared) / (float)width + eps);
-  // low[j] in `slices` interleaved parts over the joined input, then summed
-  // in slice order.
-  const int slices = (int)blockDim.x / rank;
-  const int j = (int)threadIdx.x % rank, slice = (int)threadIdx.x / rank;
+  // The slice's inputs in `lanes_per_output` interleaved parts, summed in
+  // part order.
+  const int joined = 2 * width;
+  const int span = (joined + IR_GATE_SLICES - 1) / IR_GATE_SLICES;
+  const int begin = slice * span, end = min(begin + span, joined);
+  const int lanes_per_output = (int)blockDim.x / rank;
+  const int j = (int)threadIdx.x % rank, sub = (int)threadIdx.x / rank;
   float part = 0.0f;
-  if (slice < slices) {
-    for (int k = slice; k < 2 * width; k += slices) {
-      const float in = k < width ? h[k] * hn : m[k - width] * mn;
-      part = fmaf(in, down[(int64_t)k * rank + j], part);
-    }
+  for (int k = begin + sub; k < end; k += lanes_per_output) {
+    const float in = k < width ? h[k] * hn : m[k - width] * mn;
+    part = fmaf(in, down[(int64_t)k * rank + j], part);
   }
   parts[threadIdx.x] = part;
   __syncthreads();
   if ((int)threadIdx.x < rank) {
     float sum = 0.0f;
-    for (int p = 0; p < slices; ++p) sum += parts[p * rank + threadIdx.x];
+    for (int p = 0; p < lanes_per_output; ++p) sum += parts[p * rank + threadIdx.x];
+    partials[((int64_t)r * IR_GATE_SLICES + slice) * rank + threadIdx.x] = sum;
+  }
+}
+
+// out for 256 channels of row r: g from the slices' partials in slice
+// order, then the gate. Grid (rows, ceil(width / 256)), 256 threads.
+extern "C" __global__ void ink_message_gate_out(const float* __restrict__ hidden, int hidden_stride,
+                                                const float* __restrict__ message, int message_stride,
+                                                const float* __restrict__ forget,
+                                                const float* __restrict__ gain,
+                                                const float* __restrict__ partials,
+                                                float* __restrict__ out, int width, int rank) {
+  __shared__ float low[IR_MAX_RANK];
+  const int r = (int)blockIdx.x;
+  if ((int)threadIdx.x < rank) {
+    float sum = 0.0f;
+    for (int slice = 0; slice < IR_GATE_SLICES; ++slice) {
+      sum += partials[((int64_t)r * IR_GATE_SLICES + slice) * rank + threadIdx.x];
+    }
     low[threadIdx.x] = sum;
   }
   __syncthreads();
-  float* o = out + (int64_t)r * width;
-  for (int i = (int)threadIdx.x; i < width; i += (int)blockDim.x) {
-    float f = 0.0f, g = 0.0f;
-    for (int k = 0; k < rank; ++k) {
-      f = fmaf(low[k], forget[(int64_t)k * width + i], f);
-      g = fmaf(low[k], gain[(int64_t)k * width + i], g);
-    }
-    f = tanhf(f);
-    g = tanhf(g);
-    o[i] = (h[i] - f * h[i]) + g * m[i];
+  const int i = (int)(blockIdx.y * blockDim.x + threadIdx.x);
+  if (i >= width) return;
+  const float* h = hidden + (int64_t)r * hidden_stride;
+  const float* m = message + (int64_t)r * message_stride;
+  float f = 0.0f, g = 0.0f;
+  for (int k = 0; k < rank; ++k) {
+    f = fmaf(low[k], forget[(int64_t)k * width + i], f);
+    g = fmaf(low[k], gain[(int64_t)k * width + i], g);
   }
+  f = tanhf(f);
+  g = tanhf(g);
+  out[(int64_t)r * width + i] = (h[i] - f * h[i]) + g * m[i];
 }
 
 // Relative-bias profiles: per row r and head h, y = x[r, h] * scale[h]

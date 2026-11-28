@@ -423,6 +423,8 @@ mod cuda_impl {
 
     const MODULE: &str = "izwi_inkling2_rows";
     const THREADS: u32 = 256;
+    /// Slices of a message gate's joined input (`IR_GATE_SLICES`).
+    const GATE_SLICES: usize = 8;
 
     /// The elements of `tensor` from its first through `extent` of them.
     fn view<'a>(storage: &'a Storage, tensor: &Tensor, extent: usize) -> Result<CudaView<'a, f32>> {
@@ -736,25 +738,43 @@ mod cuda_impl {
         let dv = view(&ds, down, 2 * width * rank)?;
         let fv = view(&fs, forget, rank * width)?;
         let gv = view(&gs, gain, rank * width)?;
-        // SAFETY: the kernel writes every element of every row.
+        // SAFETY: the first kernel writes every row's partials of every
+        // slice, the second every element of every row.
+        let partials = unsafe { device.alloc::<f32>(rows * GATE_SLICES * rank)? };
         let out = unsafe { device.alloc::<f32>(rows * width)? };
-        let function = device.get_or_load_custom_func(
-            "ink_message_gate",
-            MODULE,
-            super::super::cuda::cuda_ptx_inkling2_rows(),
-        )?;
-        let mut builder = function.builder();
+        let ptx = super::super::cuda::cuda_ptx_inkling2_rows();
+        let (stride_h, stride_m) = (
+            int(hidden_stride, "hidden stride")?,
+            int(message_stride, "message stride")?,
+        );
+        let (width_i, rank_i) = (int(width, "width")?, int(rank, "rank")?);
+        let low = device.get_or_load_custom_func("ink_message_gate_low", MODULE, ptx)?;
+        let mut builder = low.builder();
         builder.arg(&hv);
-        candle_core::builder_arg!(builder, int(hidden_stride, "hidden stride")?);
+        candle_core::builder_arg!(builder, stride_h);
         builder.arg(&mv);
-        candle_core::builder_arg!(builder, int(message_stride, "message stride")?);
+        candle_core::builder_arg!(builder, stride_m);
         builder.arg(&dv);
+        builder.arg(&partials);
+        candle_core::builder_arg!(builder, width_i, rank_i, eps);
+        // SAFETY: argument order matches `ink_message_gate_low`.
+        unsafe { builder.launch(config(grid(rows, "rows")?, GATE_SLICES as u32)) }.w()?;
+        drop(builder);
+        let gate = device.get_or_load_custom_func("ink_message_gate_out", MODULE, ptx)?;
+        let mut builder = gate.builder();
+        builder.arg(&hv);
+        candle_core::builder_arg!(builder, stride_h);
+        builder.arg(&mv);
+        candle_core::builder_arg!(builder, stride_m);
         builder.arg(&fv);
         builder.arg(&gv);
+        builder.arg(&partials);
         builder.arg(&out);
-        candle_core::builder_arg!(builder, int(width, "width")?, int(rank, "rank")?, eps);
-        // SAFETY: argument order matches `ink_message_gate`.
-        unsafe { builder.launch(config(grid(rows, "rows")?, 1)) }.w()?;
+        candle_core::builder_arg!(builder, width_i, rank_i);
+        let blocks = grid(width.div_ceil(THREADS as usize), "channels")?;
+        // SAFETY: argument order matches `ink_message_gate_out`; it reads the
+        // partials the launch before it wrote on the same stream.
+        unsafe { builder.launch(config(grid(rows, "rows")?, blocks)) }.w()?;
         Ok(wrap(out, device, rows * width))
     }
 
