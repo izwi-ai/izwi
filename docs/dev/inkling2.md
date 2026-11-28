@@ -139,7 +139,16 @@ The served path is the composed trunk on every backend:
 - rows of a continuous batch run in one pass where the fused attention
   kernel serves them (see Batched decode rows), else one after another.
 
-Not implemented yet: fused convolution kernels.
+On CUDA the trunk's row operations run as one kernel each
+(`kernels::inkling2_rows`): the RMS norms, the L2 clips (the query clip also
+applies its per-head scale and the position scale and writes the queries
+head-major), the static and dynamic short convolutions (which also write
+the extended input the next history is cut from), the depth-residual reads,
+the loop's message gates (up to 16 rows; longer spans keep the matrix
+products) and the relative-bias profiles. A row's arithmetic does not depend
+on the other rows of the call. Each kernel has a CUDA test against the
+composed form, which runs on the CPU and Metal and when
+`IZWI_INKLING2_FUSED_ROWS=off`; the diagnostics report `row_kernels`.
 
 ## Whole-step CUDA graphs
 

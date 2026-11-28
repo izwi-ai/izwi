@@ -3654,6 +3654,12 @@ pub(crate) fn cuda_ptx_moe_packed() -> &'static str {
     cuda_ptx::MOE_PACKED
 }
 
+/// The PTX of `kernels/cuda/inkling2_rows.cu` (`kernels::inkling2_rows`).
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_ptx_inkling2_rows() -> &'static str {
+    cuda_ptx::INKLING2_ROWS
+}
+
 /// The PTX of `kernels/cuda/paged_bias_sink.cu` (`kernels::paged_bias_sink`).
 #[cfg(feature = "cuda")]
 pub(crate) fn cuda_ptx_paged_bias_sink() -> &'static str {

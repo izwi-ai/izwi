@@ -45,11 +45,34 @@ use super::experts::Inkling2Moe;
 use super::precision::{self, Projection};
 use crate::error::{Error, Result};
 use crate::kernels::cuda::stretch_graphs::{StepRun, StretchGraphs};
+use crate::kernels::inkling2_rows;
 
 /// Epsilon of the gain-free RMS norms that take none from the config (the
 /// depth-residual and message reads).
 const DEPTH_NORM_EPS: f64 = 1e-6;
 const L2_CLIP_EPS: f32 = 1e-6;
+
+/// Turns the CUDA row kernels off: `off`; on when unset.
+pub const FUSED_ROWS_ENV: &str = "IZWI_INKLING2_FUSED_ROWS";
+
+/// Whether the trunk's row operations (norms, clips, short convolutions,
+/// depth-residual reads, message gates, relative-bias profiles) take the
+/// CUDA row kernels (`kernels::inkling2_rows`), one launch each, where they
+/// serve the operands. The composed form runs elsewhere and is the kernels'
+/// reference.
+pub fn fused_rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::env::value(FUSED_ROWS_ENV)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .is_some_and(|value| matches!(value.as_str(), "off" | "0" | "false"))
+    })
+}
+
+/// Most rows a message gate takes through its row kernel. Each row reads
+/// the gate's whole down projection, so a prefill span runs the composed
+/// matrix products instead.
+const FUSED_GATE_ROWS: usize = 16;
 
 /// A pure stage: through the step's graphs when it has them, else as is.
 fn stage(
@@ -70,17 +93,33 @@ fn trunk_error(message: impl std::fmt::Display) -> Error {
 
 /// `x * rsqrt(mean(x^2) + eps)` over the last dimension.
 fn unweighted_rms_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
+    if fused_rows_on() {
+        if let Some(out) = inkling2_rows::rms_rows(x, None, eps)? {
+            return Ok(out);
+        }
+    }
     let scale = (x.sqr()?.mean_keepdim(D::Minus1)? + eps)?.sqrt()?.recip()?;
     Ok(x.broadcast_mul(&scale)?)
 }
 
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    if fused_rows_on() {
+        if let Some(out) = inkling2_rows::rms_rows(x, Some(weight), eps)? {
+            return Ok(out);
+        }
+    }
     Ok(unweighted_rms_norm(x, eps)?.broadcast_mul(weight)?)
 }
 
 /// Scales each vector (last dimension) down to `threshold` when its L2 norm
 /// is larger.
 fn l2_clip(x: &Tensor, threshold: f64) -> Result<Tensor> {
+    if fused_rows_on() {
+        let width = x.dim(D::Minus1)?;
+        if let Some(out) = inkling2_rows::l2_clip_rows(x, 1, width, None, None, threshold, false)? {
+            return Ok(out.reshape(x.dims())?);
+        }
+    }
     let norm = x.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?;
     let factor = ((norm + L2_CLIP_EPS as f64)?.recip()? * threshold)?.minimum(1.0f32)?;
     Ok(x.broadcast_mul(&factor)?)
@@ -93,6 +132,14 @@ fn l2_clip(x: &Tensor, threshold: f64) -> Result<Tensor> {
 /// Returns `[seq, n, hidden]`. Keys and values are the RMS-normalised states.
 fn depth_read(queries: &Tensor, states: &[Tensor], partial: &Tensor) -> Result<Tensor> {
     let hidden = partial.dim(D::Minus1)?;
+    if fused_rows_on() {
+        let all = states.iter().chain([partial]).collect::<Vec<_>>();
+        if let Some(out) =
+            inkling2_rows::depth_read(queries, &all, DEPTH_NORM_EPS, (hidden as f64).powf(-0.5))?
+        {
+            return Ok(out);
+        }
+    }
     let mut stacked = states.to_vec();
     stacked.push(partial.clone());
     let stacked = unweighted_rms_norm(&Tensor::stack(&stacked, 1)?, DEPTH_NORM_EPS)?;
@@ -187,6 +234,12 @@ fn history_after(extended: &Tensor, consumed: usize, kernel: usize) -> Result<Te
 /// Returns the output and the extended input (`[history, x]`), from which
 /// [`history_after`] gives the history at any point of the pass.
 fn short_conv(x: &Tensor, conv: &ConvTaps, history: &Tensor) -> Result<(Tensor, Tensor)> {
+    let norm = ((conv.kernel + 1) as f64).powf(-0.5);
+    if fused_rows_on() {
+        if let Some(done) = inkling2_rows::short_conv(x, history, &conv.taps, norm)? {
+            return Ok(done);
+        }
+    }
     let extended = Extended::new(history, x)?;
     let mut out = x.clone();
     for tap in 0..conv.kernel {
@@ -195,10 +248,7 @@ fn short_conv(x: &Tensor, conv: &ConvTaps, history: &Tensor) -> Result<(Tensor, 
                 .at(tap)?
                 .broadcast_mul(&conv.taps.narrow(0, tap, 1)?)?)?;
     }
-    Ok((
-        (out * ((conv.kernel + 1) as f64).powf(-0.5))?,
-        extended.tensor,
-    ))
+    Ok(((out * norm)?, extended.tensor))
 }
 
 /// Key or value convolution of a full-attention layer: static taps plus
@@ -241,11 +291,22 @@ impl DynamicConv {
     fn forward(&self, x: &Tensor, input: &Tensor, history: &Tensor) -> Result<(Tensor, Tensor)> {
         let (seq, channels) = x.dims2()?;
         let head_dim = channels / self.heads;
+        let norm = ((2 * self.kernel + 1) as f64).powf(-0.5);
+        let dynamic = self.projection.forward(input)?;
+        if fused_rows_on() {
+            if let Some(done) = inkling2_rows::dynamic_conv(
+                x,
+                history,
+                &self.static_taps,
+                &dynamic,
+                self.heads,
+                norm,
+            )? {
+                return Ok(done);
+            }
+        }
         let extended = Extended::new(history, x)?;
-        let dynamic = self
-            .projection
-            .forward(input)?
-            .reshape((seq, self.heads, self.kernel))?;
+        let dynamic = dynamic.reshape((seq, self.heads, self.kernel))?;
         let mut out = x.clone();
         for lag in 0..self.kernel {
             let per_head = dynamic
@@ -255,10 +316,7 @@ impl DynamicConv {
             let weights = per_head.broadcast_add(&self.static_taps.narrow(0, lag, 1)?)?;
             out = (out + (extended.at(self.kernel - 1 - lag)? * weights)?)?;
         }
-        Ok((
-            (out * ((2 * self.kernel + 1) as f64).powf(-0.5))?,
-            extended.tensor,
-        ))
+        Ok(((out * norm)?, extended.tensor))
     }
 }
 
@@ -312,6 +370,18 @@ impl MessageGate {
     }
 
     fn forward(&self, hidden: &Tensor, message: &Tensor, eps: f64) -> Result<Tensor> {
+        if fused_rows_on() && hidden.dim(0)? <= FUSED_GATE_ROWS {
+            if let Some(out) = inkling2_rows::message_gate(
+                hidden,
+                message,
+                &self.down,
+                &self.forget,
+                &self.gain,
+                eps,
+            )? {
+                return Ok(out);
+            }
+        }
         let joined = Tensor::cat(
             &[
                 unweighted_rms_norm(hidden, eps)?,
@@ -1172,15 +1242,34 @@ impl Inkling2Trunk {
         };
         let full = layer.kind == Inkling2LayerKind::Full;
 
-        let mut queries = layer
-            .query_proj
-            .forward(&query_input)?
-            .reshape((seq, g.heads, g.head_dim))?
-            .broadcast_mul(&layer.query_scale)?;
-        queries = l2_clip(&queries, c.qk_l2_clip_threshold)?;
-        if full {
-            queries = queries.broadcast_mul(log_scale)?;
-        }
+        let projected = layer.query_proj.forward(&query_input)?;
+        // `[heads, seq, head_dim]`.
+        let fused_queries = if fused_rows_on() {
+            inkling2_rows::l2_clip_rows(
+                &projected,
+                g.heads,
+                g.head_dim,
+                Some(&layer.query_scale),
+                full.then_some(log_scale),
+                c.qk_l2_clip_threshold,
+                true,
+            )?
+        } else {
+            None
+        };
+        let queries = match fused_queries {
+            Some(queries) => queries,
+            None => {
+                let mut queries = projected
+                    .reshape((seq, g.heads, g.head_dim))?
+                    .broadcast_mul(&layer.query_scale)?;
+                queries = l2_clip(&queries, c.qk_l2_clip_threshold)?;
+                if full {
+                    queries = queries.broadcast_mul(log_scale)?;
+                }
+                queries.transpose(0, 1)?.contiguous()?
+            }
+        };
 
         let keys = layer.key_proj.forward(&key_input)?;
         let values = layer.value_proj.forward(&value_input)?;
@@ -1203,19 +1292,35 @@ impl Inkling2Trunk {
             c.rms_norm_eps,
         )?;
 
-        let mut relative = layer
-            .rel_proj
-            .forward(&query_input)?
-            .reshape((seq, g.heads, c.d_rel))?
-            .broadcast_mul(&layer.rel_scale)?;
-        relative = l2_clip(&relative, c.rel_l2_clip_threshold)?;
-        if full {
-            relative = relative.broadcast_mul(log_scale)?;
-        }
-        let profiles = relative
-            .broadcast_matmul(&layer.rel_bank)?
-            .transpose(0, 1)?
-            .contiguous()?;
+        let relative = layer.rel_proj.forward(&query_input)?;
+        let fused_profiles = if fused_rows_on() {
+            inkling2_rows::rel_profiles(
+                &relative,
+                g.heads,
+                &layer.rel_scale,
+                full.then_some(log_scale),
+                &layer.rel_bank,
+                c.rel_l2_clip_threshold,
+            )?
+        } else {
+            None
+        };
+        let profiles = match fused_profiles {
+            Some(profiles) => profiles,
+            None => {
+                let mut relative = relative
+                    .reshape((seq, g.heads, c.d_rel))?
+                    .broadcast_mul(&layer.rel_scale)?;
+                relative = l2_clip(&relative, c.rel_l2_clip_threshold)?;
+                if full {
+                    relative = relative.broadcast_mul(log_scale)?;
+                }
+                relative
+                    .broadcast_matmul(&layer.rel_bank)?
+                    .transpose(0, 1)?
+                    .contiguous()?
+            }
+        };
         // One extra logit per query whose value is zero.
         let sinks = layer
             .sink_proj
@@ -1225,7 +1330,7 @@ impl Inkling2Trunk {
             .contiguous()?;
         let gate = sigmoid(&layer.output_gate.forward(&query_input)?)?;
         Ok(vec![
-            queries.transpose(0, 1)?.contiguous()?,
+            queries,
             profiles,
             sinks,
             keys.contiguous()?,

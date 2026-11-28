@@ -991,6 +991,8 @@ impl Inkling2ChatModel {
                     .map(|vision| format!("{:?}", vision.projection_dtype())),
             },
             "max_context_tokens": self.max_context_tokens,
+            "row_kernels": self.device_kind() == BackendKind::Cuda
+                && super::trunk::fused_rows_on(),
             "step_graphs": match &self.step_graph {
                 Ok(graph) => graph.diagnostics(),
                 Err(reason) => serde_json::json!({ "off": reason }),

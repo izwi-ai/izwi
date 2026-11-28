@@ -1115,6 +1115,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Selects Inkling 2's attention core for decode steps and spans of up to 16 tokens: auto (the fused paged kernel with position bias and sink on Metal and CUDA once it passes its load-time check, composed from gathered keys and values on the CPU), on (the fused kernel wherever it passes), or off (always composed). Wider prefill spans are always composed.",
     ),
     CoreEnvVar::new(
+        "IZWI_INKLING2_FUSED_ROWS",
+        Choice,
+        "on",
+        Load,
+        "Inkling 2's CUDA row kernels: RMS norms, L2 clips, the short convolutions, the depth-residual reads, the loop's message gates (up to 16 rows) and the relative-bias profiles, one launch each instead of several composed tensor operations: on or off. Off CUDA the composed form runs.",
+    ),
+    CoreEnvVar::new(
         "IZWI_INKLING2_MOE_BACKEND",
         Choice,
         "auto",

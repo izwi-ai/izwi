@@ -17,6 +17,7 @@ pub mod depthwise_conv;
 pub mod f16_weight_linear;
 pub mod greedy;
 pub mod grouped_gemm;
+pub mod inkling2_rows;
 pub(crate) mod lfm_shortconv_step;
 pub mod mamba2;
 pub mod metal;
