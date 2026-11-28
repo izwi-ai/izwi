@@ -6168,6 +6168,7 @@ mod tests {
             ModelFamily::Qwen38Chat,
             ModelFamily::Lfm2Chat,
             ModelFamily::Lfm3Chat,
+            ModelFamily::Inkling2Chat,
             ModelFamily::Qwen3Asr,
             ModelFamily::VibeVoiceAsr,
             ModelFamily::ParakeetAsr,
@@ -6190,7 +6191,6 @@ mod tests {
         for family in [
             ModelFamily::Qwen3Chat,
             ModelFamily::Gemma3Chat,
-            ModelFamily::Inkling2Chat,
             ModelFamily::NemotronTranscribeAsr,
             ModelFamily::Lfm25Audio,
             ModelFamily::Lfm3Audio,
