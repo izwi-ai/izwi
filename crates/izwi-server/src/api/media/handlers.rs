@@ -1,10 +1,11 @@
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{header, StatusCode},
     response::Response,
     Json,
 };
+use izwi_hooks::HookMetadata;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path as FsPath, PathBuf},
@@ -13,13 +14,17 @@ use std::{
 
 use crate::api::audio_payload::decode_base64_media_payload;
 use crate::api::openai::audio::resolve_audio_upload_limit_bytes;
+use crate::api::request_context::RequestContext;
+use crate::batch_runtime::types::MediaAsset;
 use crate::error::{ApiError, ApiJson};
 use crate::media_ingest::{
     AudioIngestPolicy, CanonicalAudioProfile, MediaIngestError, MediaIngestRequest,
+    MEDIA_UPLOAD_ROUTE,
 };
-use crate::persistence::MediaStorageError;
+use crate::persistence::{tenant_media_metadata, MediaStorageError};
 use crate::state::AppState;
 use crate::storage_layout;
+use crate::tenancy::{self, RecordScope};
 
 #[derive(Debug, Deserialize)]
 pub struct ListMediaQuery {
@@ -72,12 +77,35 @@ pub struct DeleteMediaResponse {
     pub deleted: bool,
 }
 
+/// An admin lists every object under the local media root. Anyone else
+/// lists their own `/v1/media` uploads, from the database, whatever the
+/// media provider.
 pub async fn list_media(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(query): Query<ListMediaQuery>,
 ) -> Result<Json<ListMediaResponse>, ApiError> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    if !ctx.is_admin() {
+        let uploads = state
+            .batch_runtime_store
+            .list_media_assets_by_route(&ctx.tenant_scope(), MEDIA_UPLOAD_ROUTE, limit)
+            .await
+            .map_err(|err| ApiError::internal(format!("Failed listing media: {err}")))?;
+        let media = uploads
+            .into_iter()
+            .map(|upload| MediaObjectSummary {
+                url: media_url(&upload.storage_key),
+                path: upload.storage_key,
+                content_type: upload.content_type,
+                size_bytes: upload.size_bytes,
+                modified_at: Some(upload.created_at),
+            })
+            .collect();
+        return Ok(Json(ListMediaResponse { media }));
+    }
     let media_root = listable_media_root(&state)?;
-    let media = list_local_media_files(&media_root, query.limit.unwrap_or(100).clamp(1, 500))
+    let media = list_local_media_files(&media_root, limit)
         .map_err(|err| ApiError::internal(format!("Failed listing media files: {err}")))?;
     Ok(Json(ListMediaResponse { media }))
 }
@@ -100,6 +128,7 @@ fn listable_media_root(state: &AppState) -> Result<PathBuf, ApiError> {
 
 pub async fn create_media(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<UploadMediaRequest>,
 ) -> Result<Json<UploadMediaResponse>, ApiError> {
     let raw_data = req
@@ -134,7 +163,8 @@ pub async fn create_media(
                 filename: filename.clone(),
                 namespace,
                 record_id,
-                route: "/v1/media".to_string(),
+                route: MEDIA_UPLOAD_ROUTE.to_string(),
+                tenant: tenancy::owner(&ctx),
             },
             AudioIngestPolicy::media_upload(resolve_audio_upload_limit_bytes()),
             CanonicalAudioProfile::SpeechRecognition16KhzMonoWav,
@@ -170,6 +200,7 @@ pub async fn create_media(
 
 pub async fn get_media(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(path): Path<String>,
 ) -> Result<Response, ApiError> {
     let trimmed = path.trim();
@@ -177,9 +208,15 @@ pub async fn get_media(
         return Err(ApiError::bad_request("Media path cannot be empty"));
     }
 
+    let metadata = match reachable_media(&state, &ctx, trimmed).await? {
+        Reach::Upload(upload) | Reach::Admin(Some(upload)) => {
+            tenant_media_metadata(&upload.tenant_scope)
+        }
+        Reach::Admin(None) => HookMetadata::new(),
+    };
     let stored = state
         .media_ingest
-        .read_object(trimmed)
+        .read_object(trimmed, metadata)
         .await
         .map_err(map_media_error)?;
     let content_type = normalize_content_type(&stored.metadata.content_type)
@@ -235,6 +272,7 @@ fn renders_inline(content_type: &str) -> bool {
 
 pub async fn delete_media(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(path): Path<String>,
 ) -> Result<Json<DeleteMediaResponse>, ApiError> {
     let trimmed = path.trim();
@@ -242,21 +280,84 @@ pub async fn delete_media(
         return Err(ApiError::bad_request("Media path cannot be empty"));
     }
 
-    state
-        .media_ingest
-        .read_object(trimmed)
-        .await
-        .map_err(map_media_error)?;
-    state
-        .media_ingest
-        .delete_object(trimmed)
-        .await
-        .map_err(map_media_error)?;
+    match reachable_media(&state, &ctx, trimmed).await? {
+        // An upload goes with its row, so its owner no longer lists it.
+        // The row is hidden only once the object is gone; a failed delete
+        // leaves both for a retry.
+        Reach::Upload(upload) => {
+            state
+                .media_ingest
+                .delete_object(trimmed, tenant_media_metadata(&upload.tenant_scope))
+                .await
+                .map_err(map_media_error)?;
+            state
+                .batch_runtime_store
+                .tombstone_media_asset(&upload.id)
+                .await
+                .map_err(|err| ApiError::internal(format!("Failed deleting media: {err}")))?;
+        }
+        Reach::Admin(row) => {
+            let metadata = row
+                .map(|row| tenant_media_metadata(&row.tenant_scope))
+                .unwrap_or_default();
+            state
+                .media_ingest
+                .read_object(trimmed, metadata.clone())
+                .await
+                .map_err(map_media_error)?;
+            state
+                .media_ingest
+                .delete_object(trimmed, metadata)
+                .await
+                .map_err(map_media_error)?;
+        }
+    }
 
     Ok(Json(DeleteMediaResponse {
         path: trimmed.to_string(),
         deleted: true,
     }))
+}
+
+/// What a caller may do with the object at a `/v1/media` key.
+enum Reach {
+    /// A `/v1/media` upload in the caller's reach (its own, or anyone's for
+    /// an admin).
+    Upload(MediaAsset),
+    /// Any other key, which only an admin reaches, with the object's media
+    /// row if it has one.
+    Admin(Option<MediaAsset>),
+}
+
+/// Whether the caller reaches the object at `key`. A non-admin reaches
+/// only its own `/v1/media` uploads: every other key (another tenant's
+/// upload, a `/v1/files` artifact, a record's audio, which has its own
+/// route) answers the same `404` as a missing object.
+async fn reachable_media(
+    state: &AppState,
+    ctx: &RequestContext,
+    key: &str,
+) -> Result<Reach, ApiError> {
+    let row = state
+        .batch_runtime_store
+        .get_media_asset_by_storage_key(key, &RecordScope::reachable(ctx))
+        .await
+        .map_err(|err| ApiError::internal(format!("Failed reading media: {err}")))?;
+    match row {
+        Some(row) if is_media_upload(&row) => Ok(Reach::Upload(row)),
+        row if ctx.is_admin() => Ok(Reach::Admin(row)),
+        _ => Err(ApiError::not_found("Media file not found")),
+    }
+}
+
+/// Whether `asset` is the row of a `/v1/media` upload (its original or its
+/// canonical copy).
+fn is_media_upload(asset: &MediaAsset) -> bool {
+    asset
+        .metadata_json
+        .get("route")
+        .and_then(|route| route.as_str())
+        == Some(MEDIA_UPLOAD_ROUTE)
 }
 
 fn map_media_error(err: impl Into<anyhow::Error>) -> ApiError {

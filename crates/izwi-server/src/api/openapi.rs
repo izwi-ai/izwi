@@ -1027,7 +1027,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Media",
         "List media",
-        "List media objects when the server is using local media storage. Provider-backed storage may return 501 if listing is unavailable.",
+        "List the caller's own media uploads. An admin lists every object under the local media root instead; provider-backed storage returns 501 to an admin.",
         media_list_response(),
     );
     add_operation(
@@ -1045,7 +1045,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Media",
         "Download media",
-        "Fetch persisted local media by catch-all relative path. The path may contain slashes.",
+        "Fetch persisted media by catch-all relative path. The path may contain slashes. A caller reaches only its own uploads (404 otherwise); an admin reaches any path.",
         &[(
             "path",
             "Catch-all relative media path, including nested segments",
@@ -1058,7 +1058,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "delete",
         "Media",
         "Delete media",
-        "Delete a persisted local media object by catch-all relative path.",
+        "Delete a persisted media object by catch-all relative path. A caller deletes only its own uploads (404 otherwise); an admin deletes any path.",
         &[(
             "path",
             "Catch-all relative media path, including nested segments",

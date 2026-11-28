@@ -685,9 +685,9 @@ impl BatchRuntimeStore {
                 INSERT INTO text_assets (
                     id, created_at, updated_at, raw_text, normalized_text,
                     language_hint, character_count, sha256, safety_status,
-                    retention_policy, structure_json
+                    retention_policy, structure_json, tenant_scope
                 )
-                VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 "#,
                 vec![
                     text.id.into(),
@@ -700,6 +700,7 @@ impl BatchRuntimeStore {
                     text.asset.safety_status.into(),
                     text.asset.retention_policy.into(),
                     json_to_db_string(&text.asset.structure_json, "{}")?.into(),
+                    text.asset.tenant_scope.as_str().into(),
                 ],
             )?)
             .await

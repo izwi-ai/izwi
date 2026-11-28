@@ -24,6 +24,7 @@ use crate::diarization_store::{
 };
 use crate::error::{core_api_error, ApiError, ApiJson};
 use crate::state::AppState;
+use crate::tenancy;
 use izwi_core::{
     parse_model_variant, resolve_diarization_asr_model_variant, resolve_diarization_llm_variant,
     resolve_diarization_model_variant, resolve_diarization_model_variant_strict,
@@ -248,7 +249,8 @@ pub async fn rerun_record(
         .ok_or_else(|| ApiError::not_found("Diarization audio not found"))?;
 
     let mut rerun_request = build_rerun_create_request(&source_record, source_audio, req);
-    let placeholder = create_pending_record(&state, &mut rerun_request).await?;
+    let placeholder =
+        create_pending_record(&state, &mut rerun_request, &tenancy::owner(&ctx)).await?;
     spawn_diarization_processing_task(
         state.clone(),
         state.request_timeout_secs,
@@ -315,7 +317,7 @@ pub async fn create_record(
         ));
     }
 
-    let placeholder = create_pending_record(&state, &mut parsed).await?;
+    let placeholder = create_pending_record(&state, &mut parsed, &tenancy::owner(&ctx)).await?;
     spawn_diarization_processing_task(
         state.clone(),
         state.request_timeout_secs,
@@ -367,6 +369,7 @@ pub async fn regenerate_summary(
 async fn create_pending_record(
     state: &AppState,
     parsed: &mut ParsedDiarizationCreateRequest,
+    owner: &izwi_hooks::TenantScope,
 ) -> Result<DiarizationRecord, ApiError> {
     reject_granite_diarization_model(parsed.model_id.as_deref())?;
     validate_diarization_model_id(parsed.model_id.as_deref())?;
@@ -380,44 +383,47 @@ async fn create_pending_record(
 
     state
         .diarization_store
-        .create_record(NewDiarizationRecord {
-            model_id: parsed.model_id.clone(),
-            asr_model_id: parsed.asr_model_id.clone(),
-            aligner_model_id: parsed.aligner_model_id.clone(),
-            llm_model_id: parsed.llm_model_id.clone(),
-            processing_status: DiarizationProcessingStatus::Pending,
-            processing_error: None,
-            min_speakers: parsed.min_speakers,
-            max_speakers: parsed.max_speakers,
-            min_speech_duration_ms: parsed.min_speech_duration_ms,
-            min_silence_duration_ms: parsed.min_silence_duration_ms,
-            language: parsed.language.clone(),
-            vad_gate: parsed.vad_gate,
-            processing_time_ms: 0.0,
-            duration_secs: None,
-            rtf: None,
-            speaker_count: 0,
-            alignment_coverage: None,
-            unattributed_words: 0,
-            asr_text: String::new(),
-            raw_transcript: String::new(),
-            transcript: String::new(),
-            summary_status: DiarizationSummaryStatus::NotRequested,
-            summary_model_id: None,
-            summary_text: None,
-            summary_error: None,
-            summary_updated_at: None,
-            segments: Vec::new(),
-            words: Vec::new(),
-            utterances: Vec::new(),
-            speaker_name_overrides: BTreeMap::new(),
-            audio_mime_type: resolve_source_audio_mime_type(
-                parsed.audio_mime_type.as_deref(),
-                parsed.audio_filename.as_deref(),
-            ),
-            audio_filename: parsed.audio_filename.clone(),
-            audio_bytes: std::mem::take(&mut parsed.audio_bytes),
-        })
+        .create_record(
+            NewDiarizationRecord {
+                model_id: parsed.model_id.clone(),
+                asr_model_id: parsed.asr_model_id.clone(),
+                aligner_model_id: parsed.aligner_model_id.clone(),
+                llm_model_id: parsed.llm_model_id.clone(),
+                processing_status: DiarizationProcessingStatus::Pending,
+                processing_error: None,
+                min_speakers: parsed.min_speakers,
+                max_speakers: parsed.max_speakers,
+                min_speech_duration_ms: parsed.min_speech_duration_ms,
+                min_silence_duration_ms: parsed.min_silence_duration_ms,
+                language: parsed.language.clone(),
+                vad_gate: parsed.vad_gate,
+                processing_time_ms: 0.0,
+                duration_secs: None,
+                rtf: None,
+                speaker_count: 0,
+                alignment_coverage: None,
+                unattributed_words: 0,
+                asr_text: String::new(),
+                raw_transcript: String::new(),
+                transcript: String::new(),
+                summary_status: DiarizationSummaryStatus::NotRequested,
+                summary_model_id: None,
+                summary_text: None,
+                summary_error: None,
+                summary_updated_at: None,
+                segments: Vec::new(),
+                words: Vec::new(),
+                utterances: Vec::new(),
+                speaker_name_overrides: BTreeMap::new(),
+                audio_mime_type: resolve_source_audio_mime_type(
+                    parsed.audio_mime_type.as_deref(),
+                    parsed.audio_filename.as_deref(),
+                ),
+                audio_filename: parsed.audio_filename.clone(),
+                audio_bytes: std::mem::take(&mut parsed.audio_bytes),
+            },
+            owner,
+        )
         .await
         .map_err(map_store_error)
 }
@@ -1642,7 +1648,13 @@ mod tests {
         let run = |mut parsed: ParsedDiarizationCreateRequest| {
             let state = state.clone();
             async move {
-                let record = create_pending_record(&state, &mut parsed).await.unwrap();
+                let record = create_pending_record(
+                    &state,
+                    &mut parsed,
+                    &izwi_hooks::TenantScope::anonymous(),
+                )
+                .await
+                .unwrap();
                 assert!(parsed.audio_bytes.is_empty(), "the store owns the upload");
                 spawn_diarization_processing_task(
                     state.clone(),

@@ -65,11 +65,12 @@ macro_rules! select_media_assets {
             "content_type, filename, size_bytes, sha256, duration_secs, sample_rate_hz, ",
             "channel_count, peak_amplitude, rms_amplitude, source_asset_id, ",
             "canonical_profile_version, scan_status, retention_policy, deleted_at, ",
-            "metadata_json",
+            "metadata_json, tenant_scope",
             " FROM media_assets"
         )
     };
 }
+pub(super) use select_media_assets;
 
 macro_rules! select_provider_write_reservations {
     () => {
@@ -237,6 +238,7 @@ pub(super) fn map_media_asset(row: &QueryResult) -> anyhow::Result<MediaAsset> {
         retention_policy: col(row, "retention_policy")?,
         deleted_at: opt_i64_to_u64(col(row, "deleted_at")?)?,
         metadata_json: parse_json_value(col::<String>(row, "metadata_json")?, json!({})),
+        tenant_scope: col(row, "tenant_scope")?,
     })
 }
 

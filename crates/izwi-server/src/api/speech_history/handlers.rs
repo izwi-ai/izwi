@@ -55,6 +55,7 @@ use crate::media_ingest::{
     AudioIngestPolicy, CanonicalAudioProfile, ExistingAudioIngestRequest, MediaIngestError,
     MediaIngestRequest, MediaIngestResult,
 };
+use crate::persistence::tenant_media_metadata;
 use crate::speech_history_store::{
     CompleteSpeechHistoryRecord, NewSpeechHistoryRecord, SpeechHistoryListFilter,
     SpeechHistoryProcessingStatus, SpeechHistoryRecord, SpeechHistoryRecordListCursor,
@@ -62,7 +63,7 @@ use crate::speech_history_store::{
     StoredSpeechAudio,
 };
 use crate::state::AppState;
-use crate::tenancy::RecordScope;
+use crate::tenancy::{self, RecordScope};
 use izwi_core::audio::{inspect_audio_bytes, AudioEncoder, AudioFormat};
 #[cfg(test)]
 use izwi_core::runtime_models::architectures::vibevoice::tts::vibevoice_tts_auto_max_frames_for_text;
@@ -72,7 +73,7 @@ use izwi_core::{
     parse_tts_model_variant, AudioChunk, GenerationConfig, GenerationRequest, ModelVariant,
     TtsStopReason, WorkloadClass,
 };
-use izwi_hooks::Principal;
+use izwi_hooks::{HookMetadata, Principal, TenantScope};
 
 const HISTORY_LIST_LIMIT: usize = 200;
 const STREAM_CLIENT_DISCONNECTED_MESSAGE: &str = "Streaming client disconnected before completion";
@@ -1027,6 +1028,7 @@ async fn create_record(
             model_id.as_str(),
             input_text.as_str(),
             &req,
+            &tenancy::owner(&ctx),
         )
         .await
         {
@@ -1342,31 +1344,35 @@ async fn create_pending_record(
     model_id: &str,
     input_text: &str,
     req: &CreateSpeechHistoryRecordRequest,
+    owner: &TenantScope,
 ) -> Result<SpeechHistoryRecord, ApiError> {
     state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: None,
-            route_kind,
-            processing_status: SpeechHistoryProcessingStatus::Pending,
-            processing_error: None,
-            model_id: Some(model_id.to_string()),
-            speaker: req.speaker.clone(),
-            language: req.language.clone(),
-            saved_voice_id: req.saved_voice_id.clone(),
-            speed: req.speed.map(f64::from),
-            input_text: input_text.to_string(),
-            voice_description: req.voice_description.clone(),
-            reference_text: req.reference_text.clone(),
-            generation_time_ms: 0.0,
-            audio_duration_secs: None,
-            rtf: None,
-            tokens_generated: None,
-            audio_mime_type: AudioEncoder::content_type(AudioFormat::Wav).to_string(),
-            audio_filename: Some(default_audio_filename(route_kind, "wav")),
-            audio_bytes: Vec::new(),
-            take: record_take_inputs(model_id, req),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: None,
+                route_kind,
+                processing_status: SpeechHistoryProcessingStatus::Pending,
+                processing_error: None,
+                model_id: Some(model_id.to_string()),
+                speaker: req.speaker.clone(),
+                language: req.language.clone(),
+                saved_voice_id: req.saved_voice_id.clone(),
+                speed: req.speed.map(f64::from),
+                input_text: input_text.to_string(),
+                voice_description: req.voice_description.clone(),
+                reference_text: req.reference_text.clone(),
+                generation_time_ms: 0.0,
+                audio_duration_secs: None,
+                rtf: None,
+                tokens_generated: None,
+                audio_mime_type: AudioEncoder::content_type(AudioFormat::Wav).to_string(),
+                audio_filename: Some(default_audio_filename(route_kind, "wav")),
+                audio_bytes: Vec::new(),
+                take: record_take_inputs(model_id, req),
+            },
+            owner,
+        )
         .await
         .map_err(map_store_error)
 }
@@ -1391,6 +1397,7 @@ async fn ingest_batch_reference_audio(
     reference_audio: Option<&str>,
     saved_voice_id: Option<&str>,
     voices: &RecordScope,
+    owner: &TenantScope,
 ) -> Result<Option<MediaIngestResult>, ApiError> {
     let Some(reference_audio) = reference_audio else {
         return Ok(None);
@@ -1416,6 +1423,8 @@ async fn ingest_batch_reference_audio(
                     filename: saved_audio.audio_filename,
                     record_id: placeholder.id.clone(),
                     route: route_kind.as_db_value().to_string(),
+                    // The recording is the voice owner's, shared or not.
+                    tenant_scope: saved_audio.tenant_scope,
                 },
                 policy,
                 profile,
@@ -1440,6 +1449,7 @@ async fn ingest_batch_reference_audio(
                 namespace: "tts_reference".to_string(),
                 record_id: placeholder.id.clone(),
                 route: route_kind.as_db_value().to_string(),
+                tenant: owner.clone(),
             },
             policy,
             profile,
@@ -1466,6 +1476,7 @@ async fn enqueue_batch_speech_job(
         .preflight_speech_admission(tenant_key)
         .await
         .map_err(map_store_error)?;
+    let owner = TenantScope::from_key(tenant_key);
     let reference_ingest = ingest_batch_reference_audio(
         state,
         placeholder,
@@ -1473,6 +1484,7 @@ async fn enqueue_batch_speech_job(
         req.reference_audio.as_deref(),
         req.saved_voice_id.as_deref(),
         voices,
+        &owner,
     )
     .await?;
     // Each dialogue reference is its own pair of input artifacts, numbered
@@ -1486,6 +1498,7 @@ async fn enqueue_batch_speech_job(
             reference.audio.as_deref(),
             reference.saved_voice_id.as_deref(),
             voices,
+            &owner,
         )
         .await?
         .ok_or_else(|| ApiError::internal("A dialogue reference reached enqueue without audio"))?;
@@ -1600,6 +1613,7 @@ async fn enqueue_batch_speech_job(
                         "source": "tts_input",
                         "route_record_id": placeholder.id.clone()
                     }),
+                    tenant_scope: owner.clone(),
                 },
             }),
             artifacts,
@@ -1936,7 +1950,7 @@ async fn hydrate_batch_reference_audio(
         })?;
         let stored = state
             .media_ingest
-            .read_object(storage_key)
+            .read_object(storage_key, HookMetadata::new())
             .await
             .context("Failed to read canonical TTS reference artifact")?;
         if let Some(expected) = artifact.sha256.as_deref() {
@@ -1976,6 +1990,7 @@ async fn publish_speech_audio_runtime_artifact(
     record_id: &str,
     completion: &CompleteSpeechHistoryRecord,
     attempt: Option<&StageExecutionContext>,
+    owner: &TenantScope,
 ) -> anyhow::Result<(crate::batch_runtime::types::RuntimeArtifact, String)> {
     let inspection = inspect_audio_bytes(completion.audio_bytes.as_slice())
         .context("Failed to inspect generated speech audio")?;
@@ -1987,6 +2002,7 @@ async fn publish_speech_audio_runtime_artifact(
             &completion.audio_mime_type,
             &completion.audio_bytes,
             route_kind.as_db_value(),
+            owner,
         )
         .await
         .context("Failed to persist generated speech output")?;
@@ -2013,12 +2029,16 @@ async fn publish_speech_audio_runtime_artifact(
                 "route_record_id": record_id,
                 "route_kind": route_kind.as_db_value()
             }),
+            tenant_scope: owner.as_str().to_string(),
         })
         .await
     {
         Ok(asset) => asset,
         Err(err) => {
-            let _ = state.media_ingest.delete_object(&storage_key).await;
+            let _ = state
+                .media_ingest
+                .delete_object(&storage_key, tenant_media_metadata(owner.as_str()))
+                .await;
             return Err(err);
         }
     };
@@ -2219,6 +2239,8 @@ async fn synthesize_record_internal(
             .map_err(|err| ApiError::internal(err.to_string()))?;
     }
 
+    // The record and its audio are the tenant's whose request this is.
+    let owner = TenantScope::from_key(tenant_key);
     if let Some(record_id) = target_record_id {
         let mut completion = CompleteSpeechHistoryRecord {
             stop_reason: stop_reason.map(|reason| reason.as_str().to_string()),
@@ -2249,6 +2271,7 @@ async fn synthesize_record_internal(
                     &record_id,
                     &completion,
                     attempt,
+                    &owner,
                 )
                 .await
                 .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -2272,13 +2295,14 @@ async fn synthesize_record_internal(
                         record_id,
                         projection_attempt,
                         completion,
+                        &owner,
                     )
                     .await
             }
             None => {
                 state
                     .speech_history_store
-                    .complete_record(route_kind, record_id, completion)
+                    .complete_record(route_kind, record_id, completion, &owner)
                     .await
             }
         }
@@ -2289,28 +2313,31 @@ async fn synthesize_record_internal(
 
     state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: stop_reason.map(|reason| reason.as_str().to_string()),
-            route_kind,
-            processing_status: SpeechHistoryProcessingStatus::Ready,
-            processing_error: None,
-            model_id: Some(model_id),
-            speaker: req.speaker,
-            language: req.language,
-            saved_voice_id: req.saved_voice_id,
-            speed: req.speed.map(f64::from),
-            input_text,
-            voice_description: req.voice_description,
-            reference_text: req.reference_text,
-            generation_time_ms: output.total_time_ms as f64,
-            audio_duration_secs: Some(output.duration_secs() as f64),
-            rtf: Some(output.rtf() as f64),
-            tokens_generated: Some(output.total_tokens),
-            audio_mime_type: AudioEncoder::content_type(AudioFormat::Wav).to_string(),
-            audio_filename: Some(default_audio_filename(route_kind, "wav")),
-            audio_bytes: encoded_audio,
-            take: Default::default(),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: stop_reason.map(|reason| reason.as_str().to_string()),
+                route_kind,
+                processing_status: SpeechHistoryProcessingStatus::Ready,
+                processing_error: None,
+                model_id: Some(model_id),
+                speaker: req.speaker,
+                language: req.language,
+                saved_voice_id: req.saved_voice_id,
+                speed: req.speed.map(f64::from),
+                input_text,
+                voice_description: req.voice_description,
+                reference_text: req.reference_text,
+                generation_time_ms: output.total_time_ms as f64,
+                audio_duration_secs: Some(output.duration_secs() as f64),
+                rtf: Some(output.rtf() as f64),
+                tokens_generated: Some(output.total_tokens),
+                audio_mime_type: AudioEncoder::content_type(AudioFormat::Wav).to_string(),
+                audio_filename: Some(default_audio_filename(route_kind, "wav")),
+                audio_bytes: encoded_audio,
+                take: Default::default(),
+            },
+            &owner,
+        )
         .await
         .map_err(map_store_error)
         .map(|record| (record, None, stop_reason))
@@ -2791,6 +2818,7 @@ async fn stream_record_creation(
                                 preexisting_audio_storage_path: None,
                                 generated_codes_json: None,
                             },
+                            &TenantScope::from_key(tenant_key),
                         )
                         .await;
 

@@ -1770,7 +1770,10 @@ async fn previous_take_refusals_come_before_any_load() {
     ] {
         ids.push(
             store
-                .create_record(record(route_kind, model, status))
+                .create_record(
+                    record(route_kind, model, status),
+                    &izwi_hooks::TenantScope::anonymous(),
+                )
                 .await
                 .unwrap()
                 .id,

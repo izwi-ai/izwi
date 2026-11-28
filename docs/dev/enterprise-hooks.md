@@ -257,6 +257,10 @@ On those routes `DELETE` (and `POST .../bulk-delete`) is a delete; a `GET` endin
 resource has no `id`). Creating and updating records is not governed yet, and
 `DataGovernanceDecision::retain_for_days` is not read.
 
+Every object the server writes through the media storage provider names the tenant scope that owns it in
+`MediaWriteRequest.metadata["tenant_id"]`. Reads and deletes name it the same way wherever the server knows the
+owner (`/v1/media`, `/v1/files`, saved voices and consents, and cleanups of objects it just wrote).
+
 ## What the hooks do not see yet
 
 - Tool calls (built-in, MCP, Realtime approvals): `AgentToolPolicy` is not called.

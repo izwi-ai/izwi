@@ -1,7 +1,7 @@
 //! Persistent speech generation history storage backed by SQLite.
 
 use anyhow::{anyhow, Context};
-use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider};
+use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider, TenantScope};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryResult, Set,
@@ -16,7 +16,9 @@ use crate::{
     entity::{speech_history_records, RuntimeProjectionAttempt},
     ids::new_uuid,
     node_identity::{NodeIdentity, RecoveryScope},
-    persistence::{delete_media_object, persist_audio_object, read_media_object},
+    persistence::{
+        delete_media_object, persist_audio_object, read_media_object, tenant_media_metadata,
+    },
 };
 
 /// Incremental mono PCM16 WAV spool. Drop removes partial output on any failure,
@@ -718,7 +720,7 @@ impl SpeechHistoryStore {
         };
         let audio_bytes = match &location.reference {
             SpeechAudioReference::LegacyPath(path) => {
-                read_media_object(&self.media_storage, path)
+                read_media_object(&self.media_storage, path, HookMetadata::new())
                     .await
                     .context("Failed to read speech history media")?
                     .bytes
@@ -755,11 +757,13 @@ impl SpeechHistoryStore {
             return Ok(None);
         };
         let audio = match &location.reference {
-            SpeechAudioReference::LegacyPath(path) => {
-                crate::persistence::read_media_stream(&self.media_storage, path)
-                    .await
-                    .context("Failed to read speech history media")?
-            }
+            SpeechAudioReference::LegacyPath(path) => crate::persistence::read_media_stream(
+                &self.media_storage,
+                path,
+                HookMetadata::new(),
+            )
+            .await
+            .context("Failed to read speech history media")?,
             SpeechAudioReference::Opaque { id, tenant } => {
                 let artifact = self
                     .artifact_store
@@ -795,9 +799,11 @@ impl SpeechHistoryStore {
         }))
     }
 
+    /// Stores `record` and its audio, as `owner`'s.
     pub async fn create_record(
         &self,
         record: NewSpeechHistoryRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<SpeechHistoryRecord> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
@@ -841,7 +847,7 @@ impl SpeechHistoryStore {
         }
 
         let audio_storage_path = if has_audio_payload {
-            let mut metadata = HookMetadata::new();
+            let mut metadata = tenant_media_metadata(owner.as_str());
             metadata.insert(
                 "route_kind".to_string(),
                 route_kind.as_db_value().to_string(),
@@ -899,7 +905,12 @@ impl SpeechHistoryStore {
             .await
         {
             if let Some(path) = audio_storage_path.as_deref() {
-                let _ = delete_media_object(&self.media_storage, Some(path)).await;
+                let _ = delete_media_object(
+                    &self.media_storage,
+                    Some(path),
+                    tenant_media_metadata(owner.as_str()),
+                )
+                .await;
             }
             return Err(err).context("Failed to insert speech history record");
         }
@@ -1111,13 +1122,16 @@ impl SpeechHistoryStore {
         fetch_record_without_audio(db, route_kind, &record_id).await
     }
 
+    /// Completes `owner`'s record `record_id`; audio it stores is
+    /// `owner`'s.
     pub async fn complete_record(
         &self,
         route_kind: SpeechRouteKind,
         record_id: String,
         record: CompleteSpeechHistoryRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<Option<SpeechHistoryRecord>> {
-        self.complete_record_inner(route_kind, record_id, None, record)
+        self.complete_record_inner(route_kind, record_id, None, record, owner)
             .await
     }
 
@@ -1127,9 +1141,10 @@ impl SpeechHistoryStore {
         record_id: String,
         attempt: &RuntimeProjectionAttempt,
         record: CompleteSpeechHistoryRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<Option<SpeechHistoryRecord>> {
         validate_runtime_projection_attempt(attempt)?;
-        self.complete_record_inner(route_kind, record_id, Some(attempt), record)
+        self.complete_record_inner(route_kind, record_id, Some(attempt), record, owner)
             .await
     }
 
@@ -1139,6 +1154,7 @@ impl SpeechHistoryStore {
         record_id: String,
         attempt: Option<&RuntimeProjectionAttempt>,
         record: CompleteSpeechHistoryRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<Option<SpeechHistoryRecord>> {
         let db = self.db.connection().await?;
         let model_id = sanitize_optional_text(record.model_id.as_deref(), 160);
@@ -1177,7 +1193,7 @@ impl SpeechHistoryStore {
             "Speech history completion requires exactly one audio source"
         );
 
-        let mut metadata = HookMetadata::new();
+        let mut metadata = tenant_media_metadata(owner.as_str());
         metadata.insert(
             "route_kind".to_string(),
             route_kind.as_db_value().to_string(),
@@ -1323,6 +1339,7 @@ impl SpeechHistoryStore {
                     let _ = delete_media_object(
                         &self.media_storage,
                         Some(next_audio_storage_path.as_str()),
+                        tenant_media_metadata(owner.as_str()),
                     )
                     .await;
                 }
@@ -1335,6 +1352,7 @@ impl SpeechHistoryStore {
                 let _ = delete_media_object(
                     &self.media_storage,
                     Some(next_audio_storage_path.as_str()),
+                    tenant_media_metadata(owner.as_str()),
                 )
                 .await;
             }
@@ -1344,7 +1362,12 @@ impl SpeechHistoryStore {
         if let Some(previous_path) = previous_audio_storage_path
             .filter(|previous_path| previous_path != &next_audio_storage_path)
         {
-            let _ = delete_media_object(&self.media_storage, Some(previous_path.as_str())).await;
+            let _ = delete_media_object(
+                &self.media_storage,
+                Some(previous_path.as_str()),
+                tenant_media_metadata(owner.as_str()),
+            )
+            .await;
         }
 
         fetch_record_without_audio(db, route_kind, &record_id).await
@@ -1381,7 +1404,12 @@ impl SpeechHistoryStore {
             .context("Failed to delete speech history record")?;
 
         if result.rows_affected > 0 {
-            delete_media_object(&self.media_storage, audio_storage_path.as_deref()).await?;
+            delete_media_object(
+                &self.media_storage,
+                audio_storage_path.as_deref(),
+                HookMetadata::new(),
+            )
+            .await?;
         }
 
         Ok(result.rows_affected > 0)
@@ -1929,11 +1957,14 @@ mod tests {
         let _guard = env_lock();
         let (_temp, store) = setup_store();
         let pending = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Pending,
-                audio_bytes: Vec::new(),
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Pending,
+                    audio_bytes: Vec::new(),
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .unwrap();
         let emitted: Vec<u8> = [i16::MIN, -1, 0, 1, i16::MAX]
@@ -1960,6 +1991,7 @@ mod tests {
                 SpeechRouteKind::TextToSpeech,
                 pending.id.clone(),
                 completed_record(wav.bytes),
+                &TenantScope::anonymous(),
             )
             .await
             .unwrap()
@@ -2048,7 +2080,10 @@ mod tests {
             },
         ];
         for record in records {
-            store.create_record(record).await.expect("record");
+            store
+                .create_record(record, &TenantScope::anonymous())
+                .await
+                .expect("record");
         }
         let list = |filter: SpeechHistoryListFilter| {
             let store = store.clone();
@@ -2121,12 +2156,15 @@ mod tests {
         assert_eq!(built_in.total, 2);
         // A take from a voice description is one of the user's own voices.
         store
-            .create_record(NewSpeechHistoryRecord {
-                input_text: "Designed line".to_string(),
-                speaker: None,
-                voice_description: Some("A warm, low narrator".to_string()),
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    input_text: "Designed line".to_string(),
+                    speaker: None,
+                    voice_description: Some("A warm, low narrator".to_string()),
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("designed record");
         let mine = list(SpeechHistoryListFilter {
@@ -2298,10 +2336,13 @@ mod tests {
         let _guard = env_lock();
         let (_temp, store) = setup_store();
         let created = store
-            .create_record(NewSpeechHistoryRecord {
-                stop_reason: Some("length".to_string()),
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    stop_reason: Some("length".to_string()),
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("record should create");
         assert_eq!(created.stop_reason.as_deref(), Some("length"));
@@ -2323,7 +2364,7 @@ mod tests {
         let _guard = env_lock();
         let (_temp, store) = setup_store();
         let plain = store
-            .create_record(ready_record())
+            .create_record(ready_record(), &TenantScope::anonymous())
             .await
             .expect("record should create");
         let plain_json = serde_json::to_value(&plain).unwrap();
@@ -2348,16 +2389,19 @@ mod tests {
             },
         ];
         let pending = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Pending,
-                audio_bytes: Vec::new(),
-                take: SpeechTakeInputs {
-                    references: Some(references.clone()),
-                    seed: Some(u64::MAX),
-                    parent_take_id: Some(plain.id.clone()),
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Pending,
+                    audio_bytes: Vec::new(),
+                    take: SpeechTakeInputs {
+                        references: Some(references.clone()),
+                        seed: Some(u64::MAX),
+                        parent_take_id: Some(plain.id.clone()),
+                    },
+                    ..ready_record()
                 },
-                ..ready_record()
-            })
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("pending take should create");
         assert_eq!(pending.references.as_ref(), Some(&references));
@@ -2383,6 +2427,7 @@ mod tests {
                     generated_codes_json: Some(r#"{"version":1}"#.into()),
                     ..completed_record(vec![1, 2, 3])
                 },
+                &TenantScope::anonymous(),
             )
             .await
             .unwrap()
@@ -2423,7 +2468,7 @@ mod tests {
         let (_temp, store) = setup_store();
 
         let created = store
-            .create_record(ready_record())
+            .create_record(ready_record(), &TenantScope::anonymous())
             .await
             .expect("record should create");
         assert_eq!(
@@ -2481,12 +2526,15 @@ mod tests {
         let (_temp, store) = setup_store();
 
         let pending = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Pending,
-                audio_bytes: Vec::new(),
-                audio_filename: None,
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Pending,
+                    audio_bytes: Vec::new(),
+                    audio_filename: None,
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("pending record should create");
         assert!(store
@@ -2519,6 +2567,7 @@ mod tests {
                     preexisting_audio_storage_path: None,
                     generated_codes_json: None,
                 },
+                &TenantScope::anonymous(),
             )
             .await
             .expect("record should complete")
@@ -2545,12 +2594,15 @@ mod tests {
         let (_temp, store) = setup_store();
 
         let pending = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Pending,
-                audio_bytes: Vec::new(),
-                audio_filename: None,
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Pending,
+                    audio_bytes: Vec::new(),
+                    audio_filename: None,
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("pending record should create");
         let audio_bytes = vec![8, 9, 10];
@@ -2575,6 +2627,7 @@ mod tests {
                 SpeechRouteKind::TextToSpeech,
                 pending.id.clone(),
                 completion,
+                &TenantScope::anonymous(),
             )
             .await
             .expect("record completion should succeed")
@@ -2608,12 +2661,15 @@ mod tests {
         let _guard = env_lock();
         let (_temp, store) = setup_store();
         let pending = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Pending,
-                audio_bytes: Vec::new(),
-                audio_filename: None,
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Pending,
+                    audio_bytes: Vec::new(),
+                    audio_filename: None,
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .unwrap();
         let tenant = ArtifactTenant::parse("tenant-opaque-history").unwrap();
@@ -2653,12 +2709,15 @@ mod tests {
         .await
         .unwrap();
         let second = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Pending,
-                audio_bytes: Vec::new(),
-                audio_filename: None,
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Pending,
+                    audio_bytes: Vec::new(),
+                    audio_filename: None,
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .unwrap();
         assert!(db
@@ -2764,6 +2823,7 @@ mod tests {
                 SpeechRouteKind::TextToSpeech,
                 pending.id.clone(),
                 completed_record(vec![1, 2, 3]),
+                &TenantScope::anonymous(),
             )
             .await
             .is_err());
@@ -2784,12 +2844,15 @@ mod tests {
         let (temp, store) = setup_store();
         let media_dir = temp.path().join("media");
         let pending = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Pending,
-                audio_bytes: Vec::new(),
-                audio_filename: None,
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Pending,
+                    audio_bytes: Vec::new(),
+                    audio_filename: None,
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("pending record");
         let (runtime, attempt) =
@@ -2808,6 +2871,7 @@ mod tests {
                 pending.id.clone(),
                 &stale,
                 completed_record(vec![1, 2, 3]),
+                &TenantScope::anonymous(),
             )
             .await
             .expect("stale completion should be ignored")
@@ -2829,6 +2893,7 @@ mod tests {
                 pending.id.clone(),
                 &attempt,
                 completed_record(vec![8, 9]),
+                &TenantScope::anonymous(),
             )
             .await
             .expect("active completion")
@@ -2891,12 +2956,15 @@ mod tests {
         let (temp, store) = setup_store();
         let media_dir = temp.path().join("media");
         let pending = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Pending,
-                audio_bytes: Vec::new(),
-                audio_filename: None,
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Pending,
+                    audio_bytes: Vec::new(),
+                    audio_filename: None,
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("pending record");
         let (runtime, attempt) =
@@ -2924,6 +2992,7 @@ mod tests {
                 pending.id.clone(),
                 &attempt,
                 completed_record(vec![4, 5, 6]),
+                &TenantScope::anonymous(),
             )
             .await
             .expect("cancelled completion should be ignored")
@@ -2961,9 +3030,18 @@ mod tests {
             audio_filename: None,
             ..ready_record()
         };
-        let a_stream = node_a.create_record(streaming()).await.expect("A");
-        let b_stream = node_b.create_record(streaming()).await.expect("B");
-        let legacy = node_a.create_record(streaming()).await.expect("legacy");
+        let a_stream = node_a
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("A");
+        let b_stream = node_b
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("B");
+        let legacy = node_a
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("legacy");
         let db = store.db.connection().await.expect("db");
         db.execute_raw(
             raw::statement(
@@ -3031,21 +3109,27 @@ mod tests {
         let _guard = env_lock();
         let (_temp, store) = setup_store();
         let stale = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Processing,
-                audio_bytes: Vec::new(),
-                audio_filename: None,
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Processing,
+                    audio_bytes: Vec::new(),
+                    audio_filename: None,
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("stale processing record");
         let resumable = store
-            .create_record(NewSpeechHistoryRecord {
-                processing_status: SpeechHistoryProcessingStatus::Pending,
-                audio_bytes: Vec::new(),
-                audio_filename: None,
-                ..ready_record()
-            })
+            .create_record(
+                NewSpeechHistoryRecord {
+                    processing_status: SpeechHistoryProcessingStatus::Pending,
+                    audio_bytes: Vec::new(),
+                    audio_filename: None,
+                    ..ready_record()
+                },
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("resumable pending record");
         let (runtime, _attempt) =

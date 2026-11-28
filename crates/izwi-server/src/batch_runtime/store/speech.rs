@@ -463,9 +463,10 @@ impl BatchRuntimeStore {
                 storage_key, content_type, filename, size_bytes, sha256,
                 duration_secs, sample_rate_hz, channel_count, peak_amplitude,
                 rms_amplitude, source_asset_id, canonical_profile_version,
-                scan_status, retention_policy, deleted_at, metadata_json
+                scan_status, retention_policy, deleted_at, metadata_json,
+                tenant_scope
             ) VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                      ?12, ?13, ?14, ?15, ?16, ?17, ?18, NULL, ?19)
+                      ?12, ?13, ?14, ?15, ?16, ?17, ?18, NULL, ?19, ?20)
                 "#,
                 vec![
                     media_id.clone().into(),
@@ -487,6 +488,7 @@ impl BatchRuntimeStore {
                     media.scan_status.clone().into(),
                     media.retention_policy.clone().into(),
                     media_metadata_json.into(),
+                    media.tenant_scope.clone().into(),
                 ],
             )?)
             .await

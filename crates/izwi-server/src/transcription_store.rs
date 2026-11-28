@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, Context};
 use izwi_core::{AsrProgress, AsrTranscriptStyle};
-use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider};
+use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider, TenantScope};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryResult, Set,
@@ -20,7 +20,8 @@ use crate::{
     ids::new_uuid,
     node_identity::{NodeIdentity, RecoveryScope},
     persistence::{
-        delete_media_object, persist_audio_object, read_media_object, LocalMediaStorageProvider,
+        delete_media_object, persist_audio_object, read_media_object, tenant_media_metadata,
+        LocalMediaStorageProvider,
     },
     storage_layout,
 };
@@ -452,9 +453,13 @@ impl TranscriptionStore {
         let audio_storage_path: String = row.try_get_by_index(0)?;
         let audio_mime_type: String = row.try_get_by_index(1)?;
         let audio_filename: Option<String> = row.try_get_by_index(2)?;
-        let audio = read_media_object(&self.media_storage, audio_storage_path.as_str())
-            .await
-            .context("Failed to read transcription media")?;
+        let audio = read_media_object(
+            &self.media_storage,
+            audio_storage_path.as_str(),
+            HookMetadata::new(),
+        )
+        .await
+        .context("Failed to read transcription media")?;
         Ok(Some(StoredTranscriptionAudio {
             audio_bytes: audio.bytes,
             audio_mime_type,
@@ -463,9 +468,11 @@ impl TranscriptionStore {
         }))
     }
 
+    /// Stores `record` and its upload, as `owner`'s.
     pub async fn create_record(
         &self,
         record: NewTranscriptionRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<TranscriptionRecord> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
@@ -530,7 +537,7 @@ impl TranscriptionStore {
             audio_filename.as_deref(),
             audio_mime_type.as_str(),
             &record.audio_bytes,
-            HookMetadata::new(),
+            tenant_media_metadata(owner.as_str()),
         )
         .await?;
 
@@ -592,7 +599,12 @@ impl TranscriptionStore {
             .exec(db)
             .await
         {
-            let _ = delete_media_object(&self.media_storage, Some(&audio_storage_path)).await;
+            let _ = delete_media_object(
+                &self.media_storage,
+                Some(&audio_storage_path),
+                tenant_media_metadata(owner.as_str()),
+            )
+            .await;
             return Err(err).context("Failed to insert transcription record");
         }
 
@@ -1158,7 +1170,12 @@ impl TranscriptionStore {
         if result.rows_affected == 0 {
             return Ok(None);
         }
-        delete_media_object(&self.media_storage, audio_storage_path.as_deref()).await?;
+        delete_media_object(
+            &self.media_storage,
+            audio_storage_path.as_deref(),
+            HookMetadata::new(),
+        )
+        .await?;
         Ok(Some(audio_storage_path))
     }
 }
@@ -1912,7 +1929,7 @@ mod tests {
         let (store, root) = build_test_store();
 
         let created = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -1965,7 +1982,7 @@ mod tests {
             verbatim: Some(true),
         };
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
         let fetched = store
@@ -1986,7 +2003,7 @@ mod tests {
 
         // A job that set none stores nothing and reports nothing.
         let plain = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
         assert!(plain.transcript_style.is_default());
@@ -2008,7 +2025,7 @@ mod tests {
         record.keywords = vec!["Izwi".to_string(), " ".to_string(), "Granite".to_string()];
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
         let fetched = store
@@ -2052,7 +2069,7 @@ mod tests {
         record.saa_warnings = vec!["Expected 3 speakers but Granite emitted 2.".to_string()];
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -2083,7 +2100,7 @@ mod tests {
         );
 
         let normal_record = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("normal record should be created");
         let (transcription_summaries, _) = store
@@ -2112,7 +2129,7 @@ mod tests {
         record.audio_bytes = vec![0x49, 0x44, 0x33, 0x04];
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -2147,7 +2164,7 @@ mod tests {
         record.summary_updated_at = None;
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -2193,7 +2210,7 @@ mod tests {
         record.summary_updated_at = None;
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
         assert_eq!(
@@ -2344,7 +2361,7 @@ mod tests {
         record.summary_updated_at = None;
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
 
@@ -2389,9 +2406,12 @@ mod tests {
         let mut pending = sample_record();
         pending.summary_status = TranscriptionSummaryStatus::Pending;
         pending.summary_text = None;
-        let pending = store.create_record(pending).await.expect("pending summary");
+        let pending = store
+            .create_record(pending, &TenantScope::anonymous())
+            .await
+            .expect("pending summary");
         let ready = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("ready summary");
 
@@ -2439,11 +2459,17 @@ mod tests {
             record
         };
         let streamed = store
-            .create_record(pending(TranscriptionProcessingStatus::Processing))
+            .create_record(
+                pending(TranscriptionProcessingStatus::Processing),
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("streamed record");
         let queued = store
-            .create_record(pending(TranscriptionProcessingStatus::Pending))
+            .create_record(
+                pending(TranscriptionProcessingStatus::Pending),
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("queued record");
         let (_runtime, _attempt) = claim_projection_attempt(
@@ -2507,10 +2533,22 @@ mod tests {
             record.words.clear();
             record
         };
-        let a_stream = node_a.create_record(streaming()).await.expect("A");
-        let b_stream = node_b.create_record(streaming()).await.expect("B");
-        let b_durable = node_b.create_record(streaming()).await.expect("B job");
-        let legacy = node_a.create_record(streaming()).await.expect("legacy");
+        let a_stream = node_a
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("A");
+        let b_stream = node_b
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("B");
+        let b_durable = node_b
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("B job");
+        let legacy = node_a
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("legacy");
         let (_runtime, _attempt) = claim_projection_attempt(
             &store,
             TranscriptionRecordMode::Transcription.as_db_value(),
@@ -2586,7 +2624,10 @@ mod tests {
         record.transcription = String::new();
         record.segments.clear();
         record.words.clear();
-        let created = store.create_record(record).await.expect("pending record");
+        let created = store
+            .create_record(record, &TenantScope::anonymous())
+            .await
+            .expect("pending record");
         let (runtime, attempt) = claim_projection_attempt(
             &store,
             TranscriptionRecordMode::Transcription.as_db_value(),
@@ -2688,7 +2729,10 @@ mod tests {
         record.transcription.clear();
         record.segments.clear();
         record.words.clear();
-        let created = store.create_record(record).await.expect("pending record");
+        let created = store
+            .create_record(record, &TenantScope::anonymous())
+            .await
+            .expect("pending record");
         let (runtime, attempt) = claim_projection_attempt(
             &store,
             TranscriptionRecordMode::Transcription.as_db_value(),

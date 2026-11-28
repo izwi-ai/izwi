@@ -210,6 +210,8 @@ pub(super) async fn synthesize_fish_record(
     ),
     ApiError,
 > {
+    // The record and its audio are the tenant's whose request this is.
+    let owner = TenantScope::from_key(tenant_key);
     // The takes this one continues, read afresh on every attempt; their
     // codes' hashes join the plan identity, so a recovered plan continues
     // the same takes.
@@ -229,7 +231,7 @@ pub(super) async fn synthesize_fish_record(
         let record_id = match target_record_id {
             Some(id) => id,
             None => {
-                create_pending_record(state, route_kind, &model_id, &input_text, &req)
+                create_pending_record(state, route_kind, &model_id, &input_text, &req, &owner)
                     .await
                     .map_err(|e| anyhow::anyhow!(e.message))?
                     .id
@@ -445,6 +447,7 @@ pub(super) async fn synthesize_fish_record(
                 file.path().to_path_buf(),
                 file.len(),
                 route_kind.as_db_value(),
+                &owner,
             )
             .await?;
         let output_artifact = if let Some(attempt) = attempt {
@@ -463,7 +466,10 @@ pub(super) async fn synthesize_fish_record(
                         .stage_output_for_key(attempt.lease(), "primary-audio")
                         .await
                     {
-                        let _ = state.media_ingest.delete_object(&storage_key).await;
+                        let _ = state
+                            .media_ingest
+                            .delete_object(&storage_key, tenant_media_metadata(owner.as_str()))
+                            .await;
                     }
                     return Err(error);
                 }
@@ -475,7 +481,10 @@ pub(super) async fn synthesize_fish_record(
             );
             if let Some(committed_key) = artifact.storage_key.as_ref() {
                 if committed_key != &storage_key {
-                    let _ = state.media_ingest.delete_object(&storage_key).await;
+                    let _ = state
+                        .media_ingest
+                        .delete_object(&storage_key, tenant_media_metadata(owner.as_str()))
+                        .await;
                     storage_key = committed_key.clone();
                 }
             }
@@ -511,13 +520,15 @@ pub(super) async fn synthesize_fish_record(
             Some(projection) => {
                 state
                     .speech_history_store
-                    .complete_record_for_attempt(route_kind, record_id, projection, completion)
+                    .complete_record_for_attempt(
+                        route_kind, record_id, projection, completion, &owner,
+                    )
                     .await?
             }
             None => {
                 state
                     .speech_history_store
-                    .complete_record(route_kind, record_id, completion)
+                    .complete_record(route_kind, record_id, completion, &owner)
                     .await?
             }
         }
@@ -623,7 +634,10 @@ async fn read_pcm(
         (None, Some(key)) => {
             // Compatibility for journals written before opaque replay adoption.
             use tokio::io::AsyncReadExt;
-            let object = state.media_ingest.read_object_stream(key).await?;
+            let object = state
+                .media_ingest
+                .read_object_stream(key, tenant_media_metadata(tenant.as_str()))
+                .await?;
             anyhow::ensure!(
                 object
                     .metadata
@@ -949,7 +963,10 @@ async fn delete_pcm_artifact(
             }
         }
         (None, Some(key)) => {
-            state.media_ingest.delete_object(key).await?;
+            state
+                .media_ingest
+                .delete_object(key, tenant_media_metadata(tenant.as_str()))
+                .await?;
             Ok(true)
         }
         _ => anyhow::bail!("Speech replay artifact has an ambiguous storage reference"),

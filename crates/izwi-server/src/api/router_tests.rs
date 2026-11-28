@@ -356,7 +356,7 @@ async fn diarization_cancel_stops_the_running_pipeline() {
     pending.processing_status = crate::diarization_store::DiarizationProcessingStatus::Processing;
     let record = state
         .diarization_store
-        .create_record(pending)
+        .create_record(pending, &izwi_hooks::TenantScope::anonymous())
         .await
         .expect("record should be created");
     let job = state.diarization_jobs.register(&record.id);
@@ -770,7 +770,7 @@ async fn deleting_a_transcription_deletes_its_canonical_audio() {
     let canonical_asset_id = canonical.media_asset_id.expect("canonical media asset");
     state
         .media_ingest
-        .read_object(&canonical_key)
+        .read_object(&canonical_key, Default::default())
         .await
         .expect("canonical audio is stored");
 
@@ -787,7 +787,7 @@ async fn deleting_a_transcription_deletes_its_canonical_audio() {
 
     assert!(state
         .media_ingest
-        .read_object(&canonical_key)
+        .read_object(&canonical_key, Default::default())
         .await
         .is_err_and(|err| err.is_not_found()));
     let asset = state
@@ -964,7 +964,10 @@ async fn deleting_a_running_diarization_cancels_it() {
     state.lifecycle.mark_ready();
     let record = state
         .diarization_store
-        .create_record(crate::diarization_store::tests::sample_record())
+        .create_record(
+            crate::diarization_store::tests::sample_record(),
+            &izwi_hooks::TenantScope::anonymous(),
+        )
         .await
         .expect("record");
     let job = state.diarization_jobs.register(&record.id);
@@ -2634,30 +2637,33 @@ async fn speech_replay_fixture(
     let samples = vec![0.1_f32, -0.2, 0.3];
     let record = state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: None,
-            route_kind: SpeechRouteKind::TextToSpeech,
-            processing_status: SpeechHistoryProcessingStatus::Ready,
-            processing_error: None,
-            model_id: Some("FishAudio-S2-Pro".into()),
-            speaker: None,
-            language: None,
-            saved_voice_id: None,
-            speed: None,
-            input_text: "hello".into(),
-            voice_description: None,
-            reference_text: None,
-            generation_time_ms: 12.0,
-            audio_duration_secs: Some(3.0 / 44100.0),
-            rtf: Some(0.5),
-            tokens_generated: Some(3),
-            audio_mime_type: "audio/wav".into(),
-            audio_filename: Some("test.wav".into()),
-            audio_bytes: AudioEncoder::new(44100, 1)
-                .encode(&samples, AudioFormat::Wav)
-                .unwrap(),
-            take: Default::default(),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: None,
+                route_kind: SpeechRouteKind::TextToSpeech,
+                processing_status: SpeechHistoryProcessingStatus::Ready,
+                processing_error: None,
+                model_id: Some("FishAudio-S2-Pro".into()),
+                speaker: None,
+                language: None,
+                saved_voice_id: None,
+                speed: None,
+                input_text: "hello".into(),
+                voice_description: None,
+                reference_text: None,
+                generation_time_ms: 12.0,
+                audio_duration_secs: Some(3.0 / 44100.0),
+                rtf: Some(0.5),
+                tokens_generated: Some(3),
+                audio_mime_type: "audio/wav".into(),
+                audio_filename: Some("test.wav".into()),
+                audio_bytes: AudioEncoder::new(44100, 1)
+                    .encode(&samples, AudioFormat::Wav)
+                    .unwrap(),
+                take: Default::default(),
+            },
+            &izwi_hooks::TenantScope::anonymous(),
+        )
         .await
         .unwrap();
     let job = state.batch_runtime_store.create_job(NewRuntimeJob {
@@ -2728,6 +2734,7 @@ async fn speech_replay_fixture(
                 "audio/pcm-f32le",
                 &bytes,
                 "speech_replay",
+                &izwi_hooks::TenantScope::anonymous(),
             )
             .await
             .unwrap();
@@ -2849,30 +2856,33 @@ async fn a_failed_speech_attempt_with_a_retry_pending_says_so() {
     state.lifecycle.mark_ready();
     let record = state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: None,
-            route_kind: SpeechRouteKind::TextToSpeech,
-            processing_status: SpeechHistoryProcessingStatus::Failed,
-            processing_error: Some("Metal out of memory".into()),
-            model_id: Some("Kokoro-82M".into()),
-            speaker: None,
-            language: None,
-            saved_voice_id: None,
-            speed: None,
-            input_text: "hello".into(),
-            voice_description: None,
-            reference_text: None,
-            generation_time_ms: 0.0,
-            audio_duration_secs: None,
-            rtf: None,
-            tokens_generated: None,
-            audio_mime_type: "audio/wav".into(),
-            audio_filename: None,
-            audio_bytes: AudioEncoder::new(24000, 1)
-                .encode(&[0.0], AudioFormat::Wav)
-                .unwrap(),
-            take: Default::default(),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: None,
+                route_kind: SpeechRouteKind::TextToSpeech,
+                processing_status: SpeechHistoryProcessingStatus::Failed,
+                processing_error: Some("Metal out of memory".into()),
+                model_id: Some("Kokoro-82M".into()),
+                speaker: None,
+                language: None,
+                saved_voice_id: None,
+                speed: None,
+                input_text: "hello".into(),
+                voice_description: None,
+                reference_text: None,
+                generation_time_ms: 0.0,
+                audio_duration_secs: None,
+                rtf: None,
+                tokens_generated: None,
+                audio_mime_type: "audio/wav".into(),
+                audio_filename: None,
+                audio_bytes: AudioEncoder::new(24000, 1)
+                    .encode(&[0.0], AudioFormat::Wav)
+                    .unwrap(),
+                take: Default::default(),
+            },
+            &izwi_hooks::TenantScope::anonymous(),
+        )
         .await
         .unwrap();
     let config = ServeRuntimeConfig {
@@ -2915,30 +2925,33 @@ async fn cancelling_a_speech_stream_aborts_its_task() {
     state.lifecycle.mark_ready();
     let record = state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: None,
-            route_kind: SpeechRouteKind::TextToSpeech,
-            processing_status: SpeechHistoryProcessingStatus::Processing,
-            processing_error: None,
-            model_id: Some("Kokoro-82M".into()),
-            speaker: None,
-            language: None,
-            saved_voice_id: None,
-            speed: None,
-            input_text: "hello".into(),
-            voice_description: None,
-            reference_text: None,
-            generation_time_ms: 0.0,
-            audio_duration_secs: None,
-            rtf: None,
-            tokens_generated: None,
-            audio_mime_type: "audio/wav".into(),
-            audio_filename: None,
-            audio_bytes: AudioEncoder::new(24000, 1)
-                .encode(&[0.0], AudioFormat::Wav)
-                .unwrap(),
-            take: Default::default(),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: None,
+                route_kind: SpeechRouteKind::TextToSpeech,
+                processing_status: SpeechHistoryProcessingStatus::Processing,
+                processing_error: None,
+                model_id: Some("Kokoro-82M".into()),
+                speaker: None,
+                language: None,
+                saved_voice_id: None,
+                speed: None,
+                input_text: "hello".into(),
+                voice_description: None,
+                reference_text: None,
+                generation_time_ms: 0.0,
+                audio_duration_secs: None,
+                rtf: None,
+                tokens_generated: None,
+                audio_mime_type: "audio/wav".into(),
+                audio_filename: None,
+                audio_bytes: AudioEncoder::new(24000, 1)
+                    .encode(&[0.0], AudioFormat::Wav)
+                    .unwrap(),
+                take: Default::default(),
+            },
+            &izwi_hooks::TenantScope::anonymous(),
+        )
         .await
         .unwrap();
     let stream = tokio::spawn(std::future::pending::<()>());

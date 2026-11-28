@@ -1906,7 +1906,7 @@ Media lifecycle routes:
 
 | Method | Path | Notes |
 |--------|------|-------|
-| `GET` | `/v1/media?limit=100` | List media objects when the server is using local media storage; provider-backed storage can return `501` if listing is unavailable. |
+| `GET` | `/v1/media?limit=100` | List the caller's own uploads, newest first. An admin lists every object under the local media root instead; with provider-backed storage that list returns `501`. |
 | `POST` | `/v1/media` | Upload a base64 media object. |
 | `GET` | `/v1/media/{path}` | Download a persisted media object. |
 | `DELETE` | `/v1/media/{path}` | Delete a persisted media object. |
@@ -1914,6 +1914,16 @@ Media lifecycle routes:
 Serves persisted media objects used by chat attachments and local workflows.
 The server route is a catch-all, so `{path}` can contain nested segments such as
 `images/example.png` or `chat/thread-1/attachment.wav`.
+
+Uploads belong to the caller's tenant. A tenant lists, downloads and deletes
+only the objects its own `POST /v1/media` uploads stored (an audio upload's
+`path` and `canonical_path`); any other path answers `404`, like one that
+names nothing. That includes another tenant's uploads, the bytes behind
+`/v1/files` and batch outputs, and record audio such as saved voice clips,
+consent recordings, transcription uploads and generated speech: those are
+reached through their own routes. The `namespace` an upload names is only part
+of its path, not a boundary between tenants. An admin, including the local
+user of a single-user install, reaches every path, as before.
 
 Upload request:
 

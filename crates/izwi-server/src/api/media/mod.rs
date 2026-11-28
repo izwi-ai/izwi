@@ -1,6 +1,8 @@
 //! Media file serving endpoints for persisted local chat attachments.
 
 mod handlers;
+#[cfg(test)]
+mod tenancy_tests;
 
 use axum::{extract::DefaultBodyLimit, routing::get, Router};
 

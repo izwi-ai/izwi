@@ -45,7 +45,9 @@ use crate::ids::new_uuid;
 use crate::media_ingest::{
     AudioIngestPolicy, CanonicalAudioProfile, ExistingAudioIngestRequest, MediaIngestError,
 };
+use crate::persistence::tenant_media_metadata;
 use crate::state::AppState;
+use crate::tenancy::{self, RecordScope};
 use crate::transcription_store::{
     CompleteTranscriptionRecord, NewTranscriptionRecord, SpeakerAttributedAsrStatus,
     SpeakerAttributedTurnRecord, TranscriptionProcessingStatus, TranscriptionRecord,
@@ -58,6 +60,7 @@ use izwi_core::{
     parse_chat_model_variant, parse_model_variant, AsrProgress, AsrProgressPhase, AsrTaskOptions,
     AsrTranscriptStyle, RuntimeRequestContext, RuntimeService, WindowedAlignment, WorkloadClass,
 };
+use izwi_hooks::{HookMetadata, TenantScope};
 
 use super::AUDIO_UPLOAD_LIMIT_BYTES;
 use crate::api::speech_text_upload::{multipart_upload_error, resolve_source_audio_mime_type};
@@ -312,7 +315,7 @@ pub async fn delete_record(
 async fn delete_canonical_audio(state: &AppState, source_storage_key: &str) -> anyhow::Result<()> {
     let store = &state.batch_runtime_store;
     let Some(source) = store
-        .get_media_asset_by_storage_key(source_storage_key)
+        .get_media_asset_by_storage_key(source_storage_key, &RecordScope::All)
         .await?
     else {
         return Ok(());
@@ -330,7 +333,10 @@ async fn delete_canonical_audio(state: &AppState, source_storage_key: &str) -> a
     // tombstoned rows, so a row left live is retried there.
     state
         .media_ingest
-        .delete_object(&canonical.storage_key)
+        .delete_object(
+            &canonical.storage_key,
+            tenant_media_metadata(&canonical.tenant_scope),
+        )
         .await?;
     store.tombstone_media_asset(&canonical.id).await?;
     Ok(())
@@ -429,11 +435,13 @@ pub async fn retry_record(
         .ok_or_else(|| ApiError::not_found("The job's audio is no longer stored"))?;
     let mut parsed = retry_create_request(&source, audio.audio_bytes);
     prepare_create_request(&mut parsed)?;
-    let placeholder = create_pending_record(&state, &mut parsed).await?;
+    let owner = tenancy::owner(&ctx);
+    let placeholder = create_pending_record(&state, &mut parsed, &owner).await?;
     if let Err(err) = enqueue_batch_transcription_job(
         &state,
         &placeholder,
         &parsed,
+        &owner,
         Some(ctx.correlation_id),
         None,
     )
@@ -578,7 +586,8 @@ async fn create_record_for_mode(
         }
         None => None,
     };
-    let placeholder = match create_pending_record(&state, &mut parsed).await {
+    let owner = tenancy::owner(&ctx);
+    let placeholder = match create_pending_record(&state, &mut parsed, &owner).await {
         Ok(placeholder) => placeholder,
         Err(err) => {
             release_durable_idempotency(&state.batch_runtime_store, reservation.as_ref()).await;
@@ -594,6 +603,7 @@ async fn create_record_for_mode(
         &state,
         &placeholder,
         &parsed,
+        &owner,
         Some(ctx.correlation_id),
         reservation.clone(),
     )
@@ -663,47 +673,52 @@ async fn create_record_stream(
 async fn create_pending_record(
     state: &AppState,
     parsed: &mut ParsedTranscriptionCreateRequest,
+    owner: &TenantScope,
 ) -> Result<TranscriptionRecord, ApiError> {
     state
         .transcription_store
-        .create_record(NewTranscriptionRecord {
-            transcription_mode: parsed.record_mode,
-            model_id: parsed.model_id.clone(),
-            aligner_model_id: if parsed.record_mode == TranscriptionRecordMode::SpeakerAttributedAsr
-            {
-                None
-            } else {
-                parsed.aligner_model_id.clone()
+        .create_record(
+            NewTranscriptionRecord {
+                transcription_mode: parsed.record_mode,
+                model_id: parsed.model_id.clone(),
+                aligner_model_id: if parsed.record_mode
+                    == TranscriptionRecordMode::SpeakerAttributedAsr
+                {
+                    None
+                } else {
+                    parsed.aligner_model_id.clone()
+                },
+                language: parsed.language.clone(),
+                target_language: parsed.target_language.clone(),
+                keywords: parsed.keywords.clone(),
+                transcript_style: parsed.style,
+                processing_status: TranscriptionProcessingStatus::Pending,
+                processing_error: None,
+                processing_progress: None,
+                duration_secs: parsed.duration_secs,
+                processing_time_ms: 0.0,
+                rtf: None,
+                audio_mime_type: resolve_source_audio_mime_type(
+                    parsed.audio_mime_type.as_deref(),
+                    parsed.audio_filename.as_deref(),
+                ),
+                audio_filename: parsed.audio_filename.clone(),
+                audio_bytes: std::mem::take(&mut parsed.audio_bytes),
+                transcription: String::new(),
+                segments: Vec::new(),
+                words: Vec::new(),
+                speaker_attributed_text: None,
+                speaker_turns: Vec::new(),
+                saa_status: SpeakerAttributedAsrStatus::NotRequested,
+                saa_warnings: Vec::new(),
+                summary_status: TranscriptionSummaryStatus::NotRequested,
+                summary_model_id: None,
+                summary_text: None,
+                summary_error: None,
+                summary_updated_at: None,
             },
-            language: parsed.language.clone(),
-            target_language: parsed.target_language.clone(),
-            keywords: parsed.keywords.clone(),
-            transcript_style: parsed.style,
-            processing_status: TranscriptionProcessingStatus::Pending,
-            processing_error: None,
-            processing_progress: None,
-            duration_secs: parsed.duration_secs,
-            processing_time_ms: 0.0,
-            rtf: None,
-            audio_mime_type: resolve_source_audio_mime_type(
-                parsed.audio_mime_type.as_deref(),
-                parsed.audio_filename.as_deref(),
-            ),
-            audio_filename: parsed.audio_filename.clone(),
-            audio_bytes: std::mem::take(&mut parsed.audio_bytes),
-            transcription: String::new(),
-            segments: Vec::new(),
-            words: Vec::new(),
-            speaker_attributed_text: None,
-            speaker_turns: Vec::new(),
-            saa_status: SpeakerAttributedAsrStatus::NotRequested,
-            saa_warnings: Vec::new(),
-            summary_status: TranscriptionSummaryStatus::NotRequested,
-            summary_model_id: None,
-            summary_text: None,
-            summary_error: None,
-            summary_updated_at: None,
-        })
+            owner,
+        )
         .await
         .map_err(map_store_error)
 }
@@ -733,6 +748,7 @@ async fn enqueue_batch_transcription_job(
     state: &AppState,
     placeholder: &TranscriptionRecord,
     parsed: &ParsedTranscriptionCreateRequest,
+    owner: &TenantScope,
     correlation_id: Option<String>,
     reservation: Option<DurableIdempotencyReservation>,
 ) -> Result<(), ApiError> {
@@ -757,6 +773,7 @@ async fn enqueue_batch_transcription_job(
                 filename: audio.audio_filename,
                 record_id: placeholder.id.clone(),
                 route: "speech_to_text".to_string(),
+                tenant_scope: owner.as_str().to_string(),
             },
             AudioIngestPolicy::media_upload(AUDIO_UPLOAD_LIMIT_BYTES),
             CanonicalAudioProfile::SpeechRecognition16KhzMonoWav,
@@ -1002,6 +1019,8 @@ async fn create_transcript_runtime_artifact(
                 "source": "asr_transcript",
                 "record_id": record_id
             }),
+            // ASR jobs do not carry their tenant yet.
+            tenant_scope: TenantScope::anonymous(),
         })
         .await?;
 
@@ -1062,7 +1081,7 @@ async fn resolve_batch_asr_audio(
             .ok_or_else(|| anyhow::anyhow!("Canonical ASR artifact is missing storage_key"))?;
         return state
             .media_ingest
-            .read_object(storage_key)
+            .read_object(storage_key, HookMetadata::new())
             .await
             .map(|stored| stored.bytes)
             .context("Failed to read canonical ASR input artifact");

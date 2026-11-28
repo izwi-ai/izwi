@@ -7,7 +7,7 @@
 //! the owner (or an admin) deletes a voice, shared or not.
 
 use anyhow::{anyhow, Context};
-use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider, TenantScope};
+use izwi_hooks::{MediaNamespace, MediaStorageProvider, TenantScope};
 use sea_orm::{ConnectionTrait, EntityTrait, QueryResult, Set, SqlErr, Value};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -20,7 +20,8 @@ use crate::{
     entity::saved_voices,
     ids::new_uuid,
     persistence::{
-        delete_media_object, persist_audio_object, read_media_object, LocalMediaStorageProvider,
+        delete_media_object, persist_audio_object, read_media_object, tenant_media_metadata,
+        LocalMediaStorageProvider,
     },
     storage_layout,
 };
@@ -133,6 +134,8 @@ pub struct StoredSavedVoiceAudio {
     pub audio_storage_path: String,
     pub audio_mime_type: String,
     pub audio_filename: Option<String>,
+    /// The scope of the voice's owner, whose object the recording is.
+    pub tenant_scope: String,
 }
 
 #[derive(Debug, Clone)]
@@ -272,7 +275,7 @@ impl SavedVoiceStore {
             .query_one_raw(raw::statement(
                 db,
                 format!(
-                    "SELECT audio_storage_path, audio_mime_type, audio_filename \
+                    "SELECT audio_storage_path, audio_mime_type, audio_filename, tenant_scope \
                      FROM saved_voices WHERE id = ?1{usable}"
                 ),
                 values,
@@ -287,9 +290,15 @@ impl SavedVoiceStore {
         let audio_storage_path: String = row.try_get_by_index(0)?;
         let audio_mime_type: String = row.try_get_by_index(1)?;
         let audio_filename: Option<String> = row.try_get_by_index(2)?;
+        let tenant_scope: String = row.try_get_by_index(3)?;
         // A voice whose recording is gone (deleted or moved by hand) has no
         // audio: callers answer "not found", not a server error.
-        let audio = match read_media_object(&self.media_storage, audio_storage_path.as_str()).await
+        let audio = match read_media_object(
+            &self.media_storage,
+            audio_storage_path.as_str(),
+            tenant_media_metadata(&tenant_scope),
+        )
+        .await
         {
             Ok(audio) => audio,
             Err(err) if err.is_not_found() => {
@@ -306,6 +315,7 @@ impl SavedVoiceStore {
             audio_storage_path,
             audio_mime_type,
             audio_filename,
+            tenant_scope,
         }))
     }
 
@@ -355,7 +365,7 @@ impl SavedVoiceStore {
             audio_filename.as_deref(),
             audio_mime_type.as_str(),
             &voice.audio_bytes,
-            tenant_metadata(owner),
+            tenant_media_metadata(owner.as_str()),
         )
         .await?;
 
@@ -382,7 +392,12 @@ impl SavedVoiceStore {
         .exec(db)
         .await
         {
-            let _ = delete_media_object(&self.media_storage, Some(&audio_storage_path)).await;
+            let _ = delete_media_object(
+                &self.media_storage,
+                Some(&audio_storage_path),
+                tenant_media_metadata(owner.as_str()),
+            )
+            .await;
             // The id is new, so the name is the only unique value that can
             // clash, and only with one of the owner's own voices: the
             // message names nothing of another tenant's.
@@ -420,17 +435,23 @@ impl SavedVoiceStore {
         let db = self.db.connection().await?;
         let mut values: Vec<Value> = vec![voice_id.into()];
         let owned = scope.and_condition("tenant_scope", &mut values);
-        let audio_storage_path = db
+        let stored = db
             .query_one_raw(raw::statement(
                 db,
-                format!("SELECT audio_storage_path FROM saved_voices WHERE id = ?1{owned}"),
+                format!(
+                    "SELECT audio_storage_path, tenant_scope FROM saved_voices WHERE id = ?1{owned}"
+                ),
                 values.clone(),
             )?)
             .await
-            .context("Failed to load saved voice media path")?
-            .map(|row| row.try_get_by_index::<Option<String>>(0))
-            .transpose()?
-            .flatten();
+            .context("Failed to load saved voice media path")?;
+        let (audio_storage_path, tenant_scope) = match stored {
+            Some(row) => (
+                row.try_get_by_index::<Option<String>>(0)?,
+                row.try_get_by_index::<String>(1)?,
+            ),
+            None => (None, String::new()),
+        };
 
         let result = db
             .execute_raw(raw::statement(
@@ -442,7 +463,12 @@ impl SavedVoiceStore {
             .context("Failed to delete saved voice")?;
 
         if result.rows_affected() > 0 {
-            delete_media_object(&self.media_storage, audio_storage_path.as_deref()).await?;
+            delete_media_object(
+                &self.media_storage,
+                audio_storage_path.as_deref(),
+                tenant_media_metadata(&tenant_scope),
+            )
+            .await?;
         }
 
         Ok(result.rows_affected() > 0)
@@ -462,9 +488,6 @@ fn usable_by(scope: &RecordScope, values: &mut Vec<Value>) -> String {
 }
 
 /// The media metadata naming the tenant a recording belongs to.
-fn tenant_metadata(owner: &TenantScope) -> HookMetadata {
-    HookMetadata::from([("tenant_id".to_string(), owner.as_str().to_string())])
-}
 
 /// A consent recording (`/v1/audio/voice_consents`): someone saying, in their
 /// own voice, that a copy of it may be made. `status` is `recorded` until a
@@ -566,7 +589,7 @@ impl SavedVoiceStore {
             consent.recording_filename.as_deref(),
             mime_type.as_str(),
             &consent.recording_bytes,
-            tenant_metadata(owner),
+            tenant_media_metadata(owner.as_str()),
         )
         .await?;
         if let Err(err) = db
@@ -588,7 +611,12 @@ impl SavedVoiceStore {
             )?)
             .await
         {
-            let _ = delete_media_object(&self.media_storage, Some(&storage_path)).await;
+            let _ = delete_media_object(
+                &self.media_storage,
+                Some(&storage_path),
+                tenant_media_metadata(owner.as_str()),
+            )
+            .await;
             return Err(err).context("Failed to insert voice consent");
         }
         self.get_consent(&id, &RecordScope::Tenant(owner.clone()))
@@ -748,7 +776,12 @@ impl SavedVoiceStore {
         )?)
         .await
         .context("Failed to delete voice consent")?;
-        delete_media_object(&self.media_storage, Some(&consent.recording_storage_path)).await?;
+        delete_media_object(
+            &self.media_storage,
+            Some(&consent.recording_storage_path),
+            tenant_media_metadata(&consent.tenant_scope),
+        )
+        .await?;
         Ok(true)
     }
 }

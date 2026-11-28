@@ -1,7 +1,7 @@
 //! Persistent diarization history storage backed by SQLite.
 
 use anyhow::{anyhow, Context};
-use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider};
+use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider, TenantScope};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryResult, Set,
@@ -20,7 +20,8 @@ use crate::{
     ids::new_uuid,
     node_identity::{NodeIdentity, RecoveryScope},
     persistence::{
-        delete_media_object, persist_audio_object, read_media_object, LocalMediaStorageProvider,
+        delete_media_object, persist_audio_object, read_media_object, tenant_media_metadata,
+        LocalMediaStorageProvider,
     },
     storage_layout,
 };
@@ -410,9 +411,13 @@ impl DiarizationStore {
         let audio_storage_path: String = row.try_get_by_index(0)?;
         let audio_mime_type: String = row.try_get_by_index(1)?;
         let audio_filename: Option<String> = row.try_get_by_index(2)?;
-        let audio = read_media_object(&self.media_storage, audio_storage_path.as_str())
-            .await
-            .context("Failed to read diarization media")?;
+        let audio = read_media_object(
+            &self.media_storage,
+            audio_storage_path.as_str(),
+            HookMetadata::new(),
+        )
+        .await
+        .context("Failed to read diarization media")?;
 
         Ok(Some(StoredDiarizationAudio {
             audio_bytes: audio.bytes,
@@ -421,9 +426,11 @@ impl DiarizationStore {
         }))
     }
 
+    /// Stores `record` and its upload, as `owner`'s.
     pub async fn create_record(
         &self,
         record: NewDiarizationRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<DiarizationRecord> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
@@ -502,7 +509,7 @@ impl DiarizationStore {
             audio_filename.as_deref(),
             audio_mime_type.as_str(),
             &record.audio_bytes,
-            HookMetadata::new(),
+            tenant_media_metadata(owner.as_str()),
         )
         .await?;
 
@@ -560,8 +567,12 @@ impl DiarizationStore {
         .exec(db)
         .await
         {
-            let _ =
-                delete_media_object(&self.media_storage, Some(audio_storage_path.as_str())).await;
+            let _ = delete_media_object(
+                &self.media_storage,
+                Some(audio_storage_path.as_str()),
+                tenant_media_metadata(owner.as_str()),
+            )
+            .await;
             return Err(err).context("Failed to insert diarization record");
         }
 
@@ -580,7 +591,12 @@ impl DiarizationStore {
             .context("Failed to delete diarization record")?;
 
         if result.rows_affected > 0 {
-            delete_media_object(&self.media_storage, audio_storage_path.as_deref()).await?;
+            delete_media_object(
+                &self.media_storage,
+                audio_storage_path.as_deref(),
+                HookMetadata::new(),
+            )
+            .await?;
         }
 
         Ok(result.rows_affected > 0)
@@ -1648,7 +1664,7 @@ pub(crate) mod tests {
         let (store, root) = build_test_store();
 
         let created = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
         assert_eq!(created.corrected_speaker_count, 2);
@@ -1709,7 +1725,7 @@ pub(crate) mod tests {
         record.audio_bytes = vec![0x49, 0x44, 0x33, 0x04];
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -1733,7 +1749,7 @@ pub(crate) mod tests {
     async fn updates_summary_fields() {
         let (store, root) = build_test_store();
         let created = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -1764,7 +1780,7 @@ pub(crate) mod tests {
     async fn rejects_unknown_speaker_overrides() {
         let (store, root) = build_test_store();
         let created = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -1806,7 +1822,7 @@ pub(crate) mod tests {
         pending.utterances = Vec::new();
 
         let created = store
-            .create_record(pending)
+            .create_record(pending, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
         assert_eq!(
@@ -1861,7 +1877,7 @@ pub(crate) mod tests {
         pending.processing_status = DiarizationProcessingStatus::Pending;
         pending.asr_text = long_text.clone();
         let created = store
-            .create_record(pending)
+            .create_record(pending, &TenantScope::anonymous())
             .await
             .expect("record should be created");
         assert_eq!(created.asr_text, long_text);
@@ -1909,7 +1925,10 @@ pub(crate) mod tests {
             let mut record = sample_record();
             record.language = language.clone();
             record.vad_gate = vad_gate;
-            let created = store.create_record(record).await.expect("record");
+            let created = store
+                .create_record(record, &TenantScope::anonymous())
+                .await
+                .expect("record");
             assert_eq!(
                 (created.language.clone(), created.vad_gate),
                 (language.clone(), vad_gate)
@@ -1948,7 +1967,7 @@ pub(crate) mod tests {
         pending.utterances = Vec::new();
 
         let created = store
-            .create_record(pending)
+            .create_record(pending, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
 
@@ -2011,7 +2030,10 @@ pub(crate) mod tests {
                 record.summary_status = DiarizationSummaryStatus::Pending;
                 record.summary_text = None;
             }
-            let created = store.create_record(record).await.expect("record");
+            let created = store
+                .create_record(record, &TenantScope::anonymous())
+                .await
+                .expect("record");
             ids.push(created.id);
         }
 
@@ -2078,9 +2100,18 @@ pub(crate) mod tests {
             record.summary_text = None;
             record
         };
-        let a_job = node_a.create_record(processing()).await.expect("A job");
-        let b_job = node_b.create_record(processing()).await.expect("B job");
-        let legacy = node_a.create_record(processing()).await.expect("legacy");
+        let a_job = node_a
+            .create_record(processing(), &TenantScope::anonymous())
+            .await
+            .expect("A job");
+        let b_job = node_b
+            .create_record(processing(), &TenantScope::anonymous())
+            .await
+            .expect("B job");
+        let legacy = node_a
+            .create_record(processing(), &TenantScope::anonymous())
+            .await
+            .expect("legacy");
         let db = store.db.connection().await.expect("db");
         db.execute_raw(
             raw::statement(
@@ -2096,7 +2127,10 @@ pub(crate) mod tests {
         let mut finished = sample_record();
         finished.summary_status = DiarizationSummaryStatus::NotRequested;
         finished.summary_text = None;
-        let b_summary = node_a.create_record(finished).await.expect("finished");
+        let b_summary = node_a
+            .create_record(finished, &TenantScope::anonymous())
+            .await
+            .expect("finished");
         // B asks for a summary of A's running job: A still runs the job.
         for id in [&b_summary.id, &a_job.id] {
             node_b
@@ -2170,7 +2204,7 @@ pub(crate) mod tests {
         let mut pending = sample_record();
         pending.processing_status = DiarizationProcessingStatus::Pending;
         let created = store
-            .create_record(pending)
+            .create_record(pending, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
         store
