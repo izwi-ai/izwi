@@ -15,6 +15,7 @@
 #[cfg(feature = "test-support")]
 pub mod recording;
 mod tenant_scope;
+pub mod usage_keys;
 
 pub use tenant_scope::{TenantScope, ANONYMOUS_TENANT_SCOPE};
 
@@ -177,6 +178,19 @@ impl ResourceDescriptor {
             model_id: None,
             tenant_id: None,
             attributes: HookMetadata::from([("record_kind".to_string(), record_kind.into())]),
+        }
+    }
+
+    /// One inference request on `model_id` (the canonical model id), for
+    /// the principal of tenant `tenant_id` (the principal's own
+    /// `tenant_id`): the resource of quota requests and usage commits.
+    pub fn inference(model_id: impl Into<String>, tenant_id: Option<String>) -> Self {
+        Self {
+            kind: ResourceKind::InferenceRequest,
+            id: None,
+            model_id: Some(model_id.into()),
+            tenant_id,
+            attributes: HookMetadata::new(),
         }
     }
 
@@ -353,6 +367,10 @@ pub struct ObservabilityEvent {
     pub attributes: HookMetadata,
 }
 
+/// Whether an inference request may run, asked before it is admitted. Izwi
+/// names the inference in `metadata` with the [`usage_keys`]
+/// (`correlation_id`, `model`, `route_class`, `units_kind`, and an estimate
+/// such as `characters` or `audio_input_seconds` when it has one).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaRequest {
     pub principal: Option<Principal>,
@@ -363,7 +381,8 @@ pub struct QuotaRequest {
 }
 
 /// What an admitted request actually used, reported once it completes so a
-/// metering backend can settle against the estimate it admitted.
+/// metering backend can settle against the estimate it admitted. Izwi
+/// describes the inference in `metadata` with the [`usage_keys`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaUsage {
     pub principal: Option<Principal>,
@@ -1079,6 +1098,50 @@ mod tests {
             .expect("noop policy should succeed");
 
         assert!(decision.allowed);
+    }
+
+    #[test]
+    fn an_inference_resource_names_its_model_and_tenant() {
+        let resource = ResourceDescriptor::inference("Qwen3.5-4B", Some("acme".to_string()));
+        assert_eq!(resource.kind, ResourceKind::InferenceRequest);
+        assert_eq!(resource.id, None);
+        assert_eq!(resource.model_id.as_deref(), Some("Qwen3.5-4B"));
+        assert_eq!(resource.tenant_id.as_deref(), Some("acme"));
+        assert!(resource.attributes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn noop_quota_allows_and_commits_nowhere() {
+        let hooks = EnterpriseHooks::noop();
+        let resource = ResourceDescriptor::inference("Qwen3.5-4B", None);
+        let decision = hooks
+            .quotas
+            .evaluate(&QuotaRequest {
+                principal: Some(Principal::local_anonymous()),
+                action: EnterpriseAction::Inference,
+                resource: resource.clone(),
+                estimated_units: Some(16),
+                metadata: HookMetadata::from([(
+                    usage_keys::ROUTE_CLASS.to_string(),
+                    usage_keys::route_class::CHAT.to_string(),
+                )]),
+            })
+            .await
+            .expect("noop quota should succeed");
+        assert!(decision.allowed);
+        hooks
+            .quotas
+            .commit(&QuotaUsage {
+                principal: None,
+                action: EnterpriseAction::Inference,
+                resource,
+                estimated_units: None,
+                input_units: 1,
+                output_units: 2,
+                metadata: HookMetadata::new(),
+            })
+            .await
+            .expect("noop commit should succeed");
     }
 
     #[test]

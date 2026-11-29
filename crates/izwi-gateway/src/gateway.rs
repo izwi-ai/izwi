@@ -1003,6 +1003,7 @@ impl GatewayMetrics {
             snapshot.http_other
         );
         self.inner.chat.render(&mut output);
+        crate::api::request_context::usage::render_quota_commit_metrics(&mut output);
         debug_assert!(output.len() <= MAX_PROMETHEUS_RESPONSE_BYTES);
         output
     }

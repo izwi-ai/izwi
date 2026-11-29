@@ -9,8 +9,9 @@ use async_trait::async_trait;
 use crate::{
     AuditEvent, AuditSink, AuthorizationDecision, AuthorizationRequest, DataGovernanceAction,
     DataGovernanceDecision, DataGovernanceProvider, DataGovernanceRequest, EnterpriseAction,
-    EnterpriseHooks, HookResult, ModelArtifactDecision, ModelArtifactOperation,
+    EnterpriseHooks, HookError, HookResult, ModelArtifactDecision, ModelArtifactOperation,
     ModelArtifactPolicy, ModelArtifactRequest, ObservabilityEvent, ObservabilitySink, PolicyEngine,
+    QuotaDecision, QuotaLimiter, QuotaRequest, QuotaUsage,
 };
 
 /// How long [`RecordingHooks::audit_where`] and its siblings wait for an
@@ -27,10 +28,23 @@ struct Recorded {
     denied_actions: Vec<EnterpriseAction>,
     model_decisions: Vec<(ModelArtifactOperation, ModelArtifactDecision)>,
     denied_data: Vec<DataGovernanceAction>,
+    quota_requests: Vec<QuotaRequest>,
+    quota_usages: Vec<QuotaUsage>,
+    quota_rule: QuotaRule,
+    quota_commit_delay: Option<Duration>,
+}
+
+/// How the quota hook answers `evaluate`.
+#[derive(Clone, Default)]
+enum QuotaRule {
+    #[default]
+    Allow,
+    Deny(String),
+    Fail,
 }
 
 /// Records the calls made to the policy, audit, observability, model
-/// artifact and data governance hooks. Everything is allowed until a
+/// artifact, data governance and quota hooks. Everything is allowed until a
 /// `deny_*` call says otherwise.
 #[derive(Clone, Default)]
 pub struct RecordingHooks(Arc<Mutex<Recorded>>);
@@ -41,7 +55,7 @@ impl RecordingHooks {
     }
 
     /// A no-op bundle with this recorder as its policy, audit,
-    /// observability, model artifact and data governance hooks.
+    /// observability, model artifact, data governance and quota hooks.
     pub fn hooks(&self) -> EnterpriseHooks {
         let mut hooks = EnterpriseHooks::noop();
         hooks.policy = Arc::new(self.clone());
@@ -49,6 +63,7 @@ impl RecordingHooks {
         hooks.observability = Arc::new(self.clone());
         hooks.model_artifacts = Arc::new(self.clone());
         hooks.data_governance = Arc::new(self.clone());
+        hooks.quotas = Arc::new(self.clone());
         hooks
     }
 
@@ -89,12 +104,30 @@ impl RecordingHooks {
         self.lock().denied_data.push(action);
     }
 
+    /// The quota hook refuses every `evaluate` from now on, with `reason`.
+    pub fn deny_quota(&self, reason: impl Into<String>) {
+        self.lock().quota_rule = QuotaRule::Deny(reason.into());
+    }
+
+    /// The quota hook's `evaluate` fails (`HookError::Failed`) from now on.
+    pub fn fail_quota(&self) {
+        self.lock().quota_rule = QuotaRule::Fail;
+    }
+
+    /// The quota hook's `commit` records the usage, then takes `delay`
+    /// before it returns, from now on.
+    pub fn delay_quota_commits(&self, delay: Duration) {
+        self.lock().quota_commit_delay = Some(delay);
+    }
+
     /// Allow everything again.
     pub fn allow_all(&self) {
         let mut recorded = self.lock();
         recorded.denied_actions.clear();
         recorded.model_decisions.clear();
         recorded.denied_data.clear();
+        recorded.quota_rule = QuotaRule::Allow;
+        recorded.quota_commit_delay = None;
     }
 
     /// Forget what was recorded so far; the deny rules stay.
@@ -105,6 +138,8 @@ impl RecordingHooks {
         recorded.observations.clear();
         recorded.model_requests.clear();
         recorded.data_requests.clear();
+        recorded.quota_requests.clear();
+        recorded.quota_usages.clear();
     }
 
     pub fn authorizations(&self) -> Vec<AuthorizationRequest> {
@@ -125,6 +160,25 @@ impl RecordingHooks {
 
     pub fn data_requests(&self) -> Vec<DataGovernanceRequest> {
         self.lock().data_requests.clone()
+    }
+
+    /// The quota hook's `evaluate` calls.
+    pub fn quota_requests(&self) -> Vec<QuotaRequest> {
+        self.lock().quota_requests.clone()
+    }
+
+    /// The quota hook's `commit` calls.
+    pub fn quota_usages(&self) -> Vec<QuotaUsage> {
+        self.lock().quota_usages.clone()
+    }
+
+    /// The first usage commit `matches` accepts, waiting for it to arrive:
+    /// commits are made off the response path. Panics when none does.
+    pub async fn quota_usage_where(&self, matches: impl Fn(&QuotaUsage) -> bool) -> QuotaUsage {
+        self.wait("quota usage commit", || {
+            self.quota_usages().into_iter().find(|usage| matches(usage))
+        })
+        .await
     }
 
     /// The policy requests for `action`.
@@ -205,6 +259,36 @@ impl AuditSink for RecordingHooks {
 impl ObservabilitySink for RecordingHooks {
     async fn record(&self, event: ObservabilityEvent) -> HookResult<()> {
         self.lock().observations.push(event);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl QuotaLimiter for RecordingHooks {
+    async fn evaluate(&self, request: &QuotaRequest) -> HookResult<QuotaDecision> {
+        let mut recorded = self.lock();
+        recorded.quota_requests.push(request.clone());
+        match &recorded.quota_rule {
+            QuotaRule::Allow => Ok(QuotaDecision::allow()),
+            QuotaRule::Deny(reason) => Ok(QuotaDecision {
+                allowed: false,
+                reason: Some(reason.clone()),
+            }),
+            QuotaRule::Fail => Err(HookError::Failed(
+                "failed by the recording hooks".to_string(),
+            )),
+        }
+    }
+
+    async fn commit(&self, usage: &QuotaUsage) -> HookResult<()> {
+        let delay = {
+            let mut recorded = self.lock();
+            recorded.quota_usages.push(usage.clone());
+            recorded.quota_commit_delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(())
     }
 }

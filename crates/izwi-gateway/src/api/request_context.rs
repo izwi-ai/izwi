@@ -2,10 +2,16 @@
 mod route_group;
 #[path = "speech_admission.rs"]
 mod speech_admission;
+#[path = "usage.rs"]
+pub mod usage;
 #[path = "websocket_session.rs"]
 mod websocket_session;
 
 pub use route_group::RouteGroup;
+pub use usage::{
+    commit_quota_usage, commit_usage, evaluate_quota, InferenceCheck, InferenceUsage, QuotaRefusal,
+    UsageCell, UsageOutcome, UsageReporter,
+};
 pub use websocket_session::WebSocketSession;
 
 use axum::extract::Request;
@@ -24,7 +30,7 @@ use izwi_serving_protocol::{trace::hex, TraceContext, TRACEPARENT_HEADER};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tracing::warn;
@@ -257,26 +263,48 @@ impl RequestTrace {
 /// The in-band end of a streamed answer (an SSE stream answers 200 before it
 /// runs, and reports a failure inside the body).
 #[derive(Clone, Debug, Default)]
-pub struct StreamOutcome(Arc<AtomicU8>);
+pub struct StreamOutcome(Arc<RequestCells>);
+
+/// What a handler reports about its request after the response head: how a
+/// stream ended, and what its inference used ([`RequestContext::usage`]).
+/// One allocation per request holds both.
+#[derive(Debug, Default)]
+struct RequestCells {
+    outcome: AtomicU8,
+    usage: Mutex<Option<InferenceUsage>>,
+}
 
 impl StreamOutcome {
     const SUCCEEDED: u8 = 1;
     const FAILED: u8 = 2;
 
     pub fn record_success(&self) {
-        let _ = self
-            .0
-            .compare_exchange(0, Self::SUCCEEDED, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.0.outcome.compare_exchange(
+            0,
+            Self::SUCCEEDED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     pub fn record_failure(&self) {
-        let _ = self
-            .0
-            .compare_exchange(0, Self::FAILED, Ordering::AcqRel, Ordering::Acquire);
+        let _ =
+            self.0
+                .outcome
+                .compare_exchange(0, Self::FAILED, Ordering::AcqRel, Ordering::Acquire);
     }
 
     fn failed(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::FAILED
+        self.0.outcome.load(Ordering::Acquire) == Self::FAILED
+    }
+
+    /// The usage a route wrote for this request, taken once.
+    fn take_usage(&self) -> Option<InferenceUsage> {
+        self.0
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 
@@ -916,11 +944,23 @@ impl PendingRequestAudit {
             return;
         };
         let stream_failed = self.stream_outcome.failed();
+        // What the route's inference used is committed once, here, and only
+        // when a route wrote it.
+        let usage = self.stream_outcome.take_usage();
+        if let Some(usage) = &usage {
+            commit_usage(
+                &self.hooks.quotas,
+                self.principal.clone(),
+                &self.correlation_id,
+                usage,
+            );
+        }
         let end = RequestEnd {
             status,
             body,
             latency: self.received_at.elapsed(),
             error_type: error_type(status, body, stream_failed),
+            usage,
         };
         runtime.spawn(async move {
             record_request_outcome(&self, &end).await;
@@ -939,7 +979,18 @@ impl PendingRequestAudit {
             body: BodyEnd::Upgraded,
             latency: session.upgrade_latency,
             error_type: None,
+            usage: None,
         };
+        // A socket metered as a whole (`WebSocketSession::meter`) commits
+        // what it carried; the others commit per utterance or response.
+        if let Some(usage) = session.usage() {
+            commit_usage(
+                &self.hooks.quotas,
+                self.principal.clone(),
+                &self.correlation_id,
+                &usage,
+            );
+        }
         runtime.spawn(async move {
             record_request_outcome(&self, &end).await;
             record_session_end(&self, &session).await;
@@ -954,6 +1005,8 @@ struct RequestEnd {
     latency: Duration,
     /// Why it failed; `None` for a success.
     error_type: Option<&'static str>,
+    /// What its inference used, when a route wrote it.
+    usage: Option<InferenceUsage>,
 }
 
 impl RequestEnd {
@@ -1082,6 +1135,9 @@ impl Drop for AuditedBody {
         } else {
             BodyEnd::Interrupted
         };
+        // Drop the body first: a stream that is cut short reports what it
+        // used on its way out, and the audit reads that.
+        drop(std::mem::take(&mut self.inner));
         self.finish(end);
     }
 }
@@ -1181,6 +1237,14 @@ async fn record_request_outcome(audit: &PendingRequestAudit, end: &RequestEnd) {
         warn!(error = %err, "Enterprise audit hook failed for request");
     }
 
+    // The observability event also carries what the request's inference
+    // used: the figures of its usage commit.
+    let mut metadata = metadata;
+    if let Some(usage) = &end.usage {
+        usage.write_metadata(&mut metadata);
+        metadata.insert("input_units".to_string(), usage.input_units.to_string());
+        metadata.insert("output_units".to_string(), usage.output_units.to_string());
+    }
     let observability_event = ObservabilityEvent {
         kind: ObservabilityEventKind::Request,
         name: "http_request".to_string(),
@@ -1870,6 +1934,181 @@ mod tests {
         assert_eq!(request.metadata["error_type"], "invalid_request");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!recorder.audits().iter().any(session_event));
+    }
+
+    fn usage_request(path: &str) -> Request<Body> {
+        Request::builder()
+            .uri(path)
+            .header(REQUEST_ID_HEADER, "usage-1")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_route_that_wrote_usage_commits_it_once_when_its_body_ends() {
+        let (app, recorder) = recorded_app(get(
+            |Extension(context): Extension<RequestContext>| async move {
+                context.usage().record(
+                    InferenceUsage::tokens(
+                        izwi_hooks::usage_keys::route_class::CHAT,
+                        "model-a",
+                        7,
+                        3,
+                    )
+                    .with_estimate(Some(16)),
+                );
+                "ok"
+            },
+        ));
+        let response = send_request(app, usage_request("/v1/things/1")).await;
+        let _ = axum::body::to_bytes(response.into_body(), 1024).await;
+
+        let usage = recorder.quota_usage_where(|_| true).await;
+        assert_eq!((usage.input_units, usage.output_units), (7, 3));
+        assert_eq!(usage.estimated_units, Some(16));
+        assert_eq!(usage.action, EnterpriseAction::Inference);
+        assert_eq!(
+            usage.resource.kind,
+            izwi_hooks::ResourceKind::InferenceRequest
+        );
+        assert_eq!(usage.resource.model_id.as_deref(), Some("model-a"));
+        assert_eq!(
+            usage
+                .principal
+                .as_ref()
+                .map(|principal| principal.id.as_str()),
+            Some("local-anonymous")
+        );
+        for (key, value) in [
+            ("correlation_id", "usage-1"),
+            ("model", "model-a"),
+            ("route_class", "chat"),
+            ("outcome", "completed"),
+            ("units_kind", "tokens"),
+        ] {
+            assert_eq!(usage.metadata[key], value, "{key}");
+        }
+        let observed = recorder
+            .observation_where(|event| event.name == "http_request")
+            .await;
+        assert_eq!(observed.attributes["route_class"], "chat");
+        assert_eq!(observed.attributes["input_units"], "7");
+        assert_eq!(observed.attributes["output_units"], "3");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(recorder.quota_usages().len(), 1, "committed once");
+        let audit = recorder.audit_where(request_event).await;
+        assert!(!audit.metadata.contains_key("route_class"));
+    }
+
+    #[tokio::test]
+    async fn a_route_that_wrote_no_usage_commits_nothing() {
+        let (app, recorder) = recorded_app(get(|| async { "ok" }));
+        let response = send_request(app, usage_request("/v1/things/1")).await;
+        let _ = axum::body::to_bytes(response.into_body(), 1024).await;
+        let observed = recorder
+            .observation_where(|event| event.name == "http_request")
+            .await;
+        assert!(!observed.attributes.contains_key("route_class"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(recorder.quota_usages().is_empty());
+        assert!(recorder.quota_requests().is_empty());
+    }
+
+    /// Reports a cancelled stream's usage when the stream is dropped, as a
+    /// chat stream's guard does.
+    struct CancelledOnDrop(UsageCell);
+
+    impl Drop for CancelledOnDrop {
+        fn drop(&mut self) {
+            self.0.record(
+                InferenceUsage::tokens("chat", "model-a", 0, 1)
+                    .with_outcome(UsageOutcome::Cancelled),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_short_commits_what_its_guard_reports_on_drop() {
+        let (app, recorder) = recorded_app(get(
+            |Extension(context): Extension<RequestContext>| async move {
+                let guard = CancelledOnDrop(context.usage());
+                let body = async_stream::stream! {
+                    let _guard = guard;
+                    yield Ok::<_, std::convert::Infallible>(
+                        axum::body::Bytes::from("data: part\n\n"),
+                    );
+                    std::future::pending::<()>().await;
+                };
+                Response::new(Body::from_stream(body))
+            },
+        ));
+        let response = send_request(app, usage_request("/v1/things/1")).await;
+        let mut body = response.into_body().into_data_stream();
+        let _first = futures::StreamExt::next(&mut body).await;
+        drop(body);
+        let usage = recorder.quota_usage_where(|_| true).await;
+        assert_eq!(usage.metadata["outcome"], "cancelled");
+        assert_eq!(usage.output_units, 1);
+        let audit = recorder.audit_where(request_event).await;
+        assert_eq!(audit.metadata["body"], "interrupted");
+    }
+
+    #[tokio::test]
+    async fn a_slow_commit_hook_neither_delays_nor_fails_the_response() {
+        let (app, recorder) = recorded_app(get(
+            |Extension(context): Extension<RequestContext>| async move {
+                context
+                    .usage()
+                    .record(InferenceUsage::tokens("chat", "model-a", 1, 1));
+                "ok"
+            },
+        ));
+        recorder.delay_quota_commits(Duration::from_secs(5));
+        let started = Instant::now();
+        for _ in 0..2 {
+            let response = send_request(app.clone(), usage_request("/v1/things/1")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        recorder.quota_usage_where(|_| true).await;
+    }
+
+    #[tokio::test]
+    async fn a_metered_websocket_commits_the_audio_it_carried_when_it_ends() {
+        let open = Arc::new(std::sync::Mutex::new(None));
+        let (app, recorder) = recorded_app(upgrading(open.clone()));
+        drop(send_request(app.clone(), upgrade_request()).await);
+        let session = open.lock().unwrap().take().expect("the handler ran");
+        session.meter("voice_agent", "first-model");
+        session.meter("voice_agent", "model-b");
+        session.audio_in_samples(32_000, 16_000);
+        session.audio_out(Duration::from_millis(500));
+        session.end("client_closed");
+        drop(session);
+        let usage = recorder.quota_usage_where(|_| true).await;
+        assert_eq!(usage.metadata["correlation_id"], "session-1");
+        assert_eq!(usage.metadata["route_class"], "voice_agent");
+        assert_eq!(usage.metadata["model"], "model-b");
+        assert_eq!(usage.metadata["audio_input_seconds"], "2.000");
+        assert_eq!(usage.metadata["audio_output_seconds"], "0.500");
+        assert_eq!(usage.metadata["outcome"], "completed");
+        assert_eq!(usage.metadata["units_kind"], "none");
+        assert!(usage.metadata.contains_key("duration_ms"));
+
+        // A socket that is not metered as a whole commits nothing at its end.
+        recorder.clear();
+        drop(send_request(app, upgrade_request()).await);
+        let session = open.lock().unwrap().take().expect("the handler ran");
+        session.audio_in_samples(16_000, 16_000);
+        session.end("client_closed");
+        drop(session);
+        recorder.audit_where(session_event).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(recorder.quota_usages().is_empty());
     }
 
     async fn send_request(mut app: Router, request: Request<Body>) -> Response {

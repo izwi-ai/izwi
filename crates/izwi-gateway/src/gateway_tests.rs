@@ -1840,7 +1840,8 @@ async fn gateway_metrics_require_their_own_key_and_have_fixed_redacted_cardinali
     assert!(body.contains("izwi_gateway_active_requests 0"));
     assert!(body.contains("izwi_gateway_active_tenant_work 0"));
     assert!(body.contains("izwi_gateway_auth_rejections_total 2"));
-    assert_eq!(body.matches("# TYPE ").count(), 23);
+    assert!(body.contains("izwi_quota_commit_dropped_total "));
+    assert_eq!(body.matches("# TYPE ").count(), 24);
     // Labels are the gateway's own fixed vocabulary, never caller text.
     let samples = izwi_prometheus::parse_exposition(&body).expect("valid exposition");
     for sample in &samples {
