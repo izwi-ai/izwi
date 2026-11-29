@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::StoreError;
 use crate::tenancy::RecordScope;
+use crate::usage::PrincipalSnapshot;
 use crate::{
     db::{raw, write_transaction_options, StoreDatabase},
     ids::new_uuid,
@@ -296,6 +297,9 @@ pub struct StudioRenderClaim {
     pub segment_id: String,
     /// The project's tenant, whom the render is for.
     pub scope: TenantScope,
+    /// The principal that queued the render job, when it was stored with
+    /// it: what the render uses is committed to the quota hook for them.
+    pub(crate) principal: Option<PrincipalSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1947,6 +1951,19 @@ impl StudioProjectStore {
         segment_ids: Option<Vec<String>>,
         scope: &RecordScope,
     ) -> anyhow::Result<Option<StudioProjectRenderJobRecord>> {
+        self.enqueue_render_by(project_id, segment_ids, scope, None)
+            .await
+    }
+
+    /// [`Self::enqueue_render`] for `principal`, who the render job
+    /// remembers as its creator.
+    pub(crate) async fn enqueue_render_by(
+        &self,
+        project_id: String,
+        segment_ids: Option<Vec<String>>,
+        scope: &RecordScope,
+        principal: Option<&PrincipalSnapshot>,
+    ) -> anyhow::Result<Option<StudioProjectRenderJobRecord>> {
         let db = self.db.connection().await?;
         let tx = db
             .begin_with_options(write_transaction_options())
@@ -2006,8 +2023,9 @@ impl StudioProjectStore {
                 status,
                 error_message,
                 queued_segment_ids_json,
-                tenant_scope
-            ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)
+                tenant_scope,
+                principal_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8)
             "#,
             vec![
                 job_id.clone().into(),
@@ -2017,6 +2035,7 @@ impl StudioProjectStore {
                 StudioProjectRenderJobStatus::Queued.as_db_value().into(),
                 encode_json_string_vec(queued.as_slice()).into(),
                 owner.as_str().into(),
+                principal.map(PrincipalSnapshot::to_json).into(),
             ],
             "Failed to create Studio project render job",
         )
@@ -2054,7 +2073,7 @@ impl StudioProjectStore {
         let jobs = query_all(
             &tx,
             r#"
-            SELECT id, project_id, queued_segment_ids_json, tenant_scope
+            SELECT id, project_id, queued_segment_ids_json, tenant_scope, principal_json
             FROM studio_project_render_jobs
             WHERE status IN ('queued', 'running')
             ORDER BY created_at ASC, id ASC
@@ -2072,6 +2091,8 @@ impl StudioProjectStore {
             // A job is its project's tenant's (children copy the project's
             // scope), so the render is that tenant's.
             let scope = parse_scope(&row.try_get_by_index::<String>(3)?)?;
+            let principal =
+                PrincipalSnapshot::from_json(row.try_get_by_index::<Option<String>>(4)?.as_deref());
             let statuses = segment_render_statuses(&tx, &project_id).await?;
             let status_of = |id: &String| statuses.get(id).and_then(|status| status.as_deref());
 
@@ -2109,6 +2130,7 @@ impl StudioProjectStore {
                     project_id,
                     segment_id: segment_id.clone(),
                     scope,
+                    principal,
                 }));
             }
             if job_segment_ids
@@ -4091,6 +4113,44 @@ mod tests {
             .unwrap();
         assert!(empty.audio_duration_secs.is_sign_positive());
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_render_claim_names_the_principal_that_queued_it() {
+        let (store, root) = new_store("studio-render-principal").await;
+        let created = store
+            .create_project(narration("Queue"), &TenantScope::anonymous())
+            .await
+            .unwrap();
+        let mut creator = izwi_hooks::Principal::local_anonymous();
+        creator.id = "editor".into();
+        creator.tenant_id = Some("acme".into());
+        let first = created.segments[0].id.clone();
+        store
+            .enqueue_render_by(
+                created.id.clone(),
+                Some(vec![first]),
+                &RecordScope::anonymous(),
+                Some(&crate::usage::PrincipalSnapshot::of(&creator)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = store.claim_next_render().await.unwrap().unwrap();
+        assert_eq!(
+            claim.principal.map(|snapshot| snapshot.principal().id),
+            Some("editor".to_string())
+        );
+        // A job queued with no principal (as before principals were kept)
+        // claims with none.
+        store
+            .enqueue_render(created.id.clone(), None, &RecordScope::anonymous())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = store.claim_next_render().await.unwrap().unwrap();
+        assert_eq!(claim.principal, None);
         let _ = std::fs::remove_dir_all(root);
     }
 

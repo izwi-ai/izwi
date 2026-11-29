@@ -56,6 +56,7 @@ impl Schema {
                 (19, "transcription transcript style"),
                 (20, "durable tenant scopes as digests"),
                 (21, "record tenant scopes"),
+                (22, "principals of deferred work"),
             ],
             Self::Fleet => &[
                 (1, "fleet coordination"),
@@ -267,6 +268,11 @@ async fn apply_migration<C: ConnectionTrait>(
             for statement in RECORD_TENANT_SCOPE_INDEXES {
                 db.execute_unprepared(&dialect_ddl(backend, statement))
                     .await?;
+            }
+        }
+        (Schema::App, 22) => {
+            for column in DEFERRED_WORK_PRINCIPAL_COLUMNS {
+                ensure_column(db, column).await?;
             }
         }
         (Schema::App, 13) => {
@@ -1133,6 +1139,22 @@ const SAVED_VOICE_SHARED_COLUMN: CompatibilityColumn = CompatibilityColumn {
     column: "shared",
     definition: "INTEGER NOT NULL DEFAULT 0",
 };
+
+/// Migration 22: who created work that runs later (`{id, tenant_id,
+/// roles}` as JSON), so what it uses is reported for them. Rows written
+/// before it have none.
+const DEFERRED_WORK_PRINCIPAL_COLUMNS: &[CompatibilityColumn] = &[
+    CompatibilityColumn {
+        table: "api_batches",
+        column: "principal_json",
+        definition: "TEXT",
+    },
+    CompatibilityColumn {
+        table: "studio_project_render_jobs",
+        column: "principal_json",
+        definition: "TEXT",
+    },
+];
 
 /// Migration 21: lists filter by tenant first, in the order each lists in;
 /// child rows are found through their parent and need the scope only to be
@@ -2283,6 +2305,10 @@ pub(crate) fn postgres_schema_sql() -> String {
     push(&add_column(&SAVED_VOICE_SHARED_COLUMN));
     for statement in RECORD_TENANT_SCOPE_INDEXES {
         push(statement);
+    }
+    // Migration 22.
+    for column in DEFERRED_WORK_PRINCIPAL_COLUMNS {
+        push(&add_column(column));
     }
     push(SCHEMA_MIGRATIONS_DDL);
     for (version, name) in Schema::App.migrations() {

@@ -22,9 +22,7 @@ use crate::api::idempotency::{
     replay_record_id, reservation_lost, DurableIdempotencyStart, DURABLE_IDEMPOTENCY_RETENTION_MS,
 };
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
-use crate::api::request_context::{
-    background_principal, InferenceUsage, RequestContext, UsageReporter,
-};
+use crate::api::request_context::{InferenceUsage, RequestContext, UsageReporter};
 use crate::api::saved_voices::resolve_saved_voice_reference;
 use crate::api::tts_long_form::{
     expand_generation_requests_for_long_form, generate_long_form_tts, SegmentVoiceAnchor,
@@ -66,6 +64,7 @@ use crate::speech_history_store::{
 };
 use crate::state::AppState;
 use crate::tenancy::{self, RecordScope};
+use crate::usage::{work_principal, PrincipalSnapshot};
 use izwi_core::audio::{inspect_audio_bytes, AudioEncoder, AudioFormat};
 #[cfg(test)]
 use izwi_core::runtime_models::architectures::vibevoice::tts::vibevoice_tts_auto_max_frames_for_text;
@@ -247,6 +246,12 @@ struct BatchSpeechRequest {
     /// from an HTTP client. Missing identity preserves legacy anonymous jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tenant_key: Option<[u8; 32]>,
+    /// The principal that created the job, for the quota hook's usage
+    /// commit. Server-authored like `tenant_key`, never in the idempotency
+    /// digest; a job written before it existed commits for the background
+    /// principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    principal: Option<PrincipalSnapshot>,
     route_kind: SpeechRouteKind,
     model_id: String,
     input_text: String,
@@ -272,6 +277,7 @@ impl BatchSpeechRequest {
         }
         Self {
             tenant_key: None,
+            principal: None,
             route_kind,
             model_id,
             input_text,
@@ -1109,6 +1115,7 @@ async fn create_record(
             input_text,
             &voices,
             ctx.tenant_key(),
+            PrincipalSnapshot::of(&ctx.principal),
             Some(ctx.correlation_id.clone()),
             reservation.clone(),
         )
@@ -1203,6 +1210,7 @@ async fn accept_durable_text_tts_record(
         req.clone(),
     );
     request_snapshot.tenant_key = ctx.tenant_key();
+    request_snapshot.principal = Some(PrincipalSnapshot::of(&ctx.principal));
     let request_json = serde_json::to_value(&request_snapshot)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
@@ -1527,6 +1535,7 @@ async fn enqueue_batch_speech_job(
     input_text: String,
     voices: &RecordScope,
     tenant_key: Option<[u8; 32]>,
+    principal: PrincipalSnapshot,
     correlation_id: Option<String>,
     reservation: Option<DurableIdempotencyReservation>,
 ) -> Result<(), ApiError> {
@@ -1579,6 +1588,7 @@ async fn enqueue_batch_speech_job(
     let mut request_snapshot =
         BatchSpeechRequest::for_durable_job(route_kind, model_id.clone(), input_text.clone(), req);
     request_snapshot.tenant_key = tenant_key;
+    request_snapshot.principal = Some(principal);
     let request_json = serde_json::to_value(&request_snapshot)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
@@ -1875,9 +1885,10 @@ async fn execute_batch_tts_stage(
             .await;
     }
 
+    // What the job uses is committed for the principal that created it.
     let usage = UsageReporter::new(
         &state.enterprise_hooks,
-        background_principal(),
+        work_principal(request.principal.as_ref()),
         ctx.correlation_id.clone(),
     );
     let (record, output_artifact, _) = match synthesize_record_internal(
@@ -3723,6 +3734,9 @@ mod tests {
             first,
         );
         first.tenant_key = Some([1; 32]);
+        first.principal = Some(PrincipalSnapshot::of(
+            &izwi_hooks::Principal::local_anonymous(),
+        ));
 
         let mut equivalent = base_request();
         equivalent.stream = Some(false);
@@ -4011,6 +4025,7 @@ mod tests {
         request.reference_text = Some("Reference words".to_string());
         let json = serde_json::to_value(BatchSpeechRequest {
             tenant_key: None,
+            principal: None,
             route_kind: SpeechRouteKind::TextToSpeech,
             model_id: "Qwen3-TTS-12Hz-1.7B-Base".to_string(),
             input_text: "Hello".to_string(),
@@ -4052,6 +4067,36 @@ mod tests {
                 .unwrap()
                 .tenant_key,
             None
+        );
+    }
+
+    #[test]
+    fn the_job_remembers_its_creator_and_a_legacy_job_has_none() {
+        let mut job = BatchSpeechRequest::for_durable_job(
+            SpeechRouteKind::TextToSpeech,
+            "FishAudio-S2-Pro".into(),
+            "hello".into(),
+            base_request(),
+        );
+        assert_eq!(job.principal, None, "only the server names the creator");
+        let unstored = serde_json::to_value(&job).unwrap();
+        assert!(unstored.get("principal").is_none());
+        let mut creator = izwi_hooks::Principal::local_anonymous();
+        creator.id = "a-user".into();
+        creator.tenant_id = Some("acme".into());
+        job.principal = Some(PrincipalSnapshot::of(&creator));
+        let restored: BatchSpeechRequest =
+            serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(
+            work_principal(restored.principal.as_ref())
+                .tenant_id
+                .as_deref(),
+            Some("acme")
+        );
+        let legacy: BatchSpeechRequest = serde_json::from_value(unstored).unwrap();
+        assert_eq!(
+            work_principal(legacy.principal.as_ref()).id,
+            crate::api::request_context::BACKGROUND_PRINCIPAL
         );
     }
 

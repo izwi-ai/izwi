@@ -40,6 +40,7 @@ use crate::batch_api_store::{
 };
 use crate::file_store::{FilePurpose, FileSpool, FileStore};
 use crate::state::AppState;
+use crate::usage::PrincipalSnapshot;
 
 /// Batches one server runs at a time; the rest wait their turn, oldest
 /// first.
@@ -426,7 +427,14 @@ impl BatchExecutor {
                     }
                     match window.pop_front() {
                         Some((index, line)) => {
-                            running.push(self.run_line(tenant, endpoint, index, line, slot));
+                            running.push(self.run_line(
+                                tenant,
+                                batch.principal.as_ref(),
+                                endpoint,
+                                index,
+                                line,
+                                slot,
+                            ));
                         }
                         None => exhausted = true,
                     }
@@ -539,6 +547,7 @@ impl BatchExecutor {
     async fn run_line(
         &self,
         tenant: &ArtifactTenant,
+        principal: Option<&PrincipalSnapshot>,
         endpoint: BatchEndpoint,
         line_index: i64,
         line: Option<Vec<u8>>,
@@ -566,7 +575,7 @@ impl BatchExecutor {
         drop(line);
         let job = Arc::new(LineJob {
             tenant: tenant.clone(),
-            principal: None,
+            principal: principal.map(PrincipalSnapshot::principal),
             endpoint,
             custom_id: request.custom_id,
             request_id,

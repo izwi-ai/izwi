@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::artifact_store::ArtifactTenant;
 use crate::db::{raw, write_transaction_options, StoreDatabase};
 use crate::error::StoreError;
+use crate::usage::PrincipalSnapshot;
 
 pub(crate) const BATCH_ID_PREFIX: &str = "batch_";
 
@@ -103,6 +104,9 @@ pub(crate) struct BatchRecord {
     pub(crate) expired_at: Option<i64>,
     pub(crate) cancelling_at: Option<i64>,
     pub(crate) cancelled_at: Option<i64>,
+    /// The principal that created the batch, when it was stored with it:
+    /// what its lines use is committed to the quota hook for them.
+    pub(crate) principal: Option<PrincipalSnapshot>,
 }
 
 /// A finished line: what its output line says.
@@ -154,7 +158,7 @@ pub struct BatchApiStore {
 const BATCH_COLUMNS: &str = "id, tenant_scope, endpoint, input_file_id, status, metadata_json, \
     errors_json, output_file_id, error_file_id, request_total, request_completed, \
     request_failed, created_at, expires_at, in_progress_at, finalizing_at, completed_at, \
-    failed_at, expired_at, cancelling_at, cancelled_at";
+    failed_at, expired_at, cancelling_at, cancelled_at, principal_json";
 
 fn map_batch(row: &QueryResult) -> anyhow::Result<BatchRecord> {
     let status: String = row.try_get_by_index(4)?;
@@ -186,6 +190,9 @@ fn map_batch(row: &QueryResult) -> anyhow::Result<BatchRecord> {
         expired_at: row.try_get_by_index(18)?,
         cancelling_at: row.try_get_by_index(19)?,
         cancelled_at: row.try_get_by_index(20)?,
+        principal: PrincipalSnapshot::from_json(
+            row.try_get_by_index::<Option<String>>(21)?.as_deref(),
+        ),
     })
 }
 
@@ -198,13 +205,15 @@ impl BatchApiStore {
         self.db.now_millis()
     }
 
-    /// A new batch of `tenant`, `validating`, due 24 hours from now.
+    /// A new batch of `tenant`, `validating`, due 24 hours from now,
+    /// created by `principal`.
     pub(crate) async fn create(
         &self,
         tenant: &ArtifactTenant,
         endpoint: &str,
         input_file_id: &str,
         metadata: Option<&serde_json::Value>,
+        principal: Option<&PrincipalSnapshot>,
     ) -> anyhow::Result<BatchRecord> {
         let id = crate::ids::new_prefixed_id(BATCH_ID_PREFIX);
         let now = self.now_millis();
@@ -212,8 +221,8 @@ impl BatchApiStore {
         db.execute_raw(raw::statement(
             db,
             "INSERT INTO api_batches (id, tenant_scope, endpoint, input_file_id, status, \
-             metadata_json, created_at, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, 'validating', ?5, ?6, ?7)",
+             metadata_json, created_at, expires_at, principal_json) \
+             VALUES (?1, ?2, ?3, ?4, 'validating', ?5, ?6, ?7, ?8)",
             vec![
                 id.clone().into(),
                 tenant.as_str().into(),
@@ -222,6 +231,7 @@ impl BatchApiStore {
                 metadata.map(serde_json::Value::to_string).into(),
                 now.into(),
                 now.saturating_add(COMPLETION_WINDOW_MS).into(),
+                principal.map(PrincipalSnapshot::to_json).into(),
             ],
         )?)
         .await

@@ -196,7 +196,15 @@ async fn load_job_trace(
     job_trace(state, job).await
 }
 
-async fn job_trace(state: &AppState, job: RuntimeJob) -> Result<RuntimeJobTraceResponse, ApiError> {
+async fn job_trace(
+    state: &AppState,
+    mut job: RuntimeJob,
+) -> Result<RuntimeJobTraceResponse, ApiError> {
+    // Who created the job is the server's own bookkeeping for the quota
+    // hook, not something to show another principal of the tenant.
+    if let Some(request) = job.request_json.as_object_mut() {
+        request.remove("principal");
+    }
     let stages = state
         .batch_runtime_store
         .list_stages_for_job(&job.id)

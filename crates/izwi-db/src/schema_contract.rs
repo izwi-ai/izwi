@@ -353,6 +353,7 @@ const REQUIRED_SCHEMA_TABLES: &[RequiredSchemaTable] = &[
             "status",
             "error_message",
             "queued_segment_ids_json",
+            "principal_json",
         ],
     },
     RequiredSchemaTable {

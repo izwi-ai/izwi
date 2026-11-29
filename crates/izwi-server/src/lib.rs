@@ -53,6 +53,7 @@ mod test_support;
 pub mod tenancy;
 mod text_preview;
 mod transcription_store;
+mod usage;
 mod voice_memory;
 mod voice_observation_store;
 mod voice_store;

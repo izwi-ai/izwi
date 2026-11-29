@@ -23,6 +23,7 @@ use crate::studio_project_store::{
     UpsertStudioProjectMetaRecord,
 };
 use crate::tenancy::{self, RecordScope};
+use crate::usage::PrincipalSnapshot;
 use izwi_audio_codec::{AudioFormat, EncoderOptions};
 use izwi_core::audio::resample_mono_high_quality;
 use izwi_core::parse_tts_model_variant;
@@ -511,7 +512,12 @@ pub async fn create_studio_project_render_job(
     let segment_ids = req.segment_ids.filter(|ids| !ids.is_empty());
     let job = state
         .studio_store
-        .enqueue_render(project_id, segment_ids, &RecordScope::reachable(&ctx))
+        .enqueue_render_by(
+            project_id,
+            segment_ids,
+            &RecordScope::reachable(&ctx),
+            Some(&PrincipalSnapshot::of(&ctx.principal)),
+        )
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
@@ -979,7 +985,12 @@ pub async fn render_studio_project_segment(
     let scope = RecordScope::reachable(&ctx);
     state
         .studio_store
-        .enqueue_render(project_id.clone(), Some(vec![segment_id]), &scope)
+        .enqueue_render_by(
+            project_id.clone(),
+            Some(vec![segment_id]),
+            &scope,
+            Some(&PrincipalSnapshot::of(&ctx.principal)),
+        )
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;

@@ -24,9 +24,7 @@ use crate::api::idempotency::{
     begin_durable_idempotency, extract_idempotency_key, release_durable_idempotency,
     replay_record_id, reservation_lost, DurableIdempotencyStart, DURABLE_IDEMPOTENCY_RETENTION_MS,
 };
-use crate::api::request_context::{
-    background_principal, InferenceUsage, RequestContext, UsageReporter,
-};
+use crate::api::request_context::{InferenceUsage, RequestContext, UsageReporter};
 use crate::api::transcript_alignment::align_transcript;
 use crate::batch_runtime::{
     store::{
@@ -56,6 +54,7 @@ use crate::transcription_store::{
     TranscriptionRecordMode, TranscriptionSegmentRecord, TranscriptionSummaryStatus,
     TranscriptionWordRecord, UpdateTranscriptionSummary,
 };
+use crate::usage::{work_principal, PrincipalSnapshot};
 use async_trait::async_trait;
 use izwi_core::runtime::SpeakerAttributedAsrStatus as RuntimeSpeakerAttributedAsrStatus;
 use izwi_core::{
@@ -149,6 +148,12 @@ struct BatchTranscriptionRequest {
     /// job written before it existed belongs to the anonymous tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tenant_key: Option<[u8; 32]>,
+    /// The principal that created the job, for the quota hook's usage
+    /// commit. Server-authored like `tenant_key` and likewise never part
+    /// of the idempotency digest; a job written before it existed commits
+    /// for the background principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    principal: Option<PrincipalSnapshot>,
 }
 
 impl BatchTranscriptionRequest {
@@ -167,6 +172,7 @@ impl BatchTranscriptionRequest {
             max_speakers: parsed.max_speakers,
             duration_secs: parsed.duration_secs,
             tenant_key: None,
+            principal: None,
         }
     }
 
@@ -464,6 +470,7 @@ pub async fn retry_record(
         &placeholder,
         &parsed,
         &owner,
+        PrincipalSnapshot::of(&ctx.principal),
         Some(ctx.correlation_id),
         None,
     )
@@ -653,6 +660,7 @@ async fn create_record_for_mode(
         &placeholder,
         &parsed,
         &owner,
+        PrincipalSnapshot::of(&ctx.principal),
         Some(ctx.correlation_id),
         reservation.clone(),
     )
@@ -801,6 +809,7 @@ async fn enqueue_batch_transcription_job(
     placeholder: &TranscriptionRecord,
     parsed: &ParsedTranscriptionCreateRequest,
     owner: &TenantScope,
+    principal: PrincipalSnapshot,
     correlation_id: Option<String>,
     reservation: Option<DurableIdempotencyReservation>,
 ) -> Result<(), ApiError> {
@@ -813,6 +822,8 @@ async fn enqueue_batch_transcription_job(
     let mut request_snapshot = BatchTranscriptionRequest::from_parsed(parsed);
     // The job is the record owner's, so `/v1/jobs` shows it to that tenant.
     request_snapshot.tenant_key = owner.key();
+    // What the job uses is committed for the caller that created it.
+    request_snapshot.principal = Some(principal);
     let request_json = serde_json::to_value(&request_snapshot)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
@@ -1004,6 +1015,7 @@ async fn execute_batch_asr_stage(
         serde_json::from_value(claimed.job.request_json.clone())
             .context("Failed to decode ASR batch request")?;
     let owner = TenantScope::from_key(request.tenant_key);
+    let principal = work_principal(request.principal.as_ref());
     let mut parsed = request.into_parsed();
     if parsed.duration_secs.is_none() {
         parsed.duration_secs =
@@ -1016,7 +1028,7 @@ async fn execute_batch_asr_stage(
         record_id.clone(),
         parsed,
         claimed.job.correlation_id.clone(),
-        background_principal(),
+        principal,
         WorkloadClass::Batch,
         None,
         Some(canonical_audio),
@@ -2715,19 +2727,33 @@ mod tests {
         let digested =
             serde_json::to_value(BatchTranscriptionRequest::from_parsed(&parsed)).unwrap();
         assert!(digested.get("tenant_key").is_none());
+        assert!(digested.get("principal").is_none());
 
         let owner = izwi_hooks::TenantScope::for_tenant("acme");
         let mut job = BatchTranscriptionRequest::from_parsed(&parsed);
         job.tenant_key = owner.key();
+        let mut creator = izwi_hooks::Principal::local_anonymous();
+        creator.id = "acme-user".into();
+        creator.tenant_id = Some("acme".into());
+        job.principal = Some(crate::usage::PrincipalSnapshot::of(&creator));
         let restored: BatchTranscriptionRequest =
             serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
         assert_eq!(
             izwi_hooks::TenantScope::from_key(restored.tenant_key),
             owner
         );
-        // A job queued before jobs named a tenant is the anonymous tenant's.
+        assert_eq!(
+            crate::usage::work_principal(restored.principal.as_ref()).id,
+            "acme-user"
+        );
+        // A job queued before jobs named a tenant is the anonymous tenant's,
+        // and commits its usage for the background principal.
         let legacy: BatchTranscriptionRequest = serde_json::from_value(digested).unwrap();
         assert!(izwi_hooks::TenantScope::from_key(legacy.tenant_key).is_anonymous());
+        assert_eq!(
+            crate::usage::work_principal(legacy.principal.as_ref()),
+            crate::api::request_context::background_principal()
+        );
     }
 
     #[test]

@@ -272,7 +272,13 @@ pub async fn create_batch(
     }
     let batch = state
         .batch_api_store
-        .create(&tenant, endpoint.path(), &input.id, metadata.as_ref())
+        .create(
+            &tenant,
+            endpoint.path(),
+            &input.id,
+            metadata.as_ref(),
+            Some(&crate::usage::PrincipalSnapshot::of(&ctx.principal)),
+        )
         .await
         .map_err(store_error)?;
     state.batch_api_wake.notify_waiters();
