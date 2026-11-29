@@ -41,7 +41,9 @@ fn fish_models(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 
 /// A seed whose audio ends on its own (the synthetic model's random weights
 /// run into the frame budget for some), spoken once for `tenant`; the
-/// recorder holds only that request's calls.
+/// recorder holds only that request's calls, its commit included. The
+/// commit is made off the response path, so it is awaited here: a caller
+/// that clears the recorder next cannot see it arrive late.
 async fn spoken_seed(server: &TestServer, recorder: &RecordingHooks, tenant: &str) -> u64 {
     for seed in 0..24 {
         recorder.clear();
@@ -49,6 +51,9 @@ async fn spoken_seed(server: &TestServer, recorder: &RecordingHooks, tenant: &st
         let ok = response.status() == StatusCode::OK;
         let _ = bytes(response).await;
         if ok {
+            recorder
+                .quota_usage_where(|usage| usage.metadata["outcome"] == "completed")
+                .await;
             return seed;
         }
     }

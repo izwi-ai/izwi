@@ -266,6 +266,7 @@ async fn apply_migration<C: ConnectionTrait>(
             ensure_column(db, &SAVED_VOICE_SHARED_COLUMN).await?;
             // Rows that already name their tenant keep it.
             repair_record_tenant_scopes(db).await?;
+            fold_local_principal_singletons(db).await?;
             for statement in RECORD_TENANT_SCOPE_INDEXES {
                 db.execute_unprepared(&dialect_ddl(backend, statement))
                     .await?;
@@ -1253,6 +1254,43 @@ const RECORD_TENANT_SCOPE_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_text_assets_tenant_created ON text_assets(tenant_scope, created_at DESC, id DESC);",
     "CREATE INDEX IF NOT EXISTS idx_runtime_jobs_tenant ON runtime_jobs(tenant_scope, created_at DESC);",
 ];
+
+/// Migration 21: a tenant has one voice profile and one onboarding state,
+/// but a database from before records had an owner can hold rows besides
+/// the ones the stores read (`voice_profile_default` and `default`), left by
+/// development builds. Every such row lands in `anonymous`, so the local
+/// principal keeps the rows it always used. Sessions of another profile were
+/// listed beside its own and move to its profile; the other rows, which
+/// nothing read, are removed, with that profile's observations.
+async fn fold_local_principal_singletons<C: ConnectionTrait>(db: &C) -> anyhow::Result<()> {
+    use izwi_hooks::ANONYMOUS_TENANT_SCOPE;
+
+    // The profile sessions move to, on a database that never seeded it.
+    ensure_default_voice_profile(db).await?;
+    let other_profiles = "SELECT id FROM voice_profiles WHERE tenant_scope = ?1 AND id <> ?2";
+    for sql in [
+        format!("UPDATE voice_sessions SET profile_id = ?2 WHERE profile_id IN ({other_profiles})"),
+        format!("DELETE FROM voice_observations WHERE profile_id IN ({other_profiles})"),
+        "DELETE FROM voice_profiles WHERE tenant_scope = ?1 AND id <> ?2".to_string(),
+    ] {
+        db.execute_raw(raw::statement(
+            db,
+            sql,
+            vec![
+                ANONYMOUS_TENANT_SCOPE.into(),
+                DEFAULT_VOICE_PROFILE_ID.into(),
+            ],
+        )?)
+        .await?;
+    }
+    db.execute_raw(raw::statement(
+        db,
+        "DELETE FROM onboarding_state WHERE tenant_scope = ?1 AND id <> 'default'",
+        vec![ANONYMOUS_TENANT_SCOPE.into()],
+    )?)
+    .await?;
+    Ok(())
+}
 
 /// Rows a tenant-scope repair moved out of `anonymous`, by table.
 pub type RecordTenantScopeRepair = BTreeMap<&'static str, u64>;
@@ -2765,15 +2803,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_database_at_migration_20_gives_every_record_a_tenant_scope() {
-        let database = TestDatabase::new().await;
-        let store = database.database();
-        let db = store.connection().await.expect("connection");
-        let acme = izwi_hooks::TenantScope::for_tenant("acme");
-        let key: Vec<u8> = acme.key().expect("digest").to_vec();
-        // Undo migration 21 as an existing database would have it: no scope
-        // columns and the global voice name index.
+    /// Undo migration 21 as an existing database would have it: no scope
+    /// columns, the global voice name index and no version row.
+    async fn undo_migration_21(db: &DatabaseConnection) {
         for statement in RECORD_TENANT_SCOPE_INDEXES {
             if let Some(name) = statement
                 .strip_prefix("CREATE INDEX IF NOT EXISTS ")
@@ -2799,6 +2831,21 @@ mod tests {
         ))
         .await
         .expect("global name index");
+        db.execute_unprepared(
+            "DELETE FROM schema_migrations WHERE component = 'app' AND version = 21",
+        )
+        .await
+        .expect("version row deletes");
+    }
+
+    #[tokio::test]
+    async fn a_database_at_migration_20_gives_every_record_a_tenant_scope() {
+        let database = TestDatabase::new().await;
+        let store = database.database();
+        let db = store.connection().await.expect("connection");
+        let acme = izwi_hooks::TenantScope::for_tenant("acme");
+        let key: Vec<u8> = acme.key().expect("digest").to_vec();
+        undo_migration_21(db).await;
         // Rows from before records had an owner: a chat thread, a durable TTS
         // job of tenant acme with its speech record and input text, and an
         // artifact acme stored.
@@ -2818,11 +2865,6 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{statement}: {error}"));
         }
-        db.execute_unprepared(
-            "DELETE FROM schema_migrations WHERE component = 'app' AND version = 21",
-        )
-        .await
-        .expect("version row deletes");
 
         Migrator::up(db).await.expect("the database upgrades");
 
@@ -2881,6 +2923,89 @@ mod tests {
             .execute_unprepared(&voice("v3", acme.as_str(), "narrator"))
             .await
             .is_err());
+    }
+
+    /// A database from before records had an owner can hold voice profiles
+    /// and onboarding rows the stores never read. Migration 21 keeps the
+    /// local principal's, moves the other profile's sessions to it and
+    /// removes the rest, whether or not the default profile was ever seeded.
+    #[tokio::test]
+    async fn migration_21_folds_leftover_voice_profiles_and_onboarding_rows() {
+        for seeded in [true, false] {
+            let database = TestDatabase::new().await;
+            let store = database.database();
+            let db = store.connection().await.expect("connection");
+            undo_migration_21(db).await;
+            if !seeded {
+                db.execute_unprepared(&format!(
+                    "DELETE FROM voice_profiles WHERE id = '{DEFAULT_VOICE_PROFILE_ID}'"
+                ))
+                .await
+                .expect("default profile deletes");
+            }
+            for statement in [
+                "INSERT INTO voice_profiles (id, name, system_prompt, created_at, updated_at) VALUES ('legacy-profile', 'Old', 'Old prompt', 1, 1)",
+                "INSERT INTO voice_sessions (id, profile_id, mode, system_prompt, created_at, updated_at) VALUES ('session-1', 'legacy-profile', 'modular', 'Old prompt', 1, 1)",
+                "INSERT INTO voice_observations (id, profile_id, category, summary, canonical_summary, confidence, created_at, updated_at) VALUES ('observation-1', 'legacy-profile', 'preference', 'Likes tea', 'likes tea', 0.9, 1, 1)",
+                "INSERT INTO onboarding_state (id, completed_at) VALUES ('legacy-onboarding', 1)",
+                "INSERT INTO onboarding_state (id, completed_at) VALUES ('default', 2)",
+            ] {
+                db.execute_unprepared(statement)
+                    .await
+                    .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            }
+
+            Migrator::up(db)
+                .await
+                .unwrap_or_else(|error| panic!("seeded={seeded}: {error:#}"));
+
+            assert_eq!(
+                count(
+                    db,
+                    &format!(
+                        "SELECT COUNT(*) FROM voice_profiles WHERE id = '{DEFAULT_VOICE_PROFILE_ID}' AND tenant_scope = 'anonymous'"
+                    )
+                )
+                .await,
+                1,
+                "seeded={seeded}: the local principal has its profile"
+            );
+            assert_eq!(
+                count(db, "SELECT COUNT(*) FROM voice_profiles").await,
+                1,
+                "seeded={seeded}: the leftover profile is removed"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    &format!(
+                        "SELECT COUNT(*) FROM voice_sessions WHERE id = 'session-1' AND profile_id = '{DEFAULT_VOICE_PROFILE_ID}'"
+                    )
+                )
+                .await,
+                1,
+                "seeded={seeded}: its session is kept on the local principal's profile"
+            );
+            assert_eq!(
+                count(db, "SELECT COUNT(*) FROM voice_observations").await,
+                0,
+                "seeded={seeded}: its observations go with it"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT COUNT(*) FROM onboarding_state WHERE id = 'default' AND completed_at = 2"
+                )
+                .await,
+                1,
+                "seeded={seeded}: the local principal keeps its setup state"
+            );
+            assert_eq!(
+                count(db, "SELECT COUNT(*) FROM onboarding_state").await,
+                1,
+                "seeded={seeded}: the leftover setup row is removed"
+            );
+        }
     }
 
     /// Migration 23 gives every record table a nullable `expires_at` (rows
