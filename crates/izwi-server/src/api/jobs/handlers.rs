@@ -274,6 +274,16 @@ async fn update_route_projection_for_retry(
     Ok(())
 }
 
+/// The tenant of the principal that created `job` (the snapshot durable
+/// jobs keep in their request); `None` for a job stored before it was
+/// kept, or created by a principal with no tenant.
+fn job_owner_tenant(job: &RuntimeJob) -> Option<String> {
+    job.request_json
+        .pointer("/principal/tenant_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 async fn record_job_audit(
     state: &AppState,
     context: Option<&RequestContext>,
@@ -303,7 +313,9 @@ async fn record_job_audit(
         kind: ResourceKind::DataRecord,
         id: Some(job.id.clone()),
         model_id: job.model_id.clone(),
-        tenant_id: context.and_then(|ctx| ctx.principal.tenant_id.clone()),
+        // The job's owner, not the caller: an admin acting on another
+        // tenant's job audits that tenant.
+        tenant_id: job_owner_tenant(job),
         attributes: metadata.clone(),
     };
     let event = AuditEvent {

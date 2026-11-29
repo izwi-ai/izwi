@@ -984,3 +984,80 @@ async fn admins_filter_first_party_lists_by_tenant() {
         );
     }
 }
+
+/// A policy hook that refuses with an error (`HookError::Denied`) rather
+/// than a decision answers 403 and is audited as a refusal, as a decision
+/// that denies is.
+#[tokio::test]
+async fn a_policy_hook_error_refusal_is_audited() {
+    let recorder = RecordingHooks::new();
+    let server = recorded_server("tenant-refusal-audit", &recorder);
+    let thread = read_json(server.post_json("/v1/chat/threads", "a", json!({})).await).await;
+    recorder.refuse_action(izwi_hooks::EnterpriseAction::DataRead);
+    let path = format!("/v1/chat/threads/{}", thread["id"].as_str().unwrap());
+    assert_eq!(
+        server.call(Method::GET, &path, "a").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let audit = recorder
+        .audit_where(|event| {
+            event.action == izwi_hooks::EnterpriseAction::DataRead
+                && event.outcome == izwi_hooks::AuditOutcome::Denied
+        })
+        .await;
+    assert_eq!(audit.metadata["reason"], "refused by the recording hooks");
+}
+
+/// An admin cancelling another tenant's job audits the job's tenant, not
+/// its own.
+#[tokio::test]
+async fn a_job_audit_names_the_jobs_tenant() {
+    let recorder = RecordingHooks::new();
+    let server = recorded_server("tenant-job-audit", &recorder);
+    let a = TenantScope::for_tenant("a");
+    let job = server
+        .state
+        .batch_runtime_store
+        .create_job(crate::batch_runtime::store::NewRuntimeJob {
+            job_kind: crate::batch_runtime::types::RuntimeJobKind::AsrTranscription,
+            status: crate::batch_runtime::types::RuntimeJobStatus::Queued,
+            priority: 0,
+            model_id: None,
+            capability: None,
+            route_record_kind: None,
+            route_record_id: None,
+            input_media_asset_id: None,
+            input_text_asset_id: None,
+            request_json: json!({
+                "tenant_key": a.key(),
+                "principal": {"id": "a-user", "tenant_id": "a", "roles": ["inference"]},
+            }),
+            model_snapshot_json: json!({}),
+            retry_policy_json: json!({}),
+            max_attempts: 1,
+            idempotency_key: None,
+            correlation_id: None,
+        })
+        .await
+        .unwrap();
+    let cancel = server
+        .call(
+            Method::POST,
+            &format!("/v1/jobs/{}/cancel", job.id),
+            "anonymous",
+        )
+        .await;
+    assert_eq!(cancel.status(), StatusCode::OK);
+    let audit = recorder
+        .audit_where(|event| {
+            event.action == izwi_hooks::EnterpriseAction::Other("runtime_job.cancel".to_string())
+        })
+        .await;
+    assert_eq!(
+        audit
+            .resource
+            .and_then(|resource| resource.tenant_id)
+            .as_deref(),
+        Some("a")
+    );
+}

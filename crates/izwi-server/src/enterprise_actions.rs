@@ -194,7 +194,9 @@ pub(crate) async fn authorize_action(
         ApiError::forbidden(reason)
     };
 
-    let decision = hooks
+    // A hook may refuse with an error (`HookError::Denied`) rather than a
+    // decision: that is a refusal too, audited the same way.
+    let decision = match hooks
         .policy
         .authorize(&AuthorizationRequest {
             principal: actor.principal.clone(),
@@ -204,7 +206,13 @@ pub(crate) async fn authorize_action(
             metadata: metadata.clone(),
         })
         .await
-        .map_err(|error| hook_failure("policy", error))?;
+    {
+        Ok(decision) => decision,
+        Err(HookError::Denied(reason)) => {
+            return Err(denied(Some(reason), "denied by enterprise policy"))
+        }
+        Err(error) => return Err(hook_failure("policy", error)),
+    };
     if !decision.allowed {
         return Err(denied(decision.reason, "denied by enterprise policy"));
     }
@@ -221,8 +229,14 @@ pub(crate) async fn authorize_action(
                 expected_sha256: None,
                 metadata: metadata.clone(),
             })
-            .await
-            .map_err(|error| hook_failure("model artifact", error))?;
+            .await;
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(HookError::Denied(reason)) => {
+                return Err(denied(Some(reason), "denied by the model policy"))
+            }
+            Err(error) => return Err(hook_failure("model artifact", error)),
+        };
         if !decision.allowed {
             return Err(denied(decision.reason, "denied by the model policy"));
         }
@@ -236,8 +250,14 @@ pub(crate) async fn authorize_action(
                 resource: resource.clone(),
                 metadata: metadata.clone(),
             })
-            .await
-            .map_err(|error| hook_failure("data governance", error))?;
+            .await;
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(HookError::Denied(reason)) => {
+                return Err(denied(Some(reason), "denied by data governance"))
+            }
+            Err(error) => return Err(hook_failure("data governance", error)),
+        };
         if !decision.allowed {
             return Err(denied(decision.reason, "denied by data governance"));
         }
