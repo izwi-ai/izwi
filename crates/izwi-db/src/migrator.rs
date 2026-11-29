@@ -57,6 +57,7 @@ impl Schema {
                 (20, "durable tenant scopes as digests"),
                 (21, "record tenant scopes"),
                 (22, "principals of deferred work"),
+                (23, "record expiry and tenant operations"),
             ],
             Self::Fleet => &[
                 (1, "fleet coordination"),
@@ -273,6 +274,16 @@ async fn apply_migration<C: ConnectionTrait>(
         (Schema::App, 22) => {
             for column in DEFERRED_WORK_PRINCIPAL_COLUMNS {
                 ensure_column(db, column).await?;
+            }
+        }
+        (Schema::App, 23) => {
+            for table in RECORD_TENANT_SCOPE_TABLES {
+                ensure_column(db, &record_expiry_column(table)).await?;
+                db.execute_unprepared(&record_expiry_index(table)).await?;
+            }
+            for statement in TENANT_OPERATIONS_SCHEMA {
+                db.execute_unprepared(&dialect_ddl(backend, statement))
+                    .await?;
             }
         }
         (Schema::App, 13) => {
@@ -1154,6 +1165,61 @@ const DEFERRED_WORK_PRINCIPAL_COLUMNS: &[CompatibilityColumn] = &[
         column: "principal_json",
         definition: "TEXT",
     },
+];
+
+/// Migration 23: when a record expires, as epoch milliseconds; `NULL`
+/// (every row before it, and every row the data governance hook gives no
+/// retention days) never expires.
+fn record_expiry_column(table: &'static str) -> CompatibilityColumn {
+    CompatibilityColumn {
+        table,
+        column: "expires_at",
+        definition: "INTEGER NULL",
+    }
+}
+
+/// Migration 23: the retention sweep finds expired rows without scanning
+/// the rows that never expire.
+fn record_expiry_index(table: &str) -> String {
+    format!(
+        "CREATE INDEX IF NOT EXISTS idx_{table}_expires_at ON {table}(expires_at) WHERE expires_at IS NOT NULL"
+    )
+}
+
+/// Migration 23: an admin's purge, export or reassignment of one tenant's
+/// records, which a worker runs family by family under a lease
+/// (`owner_node_id` until `lease_expires_at`). `counts_json` holds each
+/// family's progress, saved after every batch, so a crash resumes where it
+/// stopped. An export's archive (`archive_key`, a media object) and the
+/// operation expire at `expires_at`. Its own table rather than a durable job
+/// kind: an older binary fails to map a job kind it does not know.
+const TENANT_OPERATIONS_SCHEMA: &[&str] = &[
+    r#"
+    CREATE TABLE IF NOT EXISTS tenant_operations (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        tenant_scope TEXT NOT NULL,
+        target_scope TEXT NULL,
+        tenant_id TEXT NULL,
+        families_json TEXT NOT NULL,
+        dry_run INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        counts_json TEXT NOT NULL DEFAULT '{}',
+        archive_key TEXT NULL,
+        error TEXT NULL,
+        requested_by_json TEXT NULL,
+        owner_node_id TEXT NULL,
+        lease_expires_at INTEGER NULL,
+        cancel_requested_at INTEGER NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        finished_at INTEGER NULL,
+        expires_at INTEGER NULL
+    );
+    "#,
+    "CREATE INDEX IF NOT EXISTS idx_tenant_operations_status ON tenant_operations(status, created_at);",
+    "CREATE INDEX IF NOT EXISTS idx_tenant_operations_tenant ON tenant_operations(tenant_scope, kind, status);",
+    "CREATE INDEX IF NOT EXISTS idx_tenant_operations_expires_at ON tenant_operations(expires_at) WHERE expires_at IS NOT NULL;",
 ];
 
 /// Migration 21: lists filter by tenant first, in the order each lists in;
@@ -2310,6 +2376,14 @@ pub(crate) fn postgres_schema_sql() -> String {
     for column in DEFERRED_WORK_PRINCIPAL_COLUMNS {
         push(&add_column(column));
     }
+    // Migration 23.
+    for table in RECORD_TENANT_SCOPE_TABLES {
+        push(&add_column(&record_expiry_column(table)));
+        push(&record_expiry_index(table));
+    }
+    for statement in TENANT_OPERATIONS_SCHEMA {
+        push(statement);
+    }
     push(SCHEMA_MIGRATIONS_DDL);
     for (version, name) in Schema::App.migrations() {
         push(&format!(
@@ -2807,6 +2881,72 @@ mod tests {
             .execute_unprepared(&voice("v3", acme.as_str(), "narrator"))
             .await
             .is_err());
+    }
+
+    /// Migration 23 gives every record table a nullable `expires_at` (rows
+    /// from before never expire) and adds `tenant_operations`; a second run
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_database_at_migration_22_gains_record_expiry_and_tenant_operations() {
+        let database = TestDatabase::new().await;
+        let store = database.database();
+        let db = store.connection().await.expect("connection");
+        for table in RECORD_TENANT_SCOPE_TABLES {
+            db.execute_unprepared(&format!("DROP INDEX IF EXISTS idx_{table}_expires_at"))
+                .await
+                .expect("index drops");
+            db.execute_unprepared(&format!("ALTER TABLE {table} DROP COLUMN expires_at"))
+                .await
+                .expect("column drops");
+        }
+        db.execute_unprepared("DROP TABLE tenant_operations")
+            .await
+            .expect("table drops");
+        db.execute_unprepared(
+            "INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES ('thread-1', 'Old chat', 1, 1)",
+        )
+        .await
+        .expect("an older record");
+        db.execute_unprepared(
+            "DELETE FROM schema_migrations WHERE component = 'app' AND version = 23",
+        )
+        .await
+        .expect("version row deletes");
+
+        Migrator::up(db).await.expect("the database upgrades");
+        Migrator::up(db)
+            .await
+            .expect("a second run changes nothing");
+
+        for table in RECORD_TENANT_SCOPE_TABLES {
+            assert!(
+                table_has_column(db, table, "expires_at").await.unwrap(),
+                "{table} has expires_at"
+            );
+        }
+        assert_eq!(
+            count(
+                db,
+                "SELECT COUNT(*) FROM chat_threads WHERE id = 'thread-1' AND expires_at IS NULL"
+            )
+            .await,
+            1,
+            "a record from before never expires"
+        );
+        assert!(has_table(db, "tenant_operations").await);
+        db.execute_unprepared(
+            "INSERT INTO tenant_operations (id, kind, tenant_scope, families_json, status, created_at, updated_at) VALUES ('op-1', 'purge', 'anonymous', '[]', 'queued', 1, 1)",
+        )
+        .await
+        .expect("an operation");
+        assert_eq!(
+            count(
+                db,
+                "SELECT COUNT(*) FROM tenant_operations WHERE id = 'op-1' AND dry_run = 0 AND counts_json = '{}'"
+            )
+            .await,
+            1
+        );
     }
 
     /// A node of an earlier release on a migrated database stores every row

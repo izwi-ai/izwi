@@ -561,6 +561,30 @@ const REQUIRED_SCHEMA_TABLES: &[RequiredSchemaTable] = &[
         ],
     },
     RequiredSchemaTable {
+        name: "tenant_operations",
+        columns: &[
+            "id",
+            "kind",
+            "tenant_scope",
+            "target_scope",
+            "tenant_id",
+            "families_json",
+            "dry_run",
+            "status",
+            "counts_json",
+            "archive_key",
+            "error",
+            "requested_by_json",
+            "owner_node_id",
+            "lease_expires_at",
+            "cancel_requested_at",
+            "created_at",
+            "updated_at",
+            "finished_at",
+            "expires_at",
+        ],
+    },
+    RequiredSchemaTable {
         name: "runtime_quota_usage",
         columns: &["quota_kind", "scope", "used"],
     },
@@ -614,6 +638,10 @@ pub async fn validate_provider_managed_schema(db: &DatabaseConnection) -> anyhow
             .with_context(|| format!("Failed to inspect enterprise table {table}"))?;
         if !columns.is_empty() && !columns.contains("tenant_scope") {
             missing_columns.push(format!("{table}.tenant_scope"));
+        }
+        // And when it expires (migration 23).
+        if !columns.is_empty() && !columns.contains("expires_at") {
+            missing_columns.push(format!("{table}.expires_at"));
         }
     }
 
