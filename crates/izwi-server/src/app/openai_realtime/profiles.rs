@@ -76,6 +76,15 @@ impl RealtimeProfile {
         matches!(self.mode, ProfileMode::Unified { .. })
     }
 
+    /// The model that writes the reply: the chat model, or the unified
+    /// model.
+    pub(crate) fn reply_model(&self) -> ModelVariant {
+        match &self.mode {
+            ProfileMode::Modular { text, .. } => *text,
+            ProfileMode::Unified { s2s, .. } => *s2s,
+        }
+    }
+
     /// The model that speaks: the TTS model, or the unified model.
     pub(crate) fn speech_model(&self) -> ModelVariant {
         match &self.mode {

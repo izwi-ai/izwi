@@ -118,15 +118,25 @@ pub async fn persist_audio_object(
     Ok(stored.key.key)
 }
 
+/// Media request metadata naming `tenant` as the tenant whose object a
+/// write, read or delete touches (`tenant_id`), so a provider can keep
+/// tenants' objects apart.
+pub fn tenant_media_metadata(tenant: &str) -> HookMetadata {
+    HookMetadata::from([("tenant_id".to_string(), tenant.to_string())])
+}
+
+/// Reads object `key`; `metadata` goes to the provider with the request
+/// (see [`tenant_media_metadata`]).
 pub async fn read_media_object(
     provider: &Arc<dyn MediaStorageProvider>,
     key: &str,
+    metadata: HookMetadata,
 ) -> Result<StoredMediaBytes, MediaStorageError> {
     let key = key.to_string();
     provider
         .get(MediaReadRequest {
             key: MediaObjectKey::new(key.clone()),
-            metadata: HookMetadata::new(),
+            metadata,
         })
         .await
         .map_err(|err| match err {
@@ -138,11 +148,12 @@ pub async fn read_media_object(
 pub async fn read_media_stream(
     provider: &Arc<dyn MediaStorageProvider>,
     key: &str,
+    metadata: HookMetadata,
 ) -> Result<izwi_hooks::StoredMediaStream, MediaStorageError> {
     provider
         .get_stream(MediaReadRequest {
             key: MediaObjectKey::new(key),
-            metadata: HookMetadata::new(),
+            metadata,
         })
         .await
         .map_err(|err| match err {
@@ -157,6 +168,7 @@ pub async fn read_media_stream(
 pub async fn delete_media_object(
     provider: &Arc<dyn MediaStorageProvider>,
     key: Option<&str>,
+    metadata: HookMetadata,
 ) -> anyhow::Result<()> {
     let Some(key) = key.filter(|key| !key.trim().is_empty()) else {
         return Ok(());
@@ -165,7 +177,7 @@ pub async fn delete_media_object(
     match provider
         .delete(MediaDeleteRequest {
             key: MediaObjectKey::new(key),
-            metadata: HookMetadata::new(),
+            metadata,
         })
         .await
     {
@@ -1814,9 +1826,13 @@ mod tests {
             temp_dir.path().to_path_buf(),
         )) as Arc<dyn MediaStorageProvider>;
 
-        let error = read_media_object(&provider, "generated/missing/object.wav")
-            .await
-            .expect_err("missing object should fail");
+        let error = read_media_object(
+            &provider,
+            "generated/missing/object.wav",
+            HookMetadata::new(),
+        )
+        .await
+        .expect_err("missing object should fail");
 
         assert!(error.is_not_found(), "{error}");
     }

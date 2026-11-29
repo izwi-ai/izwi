@@ -968,9 +968,12 @@ impl ArtifactStore {
                 report.deferred += 1;
                 continue;
             }
-            let deleted =
-                crate::persistence::delete_media_object(&self.provider, Some(&asset.storage_key))
-                    .await;
+            let deleted = crate::persistence::delete_media_object(
+                &self.provider,
+                Some(&asset.storage_key),
+                crate::persistence::tenant_media_metadata(&asset.tenant_scope),
+            )
+            .await;
             if let Err(error) = &deleted {
                 tracing::warn!(
                     media_asset_id = %asset.id,
@@ -1427,13 +1430,12 @@ fn opaque_media_asset(tenant: &ArtifactTenant, stored: &StoredReservedArtifact) 
                 "tenant_id": tenant.as_str(),
             }
         }),
+        tenant_scope: tenant.as_str().to_string(),
     }
 }
 
 fn tenant_metadata(tenant: &ArtifactTenant) -> HookMetadata {
-    let mut metadata = HookMetadata::new();
-    metadata.insert("tenant_id".to_string(), tenant.as_str().to_string());
-    metadata
+    crate::persistence::tenant_media_metadata(tenant.as_str())
 }
 
 fn tenant_from_asset(asset: &crate::batch_runtime::types::MediaAsset) -> Option<String> {

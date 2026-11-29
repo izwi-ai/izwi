@@ -8,6 +8,7 @@ use crate::api::diarization::handlers as diarization_handlers;
 use crate::api::request_context::RequestContext;
 use crate::error::{ApiError, ApiJson};
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 use crate::transcription_store::TranscriptionRecordMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,22 +45,27 @@ pub async fn create_job(
 
 pub async fn update_job(
     state: State<AppState>,
+    ctx: Extension<RequestContext>,
     Path(record_id): Path<String>,
     Query(query): Query<UnifiedMutationQuery>,
     ApiJson(req): ApiJson<diarization_handlers::UpdateDiarizationRecordRequest>,
 ) -> Result<Response, ApiError> {
     let kind = parse_job_kind(query.job_kind.as_deref(), true)?;
-    match resolve_diarization_only_kind(&state, record_id.as_str(), kind).await? {
+    let scope = RecordScope::reachable(&ctx);
+    match resolve_diarization_only_kind(&state, record_id.as_str(), kind, &scope).await? {
         MutationJobKind::Diarization => {
             let response =
-                diarization_handlers::update_record(state, Path(record_id), ApiJson(req)).await?;
+                diarization_handlers::update_record(state, ctx, Path(record_id), ApiJson(req))
+                    .await?;
             Ok(response.into_response())
         }
-        MutationJobKind::All
-        | MutationJobKind::Transcription
-        | MutationJobKind::SpeakerAttributedAsr => Err(ApiError::bad_request(
-            "Speaker override updates are supported only for diarization jobs.",
-        )),
+        MutationJobKind::Transcription | MutationJobKind::SpeakerAttributedAsr => {
+            Err(ApiError::bad_request(
+                "Speaker override updates are supported only for diarization jobs.",
+            ))
+        }
+        // No record in reach has the id: the answer a missing id gets.
+        MutationJobKind::All => Err(ApiError::not_found("Speech text job record not found")),
     }
 }
 
@@ -71,7 +77,8 @@ pub async fn rerun_job(
     ApiJson(req): ApiJson<diarization_handlers::RerunDiarizationRecordRequest>,
 ) -> Result<Response, ApiError> {
     let kind = parse_job_kind(query.job_kind.as_deref(), true)?;
-    match resolve_existing_kind(&state, record_id.as_str(), kind).await? {
+    let scope = RecordScope::reachable(&ctx);
+    match resolve_existing_kind(&state, record_id.as_str(), kind, &scope).await? {
         MutationJobKind::Diarization => {
             diarization_handlers::rerun_record(state, ctx, Path(record_id), ApiJson(req)).await
         }
@@ -86,17 +93,19 @@ pub async fn rerun_job(
 
 pub async fn cancel_job(
     state: State<AppState>,
+    ctx: Extension<RequestContext>,
     Path(record_id): Path<String>,
     Query(query): Query<UnifiedMutationQuery>,
 ) -> Result<Response, ApiError> {
     let kind = parse_job_kind(query.job_kind.as_deref(), true)?;
-    match resolve_existing_kind(&state, record_id.as_str(), kind).await? {
+    let scope = RecordScope::reachable(&ctx);
+    match resolve_existing_kind(&state, record_id.as_str(), kind, &scope).await? {
         MutationJobKind::Diarization => {
-            let response = diarization_handlers::cancel_record(state, Path(record_id)).await?;
+            let response = diarization_handlers::cancel_record(state, ctx, Path(record_id)).await?;
             Ok(response.into_response())
         }
         MutationJobKind::Transcription | MutationJobKind::SpeakerAttributedAsr => {
-            let response = super::handlers::cancel_record(state, Path(record_id)).await?;
+            let response = super::handlers::cancel_record(state, ctx, Path(record_id)).await?;
             Ok(response.into_response())
         }
         MutationJobKind::All => Err(ApiError::not_found("Speech text job record not found")),
@@ -110,15 +119,8 @@ pub async fn regenerate_job_summary(
     Query(query): Query<UnifiedMutationQuery>,
 ) -> Result<Response, ApiError> {
     let kind = parse_job_kind(query.job_kind.as_deref(), true)?;
-    let resolved = match kind {
-        MutationJobKind::All => detect_existing_job_kind(&state, record_id.as_str()).await?,
-        MutationJobKind::Transcription | MutationJobKind::SpeakerAttributedAsr => {
-            ensure_transcription_backed_kind(&state, record_id.as_str(), kind).await?
-        }
-        MutationJobKind::Diarization => MutationJobKind::Diarization,
-    };
-
-    match resolved {
+    let scope = RecordScope::reachable(&ctx);
+    match resolve_existing_kind(&state, record_id.as_str(), kind, &scope).await? {
         MutationJobKind::Transcription | MutationJobKind::SpeakerAttributedAsr => {
             let response = super::handlers::regenerate_summary(state, ctx, Path(record_id)).await?;
             Ok(response.into_response())
@@ -134,25 +136,19 @@ pub async fn regenerate_job_summary(
 
 pub async fn delete_job(
     state: State<AppState>,
+    ctx: Extension<RequestContext>,
     Path(record_id): Path<String>,
     Query(query): Query<UnifiedMutationQuery>,
 ) -> Result<Response, ApiError> {
     let kind = parse_job_kind(query.job_kind.as_deref(), true)?;
-    let resolved = match kind {
-        MutationJobKind::All => detect_existing_job_kind(&state, record_id.as_str()).await?,
+    let scope = RecordScope::reachable(&ctx);
+    match resolve_existing_kind(&state, record_id.as_str(), kind, &scope).await? {
         MutationJobKind::Transcription | MutationJobKind::SpeakerAttributedAsr => {
-            ensure_transcription_backed_kind(&state, record_id.as_str(), kind).await?
-        }
-        MutationJobKind::Diarization => MutationJobKind::Diarization,
-    };
-
-    match resolved {
-        MutationJobKind::Transcription | MutationJobKind::SpeakerAttributedAsr => {
-            let response = super::handlers::delete_record(state, Path(record_id)).await?;
+            let response = super::handlers::delete_record(state, ctx, Path(record_id)).await?;
             Ok(response.into_response())
         }
         MutationJobKind::Diarization => {
-            let response = diarization_handlers::delete_record(state, Path(record_id)).await?;
+            let response = diarization_handlers::delete_record(state, ctx, Path(record_id)).await?;
             Ok(response.into_response())
         }
         MutationJobKind::All => Err(ApiError::not_found("Speech text job record not found")),
@@ -187,13 +183,16 @@ fn parse_job_kind(raw: Option<&str>, allow_all: bool) -> Result<MutationJobKind,
     }
 }
 
+/// The kind of the record in `scope` with the id, probing both stores;
+/// `All` when neither has one in `scope`.
 async fn detect_existing_job_kind(
     state: &AppState,
     record_id: &str,
+    scope: &RecordScope,
 ) -> Result<MutationJobKind, ApiError> {
     if let Some(record) = state
         .transcription_store
-        .get_record(record_id.to_string())
+        .get_record(record_id.to_string(), scope)
         .await
         .map_err(map_store_error)?
     {
@@ -205,7 +204,7 @@ async fn detect_existing_job_kind(
 
     if state
         .diarization_store
-        .get_record(record_id.to_string())
+        .get_record(record_id.to_string(), scope)
         .await
         .map_err(map_store_error)?
         .is_some()
@@ -220,6 +219,7 @@ async fn ensure_transcription_backed_kind(
     state: &AppState,
     record_id: &str,
     requested: MutationJobKind,
+    scope: &RecordScope,
 ) -> Result<MutationJobKind, ApiError> {
     let expected_mode = match requested {
         MutationJobKind::Transcription => TranscriptionRecordMode::Transcription,
@@ -228,7 +228,7 @@ async fn ensure_transcription_backed_kind(
     };
     let record = state
         .transcription_store
-        .get_record(record_id.to_string())
+        .get_record(record_id.to_string(), scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Speech text job record not found"))?;
@@ -238,18 +238,20 @@ async fn ensure_transcription_backed_kind(
     Ok(requested)
 }
 
-/// The kind of an existing record: the requested kind, checked against a
-/// transcription-backed record's mode, or detected when none was named.
+/// The kind of an existing record in `scope`: the requested kind, checked
+/// against a transcription-backed record's mode, or detected when none was
+/// named (`All` when no record in `scope` has the id).
 async fn resolve_existing_kind(
     state: &AppState,
     record_id: &str,
     requested: MutationJobKind,
+    scope: &RecordScope,
 ) -> Result<MutationJobKind, ApiError> {
     match requested {
-        MutationJobKind::All => detect_existing_job_kind(state, record_id).await,
+        MutationJobKind::All => detect_existing_job_kind(state, record_id, scope).await,
         MutationJobKind::Diarization => Ok(MutationJobKind::Diarization),
         MutationJobKind::Transcription | MutationJobKind::SpeakerAttributedAsr => {
-            ensure_transcription_backed_kind(state, record_id, requested).await
+            ensure_transcription_backed_kind(state, record_id, requested, scope).await
         }
     }
 }
@@ -258,11 +260,12 @@ async fn resolve_diarization_only_kind(
     state: &AppState,
     record_id: &str,
     requested: MutationJobKind,
+    scope: &RecordScope,
 ) -> Result<MutationJobKind, ApiError> {
     match requested {
         MutationJobKind::Diarization => Ok(MutationJobKind::Diarization),
         MutationJobKind::Transcription | MutationJobKind::SpeakerAttributedAsr => Ok(requested),
-        MutationJobKind::All => detect_existing_job_kind(state, record_id).await,
+        MutationJobKind::All => detect_existing_job_kind(state, record_id, scope).await,
     }
 }
 

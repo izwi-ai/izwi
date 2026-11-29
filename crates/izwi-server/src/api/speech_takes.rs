@@ -16,9 +16,10 @@
 //! - A request names at most [`MAX_PREVIOUS_TAKES`] takes, oldest first:
 //!   one is pinned and one is the latest, so a third could never reach the
 //!   prompt.
-//! - A previous take is a record of the request's own route that `GET`
-//!   returns (records belong to no caller), of the same model, finished
-//!   with its codes kept.
+//! - A previous take is a record of the request's own route that belongs to
+//!   the requester's tenant (an admin continues only its own takes too), of
+//!   the same model, finished with its codes kept. Another tenant's take
+//!   answers like a missing one.
 
 use izwi_core::{parse_tts_model_variant, ModelVariant, SpeechChunkTurn};
 
@@ -32,6 +33,7 @@ use crate::speech_history_store::{
     SpeechHistoryProcessingStatus, SpeechRouteKind, SpeechTakeInputs, SpeechTakeReference,
 };
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 
 /// The most takes one request continues.
 pub(crate) const MAX_PREVIOUS_TAKES: usize = 2;
@@ -199,12 +201,14 @@ pub(crate) fn check_previous_take_ids(
     Ok(())
 }
 
-/// The takes `ids` names, read from `route_kind`'s records, each checked:
-/// 404 for one that does not exist, 400 for another model's take and for a
-/// take without kept codes (unfinished, failed, or made before takes kept
-/// them). Every request and every stage attempt reads them afresh.
+/// The takes `ids` names, read from `route_kind`'s records in `scope`, each
+/// checked: 404 for one that does not exist or is outside `scope`, 400 for
+/// another model's take and for a take without kept codes (unfinished,
+/// failed, or made before takes kept them). Every request and every stage
+/// attempt reads them afresh.
 pub(crate) async fn load_previous_takes(
     state: &AppState,
+    scope: &RecordScope,
     route_kind: SpeechRouteKind,
     variant: ModelVariant,
     ids: &[String],
@@ -214,7 +218,7 @@ pub(crate) async fn load_previous_takes(
     for id in ids {
         let stored = state
             .speech_history_store
-            .get_take(route_kind, id)
+            .get_take(route_kind, id, scope)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?
             .ok_or_else(|| ApiError::not_found(format!("Previous take `{id}` not found.")))?;

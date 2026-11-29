@@ -37,8 +37,12 @@ use super::session_config::{
 };
 use super::transcribe::Transcription;
 use super::voices::{resolve_custom_voice, resolve_named_voice};
+use crate::api::request_context::{InferenceCheck, UsageReporter, WebSocketSession};
+use crate::api::saved_voices::VoiceScope;
 use crate::app::mcp::McpServerConfig;
-use crate::app::realtime_transport::{spawn_writer, OutboundLimits, OutboundMailbox};
+use crate::app::realtime_transport::{
+    report_session_end, spawn_writer, OutboundLimits, OutboundMailbox, SocketEnd,
+};
 use crate::app::voice_realtime::{
     normalize_stream_vad_threshold, StreamingInputConfig, StreamingInputState, TtsVoice,
     TurnControl, UtteranceOutcome, DEFAULT_BARGE_IN_MIN_SPEECH_MS, DEFAULT_STREAM_MIN_SPEECH_MS,
@@ -90,6 +94,9 @@ struct Speech {
 struct Session {
     state: AppState,
     correlation_id: String,
+    /// Commits what each response and transcription used for the caller
+    /// that opened the socket.
+    usage: UsageReporter,
     kind: SessionKind,
     out: Outbound,
     profile: RealtimeProfile,
@@ -112,6 +119,8 @@ struct Session {
     voice_locked: bool,
     /// A saved voice the session speaks in, resolved at `session.update`.
     custom_voice: Option<TtsVoice>,
+    /// The saved voices the caller that opened the socket may speak.
+    voices: VoiceScope,
     model_leases: SessionModelLeases,
     pending_transcripts: PendingTranscripts,
     lane: Arc<tokio::sync::Mutex<()>>,
@@ -213,15 +222,96 @@ impl SessionSpec {
     }
 }
 
-/// Run one `/v1/realtime` socket to its end.
+impl SessionSpec {
+    /// What the session asks the quota hook for when it opens: the model
+    /// that replies, or, for a transcription session, the one that
+    /// transcribes.
+    pub(crate) fn inference_check(&self) -> InferenceCheck {
+        if self.kind == SessionKind::Transcription {
+            let model = transcription_model(&self.profile, None).unwrap_or_default();
+            return InferenceCheck::audio(
+                izwi_hooks::usage_keys::route_class::REALTIME_TRANSCRIPTION,
+                izwi_core::resolve_asr_model_variant(Some(&model)).dir_name(),
+                None,
+            );
+        }
+        InferenceCheck::tokens(
+            izwi_hooks::usage_keys::route_class::REALTIME,
+            self.profile.reply_model().dir_name(),
+            None,
+        )
+    }
+}
+
+/// The model checks of what a session config `next` names that `before`
+/// did not: the speaking model with its voice when the voice changes (a
+/// conversation), and the transcription model when it changes. The socket
+/// passed the model check of its replying (or transcribing) model when it
+/// opened; these are asked as `session.update`, a client secret's session
+/// or a call's parameters name more.
+pub(crate) fn changed_model_checks(
+    profile: &RealtimeProfile,
+    kind: SessionKind,
+    before: &SessionConfig,
+    next: &SessionConfig,
+) -> Vec<InferenceCheck> {
+    use izwi_hooks::model_check::voice_kind;
+    use izwi_hooks::usage_keys::route_class;
+    let mut checks = Vec::new();
+    if kind == SessionKind::Realtime && next.voice != before.voice {
+        let (voice, id) = match &next.voice {
+            Voice::Named(name) => (voice_kind::BUILT_IN, name.clone()),
+            Voice::Custom(id) => (voice_kind::SAVED, id.clone()),
+        };
+        checks.push(
+            InferenceCheck::tokens(
+                route_class::REALTIME,
+                profile.speech_model().dir_name(),
+                None,
+            )
+            .with_voice(voice, Some(id)),
+        );
+    }
+    let transcribing = |config: &SessionConfig| {
+        let transcription = config.transcription.as_ref()?;
+        transcription_model(profile, transcription.model.as_deref()).ok()
+    };
+    if let Some(model) =
+        transcribing(next).filter(|model| Some(model) != transcribing(before).as_ref())
+    {
+        checks.push(InferenceCheck::audio(
+            route_class::REALTIME_TRANSCRIPTION,
+            izwi_core::resolve_asr_model_variant(Some(&model)).dir_name(),
+            None,
+        ));
+    }
+    checks
+}
+
+/// The realtime error event of a model check the policy refused or could
+/// not answer.
+fn model_check_refusal(error: &crate::error::ApiError) -> RealtimeError {
+    RealtimeError {
+        kind: error.class().openai_type(),
+        code: Some(crate::usage::refusal_code(error).to_string()),
+        message: error.message.clone(),
+        param: None,
+        event_id: None,
+    }
+}
+
+/// Run one `/v1/realtime` socket to its end, speaking the saved voices
+/// `voices` reaches.
 pub(crate) async fn handle_socket(
     socket: WebSocket,
     state: AppState,
-    correlation_id: String,
+    usage: UsageReporter,
     spec: SessionSpec,
+    voices: VoiceScope,
+    audit: WebSocketSession,
 ) {
     let (ws_tx, ws_rx) = socket.split();
-    run_session(ws_tx, ws_rx, state, correlation_id, spec).await;
+    run_session(ws_tx, ws_rx, state, usage, spec, voices, audit).await;
 }
 
 /// Run one session to its end over a socket's two halves. They carry
@@ -231,8 +321,10 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     mut ws_tx: Tx,
     mut ws_rx: Rx,
     state: AppState,
-    correlation_id: String,
+    usage: UsageReporter,
     spec: SessionSpec,
+    voices: VoiceScope,
+    audit: WebSocketSession,
 ) where
     Tx: Sink<Message> + Unpin + Send + 'static,
     Rx: Stream<Item = Result<Message, E>> + Unpin,
@@ -256,7 +348,7 @@ pub(crate) async fn run_session<Tx, Rx, E>(
                 reason: "realtime_session_capacity".into(),
             })))
             .await;
-        return;
+        return audit.fail("session_capacity");
     };
 
     let tuning = crate::env_config::tuning();
@@ -280,9 +372,12 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     );
     let profile_for_history = profile.clone();
     let config_instructions = config.instructions.clone();
+    // The history is the records of the tenant that opened the socket.
+    let history_owner = voices.own.clone();
     let mut session = Session {
         state: state.clone(),
-        correlation_id,
+        correlation_id: usage.correlation_id().to_string(),
+        usage,
         kind,
         out,
         input: input_for(&config),
@@ -299,6 +394,7 @@ pub(crate) async fn run_session<Tx, Rx, E>(
         pending_auto_response: false,
         voice_locked: false,
         custom_voice: None,
+        voices,
         model_leases: SessionModelLeases::default(),
         pending_transcripts: Arc::default(),
         lane: Arc::default(),
@@ -310,6 +406,7 @@ pub(crate) async fn run_session<Tx, Rx, E>(
                 state.clone(),
                 profile_for_history.clone(),
                 config_instructions.clone(),
+                history_owner.clone(),
             )
         }),
         last_activity: Instant::now(),
@@ -334,10 +431,14 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     let mut tick = tokio::time::interval(SESSION_ACTOR_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
-    loop {
+    let end = loop {
         tokio::select! {
             message = ws_rx.next() => {
-                let Some(Ok(message)) = message else { break };
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    Some(Err(_)) => break SocketEnd::ReceiveError,
+                    None => break SocketEnd::ClientDisconnected,
+                };
                 match message {
                     Message::Text(text) => session.on_text(text.as_str()).await,
                     Message::Binary(_) => session.send_error(RealtimeError::invalid(
@@ -364,14 +465,14 @@ pub(crate) async fn run_session<Tx, Rx, E>(
                             class: crate::app::realtime_transport::OutboundClass::Critical,
                             turn_generation: None,
                         });
-                        break;
+                        break SocketEnd::ClientClosed;
                     }
                 }
             }
             Some((response_id, summary)) = finished_rx.recv() => session.on_response_finished(&response_id, summary),
             _ = tick.tick() => session.on_tick(),
         }
-    }
+    };
 
     for response in &session.responses {
         response.control.cancel("session_closed");
@@ -393,6 +494,8 @@ pub(crate) async fn run_session<Tx, Rx, E>(
         .record_voice_latency(izwi_core::VoiceLatency::SessionDuration, started.elapsed());
     mailbox.close();
     let _ = writer.await;
+    audit.audio_in(Duration::from_secs_f64(session.input_ms.max(0.0) / 1_000.0));
+    report_session_end(&audit, &mailbox, end);
 }
 
 impl Session {
@@ -603,13 +706,23 @@ impl Session {
                 object.retain(|key, _| key == "type" || key == "audio" || key == "include");
             }
         }
-        let outcome = self.config.apply_update(&update, self.voice_locked)?;
+        let mut next = self.config.clone();
+        let outcome = next.apply_update(&update, self.voice_locked)?;
         for ignored in &outcome.ignored {
             debug!("realtime session.update ignored {ignored}");
         }
-        if self.kind == SessionKind::Transcription && self.config.transcription.is_none() {
-            self.config.transcription = Some(Default::default());
+        if self.kind == SessionKind::Transcription && next.transcription.is_none() {
+            next.transcription = Some(Default::default());
         }
+        // A voice or transcription model the session did not use yet passes
+        // the model check first; a refused update leaves the session as it
+        // was.
+        for check in changed_model_checks(&self.profile, self.kind, &self.config, &next) {
+            crate::usage::authorize_model_for(&self.state, &self.usage, &check)
+                .await
+                .map_err(|error| model_check_refusal(&error))?;
+        }
+        self.config = next;
         if outcome.input_changed {
             self.input = input_for(&self.config);
             self.speech = None;
@@ -617,7 +730,7 @@ impl Session {
         }
         self.custom_voice = match &self.config.voice {
             Voice::Custom(id) => Some(
-                resolve_custom_voice(&self.state, &self.profile, id)
+                resolve_custom_voice(&self.state, &self.voices.reach, &self.profile, id)
                     .await
                     .unwrap_or_else(|reason| {
                         warn!(voice = %id, "realtime custom voice not used: {reason}");
@@ -626,7 +739,9 @@ impl Session {
             ),
             // An uploaded voice by name, for a TTS model that clones and has
             // no built-in voices.
-            Voice::Named(name) => resolve_named_voice(&self.state, &self.profile, name).await,
+            Voice::Named(name) => {
+                resolve_named_voice(&self.state, &self.voices, &self.profile, name).await
+            }
         };
         Ok(())
     }
@@ -933,6 +1048,8 @@ impl Session {
         Transcription {
             state: self.state.clone(),
             correlation_id: self.correlation_id.clone(),
+            usage: self.usage.clone(),
+            tenant_key: self.voices.own.key(),
             out: self.out.clone(),
             items: self.items.clone(),
             model_leases: self.model_leases.clone(),
@@ -1385,6 +1502,7 @@ impl Session {
         let context = ResponseContext {
             state: self.state.clone(),
             correlation_id: self.correlation_id.clone(),
+            usage: self.usage.clone(),
             out: self.out.clone(),
             items: self.items.clone(),
             profile: self.profile.clone(),
@@ -1392,6 +1510,7 @@ impl Session {
             pending_transcripts: self.pending_transcripts.clone(),
             lane: self.lane.clone(),
             mcp: self.mcp.clone(),
+            scope: self.voices.reach.clone(),
         };
         let id = plan.id.clone();
         let generation = plan.audio_generation;

@@ -9,12 +9,10 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, MethodRouter},
     Json, Router,
 };
-use izwi_hooks::{
-    EnterpriseAction, EnterpriseHooks, HookMetadata, QuotaRequest, ResourceDescriptor,
-};
+use izwi_hooks::{usage_keys, EnterpriseHooks};
 use izwi_model_catalog::ChatGeneration;
 use izwi_prometheus::{buckets, CounterFamily, HistogramFamily};
 use serde::Serialize;
@@ -31,7 +29,8 @@ use tracing::{field, info, info_span, warn, Span};
 use crate::api::openai::compat::OpenAiCompatibilityProfile;
 use crate::api::request_context::RequestContext;
 use crate::api::request_context::{
-    attach_gateway_request_context, attach_gateway_request_id, RequestTrace,
+    attach_gateway_request_context, attach_gateway_request_id, authorize_model, commit_usage,
+    InferenceCheck, InferenceUsage, RequestTrace, UsageOutcome,
 };
 use crate::app::chat::{ChatBackend, ChatExecutionRequest, ChatStreamEvent, ChatStreamObserver};
 use crate::app::remote_chat_dispatch::RemoteChatDispatcher;
@@ -46,6 +45,7 @@ use crate::gateway_tenant_concurrency::{
     GatewayTenantConcurrency, GatewayTenantConcurrencyConfig, TenantWorkAdmissionError,
     UnboundTenantWorkLease,
 };
+use crate::gateway_tenant_limits::{EffectiveLimits, GatewayTenantLimits};
 use crate::lifecycle::ServerLifecycle;
 use crate::logging::{service_name, SERVICE_VERSION};
 
@@ -62,10 +62,20 @@ pub struct GatewayState {
     pub lifecycle: ServerLifecycle,
     pub perimeter: GatewayPerimeterConfig,
     pub principal_keys: crate::gateway_principal_keys::GatewayPrincipalDirectory,
+    /// The bounded fallback to the enterprise auth hook for credentials the
+    /// perimeter and principal keys do not know.
+    pub auth_hook: crate::gateway_auth_hook::GatewayAuthHook,
     pub request_timeout_secs: u64,
     request_admission: Arc<Semaphore>,
     rate_quota: GatewayRateQuota,
     tenant_concurrency: GatewayTenantConcurrency,
+    /// Each tenant's override of the rate and concurrency defaults, from the
+    /// quota hook.
+    tenant_limits: GatewayTenantLimits,
+    /// `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE`: audio inference, realtime
+    /// opens, client-secret mints and batch creates spend a request unit,
+    /// as chat does, instead of only checking the bucket.
+    rate_limit_all_inference: bool,
     max_output_tokens: u32,
     /// Deadline for reading a request body, so a slow upload cannot hold a
     /// global admission permit for long.
@@ -112,10 +122,13 @@ impl GatewayState {
             lifecycle: ServerLifecycle::new(),
             perimeter,
             principal_keys: crate::gateway_principal_keys::GatewayPrincipalDirectory::empty(),
+            auth_hook: crate::gateway_auth_hook::GatewayAuthHook::default(),
             request_timeout_secs: request_timeout_secs.max(1),
             request_admission: Arc::new(Semaphore::new(max_in_flight)),
             rate_quota: GatewayRateQuota::new(GatewayRateQuotaConfig::default()),
             tenant_concurrency: GatewayTenantConcurrency::new(tenant_concurrency_config),
+            tenant_limits: GatewayTenantLimits::default(),
+            rate_limit_all_inference: false,
             max_output_tokens,
             body_read_timeout: DEFAULT_GATEWAY_BODY_READ_TIMEOUT,
             metrics: GatewayMetrics::default(),
@@ -230,6 +243,58 @@ impl GatewayState {
         self
     }
 
+    /// Cache the quota hook's per-tenant limits as `config` says.
+    pub fn with_tenant_limits_config(
+        mut self,
+        config: crate::gateway_tenant_limits::GatewayTenantLimitsConfig,
+    ) -> Self {
+        self.tenant_limits = GatewayTenantLimits::new(config);
+        self
+    }
+
+    /// Whether every inference route spends a request unit of its tenant's
+    /// rate (`IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE`). Off, only chat spends
+    /// one; the other routes check the bucket, and realtime opens are not
+    /// rate limited.
+    pub fn with_rate_limit_all_inference(mut self, enabled: bool) -> Self {
+        self.rate_limit_all_inference = enabled;
+        self
+    }
+
+    /// The limits a tenant without an override is held to.
+    fn default_limits(&self) -> EffectiveLimits {
+        EffectiveLimits {
+            rate: self.rate_quota.default_limits(),
+            max_concurrent: self.tenant_concurrency.default_max_active_per_tenant(),
+        }
+    }
+
+    /// The limits `context`'s request is held to: the gateway's defaults,
+    /// or its tenant's override from the quota hook (cached per tenant; see
+    /// `gateway_tenant_limits`). Resolve them once per request.
+    pub async fn tenant_limits(&self, context: &RequestContext) -> EffectiveLimits {
+        match context.tenant_key() {
+            Some(tenant_key) => self.tenant_limits_for(&context.principal, tenant_key).await,
+            None => self.default_limits(),
+        }
+    }
+
+    async fn tenant_limits_for(
+        &self,
+        principal: &izwi_hooks::Principal,
+        tenant_key: [u8; 32],
+    ) -> EffectiveLimits {
+        let defaults = self.default_limits();
+        match self
+            .tenant_limits
+            .resolve(&self.enterprise_hooks.quotas, principal, tenant_key)
+            .await
+        {
+            Some(limits) => limits.apply(defaults, self.tenant_concurrency.max_owned_work()),
+            None => defaults,
+        }
+    }
+
     /// Install the scoped per-principal key directory (DS0.5). The default is
     /// an empty directory: authentication then behaves exactly as before the
     /// scoped-key feature existed.
@@ -269,6 +334,38 @@ impl GatewayState {
         self
     }
 
+    /// Bound the auth hook fallback as `auth_hook` says.
+    pub fn with_auth_hook(mut self, auth_hook: crate::gateway_auth_hook::GatewayAuthHook) -> Self {
+        self.auth_hook = auth_hook;
+        self
+    }
+
+    /// The model check: whether the caller may run the chat model it asked
+    /// for (`InferenceModel`, at most 2 s). It runs after the request is
+    /// parsed and before any rate limit or quota is charged. A refusal is
+    /// `403` with the policy's reason; a policy that fails or does not
+    /// answer is `503`. The request's admission (`Inference` on the route)
+    /// already happened in the request middleware; this is not a second
+    /// one.
+    pub async fn authorize_chat_model(
+        &self,
+        context: &crate::api::request_context::RequestContext,
+        request: &ChatExecutionRequest,
+    ) -> Result<(), ApiError> {
+        authorize_model(
+            &self.enterprise_hooks,
+            &context.principal,
+            &context.correlation_id,
+            &InferenceCheck::tokens(
+                usage_keys::route_class::CHAT,
+                request.variant.dir_name(),
+                None,
+            ),
+            Some(context.route().unwrap_or(CHAT_COMPLETIONS_RESOURCE)),
+        )
+        .await
+    }
+
     /// The tenant's request rate, then its token rate, then the enterprise
     /// quota hook: local limits are checked first so a request they refuse
     /// is never charged by the hook. Returns the meter that settles the
@@ -277,6 +374,7 @@ impl GatewayState {
         &self,
         context: &crate::api::request_context::RequestContext,
         request: &ChatExecutionRequest,
+        limits: &EffectiveLimits,
     ) -> Result<ChatUsageMeter, ApiError> {
         let requested_tokens = request
             .max_completion_tokens
@@ -290,7 +388,7 @@ impl GatewayState {
         let tenant_key = context.tenant_key().ok_or_else(|| {
             ApiError::service_unavailable("Gateway tenant identity is unavailable")
         })?;
-        match self.rate_quota.check(tenant_key) {
+        match self.rate_quota.check(tenant_key, limits.rate) {
             Ok(GatewayRateDecision::Allowed) => {}
             Ok(GatewayRateDecision::Limited) => {
                 self.metrics
@@ -315,7 +413,10 @@ impl GatewayState {
             .map(|message| message.content.len() as u64)
             .sum::<u64>();
         let token_estimate = u64::from(estimated_units).saturating_add(prompt_bytes.div_ceil(4));
-        let tokens = match self.rate_quota.reserve_tokens(tenant_key, token_estimate) {
+        let tokens = match self
+            .rate_quota
+            .reserve_tokens(tenant_key, token_estimate, limits.rate)
+        {
             Ok((TokenDecision::Allowed, reservation)) => reservation,
             Ok((TokenDecision::Limited { .. }, _)) => {
                 self.metrics
@@ -342,13 +443,15 @@ impl GatewayState {
                 "Gateway quota service unavailable",
             ));
         }
-        let quota_request = QuotaRequest {
-            principal: Some(context.principal.clone()),
-            action: EnterpriseAction::Inference,
-            resource: ResourceDescriptor::http_route(CHAT_COMPLETIONS_RESOURCE),
-            estimated_units: Some(u64::from(estimated_units)),
-            metadata: HookMetadata::new(),
-        };
+        // The resource names the model and the caller's tenant
+        // (`ResourceDescriptor::inference`); the metadata carries the model
+        // and route class with the usage keys.
+        let quota_request = InferenceCheck::tokens(
+            usage_keys::route_class::CHAT,
+            request.variant.dir_name(),
+            Some(u64::from(estimated_units)),
+        )
+        .quota_request(&context.principal, &context.correlation_id);
         let evaluation = self.enterprise_hooks.quotas.evaluate(&quota_request);
         let decision = tokio::time::timeout(hook_budget, evaluation)
             .await
@@ -376,17 +479,25 @@ impl GatewayState {
             model: request.variant.dir_name(),
             estimated_units: u64::from(estimated_units),
             tokens,
+            deltas: 0,
+            committed: false,
         })
     }
 
+    /// A lease for one piece of the tenant's concurrent work, within
+    /// `limits` (from [`Self::tenant_limits`]).
     pub fn begin_tenant_work(
         &self,
         context: &crate::api::request_context::RequestContext,
+        limits: &EffectiveLimits,
     ) -> Result<UnboundTenantWorkLease, ApiError> {
         let tenant_key = context.tenant_key().ok_or_else(|| {
             ApiError::service_unavailable("Gateway tenant identity is unavailable")
         })?;
-        match self.tenant_concurrency.try_reserve(tenant_key) {
+        match self
+            .tenant_concurrency
+            .try_reserve(tenant_key, limits.max_concurrent)
+        {
             Ok(lease) => Ok(lease),
             Err(TenantWorkAdmissionError::TenantLimit) => {
                 self.metrics
@@ -431,7 +542,11 @@ impl GatewayState {
 }
 
 /// Settles one chat request's usage: the token reservation against what the
-/// worker reported, and the enterprise quota hook's usage commit.
+/// worker reported, and the enterprise quota hook's usage commit. It commits
+/// exactly once: the worker's token counts when the answer completes,
+/// `failed` when it fails, and `cancelled` when it is dropped first (the
+/// client went away), the latter two with the text deltas streamed so far
+/// as their output units.
 pub struct ChatUsageMeter {
     quotas: Arc<dyn izwi_hooks::QuotaLimiter>,
     principal: izwi_hooks::Principal,
@@ -439,6 +554,9 @@ pub struct ChatUsageMeter {
     model: &'static str,
     estimated_units: u64,
     tokens: Option<TokenReservation>,
+    /// Text deltas sent to the client so far.
+    deltas: u64,
+    committed: bool,
 }
 
 impl ChatUsageMeter {
@@ -449,43 +567,69 @@ impl ChatUsageMeter {
         }
     }
 
-    fn complete(self, generation: &ChatGeneration) {
+    /// A text delta reached the client.
+    fn delta(&mut self) {
+        self.deltas += 1;
+    }
+
+    fn complete(mut self, generation: &ChatGeneration) {
         let input_units = generation.prompt_tokens as u64;
         let output_units = generation.tokens_generated as u64;
-        if let Some(tokens) = self.tokens {
+        if let Some(tokens) = self.tokens.take() {
             tokens.settle(input_units.saturating_add(output_units));
         }
-        let usage = izwi_hooks::QuotaUsage {
-            principal: Some(self.principal),
-            action: EnterpriseAction::Inference,
-            resource: ResourceDescriptor::http_route(CHAT_COMPLETIONS_RESOURCE),
-            estimated_units: Some(self.estimated_units),
+        self.commit(input_units, output_units, UsageOutcome::Completed);
+    }
+
+    fn fail(mut self) {
+        self.commit(0, self.deltas, UsageOutcome::Failed);
+    }
+
+    fn commit(&mut self, input_units: u64, output_units: u64, outcome: UsageOutcome) {
+        if std::mem::replace(&mut self.committed, true) {
+            return;
+        }
+        let usage = InferenceUsage::tokens(
+            usage_keys::route_class::CHAT,
+            self.model,
             input_units,
             output_units,
-            metadata: HookMetadata::from([
-                ("correlation_id".to_string(), self.correlation_id),
-                ("model".to_string(), self.model.to_string()),
-            ]),
-        };
-        let quotas = self.quotas;
-        tokio::spawn(async move {
-            match tokio::time::timeout(MAX_GATEWAY_QUOTA_HOOK_TIME, quotas.commit(&usage)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => warn!("Enterprise gateway quota usage commit failed"),
-                Err(_) => warn!("Enterprise gateway quota usage commit timed out"),
-            }
-        });
+        )
+        .with_estimate(Some(self.estimated_units))
+        .with_outcome(outcome);
+        commit_usage(
+            &self.quotas,
+            self.principal.clone(),
+            &self.correlation_id,
+            &usage,
+        );
     }
 }
 
-/// The tenant concurrent-work lease taken before global admission, handed
-/// to the chat handler through the request extensions.
+impl Drop for ChatUsageMeter {
+    fn drop(&mut self) {
+        self.commit(0, self.deltas, UsageOutcome::Cancelled);
+    }
+}
+
+/// The tenant concurrent-work lease taken before global admission, and the
+/// limits it was taken within, handed to the handler through the request
+/// extensions.
 #[derive(Clone)]
-pub struct PreAdmittedTenantWork(Arc<std::sync::Mutex<Option<UnboundTenantWorkLease>>>);
+pub struct PreAdmittedTenantWork {
+    lease: Arc<std::sync::Mutex<Option<UnboundTenantWorkLease>>>,
+    limits: EffectiveLimits,
+}
 
 impl PreAdmittedTenantWork {
+    /// The limits the request's tenant is held to, resolved once when it
+    /// was admitted.
+    pub fn limits(&self) -> EffectiveLimits {
+        self.limits
+    }
+
     pub fn take(&self) -> Result<UnboundTenantWorkLease, ApiError> {
-        self.0
+        self.lease
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
@@ -522,6 +666,9 @@ pub struct GatewayChatStream {
 impl ChatStreamObserver for GatewayChatStream {
     fn record_delta(&mut self) {
         self.metrics.record_delta();
+        if let Some(usage) = self.usage.as_mut() {
+            usage.delta();
+        }
     }
 
     fn record_completion(&mut self, generation: &ChatGeneration) {
@@ -533,6 +680,9 @@ impl ChatStreamObserver for GatewayChatStream {
 
     fn record_failure(&mut self) {
         self.metrics.record_failure();
+        if let Some(usage) = self.usage.take() {
+            usage.fail();
+        }
     }
 }
 
@@ -562,9 +712,11 @@ impl ChatBackend for GatewayChat<'_> {
                 chat.record_tokens(model, generation);
                 self.usage.complete(generation);
             }
-            Err(_) => chat
-                .duration
-                .observe_duration(&[model, "false", "error"], elapsed),
+            Err(_) => {
+                chat.duration
+                    .observe_duration(&[model, "false", "error"], elapsed);
+                self.usage.fail();
+            }
         }
         generation
     }
@@ -594,6 +746,7 @@ impl ChatBackend for GatewayChat<'_> {
                     &[model, "true", "error"],
                     self.context.received_at().elapsed(),
                 );
+                self.usage.fail();
                 return Err(error);
             }
         };
@@ -993,6 +1146,7 @@ impl GatewayMetrics {
             snapshot.http_other
         );
         self.inner.chat.render(&mut output);
+        crate::api::request_context::usage::render_quota_commit_metrics(&mut output);
         debug_assert!(output.len() <= MAX_PROMETHEUS_RESPONSE_BYTES);
         output
     }
@@ -1217,14 +1371,16 @@ async fn gateway_metrics(State(state): State<GatewayState>, headers: HeaderMap) 
         );
         return response;
     }
+    let mut body = state
+        .metrics
+        .render_prometheus(state.tenant_concurrency.active_owned_work());
+    state.tenant_limits.render_prometheus(&mut body);
     (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        state
-            .metrics
-            .render_prometheus(state.tenant_concurrency.active_owned_work()),
+        body,
     )
         .into_response()
 }
@@ -1292,14 +1448,16 @@ async fn tenant_pre_admission(
         return ApiError::service_unavailable("Gateway tenant identity is unavailable")
             .into_response();
     };
-    let response = match state.rate_quota.peek(tenant_key) {
-        Ok(GatewayRateDecision::Allowed) => match state.begin_tenant_work(&context) {
+    let limits = state
+        .tenant_limits_for(&context.principal, tenant_key)
+        .await;
+    let response = match state.rate_quota.peek(tenant_key, limits.rate) {
+        Ok(GatewayRateDecision::Allowed) => match state.begin_tenant_work(&context, &limits) {
             Ok(lease) => {
-                request
-                    .extensions_mut()
-                    .insert(PreAdmittedTenantWork(Arc::new(std::sync::Mutex::new(
-                        Some(lease),
-                    ))));
+                request.extensions_mut().insert(PreAdmittedTenantWork {
+                    lease: Arc::new(std::sync::Mutex::new(Some(lease))),
+                    limits,
+                });
                 next.run(request).await
             }
             Err(error) => error.into_response(),
@@ -1316,7 +1474,66 @@ async fn tenant_pre_admission(
             ApiError::service_unavailable("Gateway tenant rate limiter unavailable").into_response()
         }
     };
-    with_rate_limit_headers(state.rate_quota.snapshot(tenant_key), response)
+    with_rate_limit_headers(state.rate_quota.snapshot(tenant_key, limits.rate), response)
+}
+
+/// With `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE`, an inference route other
+/// than chat spends one request unit of its tenant's rate here, after
+/// admission, as chat does once its body validates. Routes behind
+/// [`tenant_pre_admission`] use the limits it resolved; realtime opens,
+/// which have no pre-admission, resolve them here.
+async fn spend_tenant_request(
+    State(state): State<GatewayState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(context) = request.extensions().get::<RequestContext>() else {
+        return ApiError::service_unavailable("Gateway tenant identity is unavailable")
+            .into_response();
+    };
+    let Some(tenant_key) = context.tenant_key() else {
+        return ApiError::service_unavailable("Gateway tenant identity is unavailable")
+            .into_response();
+    };
+    let limits = match request.extensions().get::<PreAdmittedTenantWork>() {
+        Some(tenant_work) => tenant_work.limits(),
+        None => {
+            state
+                .tenant_limits_for(&context.principal, tenant_key)
+                .await
+        }
+    };
+    match state.rate_quota.check(tenant_key, limits.rate) {
+        Ok(GatewayRateDecision::Allowed) => next.run(request).await,
+        Ok(GatewayRateDecision::Limited) => {
+            state
+                .metrics
+                .inner
+                .quota_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            with_rate_limit_headers(
+                state.rate_quota.snapshot(tenant_key, limits.rate),
+                ApiError::too_many_requests("Gateway tenant rate limit exceeded").into_response(),
+            )
+        }
+        Err(_) => {
+            ApiError::service_unavailable("Gateway tenant rate limiter unavailable").into_response()
+        }
+    }
+}
+
+/// `route`, spending a request unit first when every inference route is
+/// rate limited ([`spend_tenant_request`]); unchanged otherwise. Methods
+/// added to the returned router afterwards do not spend.
+fn spending(state: &GatewayState, route: MethodRouter<GatewayState>) -> MethodRouter<GatewayState> {
+    if state.rate_limit_all_inference {
+        route.route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            spend_tenant_request,
+        ))
+    } else {
+        route
+    }
 }
 
 /// OpenAI's `x-ratelimit-*` headers for the tenant's request (and, when
@@ -1465,7 +1682,7 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
             Router::new()
                 .route(
                     "/realtime/ws",
-                    get(crate::app::realtime_relay::relay_socket),
+                    spending(&state, get(crate::app::realtime_relay::relay_socket)),
                 )
                 // Alias of the single-node transcription socket path so a
                 // public realtime client can repoint at the gateway without
@@ -1473,7 +1690,7 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
                 // offer.
                 .route(
                     "/speech-to-text/realtime/ws",
-                    get(crate::app::realtime_relay::relay_socket),
+                    spending(&state, get(crate::app::realtime_relay::relay_socket)),
                 )
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
@@ -1486,11 +1703,14 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
             Router::new()
                 .route(
                     "/realtime",
-                    get(crate::app::openai_realtime_proxy::proxy_socket),
+                    spending(&state, get(crate::app::openai_realtime_proxy::proxy_socket)),
                 )
                 .route(
                     "/realtime/media-stream",
-                    get(crate::app::openai_realtime_proxy::proxy_media_stream),
+                    spending(
+                        &state,
+                        get(crate::app::openai_realtime_proxy::proxy_media_stream),
+                    ),
                 )
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
@@ -1503,7 +1723,10 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
             Router::new()
                 .route(
                     "/realtime/client_secrets",
-                    post(crate::app::openai_realtime_proxy::proxy_client_secret),
+                    spending(
+                        &state,
+                        post(crate::app::openai_realtime_proxy::proxy_client_secret),
+                    ),
                 )
                 .route(
                     "/realtime/capabilities",
@@ -1523,13 +1746,18 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
         inference_routes.layer(DefaultBodyLimit::max(state.perimeter.max_chat_body_bytes()));
     if let Some(audio) = state.audio_upstreams.clone() {
         use crate::app::audio_proxy::{proxy_http, proxy_speech_lookup, proxy_speech_stream};
+        // Inference spends a request unit when every inference route is
+        // rate limited; lookups and records only check the bucket.
         let mut audio_routes = Router::new()
-            .route("/audio/speech", post(proxy_http))
-            .route("/audio/speech/batch", post(proxy_http))
-            .route("/audio/speech/stream", get(proxy_speech_stream))
+            .route("/audio/speech", spending(&state, post(proxy_http)))
+            .route("/audio/speech/batch", spending(&state, post(proxy_http)))
+            .route(
+                "/audio/speech/stream",
+                spending(&state, get(proxy_speech_stream)),
+            )
             .route("/audio/speech/{speech_id}", get(proxy_speech_lookup))
-            .route("/audio/transcriptions", post(proxy_http))
-            .route("/audio/translations", post(proxy_http));
+            .route("/audio/transcriptions", spending(&state, post(proxy_http)))
+            .route("/audio/translations", spending(&state, post(proxy_http)));
         if audio.shared_state() {
             audio_routes = audio_routes
                 .route("/audio/voices", get(proxy_http).post(proxy_http))
@@ -1551,7 +1779,10 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
                     .route("/files", get(proxy_http).post(proxy_http))
                     .route("/files/{file_id}", get(proxy_http).delete(proxy_http))
                     .route("/files/{file_id}/content", get(proxy_http))
-                    .route("/batches", get(proxy_http).post(proxy_http))
+                    .route(
+                        "/batches",
+                        spending(&state, post(proxy_http)).get(proxy_http),
+                    )
                     .route("/batches/{batch_id}", get(proxy_http))
                     .route("/batches/{batch_id}/cancel", post(proxy_http))
                     .route("/jobs/{job_id}", get(proxy_http))

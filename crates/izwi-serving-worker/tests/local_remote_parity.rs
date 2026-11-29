@@ -540,16 +540,49 @@ async fn assert_paths_agree(paths: &Paths) {
     .await;
 }
 
-#[tokio::test]
-async fn local_and_gateway_paths_agree_on_cpu() {
-    let _serial = SERIAL.lock().await;
-    let paths = paths(RuntimeDeviceAssignment::Cpu, &[], Duration::from_secs(30)).await;
-    assert_paths_agree(&paths).await;
+/// Runs `body` on a runtime whose threads have a 32 MiB stack. The local
+/// path drives the whole server in-process on the test's own thread, and a
+/// debug build's request future (the request context, governance and usage
+/// layers above the engine's model preparation) comes close to the default
+/// 2 MiB test stack, as `izwi_core`'s own large-stack test runtime notes.
+fn on_large_stack<Fut>(body: impl FnOnce() -> Fut + Send + 'static)
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    const STACK_BYTES: usize = 32 << 20;
+    std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(STACK_BYTES)
+                .enable_all()
+                .build()
+                .expect("a test runtime")
+                .block_on(body())
+        })
+        .expect("a test thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+#[test]
+fn local_and_gateway_paths_agree_on_cpu() {
+    on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let paths = paths(RuntimeDeviceAssignment::Cpu, &[], Duration::from_secs(30)).await;
+        assert_paths_agree(&paths).await;
+    });
 }
 
 #[cfg(feature = "metal")]
-#[tokio::test]
-async fn local_and_gateway_paths_agree_on_metal() {
+#[test]
+fn local_and_gateway_paths_agree_on_metal() {
+    on_large_stack(local_and_gateway_paths_agree_on_metal_body);
+}
+
+#[cfg(feature = "metal")]
+async fn local_and_gateway_paths_agree_on_metal_body() {
     let Some(device_id) = metal_leg_device("local/remote parity metal leg") else {
         return;
     };

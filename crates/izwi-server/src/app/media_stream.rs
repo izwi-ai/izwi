@@ -24,6 +24,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::debug;
 
+use crate::api::request_context::{UsageReporter, WebSocketSession};
+use crate::api::saved_voices::VoiceScope;
 use crate::app::openai_realtime::{run_session, SessionKind, SessionSpec};
 use crate::state::AppState;
 
@@ -319,36 +321,83 @@ impl Outbound {
 
 /// Refuse a call: an `error` frame, then a policy close.
 async fn refuse(socket: &mut WebSocket, stream_sid: Option<&str>, message: &str) {
+    refuse_as(
+        socket,
+        stream_sid,
+        "invalid_request_error",
+        "invalid_call",
+        message,
+    )
+    .await
+}
+
+/// Refuse the call with an `error` frame of `error_type` and `code`, then
+/// close the socket naming the code.
+async fn refuse_as(
+    socket: &mut WebSocket,
+    stream_sid: Option<&str>,
+    error_type: &str,
+    code: &'static str,
+    message: &str,
+) {
     let frame = json!({"event": "error", "streamSid": stream_sid,
-        "error": {"type": "invalid_request_error", "code": "invalid_call", "message": message}});
+        "error": {"type": error_type, "code": code, "message": message}});
     let _ = socket.send(Message::Text(frame.to_string().into())).await;
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
             code: 1008,
-            reason: "invalid_call".into(),
+            reason: code.into(),
         })))
         .await;
 }
 
-/// Run one media-stream socket, which carries one call, to its end.
+/// Run one media-stream socket, which carries one call, to its end,
+/// speaking the saved voices `voices` reaches.
 pub(crate) async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
-    correlation_id: String,
+    usage: UsageReporter,
     query: CallParams,
     bound_session: Option<Value>,
+    voices: VoiceScope,
+    audit: WebSocketSession,
 ) {
     let start = match tokio::time::timeout(START_TIMEOUT, read_start(&mut socket)).await {
         Ok(Some(Ok(start))) => start,
-        Ok(Some(Err(message))) => return refuse(&mut socket, None, &message).await,
-        Ok(None) => return,
-        Err(_) => return refuse(&mut socket, None, "No `start` frame arrived in time.").await,
+        Ok(Some(Err(message))) => {
+            audit.fail("invalid_call");
+            return refuse(&mut socket, None, &message).await;
+        }
+        Ok(None) => return audit.end("client_disconnected"),
+        Err(_) => {
+            audit.fail("start_timeout");
+            return refuse(&mut socket, None, "No `start` frame arrived in time.").await;
+        }
     };
     let params = start.params.over(query);
     let spec = match params.session_spec(bound_session) {
         Ok(spec) => spec,
-        Err(message) => return refuse(&mut socket, Some(&start.stream_sid), &message).await,
+        Err(message) => {
+            audit.fail("invalid_call");
+            return refuse(&mut socket, Some(&start.stream_sid), &message).await;
+        }
     };
+    // The call names its model only now, so the quota hook is asked here
+    // and a refusal is answered in-band.
+    if let Err(error) =
+        crate::usage::govern_inference_for(&state, &usage, spec.inference_check()).await
+    {
+        let code = crate::usage::refusal_code(&error);
+        audit.fail(code);
+        return refuse_as(
+            &mut socket,
+            Some(&start.stream_sid),
+            error.class().openai_type(),
+            code,
+            &error.message,
+        )
+        .await;
+    }
     debug!(
         stream_sid = %start.stream_sid,
         call_sid = start.call_sid.as_deref().unwrap_or_default(),
@@ -376,7 +425,7 @@ pub(crate) async fn handle_socket(
         frames,
         own_events.map(|event: String| Ok(Message::Text(event.into()))),
     );
-    run_session(sink, events, state, correlation_id, spec).await;
+    run_session(sink, events, state, usage, spec, voices, audit).await;
 }
 
 #[cfg(test)]

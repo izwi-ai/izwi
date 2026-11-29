@@ -47,18 +47,18 @@ impl VoiceConversation {
         }
     }
 
-    /// Store the held replies in order.
-    pub(crate) async fn store(&self, state: &AppState) {
+    /// Store the held replies in order, in `scope` (the socket's records).
+    pub(crate) async fn store(&self, state: &AppState, scope: &RecordScope) {
         for control in self.take() {
-            store_reply(state, &control).await;
+            store_reply(state, &control, scope).await;
         }
     }
 
     /// Store the held replies in the background.
-    pub(crate) fn store_in_background(self: &Arc<Self>, state: &AppState) {
+    pub(crate) fn store_in_background(self: &Arc<Self>, state: &AppState, scope: RecordScope) {
         let conversation = self.clone();
         let state = state.clone();
-        tokio::spawn(async move { conversation.store(&state).await });
+        tokio::spawn(async move { conversation.store(&state, &scope).await });
     }
 }
 

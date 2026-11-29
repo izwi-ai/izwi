@@ -192,7 +192,6 @@ impl DurableSpeechProgress {
 pub(super) async fn synthesize_fish_record(
     state: &AppState,
     ctx: &RequestContext,
-    tenant_key: Option<[u8; 32]>,
     req: CreateSpeechHistoryRecordRequest,
     route_kind: SpeechRouteKind,
     variant: ModelVariant,
@@ -210,11 +209,15 @@ pub(super) async fn synthesize_fish_record(
     ),
     ApiError,
 > {
-    // The takes this one continues, read afresh on every attempt; their
-    // codes' hashes join the plan identity, so a recovered plan continues
-    // the same takes.
+    // The record and its audio are the tenant's whose request this is.
+    let tenant_key = ctx.tenant_key();
+    let owner = TenantScope::from_key(tenant_key);
+    // The takes this one continues, the owner's own, read afresh on every
+    // attempt; their codes' hashes join the plan identity, so a recovered
+    // plan continues the same takes.
     let previous_takes = crate::api::speech_takes::load_previous_takes(
         state,
+        &RecordScope::Tenant(owner.clone()),
         route_kind,
         variant,
         &req.previous_take_ids,
@@ -229,7 +232,7 @@ pub(super) async fn synthesize_fish_record(
         let record_id = match target_record_id {
             Some(id) => id,
             None => {
-                create_pending_record(state, route_kind, &model_id, &input_text, &req)
+                create_pending_record(state, route_kind, &model_id, &input_text, &req, &owner)
                     .await
                     .map_err(|e| anyhow::anyhow!(e.message))?
                     .id
@@ -431,7 +434,7 @@ pub(super) async fn synthesize_fish_record(
                 .await?;
             let record = state
                 .speech_history_store
-                .get_record(route_kind, record_id)
+                .get_record(route_kind, record_id, &RecordScope::All)
                 .await?
                 .context("Speech final audio settlement did not produce a route record")?;
             return Ok::<_, anyhow::Error>((record, Some(artifact)));
@@ -445,6 +448,7 @@ pub(super) async fn synthesize_fish_record(
                 file.path().to_path_buf(),
                 file.len(),
                 route_kind.as_db_value(),
+                &owner,
             )
             .await?;
         let output_artifact = if let Some(attempt) = attempt {
@@ -463,7 +467,10 @@ pub(super) async fn synthesize_fish_record(
                         .stage_output_for_key(attempt.lease(), "primary-audio")
                         .await
                     {
-                        let _ = state.media_ingest.delete_object(&storage_key).await;
+                        let _ = state
+                            .media_ingest
+                            .delete_object(&storage_key, tenant_media_metadata(owner.as_str()))
+                            .await;
                     }
                     return Err(error);
                 }
@@ -475,7 +482,10 @@ pub(super) async fn synthesize_fish_record(
             );
             if let Some(committed_key) = artifact.storage_key.as_ref() {
                 if committed_key != &storage_key {
-                    let _ = state.media_ingest.delete_object(&storage_key).await;
+                    let _ = state
+                        .media_ingest
+                        .delete_object(&storage_key, tenant_media_metadata(owner.as_str()))
+                        .await;
                     storage_key = committed_key.clone();
                 }
             }
@@ -511,13 +521,15 @@ pub(super) async fn synthesize_fish_record(
             Some(projection) => {
                 state
                     .speech_history_store
-                    .complete_record_for_attempt(route_kind, record_id, projection, completion)
+                    .complete_record_for_attempt(
+                        route_kind, record_id, projection, completion, &owner,
+                    )
                     .await?
             }
             None => {
                 state
                     .speech_history_store
-                    .complete_record(route_kind, record_id, completion)
+                    .complete_record(route_kind, record_id, completion, &owner)
                     .await?
             }
         }
@@ -623,7 +635,10 @@ async fn read_pcm(
         (None, Some(key)) => {
             // Compatibility for journals written before opaque replay adoption.
             use tokio::io::AsyncReadExt;
-            let object = state.media_ingest.read_object_stream(key).await?;
+            let object = state
+                .media_ingest
+                .read_object_stream(key, tenant_media_metadata(tenant.as_str()))
+                .await?;
             anyhow::ensure!(
                 object
                     .metadata
@@ -668,15 +683,26 @@ pub(crate) async fn replay_text_to_speech(
     Path(record_id): Path<String>,
     Query(query): Query<ReplayQuery>,
 ) -> Result<Response, ApiError> {
-    replay_response(state, ctx.tenant_key(), record_id, query.after_sequence).await
+    let scope = RecordScope::reachable(&ctx);
+    replay_response(state, &scope, record_id, query.after_sequence).await
 }
 
+/// Replay the journal of record `record_id`, which must be in `scope`. Its
+/// job must be the record owner's: another tenant's record, and a job of a
+/// tenant other than its record's, answer the same `404` as an id that
+/// names nothing.
 pub(super) async fn replay_response(
     state: AppState,
-    tenant: Option<[u8; 32]>,
+    scope: &RecordScope,
     record_id: String,
     after: Option<u64>,
 ) -> Result<Response, ApiError> {
+    let record = state
+        .speech_history_store
+        .get_record(SpeechRouteKind::TextToSpeech, record_id.clone(), scope)
+        .await
+        .map_err(map_store_error)?
+        .ok_or_else(|| ApiError::not_found("Speech record not found"))?;
     let job = state
         .batch_runtime_store
         .get_latest_job_for_route_record(
@@ -689,17 +715,11 @@ pub(super) async fn replay_response(
         .ok_or_else(|| ApiError::not_found("Speech job not found"))?;
     let request: BatchSpeechRequest =
         serde_json::from_value(job.request_json).map_err(|e| ApiError::internal(e.to_string()))?;
-    if request.tenant_key != tenant {
-        return Err(ApiError::forbidden("Speech job belongs to another tenant"));
+    if TenantScope::from_key(request.tenant_key).as_str() != record.tenant_scope {
+        return Err(ApiError::not_found("Speech job not found"));
     }
     let artifact_tenant =
         crate::artifact_store::ArtifactTenant::from_scheduling_key(request.tenant_key);
-    let record = state
-        .speech_history_store
-        .get_record(SpeechRouteKind::TextToSpeech, record_id.clone())
-        .await
-        .map_err(map_store_error)?
-        .ok_or_else(|| ApiError::not_found("Speech record not found"))?;
     // A cursor names a committed chunk, never an arbitrary future position.
     if let Some(sequence) = after {
         let page = state
@@ -758,7 +778,7 @@ pub(super) async fn replay_response(
             }
             if let Some(error) = failure { yield Ok(sse_json(serde_json::json!({"event":"error","error":error}))); break; }
             if had_data { continue; }
-            let current = state.speech_history_store.get_record(SpeechRouteKind::TextToSpeech, record_id.clone()).await;
+            let current = state.speech_history_store.get_record(SpeechRouteKind::TextToSpeech, record_id.clone(), &RecordScope::All).await;
             match current {
                 Ok(Some(record)) if record.processing_status == SpeechHistoryProcessingStatus::Ready => {
                     // The final PCM may commit between the page read and ready.
@@ -949,7 +969,10 @@ async fn delete_pcm_artifact(
             }
         }
         (None, Some(key)) => {
-            state.media_ingest.delete_object(key).await?;
+            state
+                .media_ingest
+                .delete_object(key, tenant_media_metadata(tenant.as_str()))
+                .await?;
             Ok(true)
         }
         _ => anyhow::bail!("Speech replay artifact has an ambiguous storage reference"),

@@ -104,6 +104,8 @@ pub(crate) struct OutboundMailbox {
     /// a turn was cut off or the mailbox closed.
     credit: Notify,
     minimum_turn_generation: AtomicU64,
+    /// Audio the writer has taken to send, in milliseconds.
+    delivered_audio_ms: AtomicU64,
 }
 
 #[derive(Default)]
@@ -112,7 +114,45 @@ struct OutboundMailboxState {
     audio_bytes: usize,
     audio_ms: u64,
     close_reason: Option<String>,
+    /// Why the mailbox closed the session, kept after the writer took
+    /// `close_reason`.
+    failure: Option<String>,
     closed: bool,
+}
+
+/// Why a socket's read loop stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SocketEnd {
+    /// The client sent a close frame.
+    ClientClosed,
+    /// The connection ended without one.
+    ClientDisconnected,
+    ReceiveError,
+    /// The server finished the session as intended.
+    Completed(&'static str),
+    /// The server cut the session short.
+    Failed(&'static str),
+}
+
+/// Tell the enterprise session how its socket ended and how much audio the
+/// client was sent. A session the mailbox closed (a client too slow to
+/// take its audio) failed for that reason, whatever the read loop saw.
+pub(crate) fn report_session_end(
+    session: &crate::api::request_context::WebSocketSession,
+    mailbox: &OutboundMailbox,
+    end: SocketEnd,
+) {
+    session.audio_out(mailbox.delivered_audio());
+    if let Some(failure) = mailbox.failure() {
+        return session.fail(&failure);
+    }
+    match end {
+        SocketEnd::ClientClosed => session.end("client_closed"),
+        SocketEnd::ClientDisconnected => session.end("client_disconnected"),
+        SocketEnd::ReceiveError => session.fail("socket_error"),
+        SocketEnd::Completed(reason) => session.end(reason),
+        SocketEnd::Failed(reason) => session.fail(reason),
+    }
 }
 
 impl OutboundMailbox {
@@ -126,7 +166,18 @@ impl OutboundMailbox {
             notify: Notify::new(),
             credit: Notify::new(),
             minimum_turn_generation: AtomicU64::new(0),
+            delivered_audio_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Audio the writer has taken to send to the client.
+    pub(crate) fn delivered_audio(&self) -> Duration {
+        Duration::from_millis(self.delivered_audio_ms.load(Ordering::Relaxed))
+    }
+
+    /// Why the mailbox closed the session, if it did.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.lock().failure.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, OutboundMailboxState> {
@@ -137,6 +188,7 @@ impl OutboundMailbox {
 
     fn fail_locked(&self, state: &mut OutboundMailboxState, reason: &str) {
         state.close_reason = Some(reason.to_string());
+        state.failure.get_or_insert_with(|| reason.to_string());
         self.notify.notify_one();
     }
 
@@ -275,6 +327,10 @@ impl OutboundMailbox {
                 }
                 if let Some(item) = state.queue.pop_front() {
                     subtract_audio_depth(&mut state, &item.class);
+                    if let OutboundClass::Audio { duration_ms, .. } = &item.class {
+                        self.delivered_audio_ms
+                            .fetch_add(*duration_ms, Ordering::Relaxed);
+                    }
                     drop(state);
                     self.credit.notify_waiters();
                     let message = match item.message {
@@ -308,6 +364,7 @@ impl OutboundMailbox {
         let mut state = self.lock();
         if !state.closed {
             state.close_reason = Some(reason.to_string());
+            state.failure.get_or_insert_with(|| reason.to_string());
         }
         drop(state);
         self.notify.notify_one();
@@ -394,6 +451,33 @@ mod tests {
             class: OutboundClass::Audio { bytes, duration_ms },
             turn_generation: Some(1),
         }
+    }
+
+    /// What a session reports as sent is what the writer took, not what
+    /// was queued and then dropped.
+    #[tokio::test]
+    async fn mailbox_counts_delivered_audio_and_remembers_why_it_failed() {
+        let mailbox = OutboundMailbox::new(OutboundLimits::items(4));
+        mailbox.enqueue(audio(1, 10, 40)).expect("first chunk");
+        mailbox.enqueue(audio(2, 10, 60)).expect("second chunk");
+        assert_eq!(mailbox.delivered_audio(), Duration::ZERO);
+        assert!(mailbox.next().await.is_some());
+        assert_eq!(mailbox.delivered_audio(), Duration::from_millis(40));
+        assert_eq!(mailbox.failure(), None);
+
+        mailbox.fail("outbound_audio_saturated");
+        assert!(matches!(
+            mailbox.next().await,
+            Some(MailboxOutput::Close(reason)) if reason == "outbound_audio_saturated"
+        ));
+        assert_eq!(mailbox.delivered_audio(), Duration::from_millis(40));
+        assert_eq!(
+            mailbox.failure().as_deref(),
+            Some("outbound_audio_saturated")
+        );
+
+        let session = crate::api::request_context::WebSocketSession::detached();
+        report_session_end(&session, &mailbox, SocketEnd::ClientClosed);
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ use crate::batch_runtime::{
     },
 };
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 use crate::test_support::env_lock;
 use async_trait::async_trait;
 use axum::{
@@ -356,7 +357,7 @@ async fn diarization_cancel_stops_the_running_pipeline() {
     pending.processing_status = crate::diarization_store::DiarizationProcessingStatus::Processing;
     let record = state
         .diarization_store
-        .create_record(pending)
+        .create_record(pending, &izwi_hooks::TenantScope::anonymous())
         .await
         .expect("record should be created");
     let job = state.diarization_jobs.register(&record.id);
@@ -770,7 +771,7 @@ async fn deleting_a_transcription_deletes_its_canonical_audio() {
     let canonical_asset_id = canonical.media_asset_id.expect("canonical media asset");
     state
         .media_ingest
-        .read_object(&canonical_key)
+        .read_object(&canonical_key, Default::default())
         .await
         .expect("canonical audio is stored");
 
@@ -787,7 +788,7 @@ async fn deleting_a_transcription_deletes_its_canonical_audio() {
 
     assert!(state
         .media_ingest
-        .read_object(&canonical_key)
+        .read_object(&canonical_key, Default::default())
         .await
         .is_err_and(|err| err.is_not_found()));
     let asset = state
@@ -964,7 +965,10 @@ async fn deleting_a_running_diarization_cancels_it() {
     state.lifecycle.mark_ready();
     let record = state
         .diarization_store
-        .create_record(crate::diarization_store::tests::sample_record())
+        .create_record(
+            crate::diarization_store::tests::sample_record(),
+            &izwi_hooks::TenantScope::anonymous(),
+        )
         .await
         .expect("record");
     let job = state.diarization_jobs.register(&record.id);
@@ -2634,30 +2638,33 @@ async fn speech_replay_fixture(
     let samples = vec![0.1_f32, -0.2, 0.3];
     let record = state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: None,
-            route_kind: SpeechRouteKind::TextToSpeech,
-            processing_status: SpeechHistoryProcessingStatus::Ready,
-            processing_error: None,
-            model_id: Some("FishAudio-S2-Pro".into()),
-            speaker: None,
-            language: None,
-            saved_voice_id: None,
-            speed: None,
-            input_text: "hello".into(),
-            voice_description: None,
-            reference_text: None,
-            generation_time_ms: 12.0,
-            audio_duration_secs: Some(3.0 / 44100.0),
-            rtf: Some(0.5),
-            tokens_generated: Some(3),
-            audio_mime_type: "audio/wav".into(),
-            audio_filename: Some("test.wav".into()),
-            audio_bytes: AudioEncoder::new(44100, 1)
-                .encode(&samples, AudioFormat::Wav)
-                .unwrap(),
-            take: Default::default(),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: None,
+                route_kind: SpeechRouteKind::TextToSpeech,
+                processing_status: SpeechHistoryProcessingStatus::Ready,
+                processing_error: None,
+                model_id: Some("FishAudio-S2-Pro".into()),
+                speaker: None,
+                language: None,
+                saved_voice_id: None,
+                speed: None,
+                input_text: "hello".into(),
+                voice_description: None,
+                reference_text: None,
+                generation_time_ms: 12.0,
+                audio_duration_secs: Some(3.0 / 44100.0),
+                rtf: Some(0.5),
+                tokens_generated: Some(3),
+                audio_mime_type: "audio/wav".into(),
+                audio_filename: Some("test.wav".into()),
+                audio_bytes: AudioEncoder::new(44100, 1)
+                    .encode(&samples, AudioFormat::Wav)
+                    .unwrap(),
+                take: Default::default(),
+            },
+            &izwi_hooks::TenantScope::anonymous(),
+        )
         .await
         .unwrap();
     let job = state.batch_runtime_store.create_job(NewRuntimeJob {
@@ -2728,6 +2735,7 @@ async fn speech_replay_fixture(
                 "audio/pcm-f32le",
                 &bytes,
                 "speech_replay",
+                &izwi_hooks::TenantScope::anonymous(),
             )
             .await
             .unwrap();
@@ -2849,30 +2857,33 @@ async fn a_failed_speech_attempt_with_a_retry_pending_says_so() {
     state.lifecycle.mark_ready();
     let record = state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: None,
-            route_kind: SpeechRouteKind::TextToSpeech,
-            processing_status: SpeechHistoryProcessingStatus::Failed,
-            processing_error: Some("Metal out of memory".into()),
-            model_id: Some("Kokoro-82M".into()),
-            speaker: None,
-            language: None,
-            saved_voice_id: None,
-            speed: None,
-            input_text: "hello".into(),
-            voice_description: None,
-            reference_text: None,
-            generation_time_ms: 0.0,
-            audio_duration_secs: None,
-            rtf: None,
-            tokens_generated: None,
-            audio_mime_type: "audio/wav".into(),
-            audio_filename: None,
-            audio_bytes: AudioEncoder::new(24000, 1)
-                .encode(&[0.0], AudioFormat::Wav)
-                .unwrap(),
-            take: Default::default(),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: None,
+                route_kind: SpeechRouteKind::TextToSpeech,
+                processing_status: SpeechHistoryProcessingStatus::Failed,
+                processing_error: Some("Metal out of memory".into()),
+                model_id: Some("Kokoro-82M".into()),
+                speaker: None,
+                language: None,
+                saved_voice_id: None,
+                speed: None,
+                input_text: "hello".into(),
+                voice_description: None,
+                reference_text: None,
+                generation_time_ms: 0.0,
+                audio_duration_secs: None,
+                rtf: None,
+                tokens_generated: None,
+                audio_mime_type: "audio/wav".into(),
+                audio_filename: None,
+                audio_bytes: AudioEncoder::new(24000, 1)
+                    .encode(&[0.0], AudioFormat::Wav)
+                    .unwrap(),
+                take: Default::default(),
+            },
+            &izwi_hooks::TenantScope::anonymous(),
+        )
         .await
         .unwrap();
     let config = ServeRuntimeConfig {
@@ -2915,30 +2926,33 @@ async fn cancelling_a_speech_stream_aborts_its_task() {
     state.lifecycle.mark_ready();
     let record = state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: None,
-            route_kind: SpeechRouteKind::TextToSpeech,
-            processing_status: SpeechHistoryProcessingStatus::Processing,
-            processing_error: None,
-            model_id: Some("Kokoro-82M".into()),
-            speaker: None,
-            language: None,
-            saved_voice_id: None,
-            speed: None,
-            input_text: "hello".into(),
-            voice_description: None,
-            reference_text: None,
-            generation_time_ms: 0.0,
-            audio_duration_secs: None,
-            rtf: None,
-            tokens_generated: None,
-            audio_mime_type: "audio/wav".into(),
-            audio_filename: None,
-            audio_bytes: AudioEncoder::new(24000, 1)
-                .encode(&[0.0], AudioFormat::Wav)
-                .unwrap(),
-            take: Default::default(),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: None,
+                route_kind: SpeechRouteKind::TextToSpeech,
+                processing_status: SpeechHistoryProcessingStatus::Processing,
+                processing_error: None,
+                model_id: Some("Kokoro-82M".into()),
+                speaker: None,
+                language: None,
+                saved_voice_id: None,
+                speed: None,
+                input_text: "hello".into(),
+                voice_description: None,
+                reference_text: None,
+                generation_time_ms: 0.0,
+                audio_duration_secs: None,
+                rtf: None,
+                tokens_generated: None,
+                audio_mime_type: "audio/wav".into(),
+                audio_filename: None,
+                audio_bytes: AudioEncoder::new(24000, 1)
+                    .encode(&[0.0], AudioFormat::Wav)
+                    .unwrap(),
+                take: Default::default(),
+            },
+            &izwi_hooks::TenantScope::anonymous(),
+        )
         .await
         .unwrap();
     let stream = tokio::spawn(std::future::pending::<()>());
@@ -3194,6 +3208,7 @@ async fn durable_speech_listener_disconnect_does_not_cancel_running_job() {
             id.clone(),
             SpeechHistoryProcessingStatus::Processing,
             None,
+            &crate::tenancy::RecordScope::All,
         )
         .await
         .unwrap();
@@ -3232,7 +3247,11 @@ async fn durable_speech_listener_disconnect_does_not_cancel_running_job() {
     assert_eq!(
         state
             .speech_history_store
-            .get_record(SpeechRouteKind::TextToSpeech, id)
+            .get_record(
+                SpeechRouteKind::TextToSpeech,
+                id,
+                &crate::tenancy::RecordScope::All
+            )
             .await
             .unwrap()
             .unwrap()
@@ -3241,6 +3260,11 @@ async fn durable_speech_listener_disconnect_does_not_cancel_running_job() {
     );
 }
 
+/// A record's journal replays only its owner's job: the fixture's record is
+/// the local user's but its job names another tenant, so even the local
+/// admin, who reaches the record, gets the same `404` as for an id that
+/// names nothing (it answered `403`). Tenants replaying each other's records
+/// are covered in `speech_history/tenancy_tests.rs`.
 #[tokio::test]
 async fn durable_speech_replay_rejects_other_tenant() {
     let (state, _root) = test_state("durable_speech_other_tenant", false);
@@ -3256,7 +3280,7 @@ async fn durable_speech_replay_rejects_other_tenant() {
         Method::GET,
         &format!("/v1/text-to-speech/{id}/events"),
         None,
-        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
     )
     .await;
 }
@@ -3421,10 +3445,13 @@ async fn runtime_job_routes_hide_jobs_owned_by_another_tenant() {
         ..ServeRuntimeConfig::default()
     };
 
-    // The same store seen by the anonymous principal: the job is missing.
-    let mut anonymous_state = owner_state.clone();
-    anonymous_state.enterprise_hooks = EnterpriseHooks::noop();
-    let anonymous = create_router(anonymous_state, &serve_config);
+    // The same store seen by another tenant: the job is missing.
+    let mut other = Principal::local_anonymous();
+    other.id = "tenant-b-user".to_string();
+    other.tenant_id = Some("tenant-b".to_string());
+    let mut other_state = owner_state.clone();
+    other_state.enterprise_hooks.auth = Arc::new(FixedPrincipalAuth(other));
+    let other = create_router(other_state, &serve_config);
     for (method, suffix) in [
         (Method::GET, ""),
         (Method::GET, "/artifacts"),
@@ -3432,14 +3459,7 @@ async fn runtime_job_routes_hide_jobs_owned_by_another_tenant() {
         (Method::POST, "/retry"),
     ] {
         let path = format!("/v1/jobs/{}{suffix}", job.id);
-        assert_route_status(
-            anonymous.clone(),
-            method,
-            &path,
-            None,
-            StatusCode::NOT_FOUND,
-        )
-        .await;
+        assert_route_status(other.clone(), method, &path, None, StatusCode::NOT_FOUND).await;
     }
     let unchanged = owner_state
         .batch_runtime_store
@@ -3448,6 +3468,14 @@ async fn runtime_job_routes_hide_jobs_owned_by_another_tenant() {
         .expect("job lookup")
         .expect("job exists");
     assert_eq!(unchanged.status, RuntimeJobStatus::Queued);
+
+    // The local anonymous principal of a plain server is the admin: it
+    // reaches every tenant's job by id.
+    let mut anonymous_state = owner_state.clone();
+    anonymous_state.enterprise_hooks = EnterpriseHooks::noop();
+    let anonymous = create_router(anonymous_state, &serve_config);
+    let path = format!("/v1/jobs/{}", job.id);
+    assert_route_status(anonymous, Method::GET, &path, None, StatusCode::OK).await;
 
     let owner = create_router(owner_state, &serve_config);
     let trace = send_request(
@@ -3565,7 +3593,12 @@ async fn chat_thread_title_route_titles_untitled_threads_only() {
     let thread = state.chat_store.create_thread(None, None).await.unwrap();
     let pending = state
         .chat_store
-        .prepare_user_message(thread.id.clone(), "  Name one\nplanet  ".into(), None)
+        .prepare_user_message(
+            thread.id.clone(),
+            "  Name one\nplanet  ".into(),
+            None,
+            &RecordScope::anonymous(),
+        )
         .await
         .unwrap();
     state
@@ -3603,7 +3636,12 @@ async fn chat_thread_title_route_titles_untitled_threads_only() {
 
     state
         .chat_store
-        .update_thread_settings(thread.id.clone(), Some("Planets".into()), None)
+        .update_thread_settings(
+            thread.id.clone(),
+            Some("Planets".into()),
+            None,
+            &RecordScope::anonymous(),
+        )
         .await
         .unwrap();
     let response = send_request(
@@ -3643,7 +3681,12 @@ async fn chat_message_routes_delete_and_refuse_the_wrong_targets() {
     let thread = state.chat_store.create_thread(None, None).await.unwrap();
     let pending = state
         .chat_store
-        .prepare_user_message(thread.id.clone(), "Hi".into(), None)
+        .prepare_user_message(
+            thread.id.clone(),
+            "Hi".into(),
+            None,
+            &RecordScope::anonymous(),
+        )
         .await
         .unwrap();
     let (user, reply) = state
@@ -3713,7 +3756,7 @@ async fn chat_message_routes_delete_and_refuse_the_wrong_targets() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let messages = state
         .chat_store
-        .list_messages(thread.id.clone())
+        .list_messages(thread.id.clone(), &RecordScope::anonymous())
         .await
         .unwrap();
     assert_eq!(messages.len(), 1);
@@ -4571,7 +4614,6 @@ async fn local_api_key_guards_api_routes_but_not_probes() {
     let hooks = crate::local_security::with_api_key(
         EnterpriseHooks::noop(),
         Some(crate::local_security::LocalApiKey::new(KEY).unwrap()),
-        false,
     );
     let (state, temp_dir) = test_state_with_hooks("local_api_key_guard", false, hooks);
     state.lifecycle.mark_ready();
@@ -4972,7 +5014,7 @@ async fn studio_render_jobs_are_server_owned_and_export_refuses_unrendered_audio
     assert_eq!(read_json(meta).await["default_export_format"], "wav");
     assert!(state
         .studio_store
-        .get_project_meta(project_id.clone())
+        .get_project_meta(project_id.clone(), &RecordScope::anonymous())
         .await
         .unwrap()
         .is_none());

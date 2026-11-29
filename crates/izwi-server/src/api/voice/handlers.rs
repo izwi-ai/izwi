@@ -1,14 +1,16 @@
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::header,
     response::Response,
     Json,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api::request_context::RequestContext;
 use crate::error::{ApiError, ApiJson};
 use crate::state::AppState;
+use crate::tenancy::{self, RecordScope};
 use crate::voice_defaults::DEFAULT_VOICE_AGENT_SYSTEM_PROMPT;
 use crate::voice_observation_store::VoiceObservation;
 use crate::voice_store::{
@@ -107,12 +109,14 @@ pub async fn list_voice_tool_servers() -> Json<VoiceToolServersResponse> {
     Json(VoiceToolServersResponse { servers })
 }
 
+/// The caller's own voice profile (each tenant has one).
 pub async fn get_voice_profile(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
 ) -> Result<Json<VoiceProfileResponse>, ApiError> {
     let profile = state
         .voice_store
-        .get_default_profile()
+        .get_or_create_profile(&tenancy::owner(&ctx))
         .await
         .map_err(map_store_error)?;
     Ok(Json(map_profile_response(profile)))
@@ -120,11 +124,13 @@ pub async fn get_voice_profile(
 
 pub async fn update_voice_profile(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<UpdateVoiceProfileRequest>,
 ) -> Result<Json<VoiceProfileResponse>, ApiError> {
     let profile = state
         .voice_store
-        .update_default_profile(
+        .update_profile(
+            &tenancy::owner(&ctx),
             req.name,
             req.system_prompt,
             req.observational_memory_enabled,
@@ -136,81 +142,121 @@ pub async fn update_voice_profile(
 
 pub async fn list_voice_sessions(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(query): Query<ListVoiceSessionsQuery>,
-) -> Result<Json<Vec<VoiceSessionSummary>>, ApiError> {
+    Query(listing): Query<crate::tenancy::TenantScopeFilter>,
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(&ctx, listing.tenant_scope.as_deref())?;
     let sessions = state
         .voice_store
-        .list_sessions(query.limit.unwrap_or(25).clamp(1, 100))
+        .list_sessions(query.limit.unwrap_or(25).clamp(1, 100), &listing.scope)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(sessions))
+    crate::tenancy::list_response(&state, &listing, &["voice_sessions"], "", sessions).await
 }
 
+/// A session on the caller's profile; a `profile_id` that names any other
+/// profile is not found.
 pub async fn create_voice_session(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<CreateVoiceSessionApiRequest>,
 ) -> Result<Json<VoiceSessionDetail>, ApiError> {
-    let profile = if let Some(profile_id) = req.profile_id {
-        state
-            .voice_store
-            .get_profile(profile_id)
-            .await
-            .map_err(map_store_error)?
-            .ok_or_else(|| ApiError::not_found("Voice profile not found"))?
-    } else {
-        state
-            .voice_store
-            .get_default_profile()
-            .await
-            .map_err(map_store_error)?
-    };
+    let owner = tenancy::owner(&ctx);
+    let profile = state
+        .voice_store
+        .get_or_create_profile(&owner)
+        .await
+        .map_err(map_store_error)?;
+    if req
+        .profile_id
+        .is_some_and(|profile_id| profile_id != profile.id)
+    {
+        return Err(ApiError::not_found("Voice profile not found"));
+    }
     let mode = req.mode.unwrap_or_else(|| "modular".to_string());
     let system_prompt = req
         .system_prompt
         .unwrap_or_else(|| profile.system_prompt.clone());
 
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &owner,
+        &crate::tenant_data::retention::VOICE_SESSION,
+    )
+    .await?;
     let session = state
         .voice_store
-        .create_session(StoreCreateVoiceSessionRequest {
-            profile_id: profile.id,
-            mode,
-            system_prompt,
-        })
+        .create_session(
+            StoreCreateVoiceSessionRequest {
+                profile_id: profile.id,
+                mode,
+                system_prompt,
+            },
+            &owner,
+        )
         .await
         .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        &state,
+        &crate::tenant_data::retention::VOICE_SESSION,
+        &session.id,
+        expiry,
+    )
+    .await;
     let detail = state
         .voice_store
-        .get_session(session.id)
+        .get_session(session.id, &RecordScope::Tenant(owner))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Voice session not found"))?;
     Ok(Json(detail))
 }
 
+/// What the caller's voice profile remembers about it.
 pub async fn list_voice_observations(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(query): Query<ListVoiceObservationsQuery>,
 ) -> Result<Json<Vec<VoiceObservation>>, ApiError> {
+    let owner = tenancy::owner(&ctx);
     let profile = state
         .voice_store
-        .get_default_profile()
+        .get_or_create_profile(&owner)
         .await
         .map_err(map_store_error)?;
     let observations = state
         .voice_observation_store
-        .list_active(profile.id, query.limit.unwrap_or(25).clamp(1, 100))
+        .list_active(
+            profile.id,
+            query.limit.unwrap_or(25).clamp(1, 100),
+            &RecordScope::Tenant(owner),
+        )
         .await
         .map_err(map_observation_store_error)?;
     Ok(Json(observations))
 }
 
+/// Forget one of the caller's profile's observations; any other is not
+/// found.
 pub async fn delete_voice_observation(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(observation_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let owner = tenancy::owner(&ctx);
+    let profile = state
+        .voice_store
+        .get_or_create_profile(&owner)
+        .await
+        .map_err(map_store_error)?;
     let deleted = state
         .voice_observation_store
-        .forget_observation(observation_id.clone())
+        .forget_observation(
+            observation_id.clone(),
+            profile.id,
+            &RecordScope::Tenant(owner),
+        )
         .await
         .map_err(map_observation_store_error)?;
     if !deleted {
@@ -224,15 +270,17 @@ pub async fn delete_voice_observation(
 
 pub async fn clear_voice_observations(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let owner = tenancy::owner(&ctx);
     let profile = state
         .voice_store
-        .get_default_profile()
+        .get_or_create_profile(&owner)
         .await
         .map_err(map_store_error)?;
     let cleared = state
         .voice_observation_store
-        .clear_profile(profile.id)
+        .clear_profile(profile.id, &RecordScope::Tenant(owner))
         .await
         .map_err(map_observation_store_error)?;
     Ok(Json(serde_json::json!({
@@ -242,11 +290,12 @@ pub async fn clear_voice_observations(
 
 pub async fn get_voice_session(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(session_id): Path<String>,
 ) -> Result<Json<VoiceSessionDetail>, ApiError> {
     let session = state
         .voice_store
-        .get_session(session_id)
+        .get_session(session_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Voice session not found"))?;
@@ -255,11 +304,12 @@ pub async fn get_voice_session(
 
 pub async fn list_voice_session_turns(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(session_id): Path<String>,
 ) -> Result<Json<Vec<VoiceTurnRecord>>, ApiError> {
     let turns = state
         .voice_store
-        .list_turns(session_id)
+        .list_turns(session_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Voice session not found"))?;
@@ -268,9 +318,11 @@ pub async fn list_voice_session_turns(
 
 pub async fn update_voice_session(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(session_id): Path<String>,
     ApiJson(req): ApiJson<UpdateVoiceSessionRequest>,
 ) -> Result<Json<VoiceSessionDetail>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     if let Some(system_prompt) = req.system_prompt {
         if system_prompt.trim().is_empty() {
             return Err(ApiError::bad_request(
@@ -279,7 +331,7 @@ pub async fn update_voice_session(
         }
         let updated = state
             .voice_store
-            .update_session_system_prompt(session_id.clone(), system_prompt)
+            .update_session_system_prompt(session_id.clone(), system_prompt, &scope)
             .await
             .map_err(map_store_error)?;
         if !updated {
@@ -295,7 +347,7 @@ pub async fn update_voice_session(
         }
         let updated = state
             .voice_store
-            .end_session(session_id.clone())
+            .end_session(session_id.clone(), &scope)
             .await
             .map_err(map_store_error)?;
         if !updated {
@@ -305,7 +357,7 @@ pub async fn update_voice_session(
 
     let session = state
         .voice_store
-        .get_session(session_id)
+        .get_session(session_id, &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Voice session not found"))?;
@@ -314,11 +366,13 @@ pub async fn update_voice_session(
 
 pub async fn end_voice_session(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(session_id): Path<String>,
 ) -> Result<Json<VoiceSessionDetail>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     let updated = state
         .voice_store
-        .end_session(session_id.clone())
+        .end_session(session_id.clone(), &scope)
         .await
         .map_err(map_store_error)?;
     if !updated {
@@ -327,7 +381,7 @@ pub async fn end_voice_session(
 
     let session = state
         .voice_store
-        .get_session(session_id)
+        .get_session(session_id, &scope)
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Voice session not found"))?;
@@ -336,12 +390,13 @@ pub async fn end_voice_session(
 
 pub async fn export_voice_session(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(session_id): Path<String>,
     Query(query): Query<ExportVoiceSessionQuery>,
 ) -> Result<Response<Body>, ApiError> {
     let session = state
         .voice_store
-        .get_session(session_id)
+        .get_session(session_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Voice session not found"))?;
@@ -371,19 +426,22 @@ pub async fn export_voice_session(
 pub async fn delete_voice_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    Extension(ctx): Extension<RequestContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let scope = RecordScope::reachable(&ctx);
     let deleted = state
         .voice_store
-        .delete_session(session_id.clone())
+        .delete_session(session_id.clone(), &scope)
         .await
         .map_err(map_store_error)?;
     if !deleted {
         return Err(ApiError::not_found("Voice session not found"));
     }
-    // The agent's memory of the session goes with it.
+    // The agent's memory of the session goes with it, as far as the caller
+    // reaches.
     state
         .chat_store
-        .delete_voice_threads(session_id.clone())
+        .delete_voice_threads(session_id.clone(), &scope)
         .await
         .map_err(map_store_error)?;
     Ok(Json(serde_json::json!({

@@ -65,11 +65,12 @@ macro_rules! select_media_assets {
             "content_type, filename, size_bytes, sha256, duration_secs, sample_rate_hz, ",
             "channel_count, peak_amplitude, rms_amplitude, source_asset_id, ",
             "canonical_profile_version, scan_status, retention_policy, deleted_at, ",
-            "metadata_json",
+            "metadata_json, tenant_scope",
             " FROM media_assets"
         )
     };
 }
+pub(super) use select_media_assets;
 
 macro_rules! select_provider_write_reservations {
     () => {
@@ -93,8 +94,9 @@ macro_rules! select_text_assets {
     };
 }
 
+/// The columns `map_runtime_job` reads, then any `extra` (`", column"`).
 macro_rules! select_runtime_jobs {
-    () => {
+    ($($extra:literal)?) => {
         concat!(
             "SELECT id, created_at, updated_at, queued_at, started_at, finished_at, job_kind, status, ",
             "priority, model_id, capability, route_record_kind, route_record_id, ",
@@ -102,6 +104,7 @@ macro_rules! select_runtime_jobs {
             "progress_json, error_code, error_message, attempt_count, max_attempts, ",
             "retry_policy_json, idempotency_key, correlation_id, cancellation_reason, ",
             "cancellation_state",
+            $($extra,)?
             " FROM runtime_jobs"
         )
     };
@@ -160,6 +163,13 @@ pub(super) const MEDIA_ASSET_BY_SOURCE_PROFILE_SQL: &str = concat!(
 pub(super) const TEXT_ASSET_BY_ID_SQL: &str = concat!(select_text_assets!(), " WHERE id = ?1");
 
 pub(super) const RUNTIME_JOB_BY_ID_SQL: &str = concat!(select_runtime_jobs!(), " WHERE id = ?1");
+
+/// Job `?1` with its stored `tenant_scope`, when that is `?2` or `?3`
+/// (`anonymous`, which a row an older node wrote keeps whatever its tenant).
+pub(super) const RUNTIME_JOB_BY_ID_IN_TENANT_SQL: &str = concat!(
+    select_runtime_jobs!(", tenant_scope"),
+    " WHERE id = ?1 AND tenant_scope IN (?2, ?3)"
+);
 
 pub(super) const JOB_STAGE_BY_ID_SQL: &str = concat!(select_job_stages!(), " WHERE id = ?1");
 
@@ -237,6 +247,7 @@ pub(super) fn map_media_asset(row: &QueryResult) -> anyhow::Result<MediaAsset> {
         retention_policy: col(row, "retention_policy")?,
         deleted_at: opt_i64_to_u64(col(row, "deleted_at")?)?,
         metadata_json: parse_json_value(col::<String>(row, "metadata_json")?, json!({})),
+        tenant_scope: col(row, "tenant_scope")?,
     })
 }
 

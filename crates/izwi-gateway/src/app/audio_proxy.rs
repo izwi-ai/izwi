@@ -20,12 +20,14 @@
 //! otherwise a voice, file or batch made through one upstream would be
 //! missing on the next.
 //!
-//! An upstream sees the gateway as one caller (the upstream API key), so
-//! every relayed request names the caller's tenant in
-//! `X-Izwi-Gateway-Tenant`. An upstream started with
-//! `IZWI_TRUST_GATEWAY_TENANT_HEADER=true` keeps each tenant's files,
-//! batches, jobs and speech lookups apart; one without it shares them among
-//! every gateway principal. Voices and consents are shared either way.
+//! An upstream sees the gateway as one caller (the upstream API key), so a
+//! gateway with a signing key (`IZWI_GATEWAY_IDENTITY_KEY_REF`) vouches for
+//! the caller on every relayed request ([`crate::gateway_identity`]). An
+//! upstream that trusts the key (`IZWI_TRUSTED_GATEWAY_KEY_REFS`) keeps the
+//! caller's voices, consents, files, batches and jobs under its own tenant,
+//! the same one it has when it reaches the upstream directly, and speaks
+//! only that tenant's saved voices (and the ones an admin shared); without
+//! it every gateway principal shares them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,13 +40,14 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, protocol::WebSocketConfig};
 use tracing::warn;
 
 use crate::api::request_context::{RequestContext, GATEWAY_TENANT_HEADER};
 use crate::app::openai_realtime_proxy::{json_error, relay, websocket_base, MAX_MESSAGE_BYTES};
-use crate::gateway::GatewayState;
+use crate::gateway::{GatewayAdmissionGuard, GatewayState, PreAdmittedTenantWork};
+use crate::gateway_tenant_concurrency::UnboundTenantWorkLease;
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Speech ids remembered for lookup routing.
@@ -79,6 +82,8 @@ pub struct AudioUpstreams {
     next: AtomicUsize,
     speech_ids: Mutex<SpeechIdMemory>,
     sessions: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The key this gateway signs its callers' identity with.
+    identity: Option<crate::gateway_identity::GatewayIdentityKey>,
 }
 
 impl std::fmt::Debug for AudioUpstreams {
@@ -159,7 +164,18 @@ impl AudioUpstreams {
             next: AtomicUsize::new(0),
             speech_ids: Mutex::new(SpeechIdMemory::default()),
             sessions: std::sync::Arc::new(tokio::sync::Semaphore::new(max_sessions.max(1))),
+            identity: None,
         })
+    }
+
+    /// Vouch for each caller to the upstreams with `key`
+    /// ([`crate::gateway_identity`]).
+    pub fn with_identity_key(
+        mut self,
+        key: Option<crate::gateway_identity::GatewayIdentityKey>,
+    ) -> Self {
+        self.identity = key;
+        self
     }
 
     pub fn shared_state(&self) -> bool {
@@ -202,13 +218,18 @@ async fn forward(
     body: reqwest::Body,
 ) -> reqwest::Result<reqwest::Response> {
     let url = format!("{}{}", upstreams.bases[upstream], path_and_query);
+    let identity =
+        crate::gateway_identity::vouch(upstreams.identity.as_ref(), context, method.as_str(), &url);
     // The client's headers are relayed by name, so only this copy of the
-    // tenant header reaches the upstream.
+    // tenant header and identity reaches the upstream.
     let mut request = upstreams
         .client
         .request(method, url)
         .header(GATEWAY_TENANT_HEADER, context.gateway_tenant())
         .body(body);
+    for (name, value) in identity {
+        request = request.header(name, value);
+    }
     for name in FORWARDED_REQUEST_HEADERS {
         if let Some(value) = headers.get(*name) {
             request = request.header(*name, value.clone());
@@ -232,8 +253,30 @@ fn upstream_unavailable(error: reqwest::Error) -> Response {
     )
 }
 
-/// The upstream's response, streamed back.
-fn relay_response(response: reqwest::Response) -> Response {
+/// What the inference middleware admitted a relayed request with: its global
+/// admission permit and its tenant lease. The request's extensions drop
+/// when the handler returns the response head, so a streamed response takes
+/// both with it and holds them until its body has been sent or dropped.
+struct RelayAdmission {
+    _admission: Option<GatewayAdmissionGuard>,
+    _tenant_work: Option<UnboundTenantWorkLease>,
+}
+
+impl RelayAdmission {
+    fn of(request: &Request) -> Self {
+        let extensions = request.extensions();
+        Self {
+            _admission: extensions.get::<GatewayAdmissionGuard>().cloned(),
+            _tenant_work: extensions
+                .get::<PreAdmittedTenantWork>()
+                .and_then(|tenant_work| tenant_work.take().ok()),
+        }
+    }
+}
+
+/// The upstream's response, streamed back; `admission` is released when the
+/// body ends or the client goes away.
+fn relay_response(response: reqwest::Response, admission: RelayAdmission) -> Response {
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
@@ -248,7 +291,14 @@ fn relay_response(response: reqwest::Response) -> Response {
             builder = builder.header(name, value);
         }
     }
-    let stream = response.bytes_stream().map_err(std::io::Error::other);
+    let stream = response
+        .bytes_stream()
+        .map_err(std::io::Error::other)
+        .map(move |chunk| {
+            // Owned by the body stream, so dropped with it.
+            let _held = &admission;
+            chunk
+        });
     builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
@@ -271,6 +321,7 @@ pub async fn proxy_http(
             "Voices, consents, files, batches and jobs are served by the gateway only when its upstreams share one records database and media store (IZWI_GATEWAY_AUDIO_SHARED_STATE).",
         );
     }
+    let admission = RelayAdmission::of(&request);
     let (parts, body) = request.into_parts();
     let upstream = upstreams.pick();
     let body = reqwest::Body::wrap_stream(body.into_data_stream());
@@ -295,7 +346,7 @@ pub async fn proxy_http(
     {
         upstreams.remember(id, upstream);
     }
-    relay_response(response)
+    relay_response(response, admission)
 }
 
 /// The request's path and query as the client sent them: the `/v1` nest
@@ -336,6 +387,7 @@ pub async fn proxy_speech_lookup(
     let Some(upstreams) = upstreams(&state) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let admission = RelayAdmission::of(&request);
     let path = original_path_and_query(&request);
     let path = path.split('?').next().unwrap_or_default().to_string();
     let id = path.rsplit('/').next().unwrap_or_default().to_string();
@@ -361,13 +413,13 @@ pub async fn proxy_speech_lookup(
             }
             Ok(response) => {
                 upstreams.remember(&id, upstream);
-                return relay_response(response);
+                return relay_response(response, admission);
             }
             Err(error) => return upstream_unavailable(error),
         }
     }
     match last {
-        Some(response) => relay_response(response),
+        Some(response) => relay_response(response, admission),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -376,6 +428,7 @@ pub async fn proxy_speech_lookup(
 pub async fn proxy_speech_stream(
     State(state): State<GatewayState>,
     Extension(context): Extension<RequestContext>,
+    Extension(tenant_work): Extension<PreAdmittedTenantWork>,
     RawQuery(query): RawQuery,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -389,7 +442,9 @@ pub async fn proxy_speech_stream(
             "The gateway's speech stream capacity is exhausted; retry shortly.",
         );
     };
-    let tenant_lease = match state.begin_tenant_work(&context) {
+    // The lease the tenant middleware took for this request, kept for the
+    // whole session instead of a second one.
+    let tenant_lease = match tenant_work.take() {
         Ok(lease) => lease,
         Err(error) => return error.into_response(),
     };
@@ -421,6 +476,19 @@ pub async fn proxy_speech_stream(
         upstream_request
             .headers_mut()
             .insert(GATEWAY_TENANT_HEADER, value);
+    }
+    let path_and_query = upstream_request
+        .uri()
+        .path_and_query()
+        .map(|path| path.as_str().to_string())
+        .unwrap_or_default();
+    for (name, value) in crate::gateway_identity::vouch_path(
+        upstreams.identity.as_ref(),
+        &context,
+        "GET",
+        &path_and_query,
+    ) {
+        upstream_request.headers_mut().insert(name, value);
     }
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))

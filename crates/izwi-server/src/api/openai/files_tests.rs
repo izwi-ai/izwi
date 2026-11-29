@@ -15,8 +15,10 @@ use tower::Service;
 use crate::state::AppState;
 use crate::test_support::env_lock;
 
-/// Authenticates each request as the tenant its `x-test-tenant` names.
-struct HeaderTenantAuth;
+/// Authenticates each request as the tenant its `x-test-tenant` names; the
+/// tenant `anonymous` is the local anonymous principal (the no-op hook's
+/// caller, who owns a single-user install's records).
+pub(crate) struct HeaderTenantAuth;
 
 #[async_trait]
 impl AuthProvider for HeaderTenantAuth {
@@ -27,6 +29,9 @@ impl AuthProvider for HeaderTenantAuth {
             .find(|header| header.name.eq_ignore_ascii_case("x-test-tenant"))
             .map(|header| header.value.clone())
             .unwrap_or_else(|| "default".to_string());
+        if tenant == "anonymous" {
+            return Ok(Principal::local_anonymous());
+        }
         let mut principal = Principal::local_anonymous();
         principal.id = format!("{tenant}-user");
         principal.tenant_id = Some(tenant);
@@ -36,6 +41,21 @@ impl AuthProvider for HeaderTenantAuth {
 
 /// The API key of a [`TestServer::behind_gateway`].
 const GATEWAY_UPSTREAM_KEY: &str = "files-test-upstream-key-123456";
+/// The key a [`TestServer::behind_gateway`]'s gateway signs callers with.
+const GATEWAY_IDENTITY_KEY: &[u8] = b"files-test-gateway-identity-key-0123456789";
+
+/// How a request names its tenant.
+#[derive(Clone)]
+enum TenantVia {
+    /// A header the test auth provider reads.
+    Header(&'static str),
+    /// A gateway's signed identity for principal `<tenant>-user` of tenant
+    /// `<tenant>`.
+    SignedGateway(izwi_gateway::gateway_identity::GatewayIdentityKey),
+}
+
+/// Marks the tenant a gateway request should vouch for until it is signed.
+const UNSIGNED_GATEWAY_TENANT: &str = "x-test-gateway-tenant";
 
 /// A server on a temporary database and media directory whose requests
 /// belong to the tenant `x-test-tenant` names.
@@ -43,8 +63,8 @@ pub(crate) struct TestServer {
     pub(crate) app: Router,
     pub(crate) state: AppState,
     pub(crate) root: std::path::PathBuf,
-    /// The header that carries a request's `tenant`.
-    tenant_header: &'static str,
+    /// How a request names its `tenant`.
+    tenant_via: TenantVia,
     /// Sent with every request that brings no credential of its own.
     api_key: Option<&'static str>,
 }
@@ -69,37 +89,118 @@ impl TestServer {
     ) -> Self {
         let mut hooks = EnterpriseHooks::noop();
         hooks.auth = Arc::new(HeaderTenantAuth);
-        Self::with_hooks(root, models_dir, hooks, "x-test-tenant", None)
+        Self::with_hooks(
+            root,
+            models_dir,
+            hooks,
+            TenantVia::Header("x-test-tenant"),
+            None,
+            Vec::new(),
+        )
     }
 
     /// A server as a gateway's upstream: every request carries the server's
-    /// API key, and `tenant` is the gateway's `X-Izwi-Gateway-Tenant` (none
-    /// for an empty `tenant`, a caller that reaches the server directly),
-    /// which the server trusts when `trusts_tenant_header`.
-    pub(crate) fn behind_gateway(tag: &str, trusts_tenant_header: bool) -> Self {
+    /// API key, and `tenant` is the caller the gateway signs an identity for
+    /// (none for an empty `tenant`, a caller that reaches the server
+    /// directly). The server trusts the gateway's key when `trusts_gateway`.
+    pub(crate) fn behind_gateway(tag: &str, trusts_gateway: bool) -> Self {
         let root = std::env::temp_dir().join(format!("izwi-{tag}-{}", uuid::Uuid::new_v4()));
         let models_dir = root.join("models");
         std::fs::create_dir_all(&models_dir).expect("models dir");
         let hooks = crate::local_security::with_api_key(
             EnterpriseHooks::noop(),
             Some(crate::local_security::LocalApiKey::new(GATEWAY_UPSTREAM_KEY).expect("key")),
-            trusts_tenant_header,
         );
+        let key = izwi_gateway::gateway_identity::GatewayIdentityKey::new(GATEWAY_IDENTITY_KEY)
+            .expect("key");
+        let trusted = if trusts_gateway {
+            vec![key.clone()]
+        } else {
+            Vec::new()
+        };
         Self::with_hooks(
             root,
             models_dir,
             hooks,
-            crate::api::request_context::GATEWAY_TENANT_HEADER,
+            TenantVia::SignedGateway(key),
             Some(GATEWAY_UPSTREAM_KEY),
+            trusted,
         )
+    }
+
+    /// A server whose hooks are `recorder`'s, authenticating callers by
+    /// `x-test-tenant`.
+    pub(crate) fn recorded(
+        root: std::path::PathBuf,
+        models_dir: std::path::PathBuf,
+        recorder: &izwi_hooks::recording::RecordingHooks,
+    ) -> Self {
+        let mut hooks = recorder.hooks();
+        hooks.auth = Arc::new(HeaderTenantAuth);
+        Self::with_hooks(
+            root,
+            models_dir,
+            hooks,
+            TenantVia::Header("x-test-tenant"),
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// [`Self::behind_gateway`] (trusting the gateway) whose hooks are
+    /// `recorder`'s.
+    pub(crate) fn recorded_behind_gateway(
+        root: std::path::PathBuf,
+        models_dir: std::path::PathBuf,
+        recorder: &izwi_hooks::recording::RecordingHooks,
+    ) -> Self {
+        let hooks = crate::local_security::with_api_key(
+            recorder.hooks(),
+            Some(crate::local_security::LocalApiKey::new(GATEWAY_UPSTREAM_KEY).expect("key")),
+        );
+        let key = izwi_gateway::gateway_identity::GatewayIdentityKey::new(GATEWAY_IDENTITY_KEY)
+            .expect("key");
+        Self::with_hooks(
+            root,
+            models_dir,
+            hooks,
+            TenantVia::SignedGateway(key.clone()),
+            Some(GATEWAY_UPSTREAM_KEY),
+            vec![key],
+        )
+    }
+
+    /// A server that authenticates direct callers by `x-test-tenant` and
+    /// trusts the gateway, so one tenant can reach it both ways.
+    pub(crate) fn direct_and_behind_gateway(tag: &str) -> Self {
+        let mut server = Self::behind_gateway(tag, true);
+        let mut hooks = EnterpriseHooks::noop();
+        hooks.auth = Arc::new(HeaderTenantAuth);
+        let mut state = server.state.clone();
+        state.enterprise_hooks = hooks;
+        server.app = crate::api::create_router(state.clone(), &server.serve_config());
+        server.state = state;
+        server.api_key = None;
+        server.tenant_via = TenantVia::Header("x-test-tenant");
+        server
+    }
+
+    fn serve_config(&self) -> ServeRuntimeConfig {
+        ServeRuntimeConfig {
+            backend: izwi_core::backends::BackendPreference::Cpu,
+            ui_enabled: false,
+            models_dir: self.root.join("models"),
+            ..ServeRuntimeConfig::default()
+        }
     }
 
     fn with_hooks(
         root: std::path::PathBuf,
         models_dir: std::path::PathBuf,
         hooks: EnterpriseHooks,
-        tenant_header: &'static str,
+        tenant_via: TenantVia,
         api_key: Option<&'static str>,
+        trusted_gateway_keys: Vec<izwi_gateway::gateway_identity::GatewayIdentityKey>,
     ) -> Self {
         let serve_config = ServeRuntimeConfig {
             backend: izwi_core::backends::BackendPreference::Cpu,
@@ -112,8 +213,9 @@ impl TestServer {
             std::env::set_var("IZWI_DB_PATH", root.join("izwi.sqlite3"));
             std::env::set_var("IZWI_MEDIA_DIR", root.join("media"));
             let runtime = RuntimeService::new(serve_config.engine_config()).expect("runtime");
-            let state =
-                AppState::with_enterprise_hooks(runtime, &serve_config, hooks).expect("app state");
+            let state = AppState::with_enterprise_hooks(runtime, &serve_config, hooks)
+                .expect("app state")
+                .with_trusted_gateway_keys(trusted_gateway_keys);
             std::env::remove_var("IZWI_DB_PATH");
             std::env::remove_var("IZWI_MEDIA_DIR");
             state
@@ -123,12 +225,39 @@ impl TestServer {
             app: crate::api::create_router(state.clone(), &serve_config),
             state,
             root,
-            tenant_header,
+            tenant_via,
             api_key,
         }
     }
 
     pub(crate) async fn send(&self, mut request: Request<Body>) -> Response {
+        if let (TenantVia::SignedGateway(key), Some(tenant)) = (
+            &self.tenant_via,
+            request.headers_mut().remove(UNSIGNED_GATEWAY_TENANT),
+        ) {
+            let tenant = tenant.to_str().expect("a tenant").to_string();
+            let principal = Principal {
+                id: format!("{tenant}-user"),
+                display_name: None,
+                tenant_id: Some(tenant),
+                roles: vec!["inference".to_string()],
+                attributes: Default::default(),
+            };
+            let path_and_query = request
+                .uri()
+                .path_and_query()
+                .map(|path| path.as_str().to_string())
+                .unwrap_or_default();
+            for (name, value) in izwi_gateway::gateway_identity::sign(
+                key,
+                &principal,
+                "test-request",
+                request.method().as_str(),
+                &path_and_query,
+            ) {
+                request.headers_mut().insert(name, value);
+            }
+        }
         if let Some(key) = self.api_key {
             request
                 .headers_mut()
@@ -149,7 +278,10 @@ impl TestServer {
         if tenant.is_empty() {
             return builder;
         }
-        builder.header(self.tenant_header, tenant)
+        match &self.tenant_via {
+            TenantVia::Header(name) => builder.header(*name, tenant),
+            TenantVia::SignedGateway(_) => builder.header(UNSIGNED_GATEWAY_TENANT, tenant),
+        }
     }
 
     /// A request without a body from `tenant`.
@@ -166,15 +298,26 @@ impl TestServer {
 
     /// A JSON request from `tenant`.
     pub(crate) async fn post_json(&self, path: &str, tenant: &str, body: Value) -> Response {
-        self.send(
-            self.request(tenant)
-                .method(Method::POST)
-                .uri(path)
+        self.send_json(Method::POST, path, tenant, Some(&body))
+            .await
+    }
+
+    /// `method` on `path` from `tenant`, with a JSON `body` when given.
+    pub(crate) async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        tenant: &str,
+        body: Option<&Value>,
+    ) -> Response {
+        let builder = self.request(tenant).method(method).uri(path);
+        let request = match body {
+            Some(body) => builder
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
+                .body(Body::from(body.to_string())),
+            None => builder.body(Body::empty()),
+        };
+        self.send(request.unwrap()).await
     }
 
     /// `POST /v1/files` from `tenant`, as the SDK sends it.
@@ -453,7 +596,7 @@ async fn listed_ids(server: &TestServer, tenant: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_trusted_gateway_tenant_header_keeps_each_tenants_files_apart() {
+async fn a_signed_gateway_identity_keeps_each_tenants_files_apart() {
     let server = TestServer::behind_gateway("files-gateway-tenants", true);
     // A caller that reaches the server directly names no tenant.
     let direct = server.upload_ok("", "batch", "f.jsonl", b"direct").await;
@@ -480,39 +623,71 @@ async fn a_trusted_gateway_tenant_header_keeps_each_tenants_files_apart() {
     assert_eq!(server.content("tenant-a", &of_a).await, b"a");
     assert_eq!(server.content("", &direct).await, b"direct");
 
-    // A tenant the gateway would never send is refused, not guessed at.
-    let too_long = "t".repeat(129);
-    for tenant in ["tenant a", "tenant/a", "tenant,b", too_long.as_str()] {
-        let response = server.call(Method::GET, "/v1/files", tenant).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{tenant:?}");
+    // An identity another key signed is refused, as is a bare tenant header.
+    let forged = izwi_gateway::gateway_identity::GatewayIdentityKey::new(&[7; 32]).unwrap();
+    let mut request = server
+        .request("")
+        .uri("/v1/files")
+        .body(Body::empty())
+        .unwrap();
+    let principal = Principal {
+        id: "tenant-a-user".into(),
+        display_name: None,
+        tenant_id: Some("tenant-a".into()),
+        roles: vec!["inference".into()],
+        attributes: Default::default(),
+    };
+    for (name, value) in
+        izwi_gateway::gateway_identity::sign(&forged, &principal, "c", "GET", "/v1/files")
+    {
+        request.headers_mut().insert(name, value);
     }
-
-    // The header counts only with the server's API key.
-    let keyless = server
+    assert_eq!(
+        server.send(request).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let bare = server
         .send(
             server
-                .request("tenant-a")
+                .request("")
                 .uri("/v1/files")
-                .header(header::AUTHORIZATION, "Bearer not-the-upstream-key-123")
+                .header(
+                    crate::api::request_context::GATEWAY_TENANT_HEADER,
+                    "tenant-a",
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
-    assert_eq!(keyless.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json(bare).await["data"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn an_untrusted_gateway_tenant_header_is_ignored() {
-    let server = TestServer::behind_gateway("files-gateway-untrusted", false);
+async fn a_tenant_sees_the_same_files_directly_and_through_a_gateway() {
+    let mut server = TestServer::direct_and_behind_gateway("files-direct-and-gateway");
+    // Through the gateway: a signed identity for tenant-a.
+    server.tenant_via = TenantVia::SignedGateway(
+        izwi_gateway::gateway_identity::GatewayIdentityKey::new(GATEWAY_IDENTITY_KEY).unwrap(),
+    );
     let id = server.upload_ok("tenant-a", "batch", "f.jsonl", b"a").await;
-    for tenant in ["tenant-b", "", "not a tenant"] {
-        assert_eq!(
-            listed_ids(&server, tenant).await,
-            std::slice::from_ref(&id),
-            "{tenant:?}"
-        );
-        assert_eq!(server.content(tenant, &id).await, b"a");
-    }
+    // Directly: this server's own auth hook names the same tenant.
+    server.tenant_via = TenantVia::Header("x-test-tenant");
+    assert_eq!(
+        listed_ids(&server, "tenant-a").await,
+        std::slice::from_ref(&id)
+    );
+    assert_eq!(server.content("tenant-a", &id).await, b"a");
+    assert!(listed_ids(&server, "tenant-b").await.is_empty());
+}
+
+#[tokio::test]
+async fn an_untrusted_gateway_identity_is_refused() {
+    let server = TestServer::behind_gateway("files-gateway-untrusted", false);
+    let response = server.call(Method::GET, "/v1/files", "tenant-a").await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // A direct caller with the API key is unaffected.
+    let id = server.upload_ok("", "batch", "f.jsonl", b"direct").await;
+    assert_eq!(listed_ids(&server, "").await, std::slice::from_ref(&id));
 }
 
 #[tokio::test]

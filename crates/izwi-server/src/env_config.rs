@@ -93,7 +93,12 @@ pub(crate) static SERVER_ENV: &[EnvVar] = &[
     var(
         "IZWI_TRUST_GATEWAY_TENANT_HEADER",
         "false",
-        "Keep files, batches, jobs and speech lookups apart per gateway tenant: a request that carries the API key (any request when no key is set) acts for the tenant its `X-Izwi-Gateway-Tenant` header names, which an Izwi gateway sets for every caller. Anyone who can reach the server with the key can name any tenant, so enable it only where the gateway is the server's sole client. Off, the header is ignored.",
+        "Deprecated and ignored: gateway trust follows IZWI_TRUSTED_GATEWAY_KEY_REFS. Set without any trusted gateway key, the server refuses to start, because the header it trusted could be sent by anyone holding the API key.",
+    ),
+    var(
+        "IZWI_TRUSTED_GATEWAY_KEY_REFS",
+        "",
+        "Comma-separated secret references (env:VAR or file:/path) of the gateway keys (IZWI_GATEWAY_IDENTITY_KEY_REF on the gateway) this server trusts a signed caller identity from. A trusted gateway's callers keep their records, quotas and hooks under their own tenant, the same as when they reach the server directly. List two keys while rotating one. With any key set, a request without a signed identity acts as the local principal without admin rights, and an identity this server cannot verify answers 401.",
     ),
     var(
         "IZWI_MCP_ALLOWED_HOSTS",
@@ -488,6 +493,11 @@ pub(crate) static SERVER_ENV: &[EnvVar] = &[
         "86400",
         "How long media tombstones outlive their objects.",
     ),
+    var(
+        "IZWI_TENANT_EXPORT_RETENTION_HOURS",
+        "168",
+        "How long a tenant export's archive, and its operation, are kept after it finishes.",
+    ),
 ];
 
 /// Request-path, maintenance and security settings, captured once at
@@ -527,6 +537,8 @@ pub(crate) struct ServerTuning {
     pub(crate) tts_max_journal_bytes: u64,
     pub(crate) tts_max_job_seconds: u64,
     pub(crate) tts_replay_retention: Duration,
+    /// How long a tenant export's archive is kept after it finishes.
+    pub(crate) tenant_export_retention: Duration,
     pub(crate) tts_pcm_publish_interval: Duration,
     pub(crate) tts_pcm_publish_max_chunks: usize,
     pub(crate) tts_max_active_jobs: usize,
@@ -713,6 +725,9 @@ impl ServerTuning {
             fish_drama3_long_form_enabled: env
                 .flag_or("IZWI_FISH_DRAMA3_LONG_FORM_ENABLED", true)?,
             tts_segment_timeout: Duration::from_secs(secs("IZWI_TTS_SEGMENT_TIMEOUT_SECS", 1800)?),
+            tenant_export_retention: Duration::from_secs(
+                secs("IZWI_TENANT_EXPORT_RETENTION_HOURS", 168)?.saturating_mul(3_600),
+            ),
             tts_stream_max_pcm_bytes: optional_at_least(env, "IZWI_TTS_STREAM_MAX_PCM_BYTES", 2)?,
             audio_stream_event_queue_capacity: at_least(
                 env,

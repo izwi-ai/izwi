@@ -13,6 +13,8 @@ pub(crate) mod idempotency;
 pub mod internal;
 pub mod jobs;
 pub mod media;
+#[cfg(test)]
+mod model_check_tests;
 pub mod onboarding;
 pub mod openai;
 pub mod openapi;
@@ -27,10 +29,14 @@ pub(crate) mod speech_takes;
 pub(crate) mod speech_text_upload;
 pub mod studio;
 pub(crate) mod summary;
+#[cfg(test)]
+mod tenancy_acceptance_tests;
 pub(crate) mod transcript_alignment;
 pub mod transcription;
 pub(crate) mod tts_long_form;
 pub(crate) mod tts_policy;
+#[cfg(test)]
+mod usage_tests;
 pub mod voice;
 pub mod voice_realtime;
 mod web_ui;

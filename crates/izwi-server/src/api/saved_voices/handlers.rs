@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::{Json, Path, Query, State},
+    extract::{Extension, Json, Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::Response,
 };
@@ -10,12 +10,16 @@ use crate::api::audio_payload::{
     decode_base64_audio_payload, inspect_audio_payload_with_diagnostics,
 };
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
+use crate::api::request_context::RequestContext;
+use crate::enterprise_actions::{authorize_voice_clone, VoiceCloneConsent};
 use crate::error::{ApiError, ApiJson};
 use crate::saved_voice_store::{
     NewSavedVoice, SavedVoice, SavedVoiceListCursor, SavedVoiceSourceRouteKind, SavedVoiceSummary,
     StoredSavedVoiceAudio,
 };
 use crate::state::AppState;
+use crate::tenancy::{self, RecordScope};
+use izwi_hooks::HookMetadata;
 
 const SAVED_VOICE_LIST_LIMIT: usize = 500;
 
@@ -61,6 +65,19 @@ pub struct CreateSavedVoiceRequest {
     /// owner agreed. Required for every voice that is not designed.
     #[serde(default)]
     pub consent: Option<bool>,
+    /// Offer the voice to every tenant; only an admin may.
+    #[serde(default)]
+    pub shared: Option<bool>,
+}
+
+/// Refuses a voice shared with every tenant unless an admin creates it.
+pub(crate) fn check_shared_voice(ctx: &RequestContext, shared: bool) -> Result<(), ApiError> {
+    if shared && !ctx.is_admin() {
+        return Err(ApiError::forbidden(
+            "Only an admin can share a voice with every tenant; leave `shared` unset.",
+        ));
+    }
+    Ok(())
 }
 
 /// Fields spelled out: `serde(flatten)` breaks numbers in query strings.
@@ -77,8 +94,11 @@ pub struct SavedVoiceListQuery {
 
 pub async fn list_saved_voices(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(query): Query<SavedVoiceListQuery>,
-) -> Result<Json<SavedVoiceListResponse>, ApiError> {
+    Query(listing): Query<crate::tenancy::TenantScopeFilter>,
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(&ctx, listing.tenant_scope.as_deref())?;
     let page = CursorPaginationQuery {
         limit: query.limit,
         cursor: query.cursor,
@@ -87,28 +107,36 @@ pub async fn list_saved_voices(
     let cursor = page.decode_cursor::<SavedVoiceListCursor>()?;
     let (voices, next_cursor) = state
         .saved_voice_store
-        .list_voices_page(limit, cursor, query.q.as_deref())
+        .list_voices_page(limit, cursor, query.q.as_deref(), &listing.scope)
         .await
         .map_err(map_store_error)?;
 
     let has_more = next_cursor.is_some();
-    Ok(Json(SavedVoiceListResponse {
-        voices,
-        pagination: CursorPagination {
-            next_cursor: next_cursor.map(|value| encode_cursor(&value)),
-            has_more,
-            limit,
+    crate::tenancy::list_response(
+        &state,
+        &listing,
+        &["saved_voices"],
+        "voices",
+        SavedVoiceListResponse {
+            voices,
+            pagination: CursorPagination {
+                next_cursor: next_cursor.map(|value| encode_cursor(&value)),
+                has_more,
+                limit,
+            },
         },
-    }))
+    )
+    .await
 }
 
 pub async fn get_saved_voice(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(voice_id): Path<String>,
 ) -> Result<Json<SavedVoice>, ApiError> {
     let voice = state
         .saved_voice_store
-        .get_voice(voice_id)
+        .get_voice(voice_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Saved voice not found"))?;
@@ -118,12 +146,13 @@ pub async fn get_saved_voice(
 
 pub async fn get_saved_voice_audio(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(voice_id): Path<String>,
     Query(query): Query<SavedVoiceAudioQuery>,
 ) -> Result<Response, ApiError> {
     let audio = state
         .saved_voice_store
-        .get_audio(voice_id)
+        .get_audio(voice_id, &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Saved voice audio not found"))?;
@@ -168,9 +197,12 @@ pub(crate) fn saved_voice_reference_language(
 
 pub async fn create_saved_voice(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<CreateSavedVoiceRequest>,
 ) -> Result<Json<SavedVoice>, ApiError> {
     let name = required_trimmed(req.name.as_deref(), "name")?;
+    let shared = req.shared.unwrap_or(false);
+    check_shared_voice(&ctx, shared)?;
     // Optional: a voice for a model that clones from audio alone needs no
     // transcript; a model that conditions on one refuses the voice at use.
     let reference_text = req.reference_text.filter(|text| !text.trim().is_empty());
@@ -196,33 +228,81 @@ pub async fn create_saved_voice(
         .or_else(|| audio_payload.content_type_hint().map(str::to_string))
         .unwrap_or_else(|| "audio/wav".to_string());
 
-    let voice = state
+    // Storing someone's voice is a voice clone the hooks decide on; a
+    // designed voice is not a clone.
+    let authorized = if req.source_route_kind == Some(SavedVoiceSourceRouteKind::VoiceDesign) {
+        None
+    } else {
+        Some(
+            authorize_voice_clone(
+                &state.enterprise_hooks,
+                "saved_voice",
+                VoiceCloneConsent {
+                    given: true,
+                    mode: "attestation",
+                    consent_id: None,
+                },
+                HookMetadata::from([("voice_name".to_string(), name.clone())]),
+            )
+            .await?,
+        )
+    };
+
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &tenancy::owner(&ctx),
+        &crate::tenant_data::retention::SAVED_VOICE,
+    )
+    .await?;
+    let created = state
         .saved_voice_store
-        .create_voice(NewSavedVoice {
-            name,
-            consent_id: None,
-            permission_provenance: None,
-            reference_text,
-            reference_language,
-            audio_mime_type,
-            audio_filename: req.audio_filename,
-            audio_bytes: audio_payload.bytes,
-            source_route_kind: req.source_route_kind,
-            source_record_id: req.source_record_id,
-        })
-        .await
-        .map_err(map_store_error)?;
+        .create_voice(
+            NewSavedVoice {
+                name,
+                consent_id: None,
+                permission_provenance: None,
+                reference_text,
+                reference_language,
+                audio_mime_type,
+                audio_filename: req.audio_filename,
+                audio_bytes: audio_payload.bytes,
+                source_route_kind: req.source_route_kind,
+                source_record_id: req.source_record_id,
+                shared,
+            },
+            &tenancy::owner(&ctx),
+        )
+        .await;
+    if let Ok(created) = &created {
+        crate::tenant_data::retention::apply(
+            &state,
+            &crate::tenant_data::retention::SAVED_VOICE,
+            &created.id,
+            expiry,
+        )
+        .await;
+    }
+    if let Some(mut authorized) = authorized {
+        if let Ok(voice) = &created {
+            authorized.set_resource_id(voice.id.clone());
+        }
+        authorized.finish(&created);
+    }
+    let voice = created.map_err(map_store_error)?;
 
     Ok(Json(voice))
 }
 
+/// Deletes a voice its caller owns (an admin, any voice); another tenant's
+/// voice, shared or not, answers `404`.
 pub async fn delete_saved_voice(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(voice_id): Path<String>,
 ) -> Result<Json<DeleteSavedVoiceResponse>, ApiError> {
     let deleted = state
         .saved_voice_store
-        .delete_voice(voice_id.clone())
+        .delete_voice(voice_id.clone(), &RecordScope::reachable(&ctx))
         .await
         .map_err(map_store_error)?;
 

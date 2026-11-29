@@ -16,6 +16,7 @@ pub(crate) fn core_error_class(kind: ErrorKind) -> ErrorClass {
         ErrorKind::Timeout => ErrorClass::Timeout,
         ErrorKind::Cancelled => ErrorClass::Cancelled,
         ErrorKind::Internal => ErrorClass::Internal,
+        ErrorKind::PermissionDenied => ErrorClass::PermissionDenied,
     }
 }
 
@@ -102,6 +103,12 @@ mod tests {
                 ErrorKind::Internal,
                 C::Internal,
                 C::Unavailable,
+                C::Internal,
+            ),
+            (
+                ErrorKind::PermissionDenied,
+                C::PermissionDenied,
+                C::PermissionDenied,
                 C::Internal,
             ),
         ];

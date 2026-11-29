@@ -12,6 +12,14 @@
 //! `#[tokio::main]`, make `main` synchronous, build the hooks without
 //! `.await`, and call `run_from_cli_blocking`.
 
+pub mod model_check;
+#[cfg(feature = "test-support")]
+pub mod recording;
+mod tenant_scope;
+pub mod usage_keys;
+
+pub use tenant_scope::{TenantScope, ANONYMOUS_TENANT_SCOPE};
+
 use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
@@ -54,6 +62,27 @@ impl Principal {
             attributes: HookMetadata::new(),
         }
     }
+
+    /// Whether this is exactly [`Principal::local_anonymous`]: the no-op
+    /// auth hook's caller, who owns a single-user install's records.
+    pub fn is_local_anonymous(&self) -> bool {
+        *self == Self::local_anonymous()
+    }
+
+    /// The name quotas, leases and record scopes derive from:
+    /// `tenant:<tenant_id>`, or `principal:<id>` for a principal with no
+    /// tenant.
+    pub fn namespace(&self) -> String {
+        match &self.tenant_id {
+            Some(tenant) => format!("tenant:{tenant}"),
+            None => format!("principal:{}", self.id),
+        }
+    }
+
+    /// Whether a role of this principal is `role`.
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.iter().any(|candidate| candidate == role)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,9 +104,22 @@ pub struct RequestEnvelope {
 #[serde(rename_all = "snake_case")]
 pub enum EnterpriseAction {
     HttpRequest,
+    /// The gateway's once-per-request admission of an inference request
+    /// (resource: the route), and the action of quota requests, usage
+    /// commits and WebSocket session-end events.
     Inference,
+    /// May this caller run this model: asked once per inference, after the
+    /// request is parsed and its model resolved, with an `InferenceRequest`
+    /// resource naming the model and the caller's tenant
+    /// ([`ResourceDescriptor::inference`]) and the [`model_check`] metadata.
+    /// It is a check, not an admission: a policy must not count it as a
+    /// request (the request was admitted, and counted, by its `HttpRequest`
+    /// or `Inference` call).
+    InferenceModel,
     ModelDownload,
     ModelLoad,
+    /// Taking a loaded model out of memory.
+    ModelUnload,
     ModelDelete,
     DataRead,
     DataWrite,
@@ -121,6 +163,55 @@ impl ResourceDescriptor {
         Self {
             kind: ResourceKind::HttpRoute,
             id: Some(path.into()),
+            model_id: None,
+            tenant_id: None,
+            attributes: HookMetadata::new(),
+        }
+    }
+
+    /// A model's weights, named by the model id the catalog uses.
+    pub fn model_artifact(model_id: impl Into<String>) -> Self {
+        let model_id = model_id.into();
+        Self {
+            kind: ResourceKind::ModelArtifact,
+            id: Some(model_id.clone()),
+            model_id: Some(model_id),
+            tenant_id: None,
+            attributes: HookMetadata::new(),
+        }
+    }
+
+    /// A stored record. `record_kind` (`transcription`, `chat_thread`, ...)
+    /// is the `record_kind` attribute; `id` is `None` for a whole listing.
+    pub fn data_record(record_kind: impl Into<String>, id: Option<String>) -> Self {
+        Self {
+            kind: ResourceKind::DataRecord,
+            id,
+            model_id: None,
+            tenant_id: None,
+            attributes: HookMetadata::from([("record_kind".to_string(), record_kind.into())]),
+        }
+    }
+
+    /// One inference request on `model_id` (the canonical model id), for
+    /// the principal of tenant `tenant_id` (the principal's own
+    /// `tenant_id`): the resource of quota requests and usage commits.
+    pub fn inference(model_id: impl Into<String>, tenant_id: Option<String>) -> Self {
+        Self {
+            kind: ResourceKind::InferenceRequest,
+            id: None,
+            model_id: Some(model_id.into()),
+            tenant_id,
+            attributes: HookMetadata::new(),
+        }
+    }
+
+    /// A voice: a saved voice by its id, or `None` for reference audio that
+    /// arrives with a request and is not stored as a voice.
+    pub fn voice_profile(id: Option<String>) -> Self {
+        Self {
+            kind: ResourceKind::VoiceProfile,
+            id,
             model_id: None,
             tenant_id: None,
             attributes: HookMetadata::new(),
@@ -288,6 +379,10 @@ pub struct ObservabilityEvent {
     pub attributes: HookMetadata,
 }
 
+/// Whether an inference request may run, asked before it is admitted. Izwi
+/// names the inference in `metadata` with the [`usage_keys`]
+/// (`correlation_id`, `model`, `route_class`, `units_kind`, and an estimate
+/// such as `characters` or `audio_input_seconds` when it has one).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaRequest {
     pub principal: Option<Principal>,
@@ -298,7 +393,8 @@ pub struct QuotaRequest {
 }
 
 /// What an admitted request actually used, reported once it completes so a
-/// metering backend can settle against the estimate it admitted.
+/// metering backend can settle against the estimate it admitted. Izwi
+/// describes the inference in `metadata` with the [`usage_keys`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaUsage {
     pub principal: Option<Principal>,
@@ -326,6 +422,54 @@ impl QuotaDecision {
             reason: None,
         }
     }
+}
+
+/// The tenant [`QuotaLimiter::tenant_limits`] is asked about. Izwi builds
+/// it; fields may be added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantLimitsRequest {
+    /// The caller whose request needed the limits. The answer is kept per
+    /// tenant, so the other principals of `tenant_scope` share it.
+    pub principal: Principal,
+    /// The tenant key the gateway counts the caller's requests and
+    /// concurrent work under, as a [`TenantScope`]:
+    /// [`TenantScope::for_tenant`] of the principal's tenant, or
+    /// [`TenantScope::for_principal`] for a principal with no tenant.
+    pub tenant_scope: TenantScope,
+}
+
+/// One tenant's gateway limits, in place of the gateway's
+/// `IZWI_GATEWAY_TENANT_*` defaults. A `None` field keeps the default for
+/// that limit.
+///
+/// Values mean what the environment variables mean: totals for the whole
+/// fleet, which a gateway in a partitioned fleet divides by the fleet size.
+/// The gateway clamps each one to its hard caps, and `max_concurrent` to its
+/// maximum in-flight requests; a `0` request rate, burst or concurrency
+/// counts as `1`, and `tokens_per_minute: Some(0)` turns the token limit
+/// off for the tenant.
+///
+/// Fields may be added, so build it with `..Default::default()`:
+///
+/// ```
+/// let limits = izwi_hooks::TenantLimits {
+///     requests_per_minute: Some(120),
+///     max_concurrent: Some(2),
+///     ..Default::default()
+/// };
+/// assert_eq!(limits.burst_requests, None);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TenantLimits {
+    /// Requests per minute (`IZWI_GATEWAY_TENANT_REQUESTS_PER_MINUTE`).
+    pub requests_per_minute: Option<u32>,
+    /// Request burst (`IZWI_GATEWAY_TENANT_BURST_REQUESTS`).
+    pub burst_requests: Option<u32>,
+    /// Chat tokens per minute (`IZWI_GATEWAY_TENANT_TOKENS_PER_MINUTE`).
+    pub tokens_per_minute: Option<u32>,
+    /// Concurrent requests (`IZWI_GATEWAY_TENANT_MAX_CONCURRENT`).
+    pub max_concurrent: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -625,6 +769,23 @@ pub trait QuotaLimiter: Send + Sync {
     /// failure here is logged, never surfaced to the caller.
     async fn commit(&self, _usage: &QuotaUsage) -> HookResult<()> {
         Ok(())
+    }
+
+    /// The gateway limits of the tenant `request` names: its request rate,
+    /// token rate and concurrent requests. `Ok(None)` (the default) keeps
+    /// the gateway's defaults for every limit.
+    ///
+    /// The gateway keeps the answer for each tenant for
+    /// `IZWI_GATEWAY_TENANT_LIMITS_TTL_SECS` (30 s by default), asks again
+    /// for one tenant at most once at a time, and gives each call 2 s. When
+    /// a call fails or runs out of time it keeps the answer it had, or uses
+    /// its defaults when it had none. This is not a request admission: it
+    /// must not count as one.
+    async fn tenant_limits(
+        &self,
+        _request: &TenantLimitsRequest,
+    ) -> HookResult<Option<TenantLimits>> {
+        Ok(None)
     }
 }
 
@@ -1014,6 +1175,116 @@ mod tests {
             .expect("noop policy should succeed");
 
         assert!(decision.allowed);
+    }
+
+    #[test]
+    fn an_inference_resource_names_its_model_and_tenant() {
+        let resource = ResourceDescriptor::inference("Qwen3.5-4B", Some("acme".to_string()));
+        assert_eq!(resource.kind, ResourceKind::InferenceRequest);
+        assert_eq!(resource.id, None);
+        assert_eq!(resource.model_id.as_deref(), Some("Qwen3.5-4B"));
+        assert_eq!(resource.tenant_id.as_deref(), Some("acme"));
+        assert!(resource.attributes.is_empty());
+    }
+
+    #[test]
+    fn the_model_check_is_its_own_action_on_the_wire() {
+        assert_eq!(
+            serde_json::to_value(EnterpriseAction::InferenceModel).unwrap(),
+            serde_json::json!("inference_model")
+        );
+        assert_ne!(
+            EnterpriseAction::InferenceModel,
+            EnterpriseAction::Inference
+        );
+        assert_eq!(model_check::ROUTE_CLASS, usage_keys::ROUTE_CLASS);
+    }
+
+    #[tokio::test]
+    async fn noop_policy_allows_the_model_check() {
+        let decision = EnterpriseHooks::noop()
+            .policy
+            .authorize(&AuthorizationRequest {
+                principal: Principal::local_anonymous(),
+                action: EnterpriseAction::InferenceModel,
+                resource: ResourceDescriptor::inference("Qwen3.5-4B", None),
+                request: None,
+                metadata: HookMetadata::from([(
+                    model_check::ROUTE_CLASS.to_string(),
+                    usage_keys::route_class::CHAT.to_string(),
+                )]),
+            })
+            .await
+            .expect("noop policy should succeed");
+        assert!(decision.allowed);
+    }
+
+    #[tokio::test]
+    async fn noop_quota_allows_and_commits_nowhere() {
+        let hooks = EnterpriseHooks::noop();
+        let resource = ResourceDescriptor::inference("Qwen3.5-4B", None);
+        let decision = hooks
+            .quotas
+            .evaluate(&QuotaRequest {
+                principal: Some(Principal::local_anonymous()),
+                action: EnterpriseAction::Inference,
+                resource: resource.clone(),
+                estimated_units: Some(16),
+                metadata: HookMetadata::from([(
+                    usage_keys::ROUTE_CLASS.to_string(),
+                    usage_keys::route_class::CHAT.to_string(),
+                )]),
+            })
+            .await
+            .expect("noop quota should succeed");
+        assert!(decision.allowed);
+        hooks
+            .quotas
+            .commit(&QuotaUsage {
+                principal: None,
+                action: EnterpriseAction::Inference,
+                resource,
+                estimated_units: None,
+                input_units: 1,
+                output_units: 2,
+                metadata: HookMetadata::new(),
+            })
+            .await
+            .expect("noop commit should succeed");
+    }
+
+    #[tokio::test]
+    async fn noop_quota_keeps_the_gateway_default_limits() {
+        let principal = Principal {
+            id: "key-1".to_string(),
+            display_name: None,
+            tenant_id: Some("acme".to_string()),
+            roles: vec!["inference".to_string()],
+            attributes: HookMetadata::new(),
+        };
+        let limits = EnterpriseHooks::noop()
+            .quotas
+            .tenant_limits(&TenantLimitsRequest {
+                tenant_scope: TenantScope::for_principal(&principal),
+                principal,
+            })
+            .await
+            .expect("noop tenant limits should succeed");
+        assert_eq!(limits, None);
+    }
+
+    #[test]
+    fn tenant_limits_leave_unnamed_limits_at_their_defaults() {
+        let limits: TenantLimits =
+            serde_json::from_value(serde_json::json!({"max_concurrent": 2})).unwrap();
+        assert_eq!(
+            limits,
+            TenantLimits {
+                max_concurrent: Some(2),
+                ..Default::default()
+            }
+        );
+        assert_eq!(TenantLimits::default().requests_per_minute, None);
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 mod handlers;
 mod realtime;
+#[cfg(test)]
+pub(crate) mod tenancy_tests;
 mod unified_read;
 mod unified_write;
 

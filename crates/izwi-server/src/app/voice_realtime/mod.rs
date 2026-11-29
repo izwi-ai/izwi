@@ -29,6 +29,7 @@ use izwi_core::{
     GenerationRequest, RuntimeRequestContext, RuntimeService, SessionModelLeases, VoiceLatency,
     VoiceSession, VoiceSessionPhase, WorkloadClass,
 };
+use izwi_hooks::TenantScope;
 use izwi_vad::{
     configured_snr_margin_db, sanitize_score_threshold, sanitize_snr_margin, EndpointConfig,
     EndpointDetector, EndpointEndReason, EndpointEvent, SpeechEvidence, SpeechEvidenceConfig,
@@ -41,6 +42,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::api::openai::tool_calls::{parse_answer, ToolCallFormat, ToolCallParser};
+use crate::api::request_context::{InferenceCheck, UsageReporter, WebSocketSession};
 use crate::app::agent_runtime::{
     cancel_follows, cancel_with, drive_turn, finish_name, ChatAgentBackend, ConversationSummary,
     ThreadMemory, TurnTrace,
@@ -58,10 +60,12 @@ use crate::app::realtime_transport::{
     wav_bytes_from_pcm16_mono, ClientPcm16Frame, OutboundClass, OutboundEnqueueError, OutboundItem,
     OutboundLimits, OutboundMailbox, OutboundMessage,
 };
+use crate::app::realtime_transport::{report_session_end, SocketEnd};
 use crate::app::voice_reply::{SegmentJoiner, SpeechSegmenter, SpokenLedger};
 use crate::app::voice_tools::{function_call_message, PendingFunctionCalls, VoiceTools};
 use crate::ids::new_uuid;
 use crate::state::{AppState, OwnedAdmissionPermit};
+use crate::tenancy::RecordScope;
 use crate::voice_defaults::{
     DEFAULT_VOICE_AGENT_ID, DEFAULT_VOICE_AGENT_NAME, DEFAULT_VOICE_AGENT_SYSTEM_PROMPT,
 };
@@ -715,6 +719,8 @@ struct ActiveTurn {
     utterance_seq: u64,
     turn_record_id: String,
     state: AppState,
+    /// The records the turn's socket keeps.
+    scope: RecordScope,
     conversation: Arc<VoiceConversation>,
     task: tokio::task::JoinHandle<()>,
     control: TurnControl,
@@ -879,6 +885,18 @@ struct VoiceTurnModelIds {
 }
 
 struct ConnectionState {
+    /// The tenant whose records the socket keeps: the caller that opened it.
+    scope: TenantScope,
+    /// The socket's session, metered as a whole: the model its input
+    /// stream runs is named here, and the audio it carried is committed to
+    /// the quota hook when it closes.
+    meter: Option<WebSocketSession>,
+    /// The caller the quota hook is asked about when an input stream
+    /// names its models.
+    usage: Option<UsageReporter>,
+    /// The quota hook's refusal of the last input stream: the socket
+    /// answers it in-band and closes.
+    refusal: Option<crate::error::ApiError>,
     system_prompt: String,
     voice_profile_id: Option<String>,
     voice_session_id: Option<String>,
@@ -917,9 +935,21 @@ struct ConnectionState {
     held_reply: HeldReply,
 }
 
+#[cfg(test)]
 impl Default for ConnectionState {
+    /// A connection of the local anonymous principal's.
     fn default() -> Self {
+        Self::new(TenantScope::anonymous())
+    }
+}
+
+impl ConnectionState {
+    fn new(scope: TenantScope) -> Self {
         Self {
+            scope,
+            meter: None,
+            usage: None,
+            refusal: None,
             system_prompt: DEFAULT_VOICE_AGENT_SYSTEM_PROMPT.to_string(),
             voice_profile_id: None,
             voice_session_id: None,
@@ -955,6 +985,11 @@ fn process_owner_instance_id() -> &'static str {
 }
 
 impl ConnectionState {
+    /// The records the socket reads and changes: its own tenant's.
+    fn records(&self) -> RecordScope {
+        RecordScope::Tenant(self.scope.clone())
+    }
+
     fn sync_voice_phase(&mut self) {
         let turn = self.active_turn.as_ref().map(|turn| {
             (
@@ -1140,6 +1175,7 @@ fn finalize_stream_vad_utterance(
             out_tx: out_tx.clone(),
             commit: commit.clone(),
             turn_record_id: turn_record_id.clone(),
+            scope: conn.scope.clone(),
             voice_session_id,
             voice_profile_id: conn.voice_profile_id.clone(),
             system_prompt: conn.system_prompt.clone(),
@@ -1166,6 +1202,7 @@ fn finalize_stream_vad_utterance(
         utterance_seq: commit.utterance_seq,
         turn_record_id: turn_record_id.clone(),
         state: state.clone(),
+        scope: conn.records(),
         conversation: conn.conversation.clone(),
         task,
         control,
@@ -1204,7 +1241,17 @@ fn encode_assistant_audio_binary_frame(
     out
 }
 
-pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_id: String) {
+/// Run one `/v1/voice/realtime/ws` socket to its end, keeping its records
+/// (profile, sessions, turns, the agent's memory, observations) in `scope`,
+/// the tenant of the caller that opened it.
+pub async fn handle_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    usage: UsageReporter,
+    scope: TenantScope,
+    audit: WebSocketSession,
+) {
+    let correlation_id = usage.correlation_id().to_string();
     let Some(_session_permit) = state.try_acquire_realtime_session() else {
         let _ = socket
             .send(Message::Text(
@@ -1224,14 +1271,16 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
                 reason: "realtime_session_capacity".into(),
             })))
             .await;
-        return;
+        return audit.fail("session_capacity");
     };
 
     let (ws_tx, mut ws_rx) = socket.split();
     let out_tx = OutboundTx::new(state.runtime.clone(), "voice realtime");
     let writer = spawn_writer(ws_tx, out_tx.mailbox.clone(), 1013);
 
-    let mut conn = ConnectionState::default();
+    let mut conn = ConnectionState::new(scope);
+    conn.meter = Some(audit.clone());
+    conn.usage = Some(usage);
     send_json(
         &out_tx,
         json!({
@@ -1244,7 +1293,7 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
     let mut actor_tick = tokio::time::interval(SESSION_ACTOR_TICK);
     actor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     actor_tick.tick().await;
-    loop {
+    let end = loop {
         conn.sync_voice_phase();
         let result = tokio::select! {
             result = ws_rx.next() => result,
@@ -1272,13 +1321,13 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
             }
         };
         let Some(result) = result else {
-            break;
+            break SocketEnd::ClientDisconnected;
         };
         let message = match result {
             Ok(message) => message,
             Err(err) => {
                 warn!("voice realtime websocket receive error: {err}");
-                break;
+                break SocketEnd::ReceiveError;
             }
         };
 
@@ -1290,6 +1339,23 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
                 {
                     send_error(&out_tx, None, None, err);
                 }
+                if let Some(error) = conn.refusal.take() {
+                    let code = crate::usage::refusal_code(&error);
+                    send_json(
+                        &out_tx,
+                        json!({
+                            "type": "error",
+                            "code": code,
+                            "message": error.message,
+                            "fatal": true,
+                        }),
+                    );
+                    let _ = out_tx.send(Message::Close(Some(CloseFrame {
+                        code: 1008,
+                        reason: code.into(),
+                    })));
+                    break SocketEnd::Failed(code);
+                }
             }
             Message::Binary(data) => {
                 if let Err(err) = handle_binary_message(
@@ -1298,19 +1364,20 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
                     &out_tx,
                     &mut conn,
                     data.to_vec(),
+                    &audit,
                 )
                 .await
                 {
                     send_error(&out_tx, None, None, err);
                 }
             }
-            Message::Close(_) => break,
+            Message::Close(_) => break SocketEnd::ClientClosed,
             Message::Ping(payload) => {
                 let _ = out_tx.send_diagnostic(Message::Pong(payload));
             }
             Message::Pong(_) => {}
         }
-    }
+    };
 
     if conn.held_reply.interrupt(&out_tx, "socket_closed") {
         state.runtime.record_voice_interruption();
@@ -1318,9 +1385,13 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
     if interrupt_active_turn(&out_tx, &mut conn.active_turn, "socket_closed") {
         state.runtime.record_voice_interruption();
     }
-    conn.conversation.store_in_background(&state);
+    conn.conversation.store_in_background(&state, conn.records());
     if let Some(session_id) = conn.close_voice_session_now() {
-        if let Err(err) = state.voice_store.end_session(session_id).await {
+        if let Err(err) = state
+            .voice_store
+            .end_session(session_id, &conn.records())
+            .await
+        {
             warn!("failed to end voice session on socket close: {err}");
         } else {
             conn.record_session_closed(&state.runtime);
@@ -1328,6 +1399,7 @@ pub async fn handle_socket(mut socket: WebSocket, state: AppState, correlation_i
     }
     out_tx.close();
     let _ = writer.await;
+    report_session_end(&audit, &out_tx.mailbox, end);
 }
 
 async fn handle_text_message(
@@ -1351,7 +1423,7 @@ async fn handle_text_message(
                 negotiate_voice_protocol(protocol.as_deref(), version, resume_from_event_id)?;
             let profile = state
                 .voice_store
-                .get_default_profile()
+                .get_or_create_profile(&conn.scope)
                 .await
                 .map_err(|err| format!("Voice storage error: {err}"))?;
             conn.voice_profile_id = Some(profile.id.clone());
@@ -1554,17 +1626,44 @@ async fn handle_text_message(
                 }
             };
 
+            let warm_models = turn_config_models(&turn_config)?;
+            let answering = warm_models
+                .iter()
+                .find(|(stage, _, _)| matches!(*stage, "text" | "s2s"))
+                .map(|(_, _, variant)| variant.dir_name());
+            // The stream names its models only now: the quota hook is asked
+            // here, and a refusal closes the socket in-band.
+            if let (Some(model), Some(usage)) = (answering, conn.usage.clone()) {
+                if let Err(error) = crate::usage::govern_inference_for(
+                    state,
+                    &usage,
+                    InferenceCheck::tokens(
+                        izwi_hooks::usage_keys::route_class::VOICE_AGENT,
+                        model,
+                        None,
+                    ),
+                )
+                .await
+                {
+                    conn.refusal = Some(error);
+                    return Ok(());
+                }
+            }
+
             if conn.voice_session_id.is_none() {
                 let profile_id = conn.voice_profile_id.clone().ok_or_else(|| {
                     "Voice profile not initialized. Send `session_start` first.".to_string()
                 })?;
                 let session = state
                     .voice_store
-                    .create_session(crate::voice_store::CreateVoiceSessionRequest {
-                        profile_id,
-                        mode: mode.as_str().to_string(),
-                        system_prompt: conn.system_prompt.clone(),
-                    })
+                    .create_session(
+                        crate::voice_store::CreateVoiceSessionRequest {
+                            profile_id,
+                            mode: mode.as_str().to_string(),
+                            system_prompt: conn.system_prompt.clone(),
+                        },
+                        &conn.scope,
+                    )
                     .await
                     .map_err(|err| format!("Voice storage error: {err}"))?;
                 conn.voice_session.start(session.id.clone());
@@ -1573,7 +1672,11 @@ async fn handle_text_message(
                 state.runtime.record_voice_session_started();
             }
 
-            let warm_models = turn_config_models(&turn_config)?;
+            // The session is metered as the model that answers: the chat
+            // model, or the unified model.
+            if let (Some(meter), Some(model)) = (&conn.meter, answering) {
+                meter.meter(izwi_hooks::usage_keys::route_class::VOICE_AGENT, model);
+            }
             conn.model_leases = SessionModelLeases::default();
             conn.turn_config = Some(turn_config);
             conn.streaming_input = Some(StreamingInputState::new(StreamingInputConfig {
@@ -1649,14 +1752,15 @@ async fn handle_text_message(
                 }
             }
             send_json(out_tx, json!({ "type": "input_stream_stopped" }));
-            conn.conversation.store_in_background(state);
+            conn.conversation.store_in_background(state, conn.records());
             conn.model_warmup = None;
             conn.model_leases = SessionModelLeases::default();
             if let Some(session_id) = conn.close_voice_session_if_idle() {
                 conn.record_session_closed(&state.runtime);
                 let store = state.voice_store.clone();
+                let scope = conn.records();
                 tokio::spawn(async move {
-                    if let Err(err) = store.end_session(session_id).await {
+                    if let Err(err) = store.end_session(session_id, &scope).await {
                         warn!("failed to end voice session: {err}");
                     }
                 });
@@ -1727,12 +1831,14 @@ async fn handle_binary_message(
     out_tx: &OutboundTx,
     conn: &mut ConnectionState,
     audio_bytes: Vec<u8>,
+    audit: &WebSocketSession,
 ) -> Result<(), String> {
     let ClientPcm16Frame {
         frame_seq,
         sample_rate,
         payload,
     } = parse_client_pcm16_frame(&audio_bytes, WS_BIN_MAGIC, "voice realtime")?;
+    audit.audio_in_samples(payload.len() / 2, sample_rate);
     if !conn.started {
         return Err("Session not started. Send `session_start` first.".to_string());
     }
@@ -1820,6 +1926,7 @@ async fn handle_binary_message(
                 Some(AgentReplyPlan {
                     state: state.clone(),
                     correlation_id: correlation_id.to_string(),
+                    scope: conn.scope.clone(),
                     voice_session_id: voice_session_id.clone(),
                     voice_profile_id: conn.voice_profile_id.clone(),
                     system_prompt: conn.system_prompt.clone(),
@@ -1839,6 +1946,7 @@ async fn handle_binary_message(
                 task: spawn_early_transcript(
                     state,
                     correlation_id,
+                    conn.scope.key(),
                     &conn.model_leases,
                     config,
                     early.wav_bytes,
@@ -1862,6 +1970,8 @@ struct TurnContext {
     out_tx: OutboundTx,
     commit: PendingAudioCommit,
     turn_record_id: String,
+    /// The tenant whose records the turn keeps (its socket's).
+    scope: TenantScope,
     voice_session_id: String,
     voice_profile_id: Option<String>,
     system_prompt: String,
@@ -1900,6 +2010,7 @@ struct EarlyTranscript {
 fn spawn_early_transcript(
     state: &AppState,
     correlation_id: &str,
+    tenant_key: Option<[u8; 32]>,
     model_leases: &SessionModelLeases,
     config: &ModularVoiceTurnConfig,
     wav_bytes: Vec<u8>,
@@ -1909,7 +2020,8 @@ fn spawn_early_transcript(
     let correlation_id = correlation_id.to_string();
     let (asr_model_id, asr_language) = (config.asr_model_id.clone(), config.asr_language.clone());
     AbortOnDropTask::new(tokio::spawn(async move {
-        let transcript = with_stage_permit(&state, async |runtime_context| {
+        let transcript = with_stage_permit(&state, async |mut runtime_context| {
+            runtime_context.tenant_key = tenant_key;
             model_leases
                 .hold(
                     &state.runtime,
@@ -1960,6 +2072,7 @@ fn spawn_turn_task(
             out_tx,
             commit,
             turn_record_id,
+            scope,
             voice_session_id,
             voice_profile_id,
             system_prompt,
@@ -1973,12 +2086,15 @@ fn spawn_turn_task(
             early_transcript,
             paused_reply,
         } = context;
+        // The turn's caller's tenant, which the engine schedules its ASR for.
+        let asr_tenant_key = scope.key();
+        let records = RecordScope::Tenant(scope.clone());
         let timeout_secs = state.request_timeout_secs.max(1);
         let timeout = Duration::from_secs(timeout_secs);
 
         // The record exists before anything can complete it: a cancelled
         // turn is still recorded as interrupted.
-        if let Err(err) = state.voice_store.create_turn(record).await {
+        if let Err(err) = state.voice_store.create_turn(record, &records).await {
             send_turn_error(
                 &out_tx,
                 output_generation,
@@ -2041,7 +2157,8 @@ fn spawn_turn_task(
                             transcript
                         }
                         None => {
-                            with_stage_permit(&state, async |runtime_context| {
+                            with_stage_permit(&state, async |mut runtime_context| {
+                                runtime_context.tenant_key = asr_tenant_key;
                                 model_leases
                                     .hold(
                                         &state.runtime,
@@ -2135,6 +2252,7 @@ fn spawn_turn_task(
                             user_text.clone(),
                             transcript.language.clone(),
                             Some(transcript.duration_secs),
+                            &records,
                         )
                         .await
                         .map_err(|err| format!("Voice storage error: {err}"))?;
@@ -2144,7 +2262,7 @@ fn spawn_turn_task(
                     if user_text.is_empty() || resumed_reply {
                         state
                             .voice_store
-                            .complete_turn(turn_record_id.clone(), "no_input", None)
+                            .complete_turn(turn_record_id.clone(), "no_input", None, &records)
                             .await
                             .map_err(|err| format!("Voice storage error: {err}"))?;
                         send_turn_json(
@@ -2173,6 +2291,7 @@ fn spawn_turn_task(
                     let plan = AgentReplyPlan {
                         state: state.clone(),
                         correlation_id: correlation_id.clone(),
+                        scope: scope.clone(),
                         voice_session_id: voice_session_id.clone(),
                         voice_profile_id: voice_profile_id.clone(),
                         system_prompt: system_prompt.clone(),
@@ -2236,6 +2355,7 @@ fn spawn_turn_task(
                                 turn_record_id.clone(),
                                 Some(assistant_text.clone()),
                                 Some(raw_text),
+                                &records,
                             )
                             .await
                             .map_err(|err| format!("Voice storage error: {err}"))?;
@@ -2266,12 +2386,13 @@ fn spawn_turn_task(
 
                     state
                         .voice_store
-                        .complete_turn(turn_record_id.clone(), "ok", None)
+                        .complete_turn(turn_record_id.clone(), "ok", None, &records)
                         .await
                         .map_err(|err| format!("Voice storage error: {err}"))?;
                     if !assistant_text.is_empty() {
                         maybe_spawn_observation_extraction(
                             state.clone(),
+                            scope.clone(),
                             voice_profile_id.clone(),
                             voice_session_id.clone(),
                             turn_record_id.clone(),
@@ -2316,7 +2437,8 @@ fn spawn_turn_task(
                     );
 
                     let history_messages =
-                        build_unified_history(&state, &voice_session_id, &turn_record_id).await?;
+                        build_unified_history(&state, &voice_session_id, &turn_record_id, &records)
+                            .await?;
                     let tools = config.tools.as_ref().map(|tools| VoiceTurnTools {
                         tools,
                         pending: &function_calls,
@@ -2338,6 +2460,7 @@ fn spawn_turn_task(
                             output_generation,
                             &commit,
                             &turn_record_id,
+                            &records,
                             text,
                         )
                     };
@@ -2367,6 +2490,7 @@ fn spawn_turn_task(
                             &control,
                             output_generation,
                             &model_leases,
+                            &records,
                         ),
                         heard,
                     );
@@ -2400,6 +2524,7 @@ fn spawn_turn_task(
                             turn_record_id.clone(),
                             Some(assistant_text.clone()),
                             Some(generation.text.clone()),
+                            &records,
                         )
                         .await
                         .map_err(|err| format!("Voice storage error: {err}"))?;
@@ -2407,7 +2532,7 @@ fn spawn_turn_task(
                     if user_text.is_empty() && assistant_text.is_empty() {
                         state
                             .voice_store
-                            .complete_turn(turn_record_id.clone(), "no_input", None)
+                            .complete_turn(turn_record_id.clone(), "no_input", None, &records)
                             .await
                             .map_err(|err| format!("Voice storage error: {err}"))?;
                         send_turn_json(
@@ -2425,7 +2550,7 @@ fn spawn_turn_task(
 
                     state
                         .voice_store
-                        .complete_turn(turn_record_id.clone(), "ok", None)
+                        .complete_turn(turn_record_id.clone(), "ok", None, &records)
                         .await
                         .map_err(|err| format!("Voice storage error: {err}"))?;
                     send_turn_json(
@@ -2456,6 +2581,7 @@ fn spawn_turn_task(
                             turn_record_id.clone(),
                             "interrupted",
                             Some(reason.clone()),
+                            &records,
                         )
                         .await,
                     Ok(true)
@@ -2492,7 +2618,7 @@ fn spawn_turn_task(
             Ok(Err(err)) => {
                 let _ = state
                     .voice_store
-                    .complete_turn(turn_record_id.clone(), "error", Some(err.clone()))
+                    .complete_turn(turn_record_id.clone(), "error", Some(err.clone()), &records)
                     .await;
                 send_turn_error(
                     &out_tx,
@@ -2520,6 +2646,7 @@ fn spawn_turn_task(
                         turn_record_id.clone(),
                         "timeout",
                         Some(timeout_reason.clone()),
+                        &records,
                     )
                     .await;
                 send_turn_error(
@@ -2610,6 +2737,7 @@ async fn record_unified_transcript(
     output_generation: u64,
     commit: &PendingAudioCommit,
     turn_record_id: &str,
+    scope: &RecordScope,
     text: String,
 ) -> Result<String, String> {
     let text = text.trim().to_string();
@@ -2627,7 +2755,7 @@ async fn record_unified_transcript(
     );
     state
         .voice_store
-        .update_turn_transcript(turn_record_id.to_string(), text.clone(), None, None)
+        .update_turn_transcript(turn_record_id.to_string(), text.clone(), None, None, scope)
         .await
         .map_err(|err| format!("Voice storage error: {err}"))?;
     Ok(text)
@@ -2637,10 +2765,11 @@ async fn build_unified_history(
     state: &AppState,
     voice_session_id: &str,
     current_turn_id: &str,
+    scope: &RecordScope,
 ) -> Result<Vec<ChatMessage>, String> {
     let session = state
         .voice_store
-        .get_session(voice_session_id.to_string())
+        .get_session(voice_session_id.to_string(), scope)
         .await
         .map_err(|err| format!("Voice storage error: {err}"))?
         .ok_or_else(|| "Voice session not found".to_string())?;
@@ -2768,6 +2897,7 @@ async fn stream_unified_s2s_to_socket(
     control: &TurnControl,
     output_generation: u64,
     model_leases: &SessionModelLeases,
+    scope: &RecordScope,
 ) -> Result<izwi_core::SpeechToSpeechGeneration, String> {
     if control.is_cancelled() {
         return Err("Turn cancelled".to_string());
@@ -2843,7 +2973,7 @@ async fn stream_unified_s2s_to_socket(
         updated_at: 0,
     };
     // The turn keeps its own conversation; nothing is read from the store.
-    let memory = ThreadMemory::new(state.chat_store.clone(), None);
+    let memory = ThreadMemory::new(state.chat_store.clone(), scope.clone(), None);
     let (cancel, _cancel_link) = cancel_with(control);
     let (events, heard) = tokio::sync::mpsc::unbounded_channel();
     let turn = izwi_agent::TurnContext {
@@ -3460,7 +3590,12 @@ async fn reap_interrupted_turn(mut turn: ActiveTurn, reason: String) {
     if let Err(err) = turn
         .state
         .voice_store
-        .complete_turn(turn.turn_record_id, "interrupted", Some(reason))
+        .complete_turn(
+            turn.turn_record_id,
+            "interrupted",
+            Some(reason),
+            &turn.scope,
+        )
         .await
     {
         warn!("failed to record an interrupted voice turn: {err}");
@@ -3495,6 +3630,7 @@ impl AgentSessionSlot {
         voice_session_id: &str,
         system_prompt: &str,
         text_model_id: &str,
+        owner: &TenantScope,
     ) -> Result<VoiceAgentBinding, String> {
         let mut binding = self.binding.lock().await;
         if let Some(bound) = binding.as_ref() {
@@ -3505,10 +3641,10 @@ impl AgentSessionSlot {
 
         let model_id = resolve_chat_model_id(Some(text_model_id))?;
         // The thread is the agent's memory for this voice session: not a
-        // Chat thread, and deleted with the session.
+        // Chat thread, kept in the session's scope and deleted with it.
         let thread = state
             .chat_store
-            .create_voice_thread(voice_session_id.to_string(), Some(model_id.clone()))
+            .create_voice_thread(voice_session_id.to_string(), Some(model_id.clone()), owner)
             .await
             .map_err(|err| format!("Chat storage error: {err:#}"))?;
 
@@ -3538,6 +3674,8 @@ impl AgentSessionSlot {
 struct AgentReplyPlan {
     state: AppState,
     correlation_id: String,
+    /// The tenant whose records the reply reads and writes (its socket's).
+    scope: TenantScope,
     voice_session_id: String,
     voice_profile_id: Option<String>,
     system_prompt: String,
@@ -3561,6 +3699,12 @@ struct AgentReply {
     task: tokio::task::JoinHandle<izwi_agent::Result<izwi_agent::AgentTurnResult>>,
     cancel: izwi_agent::TurnCancel,
     confirmed: izwi_agent::TurnGate,
+}
+
+impl AgentReplyPlan {
+    fn records(&self) -> RecordScope {
+        RecordScope::Tenant(self.scope.clone())
+    }
 }
 
 impl Drop for AgentReply {
@@ -3588,12 +3732,13 @@ async fn start_agent_reply(
             &plan.voice_session_id,
             &plan.system_prompt,
             &config.text_model_id,
+            &plan.scope,
         )
         .await?;
     let text_variant = parse_chat_model_variant(Some(&config.text_model_id))
         .map_err(|err| format!("Invalid chat model: {err}"))?;
     // The earlier replies join the history now, as far as they were heard.
-    plan.conversation.store(state).await;
+    plan.conversation.store(state, &plan.records()).await;
     plan.model_leases
         .hold(&state.runtime, text_variant)
         .await
@@ -3635,13 +3780,13 @@ async fn start_agent_reply(
     let memory_context = if let Some(profile_id) = plan.voice_profile_id.clone() {
         match state
             .voice_store
-            .get_profile(profile_id)
+            .get_profile(profile_id, &plan.records())
             .await
             .map_err(|err| format!("Voice storage error: {err}"))?
         {
             Some(profile) if profile.observational_memory_enabled => state
                 .voice_observation_store
-                .build_context(profile.id, 8)
+                .build_context(profile.id, 8, &plan.records())
                 .await
                 .map_err(|err| format!("Voice memory storage error: {err}"))?,
             _ => None,
@@ -3659,8 +3804,12 @@ async fn start_agent_reply(
         let input = input.to_string();
         tokio::spawn(async move {
             let config = &plan.config;
-            let memory = ThreadMemory::new(plan.state.chat_store.clone(), memory_context)
-                .with_summary(plan.agent_session.summary.clone());
+            let memory = ThreadMemory::new(
+                plan.state.chat_store.clone(),
+                plan.records(),
+                memory_context,
+            )
+            .with_summary(plan.agent_session.summary.clone());
             let backend = ChatAgentBackend::new(&plan.state, plan.correlation_id.clone());
             let tools = config
                 .tools
@@ -3735,12 +3884,9 @@ async fn finish_agent_reply(
         record.session = Some(reply.session.clone());
         record.turn_record_id = Some(turn_record_id.to_string());
     }
+    let memory = ThreadMemory::new(state.chat_store.clone(), plan.records(), None);
     AgentEngine
-        .commit_user_message(
-            &ThreadMemory::new(state.chat_store.clone(), None),
-            &reply.session,
-            &reply.input,
-        )
+        .commit_user_message(&memory, &reply.session, &reply.input)
         .await
         .map_err(|err| err.to_string())?;
     let _cancel_link = cancel_follows(control, reply.cancel.clone());
@@ -3815,6 +3961,7 @@ async fn finish_agent_reply(
     plan.agent_session.summary.refresh(
         state,
         &reply.session.thread_id,
+        plan.records(),
         &reply.model_id,
         &plan.correlation_id,
         VOICE_HISTORY_BUDGET,
@@ -3824,8 +3971,8 @@ async fn finish_agent_reply(
 
 /// Store a turn's reply in its conversation thread: what the user heard of
 /// it, without reasoning. A reply cut short also records the heard text on
-/// its voice turn.
-async fn store_reply(state: &AppState, control: &TurnControl) {
+/// its voice turn. Both are in `scope`, the socket's records.
+async fn store_reply(state: &AppState, control: &TurnControl, scope: &RecordScope) {
     let (session, text, meta, truncated, turn_record_id, raw_text) = {
         let reply = control.reply();
         let (Some(session), Some(text)) = (reply.session.clone(), reply.remembered_text()) else {
@@ -3840,7 +3987,7 @@ async fn store_reply(state: &AppState, control: &TurnControl) {
             reply.raw_text.clone(),
         )
     };
-    let memory = ThreadMemory::new(state.chat_store.clone(), None);
+    let memory = ThreadMemory::new(state.chat_store.clone(), scope.clone(), None);
     if let Err(err) = AgentEngine
         .commit_assistant_reply(&memory, &session, &text, meta)
         .await
@@ -3850,7 +3997,7 @@ async fn store_reply(state: &AppState, control: &TurnControl) {
     if let (true, Some(turn_record_id)) = (truncated, turn_record_id) {
         if let Err(err) = state
             .voice_store
-            .update_turn_assistant(turn_record_id, Some(text), raw_text)
+            .update_turn_assistant(turn_record_id, Some(text), raw_text, scope)
             .await
         {
             warn!("failed to record a truncated voice reply: {err}");
@@ -3858,8 +4005,10 @@ async fn store_reply(state: &AppState, control: &TurnControl) {
     }
 }
 
+/// Remember what a turn told about the user on `owner`'s profile.
 fn maybe_spawn_observation_extraction(
     state: AppState,
+    owner: TenantScope,
     voice_profile_id: Option<String>,
     _voice_session_id: String,
     turn_record_id: String,
@@ -3876,7 +4025,11 @@ fn maybe_spawn_observation_extraction(
     }
 
     tokio::spawn(async move {
-        let profile = match state.voice_store.get_profile(profile_id.clone()).await {
+        let profile = match state
+            .voice_store
+            .get_profile(profile_id.clone(), &RecordScope::Tenant(owner.clone()))
+            .await
+        {
             Ok(Some(profile)) => profile,
             Ok(None) => return,
             Err(err) => {
@@ -3911,6 +4064,7 @@ fn maybe_spawn_observation_extraction(
             .voice_observation_store
             .upsert_candidates(
                 profile.id,
+                &owner,
                 Some(turn_record_id),
                 Some(user_text),
                 Some(assistant_text),
@@ -4477,6 +4631,7 @@ mod tests {
                     &control,
                     0,
                     &SessionModelLeases::default(),
+                    &RecordScope::anonymous(),
                 )
                 .await
                 .expect("a turn with tools")
@@ -4571,35 +4726,42 @@ mod tests {
 
     /// A stored voice session with one processing turn, `turn_id`.
     async fn stored_turn(state: &AppState, turn_id: &str) -> String {
+        let owner = TenantScope::anonymous();
         let profile = state
             .voice_store
-            .get_default_profile()
+            .get_or_create_profile(&owner)
             .await
             .expect("profile");
         let session = state
             .voice_store
-            .create_session(crate::voice_store::CreateVoiceSessionRequest {
-                profile_id: profile.id,
-                mode: "modular".to_string(),
-                system_prompt: profile.system_prompt,
-            })
+            .create_session(
+                crate::voice_store::CreateVoiceSessionRequest {
+                    profile_id: profile.id,
+                    mode: "modular".to_string(),
+                    system_prompt: profile.system_prompt,
+                },
+                &owner,
+            )
             .await
             .expect("session");
         state
             .voice_store
-            .create_turn(CreateVoiceTurnRequest {
-                turn_id: Some(turn_id.to_string()),
-                session_id: session.id.clone(),
-                utterance_id: "utt-1".to_string(),
-                utterance_seq: 1,
-                mode: "modular".to_string(),
-                vad_end_reason: None,
-                asr_model_id: None,
-                text_model_id: None,
-                tts_model_id: None,
-                s2s_model_id: None,
-                speaker: None,
-            })
+            .create_turn(
+                CreateVoiceTurnRequest {
+                    turn_id: Some(turn_id.to_string()),
+                    session_id: session.id.clone(),
+                    utterance_id: "utt-1".to_string(),
+                    utterance_seq: 1,
+                    mode: "modular".to_string(),
+                    vad_end_reason: None,
+                    asr_model_id: None,
+                    text_model_id: None,
+                    tts_model_id: None,
+                    s2s_model_id: None,
+                    speaker: None,
+                },
+                &RecordScope::anonymous(),
+            )
             .await
             .expect("turn");
         session.id
@@ -4608,7 +4770,7 @@ mod tests {
     async fn turn_status(state: &AppState, session_id: &str) -> String {
         let session = state
             .voice_store
-            .get_session(session_id.to_string())
+            .get_session(session_id.to_string(), &RecordScope::anonymous())
             .await
             .expect("session")
             .expect("stored session");
@@ -4642,6 +4804,7 @@ mod tests {
             utterance_seq: 1,
             turn_record_id: "turn-1".to_string(),
             state: state.clone(),
+            scope: RecordScope::anonymous(),
             conversation: Arc::default(),
             task: stubborn,
             control: TurnControl::new(Instant::now()),
@@ -4688,6 +4851,7 @@ mod tests {
             utterance_seq: 1,
             turn_record_id: "turn-1".to_string(),
             state: state.clone(),
+            scope: RecordScope::anonymous(),
             conversation: Arc::default(),
             task: finished,
             control: TurnControl::new(Instant::now()),
@@ -4761,6 +4925,7 @@ mod tests {
             utterance_seq,
             turn_record_id: format!("turn-{utterance_seq}"),
             state: state.clone(),
+            scope: RecordScope::anonymous(),
             conversation: Arc::default(),
             task: tokio::spawn(tokio::time::sleep(Duration::from_secs(30))),
             control: TurnControl::new(Instant::now()),
@@ -4921,7 +5086,7 @@ mod tests {
     async fn thread_text(state: &AppState, thread_id: &str) -> Vec<String> {
         state
             .chat_store
-            .list_messages(thread_id.to_string())
+            .list_messages(thread_id.to_string(), &RecordScope::anonymous())
             .await
             .expect("messages")
             .into_iter()
@@ -4962,7 +5127,9 @@ mod tests {
         .await
         .expect_err("no such reply")
         .contains("utterance 9"));
-        conn.conversation.store(&state).await;
+        conn.conversation
+            .store(&state, &RecordScope::anonymous())
+            .await;
 
         assert_eq!(
             thread_text(&state, &thread.id).await,
@@ -4986,7 +5153,7 @@ mod tests {
         let conversation = Arc::new(VoiceConversation::default());
 
         conversation.hold(1, spoken_reply(&thread.id));
-        conversation.store(&state).await;
+        conversation.store(&state, &RecordScope::anonymous()).await;
 
         let interrupted = spoken_reply(&thread.id);
         *interrupted.inner.playback.lock().expect("playback") = PlaybackClock {
@@ -4996,12 +5163,164 @@ mod tests {
         };
         conversation.hold(2, interrupted);
         conversation.interrupt_playback();
-        conversation.store(&state).await;
+        conversation.store(&state, &RecordScope::anonymous()).await;
 
         assert_eq!(
             thread_text(&state, &thread.id).await,
             ["One two. Three four five six.", "One two. Three four"]
         );
+    }
+
+    /// A socket keeps its records in the scope of the caller that opened
+    /// it: that tenant's profile, its session and turns, the agent's memory
+    /// thread and the replies stored in it. No other tenant, the local
+    /// user included, reaches them, and none of the local user's records
+    /// change.
+    #[tokio::test]
+    async fn a_socket_keeps_its_records_in_its_callers_scope() {
+        let (_dir, state) = test_app_state(1);
+        let acme = TenantScope::for_tenant("acme");
+        let mine = RecordScope::Tenant(acme.clone());
+        let others = [
+            RecordScope::Tenant(TenantScope::for_tenant("globex")),
+            RecordScope::anonymous(),
+        ];
+        let out_tx = OutboundTx::new(state.runtime.clone(), "voice test");
+        let mut conn = ConnectionState::new(acme.clone());
+        for message in [
+            json!({ "type": "session_start" }),
+            json!({
+                "type": "input_stream_start",
+                "asr_model_id": "Parakeet-TDT-0.6B-v3",
+                "text_model_id": "LFM2.5-1.2B-Instruct-GGUF",
+                "tts_model_id": "Kokoro-82M",
+            }),
+        ] {
+            handle_text_message(&state, "corr", &out_tx, &mut conn, &message.to_string())
+                .await
+                .expect("message");
+        }
+        let profile_id = conn.voice_profile_id.clone().expect("profile");
+        let session_id = conn.voice_session_id.clone().expect("session");
+        assert_eq!(
+            state
+                .voice_store
+                .get_or_create_profile(&acme)
+                .await
+                .expect("profile")
+                .id,
+            profile_id
+        );
+        assert_ne!(profile_id, crate::voice_defaults::DEFAULT_VOICE_PROFILE_ID);
+
+        // A turn, its transcript, the agent's memory thread and the reply
+        // stored in it, as the socket's turn writes them.
+        let turn_id = "acme-turn";
+        state
+            .voice_store
+            .create_turn(
+                CreateVoiceTurnRequest {
+                    turn_id: Some(turn_id.to_string()),
+                    session_id: session_id.clone(),
+                    utterance_id: "utt-1".to_string(),
+                    utterance_seq: 1,
+                    mode: "modular".to_string(),
+                    vad_end_reason: None,
+                    asr_model_id: None,
+                    text_model_id: None,
+                    tts_model_id: None,
+                    s2s_model_id: None,
+                    speaker: None,
+                },
+                &conn.records(),
+            )
+            .await
+            .expect("turn");
+        let binding = conn
+            .agent_session
+            .ensure(
+                &state,
+                &session_id,
+                "Acme prompt",
+                "LFM2.5-1.2B-Instruct-GGUF",
+                &conn.scope,
+            )
+            .await
+            .expect("memory thread");
+        let thread_id = binding.session.thread_id.clone();
+        // Heard up to "Three four", so the turn's record is cut to it too.
+        let reply = spoken_reply(&thread_id);
+        reply.reply().turn_record_id = Some(turn_id.to_string());
+        *reply.inner.playback.lock().expect("playback") = PlaybackClock {
+            playing_until: Some(Instant::now() + Duration::from_millis(1_000)),
+            sent: Duration::from_millis(3_000),
+            paused_with: None,
+        };
+        reply.stop_playback();
+        conn.conversation.hold(1, reply);
+        conn.conversation.store(&state, &conn.records()).await;
+
+        let session = state
+            .voice_store
+            .get_session(session_id.clone(), &mine)
+            .await
+            .expect("session")
+            .expect("acme's session");
+        assert_eq!(session.turns.len(), 1);
+        assert_eq!(
+            session.turns[0].assistant_text.as_deref(),
+            Some("One two. Three four")
+        );
+        assert_eq!(
+            state
+                .chat_store
+                .list_messages(thread_id.clone(), &mine)
+                .await
+                .expect("messages")
+                .len(),
+            1
+        );
+        for other in &others {
+            assert!(state
+                .voice_store
+                .get_session(session_id.clone(), other)
+                .await
+                .expect("session")
+                .is_none());
+            assert!(state
+                .voice_store
+                .get_profile(profile_id.clone(), other)
+                .await
+                .expect("profile")
+                .is_none());
+            assert!(state
+                .chat_store
+                .list_messages(thread_id.clone(), other)
+                .await
+                .expect("messages")
+                .is_empty());
+            assert!(!state
+                .voice_store
+                .complete_turn(turn_id.to_string(), "ok", None, other)
+                .await
+                .unwrap_or(false));
+        }
+        assert!(state
+            .voice_store
+            .list_sessions(10, &RecordScope::anonymous())
+            .await
+            .expect("sessions")
+            .is_empty());
+
+        // Closing ends the session in the socket's scope.
+        assert!(state
+            .voice_store
+            .end_session(
+                conn.close_voice_session_now().expect("open"),
+                &conn.records()
+            )
+            .await
+            .expect("end"));
     }
 
     /// A fake TTS for `speak_reply`: segment `n` (from 1) is 3 chunks of 100

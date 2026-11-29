@@ -25,7 +25,9 @@ use crate::api::audio_payload::{
     read_multipart_audio_base64_payload, read_multipart_audio_file_payload, AudioPayload,
 };
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{
+    InferenceCheck, InferenceUsage, RequestContext, UsageCell, UsageReporter,
+};
 use crate::api::speech_text_upload::multipart_upload_api_error;
 use crate::api::transcript_alignment::align_transcript;
 use crate::error::{core_api_error, ApiError};
@@ -294,13 +296,59 @@ impl TimestampGranularityRequest {
     }
 }
 
+/// Who a transcription runs for, and where it reports what it used once
+/// the model has heard the audio.
+pub(crate) struct TranscriptionCaller {
+    pub(crate) correlation_id: String,
+    /// The tenant the engine schedules the work for, so one tenant's
+    /// transcriptions queue fairly against another's.
+    pub(crate) tenant_key: Option<[u8; 32]>,
+    pub(crate) usage: UsageCell,
+    pub(crate) route_class: &'static str,
+    /// The caller the hooks are asked about before the model runs: the
+    /// model check, then the quota hook.
+    pub(crate) governed: UsageReporter,
+    /// Whether the quota hook is asked too; not for a batch line, whose
+    /// batch was asked when it was created.
+    pub(crate) evaluate_quota: bool,
+}
+
+impl TranscriptionCaller {
+    /// The caller of an HTTP request, reporting to the request's cell.
+    fn of(state: &AppState, ctx: RequestContext, route_class: &'static str) -> Self {
+        Self {
+            tenant_key: ctx.tenant_key(),
+            usage: ctx.usage(),
+            governed: ctx.usage_reporter(&state.enterprise_hooks),
+            evaluate_quota: true,
+            correlation_id: ctx.correlation_id,
+            route_class,
+        }
+    }
+
+    fn record(&self, model: Option<&str>, output: &AsrTranscription) {
+        self.usage.record(
+            InferenceUsage::untokenized(
+                self.route_class,
+                resolve_asr_model_variant(model).dir_name(),
+            )
+            .with_audio_input(f64::from(output.duration_secs)),
+        );
+    }
+}
+
 pub async fn transcriptions(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     req: Request,
 ) -> Result<Response<Body>, ApiError> {
     let req = parse_transcription_request(req).await?;
-    run_transcription(state, ctx.correlation_id, req).await
+    let caller = TranscriptionCaller::of(
+        &state,
+        ctx,
+        izwi_hooks::usage_keys::route_class::TRANSCRIPTION,
+    );
+    run_transcription(state, caller, req).await
 }
 
 /// `POST /v1/audio/translations`: OpenAI's translation route (deprecated
@@ -314,13 +362,18 @@ pub async fn translations(
     req: Request,
 ) -> Result<Response<Body>, ApiError> {
     let req = parse_transcription_request(req).await?;
-    run_translation(state, ctx.correlation_id, req).await
+    let caller = TranscriptionCaller::of(
+        &state,
+        ctx,
+        izwi_hooks::usage_keys::route_class::TRANSLATION,
+    );
+    run_translation(state, caller, req).await
 }
 
 /// Checks `req` as a translation and runs it.
 async fn run_translation(
     state: AppState,
-    correlation_id: String,
+    caller: TranscriptionCaller,
     mut req: TranscriptionRequest,
 ) -> Result<Response<Body>, ApiError> {
     if req
@@ -369,7 +422,7 @@ async fn run_translation(
         req.target_language = Some("en".to_string());
     }
     req.translate = true;
-    run_transcription(state, correlation_id, req).await
+    run_transcription(state, caller, req).await
 }
 
 /// The catalog's speech translation models, for error messages.
@@ -385,20 +438,21 @@ fn translation_model_names() -> String {
 /// Transcribes `req` and names the tier that served it in the response.
 async fn run_transcription(
     state: AppState,
-    correlation_id: String,
+    caller: TranscriptionCaller,
     req: TranscriptionRequest,
 ) -> Result<Response<Body>, ApiError> {
     let service_tier = req.service_tier;
-    let mut response = transcribe(state, correlation_id, req).await?;
+    let mut response = transcribe(state, caller, req).await?;
     service_tier.stamp(&mut response);
     Ok(response)
 }
 
 async fn transcribe(
     state: AppState,
-    correlation_id: String,
+    caller: TranscriptionCaller,
     mut req: TranscriptionRequest,
 ) -> Result<Response<Body>, ApiError> {
+    let correlation_id = caller.correlation_id.clone();
     validate_transcription_model(req.model.as_deref())?;
     validate_transcription_language(req.model.as_deref(), req.language.as_deref())?;
     validate_openai_decoding_options(&req)?;
@@ -429,9 +483,19 @@ async fn transcribe(
         .unwrap_or("json")
         .to_ascii_lowercase();
     validate_transcription_response_format(&response_format)?;
+    let check = InferenceCheck::audio(
+        caller.route_class,
+        resolve_asr_model_variant(req.model.as_deref()).dir_name(),
+        None,
+    );
+    if caller.evaluate_quota {
+        crate::usage::govern_inference_for(&state, &caller.governed, check).await?;
+    } else {
+        crate::usage::authorize_model_for(&state, &caller.governed, &check).await?;
+    }
 
     if req.stream {
-        return transcriptions_stream(state, req, task, audio, correlation_id).await;
+        return transcriptions_stream(state, req, task, audio, caller).await;
     }
     let audio_bytes = audio.bytes;
 
@@ -445,6 +509,8 @@ async fn transcribe(
     let permit = state
         .admit_request(service_tier.workload_class(WorkloadClass::Interactive))
         .await?;
+    let mut runtime_context = permit.runtime_context();
+    runtime_context.tenant_key = caller.tenant_key;
     let started = Instant::now();
     // A model that emits word timestamps itself (Granite Speech Plus) runs
     // its timestamp task and returns `timestamp_words`; any other model's
@@ -459,11 +525,12 @@ async fn transcribe(
             task,
             req.max_tokens,
             Some(&correlation_id),
-            permit.runtime_context(),
+            runtime_context,
             timestamp_request.any(),
         )
         .await
         .map_err(core_api_error)?;
+    caller.record(req.model.as_deref(), &output);
 
     let mut words = None;
     let mut segments = None;
@@ -765,8 +832,9 @@ async fn transcriptions_stream(
     req: TranscriptionRequest,
     task: AsrTaskOptions,
     audio: AudioPayload,
-    correlation_id: String,
+    caller: TranscriptionCaller,
 ) -> Result<Response<Body>, ApiError> {
+    let correlation_id = caller.correlation_id.clone();
     let model = req.model;
     let language = req.language;
     let prompt = req.prompt;
@@ -782,6 +850,8 @@ async fn transcriptions_stream(
     let (event_tx, mut event_rx) = mpsc::channel::<String>(TRANSCRIPTION_STREAM_CAPACITY);
     let engine = state.runtime.clone();
 
+    let mut runtime_context = permit.runtime_context();
+    runtime_context.tenant_key = caller.tenant_key;
     tokio::spawn(async move {
         let delta_tx = event_tx.clone();
         let pending = Arc::new(PendingTranscriptText::default());
@@ -794,9 +864,18 @@ async fn transcriptions_stream(
             task,
             max_tokens,
             Some(correlation_id.as_str()),
-            permit.runtime_context(),
+            runtime_context,
             move |delta| delta_pending.push(&delta_tx, delta),
         );
+        // Reported before the terminal event goes out, so it is in the
+        // request's cell when the body ends.
+        let generation = async {
+            let result = generation.await;
+            if let Ok(output) = &result {
+                caller.record(model.as_deref(), output);
+            }
+            result
+        };
         let terminal =
             drive_transcription_stream(&event_tx, &pending, service_tier.reported(), generation)
                 .await;
@@ -948,7 +1027,7 @@ pub(crate) fn parse_batch_body(body: &serde_json::Value) -> Result<JsonRequestBo
 /// request, at `service_tier` whatever tier the body names.
 pub(crate) async fn run_batch_line(
     state: AppState,
-    correlation_id: String,
+    caller: TranscriptionCaller,
     body: JsonRequestBody,
     audio: AudioPayload,
     translate: bool,
@@ -957,9 +1036,9 @@ pub(crate) async fn run_batch_line(
     inspect_audio_payload_canonical_with_diagnostics("openai.audio.transcriptions", &audio)?;
     let req = body.into_request(audio, service_tier);
     if translate {
-        run_translation(state, correlation_id, req).await
+        run_translation(state, caller, req).await
     } else {
-        run_transcription(state, correlation_id, req).await
+        run_transcription(state, caller, req).await
     }
 }
 

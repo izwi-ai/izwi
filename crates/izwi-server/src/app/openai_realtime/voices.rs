@@ -7,12 +7,16 @@
 //! its default voice.
 
 use super::profiles::RealtimeProfile;
+use crate::api::saved_voices::VoiceScope;
 use crate::app::voice_realtime::TtsVoice;
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 
-/// The reference voice saved voice `id` gives the profile's TTS model.
+/// The reference voice saved voice `id` gives the profile's TTS model, if
+/// `scope` reaches the voice.
 pub(crate) async fn resolve_custom_voice(
     state: &AppState,
+    scope: &RecordScope,
     profile: &RealtimeProfile,
     id: &str,
 ) -> Result<TtsVoice, String> {
@@ -29,7 +33,7 @@ pub(crate) async fn resolve_custom_voice(
             model.dir_name()
         ));
     }
-    let reference = crate::api::saved_voices::resolve_saved_voice_reference(state, id)
+    let reference = crate::api::saved_voices::resolve_saved_voice_reference(state, scope, id)
         .await
         .map_err(|err| err.message)?;
     if capabilities.reference_transcript_required
@@ -50,10 +54,12 @@ pub(crate) async fn resolve_custom_voice(
     })
 }
 
-/// The uploaded voice `name` stands for, when the profile's TTS model clones
-/// and has no built-in voices (where a name always means a built-in voice).
+/// The uploaded voice `name` stands for among those `voices` names (the
+/// caller's own, else a shared one), when the profile's TTS model clones and
+/// has no built-in voices (where a name always means a built-in voice).
 pub(crate) async fn resolve_named_voice(
     state: &AppState,
+    voices: &VoiceScope,
     profile: &RealtimeProfile,
     name: &str,
 ) -> Option<TtsVoice> {
@@ -66,9 +72,11 @@ pub(crate) async fn resolve_named_voice(
     }
     let voice = state
         .saved_voice_store
-        .find_voice_by_name(name)
+        .find_voice_by_name(name, &voices.own)
         .await
         .ok()
         .flatten()?;
-    resolve_custom_voice(state, profile, &voice.id).await.ok()
+    resolve_custom_voice(state, &voices.reach, profile, &voice.id)
+        .await
+        .ok()
 }

@@ -3650,7 +3650,9 @@ version = "0.1.5"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
+ "izwi-hooks",
  "sea-orm",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
@@ -3728,6 +3730,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "bytes",
  "clap",
  "futures",
@@ -3772,9 +3775,11 @@ name = "izwi-hooks"
 version = "0.1.5"
 dependencies = [
  "async-trait",
+ "hex",
  "sea-orm",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -3803,6 +3808,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "clap",
+ "flate2",
  "fs4",
  "futures",
  "hex",
@@ -3815,6 +3821,7 @@ dependencies = [
  "izwi-env",
  "izwi-gateway",
  "izwi-hooks",
+ "izwi-prometheus",
  "izwi-serving-client",
  "izwi-serving-protocol",
  "izwi-serving-worker",
@@ -3830,6 +3837,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

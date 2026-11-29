@@ -34,7 +34,8 @@ use serde_json::{Map, Value};
 
 use super::speech::{prepare_speech, run_prepared_speech, SpeechRequest};
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext, UsageCell};
+use crate::api::saved_voices::VoiceScope;
 use crate::error::{ApiError, ApiJson};
 use crate::speech_outcomes::SpeechMode;
 use crate::state::AppState;
@@ -169,7 +170,9 @@ pub async fn speech_batch(
         merged.push(fields);
     }
 
-    let tenant_key = ctx.tenant_key();
+    // The quota hook is asked once, about the whole batch; the policy hook
+    // checks each item's model and voice once the item is validated.
+    crate::usage::govern_quota(&state, &ctx, batch_check(&merged)).await?;
     let budget = tuning.batch_max_output_bytes;
     let total = merged.len();
     let jobs: Vec<_> = merged
@@ -178,7 +181,7 @@ pub async fn speech_batch(
         .map(|(index, fields)| {
             run_item(
                 state.clone(),
-                tenant_key,
+                &ctx,
                 format!("{}-{index}", ctx.correlation_id),
                 index,
                 fields,
@@ -186,10 +189,25 @@ pub async fn speech_batch(
             )
         })
         .collect();
-    let results = futures::stream::iter(jobs)
+    let ran = futures::stream::iter(jobs)
         .buffered(tuning.batch_concurrency)
         .collect::<Vec<_>>()
         .await;
+    // The batch is one commit: the sum of what its items used.
+    let mut usage: Option<InferenceUsage> = None;
+    let mut results = Vec::with_capacity(ran.len());
+    for (result, item_usage) in ran {
+        if let Some(item_usage) = item_usage {
+            match usage.as_mut() {
+                Some(total) => total.absorb(&item_usage),
+                None => usage = Some(item_usage),
+            }
+        }
+        results.push(result);
+    }
+    if let Some(usage) = usage {
+        ctx.usage().record(usage);
+    }
 
     // Keep results within the output budget, in order.
     let mut spent = 0usize;
@@ -247,13 +265,62 @@ fn batch_service_tier(
     ServiceTier::parse(field.as_deref(), headers.get(SERVICE_TIER_HEADER)).map(ServiceTier::or_flex)
 }
 
+/// What a batch asks the quota hook for: its first item's model and every
+/// item's characters.
+fn batch_check(items: &[Map<String, Value>]) -> InferenceCheck {
+    let model = items
+        .first()
+        .and_then(|item| item.get("model"))
+        .and_then(Value::as_str)
+        .map(|model| {
+            let model = crate::api::openai::model_aliases::resolve_model_alias(model);
+            izwi_core::parse_tts_model_variant(model)
+                .map(|variant| variant.dir_name().to_string())
+                .unwrap_or_else(|_| model.to_string())
+        })
+        .unwrap_or_default();
+    let text = items
+        .iter()
+        .filter_map(|item| item.get("input").and_then(Value::as_str))
+        .collect::<String>();
+    InferenceCheck::speech(
+        izwi_hooks::usage_keys::route_class::SPEECH_BATCH,
+        model,
+        &text,
+    )
+}
+
+/// Run one item for the caller of `ctx`, and say what it used.
 async fn run_item(
     state: AppState,
-    tenant_key: Option<[u8; 32]>,
+    ctx: &RequestContext,
     correlation_id: String,
     index: usize,
     fields: Map<String, Value>,
     service_tier: ServiceTier,
+) -> (SpeechBatchResult, Option<InferenceUsage>) {
+    let usage = UsageCell::detached();
+    let result = run_item_with_usage(
+        state,
+        ctx,
+        correlation_id,
+        index,
+        fields,
+        service_tier,
+        usage.clone(),
+    )
+    .await;
+    (result, usage.take())
+}
+
+async fn run_item_with_usage(
+    state: AppState,
+    ctx: &RequestContext,
+    correlation_id: String,
+    index: usize,
+    fields: Map<String, Value>,
+    service_tier: ServiceTier,
+    usage: UsageCell,
 ) -> SpeechBatchResult {
     let req: SpeechRequest = match serde_json::from_value(Value::Object(fields)) {
         Ok(req) => req,
@@ -267,7 +334,8 @@ async fn run_item(
     };
     let prepared = match prepare_speech(
         &state,
-        tenant_key,
+        &VoiceScope::of(ctx),
+        ctx.tenant_key(),
         correlation_id,
         req,
         Some(SpeechMode::BatchItem),
@@ -275,9 +343,16 @@ async fn run_item(
     )
     .await
     {
-        Ok(prepared) => prepared,
+        Ok(prepared) => {
+            prepared.report_usage(usage, izwi_hooks::usage_keys::route_class::SPEECH_BATCH)
+        }
         Err(error) => return SpeechBatchResult::failure(index, None, &error),
     };
+    // An item whose model or voice the policy refuses fails on its own.
+    let check = prepared.inference_check(izwi_hooks::usage_keys::route_class::SPEECH_BATCH);
+    if let Err(error) = crate::usage::authorize_model(&state, ctx, &check).await {
+        return SpeechBatchResult::failure(index, Some(prepared.speech_id().to_string()), &error);
+    }
     debug_assert!(!prepared.is_streamed());
     let id = prepared.speech_id().to_string();
     let output = prepared.output().clone();

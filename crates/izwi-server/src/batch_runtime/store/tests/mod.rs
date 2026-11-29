@@ -10,6 +10,7 @@ mod queue;
 mod reconcile;
 mod retention;
 mod speech;
+mod tenant_data;
 mod workers;
 
 /// A store on a fresh test database (SQLite, or PostgreSQL when
@@ -340,6 +341,7 @@ async fn retention_job(
                     safety_status: "unchecked".to_string(),
                     retention_policy: "default".to_string(),
                     structure_json: json!({}),
+                    tenant_scope: izwi_hooks::TenantScope::anonymous(),
                 })
                 .await
                 .unwrap(),
@@ -426,6 +428,7 @@ async fn opaque_media(store: &BatchRuntimeStore, retention_policy: &str) -> Medi
             scan_status: "not_required".to_string(),
             retention_policy: retention_policy.to_string(),
             metadata_json: json!({"artifact_store": {"version": 1, "tenant_id": "tenant-a"}}),
+            tenant_scope: "tenant-a".to_string(),
         })
         .await
         .unwrap()
@@ -451,6 +454,7 @@ async fn durable_job_media_asset(store: &BatchRuntimeStore) -> String {
             scan_status: "passed".to_string(),
             retention_policy: "default".to_string(),
             metadata_json: json!({}),
+            tenant_scope: "anonymous".to_string(),
         })
         .await
         .expect("media asset")
@@ -494,6 +498,7 @@ fn durable_speech_job_acceptance(
                 safety_status: "unchecked".to_string(),
                 retention_policy: "default".to_string(),
                 structure_json: json!({"source": "tts_input"}),
+                tenant_scope: izwi_hooks::TenantScope::anonymous(),
             },
         }),
         artifacts: vec![

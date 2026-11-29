@@ -31,7 +31,7 @@ impl RetentionPolicy {
     pub(crate) const LEGACY_IDEMPOTENCY_MS: u64 = MAX_DURABLE_IDEMPOTENCY_RETENTION_MS;
 }
 
-const EXPIRED_MEDIA_COLUMNS: &str = "SELECT DISTINCT m.id, m.created_at, m.updated_at, m.asset_kind, m.storage_namespace, m.storage_key, m.content_type, m.filename, m.size_bytes, m.sha256, m.duration_secs, m.sample_rate_hz, m.channel_count, m.peak_amplitude, m.rms_amplitude, m.source_asset_id, m.canonical_profile_version, m.scan_status, m.retention_policy, m.deleted_at, m.metadata_json";
+const EXPIRED_MEDIA_COLUMNS: &str = "SELECT DISTINCT m.id, m.created_at, m.updated_at, m.asset_kind, m.storage_namespace, m.storage_key, m.content_type, m.filename, m.size_bytes, m.sha256, m.duration_secs, m.sample_rate_hz, m.channel_count, m.peak_amplitude, m.rms_amplitude, m.source_asset_id, m.canonical_profile_version, m.scan_status, m.retention_policy, m.deleted_at, m.metadata_json, m.tenant_scope";
 
 /// Rows one retention pass deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

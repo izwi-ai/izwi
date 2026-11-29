@@ -1,11 +1,16 @@
 //! Persistent transcription history storage backed by SQLite.
+//!
+//! Every record belongs to the tenant that created it ([`TenantScope`]):
+//! request-facing reads, updates and deletes take a [`RecordScope`], and a
+//! record outside it is reported as missing. The work a record's own job or
+//! task does afterwards writes by record id.
 
 use anyhow::{anyhow, Context};
 use izwi_core::{AsrProgress, AsrTranscriptStyle};
-use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider};
+use izwi_hooks::{MediaNamespace, MediaStorageProvider, TenantScope};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryResult, Set,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryResult, Set, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -20,9 +25,11 @@ use crate::{
     ids::new_uuid,
     node_identity::{NodeIdentity, RecoveryScope},
     persistence::{
-        delete_media_object, persist_audio_object, read_media_object, LocalMediaStorageProvider,
+        delete_media_object, persist_audio_object, read_media_object, tenant_media_metadata,
+        LocalMediaStorageProvider,
     },
     storage_layout,
+    tenancy::RecordScope,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -215,6 +222,9 @@ pub struct TranscriptionRecord {
     pub summary_text: Option<String>,
     pub summary_error: Option<String>,
     pub summary_updated_at: Option<u64>,
+    /// The tenant that owns the record; a rerun's record stays its.
+    #[serde(skip)]
+    pub tenant_scope: String,
 }
 
 #[derive(Debug, Clone)]
@@ -345,7 +355,13 @@ impl TranscriptionStore {
         Option<TranscriptionRecordListCursor>,
     )> {
         let page = self
-            .list_records_filtered(None, limit, cursor, &SpeechTextListFilter::default())
+            .list_records_filtered(
+                None,
+                limit,
+                cursor,
+                &SpeechTextListFilter::default(),
+                &RecordScope::All,
+            )
             .await?;
         Ok((page.records, page.next_cursor))
     }
@@ -362,23 +378,30 @@ impl TranscriptionStore {
         Option<TranscriptionRecordListCursor>,
     )> {
         let page = self
-            .list_records_filtered(Some(mode), limit, cursor, &SpeechTextListFilter::default())
+            .list_records_filtered(
+                Some(mode),
+                limit,
+                cursor,
+                &SpeechTextListFilter::default(),
+                &RecordScope::All,
+            )
             .await?;
         Ok((page.records, page.next_cursor))
     }
 
-    /// One page of records (optionally one mode) matching `filter`, newest
-    /// first, with the total that match.
+    /// One page of `scope`'s records (optionally one mode) matching
+    /// `filter`, newest first, with the total of `scope`'s that match.
     pub async fn list_records_filtered(
         &self,
         mode: Option<TranscriptionRecordMode>,
         limit: usize,
         cursor: Option<TranscriptionRecordListCursor>,
         filter: &SpeechTextListFilter,
+        scope: &RecordScope,
     ) -> anyhow::Result<TranscriptionRecordPage> {
         let db = self.db.connection().await?;
         let page_limit = limit.clamp(1, 500);
-        let filter_values: Vec<sea_orm::Value> = vec![
+        let mut filter_values: Vec<Value> = vec![
             mode.map(|mode| mode.as_db_value().to_string()).into(),
             filter.search_pattern().into(),
             filter.status_list().into(),
@@ -393,8 +416,15 @@ impl TranscriptionStore {
         );
         values.push(cursor.map(|cursor| cursor.id).into());
         values.push(i64::try_from(page_limit + 1).unwrap_or(501).into());
+        // The scope binds after every other value, so their numbers stand.
+        let page_in_scope = scope.and_condition("tenant_scope", &mut values);
+        let count_in_scope = scope.and_condition("tenant_scope", &mut filter_values);
         let rows = db
-            .query_all_raw(raw::statement(db, TRANSCRIPTION_PAGE_SQL, values)?)
+            .query_all_raw(raw::statement(
+                db,
+                format!("{TRANSCRIPTION_PAGE_SQL}{page_in_scope}{TRANSCRIPTION_PAGE_ORDER_SQL}"),
+                values,
+            )?)
             .await
             .context("Failed to list transcription records")?;
         let mut records = rows
@@ -411,7 +441,11 @@ impl TranscriptionStore {
             None
         };
         let total = db
-            .query_one_raw(raw::statement(db, TRANSCRIPTION_COUNT_SQL, filter_values)?)
+            .query_one_raw(raw::statement(
+                db,
+                format!("{TRANSCRIPTION_COUNT_SQL}{count_in_scope}"),
+                filter_values,
+            )?)
             .await
             .context("Failed to count transcription records")?
             .map(|row| row.try_get_by_index::<i64>(0))
@@ -425,24 +459,33 @@ impl TranscriptionStore {
         })
     }
 
+    /// The record `record_id`, if it is in `scope`.
     pub async fn get_record(
         &self,
         record_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<TranscriptionRecord>> {
         let db = self.db.connection().await?;
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, scope).await
     }
 
+    /// The upload of record `record_id`, if the record is in `scope`.
     pub async fn get_audio(
         &self,
         record_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StoredTranscriptionAudio>> {
         let db = self.db.connection().await?;
+        let mut values: Vec<Value> = vec![record_id.into()];
+        let owned = scope.and_condition("tenant_scope", &mut values);
         let row = db
             .query_one_raw(raw::statement(
                 db,
-                "SELECT audio_storage_path, audio_mime_type, audio_filename FROM transcription_records WHERE id = ?1",
-                vec![record_id.into()],
+                format!(
+                    "SELECT audio_storage_path, audio_mime_type, audio_filename, tenant_scope \
+                     FROM transcription_records WHERE id = ?1{owned}"
+                ),
+                values,
             )?)
             .await
             .context("Failed to load transcription audio metadata")?;
@@ -452,9 +495,14 @@ impl TranscriptionStore {
         let audio_storage_path: String = row.try_get_by_index(0)?;
         let audio_mime_type: String = row.try_get_by_index(1)?;
         let audio_filename: Option<String> = row.try_get_by_index(2)?;
-        let audio = read_media_object(&self.media_storage, audio_storage_path.as_str())
-            .await
-            .context("Failed to read transcription media")?;
+        let tenant_scope: String = row.try_get_by_index(3)?;
+        let audio = read_media_object(
+            &self.media_storage,
+            audio_storage_path.as_str(),
+            tenant_media_metadata(&tenant_scope),
+        )
+        .await
+        .context("Failed to read transcription media")?;
         Ok(Some(StoredTranscriptionAudio {
             audio_bytes: audio.bytes,
             audio_mime_type,
@@ -463,9 +511,11 @@ impl TranscriptionStore {
         }))
     }
 
+    /// Stores `record` and its upload, as `owner`'s.
     pub async fn create_record(
         &self,
         record: NewTranscriptionRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<TranscriptionRecord> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
@@ -530,7 +580,7 @@ impl TranscriptionStore {
             audio_filename.as_deref(),
             audio_mime_type.as_str(),
             &record.audio_bytes,
-            HookMetadata::new(),
+            tenant_media_metadata(owner.as_str()),
         )
         .await?;
 
@@ -588,23 +638,31 @@ impl TranscriptionStore {
                 target_language: Set(target_language),
                 keywords_json: Set(keywords_json),
                 transcript_style_json: Set(transcript_style_json),
+                tenant_scope: Set(owner.as_str().to_string()),
             })
             .exec(db)
             .await
         {
-            let _ = delete_media_object(&self.media_storage, Some(&audio_storage_path)).await;
+            let _ = delete_media_object(
+                &self.media_storage,
+                Some(&audio_storage_path),
+                tenant_media_metadata(owner.as_str()),
+            )
+            .await;
             return Err(err).context("Failed to insert transcription record");
         }
 
-        fetch_record_without_audio(db, &record_id)
+        fetch_record_without_audio(db, &record_id, &RecordScope::Tenant(owner.clone()))
             .await?
             .ok_or_else(|| anyhow!("Failed to fetch created transcription record"))
     }
 
+    /// Set the summary of record `record_id`, if it is in `scope`.
     pub async fn update_summary(
         &self,
         record_id: String,
         update: UpdateTranscriptionSummary,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<TranscriptionRecord>> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
@@ -624,7 +682,7 @@ impl TranscriptionStore {
                     Some(now)
                 }
             });
-        let result = transcription_records::Entity::update_many()
+        let update = transcription_records::Entity::update_many()
             .col_expr(
                 transcription_records::Column::SummaryStatus,
                 Expr::value(summary_status.as_db_value()),
@@ -645,14 +703,15 @@ impl TranscriptionStore {
                 transcription_records::Column::SummaryUpdatedAt,
                 Expr::value(summary_updated_at),
             )
-            .filter(transcription_records::Column::Id.eq(record_id.clone()))
+            .filter(transcription_records::Column::Id.eq(record_id.clone()));
+        let result = in_scope(update, scope)
             .exec(db)
             .await
             .context("Failed to update transcription summary")?;
         if result.rows_affected == 0 {
             return Ok(None);
         }
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, scope).await
     }
 
     pub async fn bind_runtime_attempt(
@@ -683,7 +742,7 @@ impl TranscriptionStore {
         if result.rows_affected == 0 {
             return Ok(None);
         }
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, &RecordScope::All).await
     }
 
     /// Fail the records a previous run of this node left pending or
@@ -773,13 +832,15 @@ impl TranscriptionStore {
         Ok(result.rows_affected())
     }
 
+    /// Set the processing status of record `record_id`, if it is in `scope`.
     pub async fn update_processing_status(
         &self,
         record_id: String,
         status: TranscriptionProcessingStatus,
         error: Option<String>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<TranscriptionRecord>> {
-        self.update_processing_status_inner(record_id, None, status, error)
+        self.update_processing_status_inner(record_id, None, status, error, scope)
             .await
     }
 
@@ -791,8 +852,14 @@ impl TranscriptionStore {
         error: Option<String>,
     ) -> anyhow::Result<Option<TranscriptionRecord>> {
         validate_runtime_projection_attempt(attempt)?;
-        self.update_processing_status_inner(record_id, Some(attempt), status, error)
-            .await
+        self.update_processing_status_inner(
+            record_id,
+            Some(attempt),
+            status,
+            error,
+            &RecordScope::All,
+        )
+        .await
     }
 
     pub async fn fail_record_for_attempt(
@@ -818,6 +885,7 @@ impl TranscriptionStore {
         attempt: Option<&RuntimeProjectionAttempt>,
         status: TranscriptionProcessingStatus,
         error: Option<String>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<TranscriptionRecord>> {
         let db = self.db.connection().await?;
         let processing_error = sanitize_optional_text(error.as_deref(), 1_000);
@@ -845,27 +913,28 @@ impl TranscriptionStore {
                     now_unix_millis_i64(),
                 ));
         }
-        let result = update
+        let result = in_scope(update, scope)
             .exec(db)
             .await
             .context("Failed to update transcription processing status")?;
         if result.rows_affected == 0 {
             return Ok(None);
         }
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, scope).await
     }
 
     /// Fail a record that is still pending or processing, and drop its
     /// runtime attempt so a stage that is still running cannot write a
     /// result over the cancellation. Returns the record as it now is, or
-    /// `None` when it does not exist.
+    /// `None` when no record in `scope` has that id.
     pub async fn cancel_record(
         &self,
         record_id: String,
         reason: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<TranscriptionRecord>> {
         let db = self.db.connection().await?;
-        transcription_records::Entity::update_many()
+        let update = transcription_records::Entity::update_many()
             .col_expr(
                 transcription_records::Column::ProcessingStatus,
                 Expr::value(TranscriptionProcessingStatus::Failed.as_db_value()),
@@ -886,11 +955,12 @@ impl TranscriptionStore {
             .filter(transcription_records::Column::ProcessingStatus.is_in([
                 TranscriptionProcessingStatus::Pending.as_db_value(),
                 TranscriptionProcessingStatus::Processing.as_db_value(),
-            ]))
+            ]));
+        in_scope(update, scope)
             .exec(db)
             .await
             .context("Failed to cancel transcription record")?;
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, scope).await
     }
 
     pub async fn update_processing_progress(
@@ -951,7 +1021,7 @@ impl TranscriptionStore {
         if result.rows_affected == 0 {
             return Ok(None);
         }
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, &RecordScope::All).await
     }
 
     pub async fn complete_record(
@@ -1133,33 +1203,61 @@ impl TranscriptionStore {
         if result.rows_affected == 0 {
             return Ok(None);
         }
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, &RecordScope::All).await
     }
 
-    /// Delete a record and its upload. `None` when no record has that id,
-    /// otherwise the deleted upload's storage key.
-    pub async fn delete_record(&self, record_id: String) -> anyhow::Result<Option<Option<String>>> {
+    /// Delete a record and its upload. `None` when no record in `scope` has
+    /// that id, otherwise the deleted upload's storage key.
+    pub async fn delete_record(
+        &self,
+        record_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<Option<String>>> {
         let db = self.db.connection().await?;
-        let audio_storage_path = db
+        let mut values: Vec<Value> = vec![record_id.clone().into()];
+        let owned = scope.and_condition("tenant_scope", &mut values);
+        let Some(row) = db
             .query_one_raw(raw::statement(
                 db,
-                "SELECT audio_storage_path FROM transcription_records WHERE id = ?1",
-                vec![record_id.clone().into()],
+                format!(
+                    "SELECT audio_storage_path, tenant_scope FROM transcription_records \
+                     WHERE id = ?1{owned}"
+                ),
+                values,
             )?)
             .await
             .context("Failed to load transcription media path")?
-            .map(|row| row.try_get_by_index::<Option<String>>(0))
-            .transpose()?
-            .flatten();
-        let result = transcription_records::Entity::delete_by_id(record_id)
+        else {
+            return Ok(None);
+        };
+        let audio_storage_path: Option<String> = row.try_get_by_index(0)?;
+        let tenant_scope: String = row.try_get_by_index(1)?;
+        let delete = transcription_records::Entity::delete_many()
+            .filter(transcription_records::Column::Id.eq(record_id));
+        let result = in_scope(delete, scope)
             .exec(db)
             .await
             .context("Failed to delete transcription record")?;
         if result.rows_affected == 0 {
             return Ok(None);
         }
-        delete_media_object(&self.media_storage, audio_storage_path.as_deref()).await?;
+        delete_media_object(
+            &self.media_storage,
+            audio_storage_path.as_deref(),
+            tenant_media_metadata(&tenant_scope),
+        )
+        .await?;
         Ok(Some(audio_storage_path))
+    }
+}
+
+/// `query` kept to the records in `scope`.
+fn in_scope<Q: QueryFilter>(query: Q, scope: &RecordScope) -> Q {
+    match scope.tenant() {
+        Some(tenant) => {
+            query.filter(transcription_records::Column::TenantScope.eq(tenant.as_str()))
+        }
+        None => query,
     }
 }
 
@@ -1178,7 +1276,8 @@ macro_rules! transcription_filter {
     };
 }
 
-/// Filter ?1-?4, cursor ?5/?6 (or NULL), limit ?7.
+/// Filter ?1-?4, cursor ?5/?6 (or NULL); then the caller's scope condition,
+/// then [`TRANSCRIPTION_PAGE_ORDER_SQL`].
 const TRANSCRIPTION_PAGE_SQL: &str = concat!(
     r#"
     SELECT
@@ -1205,12 +1304,16 @@ const TRANSCRIPTION_PAGE_SQL: &str = concat!(
     FROM transcription_records"#,
     transcription_filter!(),
     r#"
-      AND (?5 IS NULL OR created_at < ?5 OR (created_at = ?5 AND id < ?6))
-    ORDER BY created_at DESC, id DESC
-    LIMIT ?7
-"#
+      AND (?5 IS NULL OR created_at < ?5 OR (created_at = ?5 AND id < ?6))"#
 );
 
+/// Limit ?7.
+const TRANSCRIPTION_PAGE_ORDER_SQL: &str = r#"
+    ORDER BY created_at DESC, id DESC
+    LIMIT ?7
+"#;
+
+/// Filter ?1-?4; then the caller's scope condition.
 const TRANSCRIPTION_COUNT_SQL: &str = concat!(
     "SELECT COUNT(1) FROM transcription_records",
     transcription_filter!()
@@ -1246,20 +1349,25 @@ const TRANSCRIPTION_RECORD_COLUMNS: &str = r#"
     alignment_warnings_json,
     target_language,
     keywords_json,
-    transcript_style_json
+    transcript_style_json,
+    tenant_scope
 "#;
 
 async fn fetch_record_without_audio(
     db: &sea_orm::DatabaseConnection,
     record_id: &str,
+    scope: &RecordScope,
 ) -> anyhow::Result<Option<TranscriptionRecord>> {
+    let mut values: Vec<Value> = vec![record_id.into()];
+    let owned = scope.and_condition("tenant_scope", &mut values);
     let row = db
         .query_one_raw(raw::statement(
             db,
             format!(
-                "SELECT {TRANSCRIPTION_RECORD_COLUMNS} FROM transcription_records WHERE id = ?1"
+                "SELECT {TRANSCRIPTION_RECORD_COLUMNS} FROM transcription_records \
+                 WHERE id = ?1{owned}"
             ),
-            vec![record_id.into()],
+            values,
         )?)
         .await
         .context("Failed to load transcription record")?;
@@ -1348,6 +1456,7 @@ fn map_transcription_record(row: &QueryResult) -> anyhow::Result<TranscriptionRe
         summary_error: row.try_get_by_index(24)?,
         summary_updated_at: row.try_get_by_index::<Option<i64>>(25)?.map(i64_to_u64),
         alignment_warnings: parse_json_vec(row.try_get_by_index(26)?),
+        tenant_scope: row.try_get_by_index(30)?,
     })
 }
 
@@ -1912,7 +2021,7 @@ mod tests {
         let (store, root) = build_test_store();
 
         let created = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -1941,7 +2050,7 @@ mod tests {
         );
 
         let fetched = store
-            .get_record(created.id.clone())
+            .get_record(created.id.clone(), &RecordScope::All)
             .await
             .expect("fetch should succeed")
             .expect("record should exist");
@@ -1965,11 +2074,11 @@ mod tests {
             verbatim: Some(true),
         };
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
         let fetched = store
-            .get_record(created.id.clone())
+            .get_record(created.id.clone(), &RecordScope::All)
             .await
             .expect("fetch should succeed")
             .expect("record should exist");
@@ -1986,7 +2095,7 @@ mod tests {
 
         // A job that set none stores nothing and reports nothing.
         let plain = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
         assert!(plain.transcript_style.is_default());
@@ -2008,11 +2117,11 @@ mod tests {
         record.keywords = vec!["Izwi".to_string(), " ".to_string(), "Granite".to_string()];
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
         let fetched = store
-            .get_record(created.id.clone())
+            .get_record(created.id.clone(), &RecordScope::All)
             .await
             .expect("fetch should succeed")
             .expect("record should exist");
@@ -2052,7 +2161,7 @@ mod tests {
         record.saa_warnings = vec!["Expected 3 speakers but Granite emitted 2.".to_string()];
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -2083,7 +2192,7 @@ mod tests {
         );
 
         let normal_record = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("normal record should be created");
         let (transcription_summaries, _) = store
@@ -2112,7 +2221,7 @@ mod tests {
         record.audio_bytes = vec![0x49, 0x44, 0x33, 0x04];
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -2120,7 +2229,7 @@ mod tests {
         assert_eq!(created.audio_filename.as_deref(), Some("board-review.mp3"));
 
         let audio = store
-            .get_audio(created.id.clone())
+            .get_audio(created.id.clone(), &RecordScope::All)
             .await
             .expect("audio should load")
             .expect("audio should exist");
@@ -2147,7 +2256,7 @@ mod tests {
         record.summary_updated_at = None;
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -2193,7 +2302,7 @@ mod tests {
         record.summary_updated_at = None;
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
         assert_eq!(
@@ -2208,6 +2317,7 @@ mod tests {
                 created.id.clone(),
                 TranscriptionProcessingStatus::Processing,
                 None,
+                &RecordScope::All,
             )
             .await
             .expect("status update should succeed")
@@ -2300,7 +2410,7 @@ mod tests {
             "ready records should ignore stale progress writes"
         );
         let completed_after_late_progress = store
-            .get_record(created.id.clone())
+            .get_record(created.id.clone(), &RecordScope::All)
             .await
             .expect("record reload should succeed")
             .expect("record should still exist");
@@ -2316,6 +2426,7 @@ mod tests {
                     error: None,
                     updated_at: None,
                 },
+                &RecordScope::All,
             )
             .await
             .expect("summary update should succeed")
@@ -2344,7 +2455,7 @@ mod tests {
         record.summary_updated_at = None;
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
 
@@ -2353,6 +2464,7 @@ mod tests {
                 created.id.clone(),
                 TranscriptionProcessingStatus::Failed,
                 Some("Runtime unavailable".to_string()),
+                &RecordScope::All,
             )
             .await
             .expect("failed status update should succeed")
@@ -2389,9 +2501,12 @@ mod tests {
         let mut pending = sample_record();
         pending.summary_status = TranscriptionSummaryStatus::Pending;
         pending.summary_text = None;
-        let pending = store.create_record(pending).await.expect("pending summary");
+        let pending = store
+            .create_record(pending, &TenantScope::anonymous())
+            .await
+            .expect("pending summary");
         let ready = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("ready summary");
 
@@ -2401,7 +2516,7 @@ mod tests {
             .expect("startup recovery");
 
         let pending = store
-            .get_record(pending.id)
+            .get_record(pending.id, &RecordScope::All)
             .await
             .expect("lookup")
             .expect("record");
@@ -2411,7 +2526,7 @@ mod tests {
             Some(crate::diarization_store::SUMMARY_INTERRUPTED_ERROR)
         );
         let ready = store
-            .get_record(ready.id)
+            .get_record(ready.id, &RecordScope::All)
             .await
             .expect("lookup")
             .expect("record");
@@ -2439,11 +2554,17 @@ mod tests {
             record
         };
         let streamed = store
-            .create_record(pending(TranscriptionProcessingStatus::Processing))
+            .create_record(
+                pending(TranscriptionProcessingStatus::Processing),
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("streamed record");
         let queued = store
-            .create_record(pending(TranscriptionProcessingStatus::Pending))
+            .create_record(
+                pending(TranscriptionProcessingStatus::Pending),
+                &TenantScope::anonymous(),
+            )
             .await
             .expect("queued record");
         let (_runtime, _attempt) = claim_projection_attempt(
@@ -2461,7 +2582,7 @@ mod tests {
             Some(1)
         );
         let streamed = store
-            .get_record(streamed.id)
+            .get_record(streamed.id, &RecordScope::All)
             .await
             .expect("lookup")
             .expect("record");
@@ -2474,7 +2595,7 @@ mod tests {
             Some(crate::diarization_store::INTERRUPTED_BY_SHUTDOWN_ERROR)
         );
         let queued = store
-            .get_record(queued.id)
+            .get_record(queued.id, &RecordScope::All)
             .await
             .expect("lookup")
             .expect("record");
@@ -2507,10 +2628,22 @@ mod tests {
             record.words.clear();
             record
         };
-        let a_stream = node_a.create_record(streaming()).await.expect("A");
-        let b_stream = node_b.create_record(streaming()).await.expect("B");
-        let b_durable = node_b.create_record(streaming()).await.expect("B job");
-        let legacy = node_a.create_record(streaming()).await.expect("legacy");
+        let a_stream = node_a
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("A");
+        let b_stream = node_b
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("B");
+        let b_durable = node_b
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("B job");
+        let legacy = node_a
+            .create_record(streaming(), &TenantScope::anonymous())
+            .await
+            .expect("legacy");
         let (_runtime, _attempt) = claim_projection_attempt(
             &store,
             TranscriptionRecordMode::Transcription.as_db_value(),
@@ -2537,7 +2670,7 @@ mod tests {
             let id = id.clone();
             async move {
                 store
-                    .get_record(id)
+                    .get_record(id, &RecordScope::All)
                     .await
                     .expect("lookup")
                     .expect("record")
@@ -2586,7 +2719,10 @@ mod tests {
         record.transcription = String::new();
         record.segments.clear();
         record.words.clear();
-        let created = store.create_record(record).await.expect("pending record");
+        let created = store
+            .create_record(record, &TenantScope::anonymous())
+            .await
+            .expect("pending record");
         let (runtime, attempt) = claim_projection_attempt(
             &store,
             TranscriptionRecordMode::Transcription.as_db_value(),
@@ -2668,7 +2804,7 @@ mod tests {
             .expect("expired attempt should be ignored")
             .is_none());
         let unchanged = store
-            .get_record(created.id)
+            .get_record(created.id, &RecordScope::All)
             .await
             .expect("record lookup")
             .expect("record");
@@ -2688,7 +2824,10 @@ mod tests {
         record.transcription.clear();
         record.segments.clear();
         record.words.clear();
-        let created = store.create_record(record).await.expect("pending record");
+        let created = store
+            .create_record(record, &TenantScope::anonymous())
+            .await
+            .expect("pending record");
         let (runtime, attempt) = claim_projection_attempt(
             &store,
             TranscriptionRecordMode::Transcription.as_db_value(),
@@ -2717,7 +2856,7 @@ mod tests {
             .expect("cancelled completion should be ignored")
             .is_none());
         let unchanged = store
-            .get_record(created.id)
+            .get_record(created.id, &RecordScope::All)
             .await
             .expect("record lookup")
             .expect("record");

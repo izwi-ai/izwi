@@ -1092,6 +1092,9 @@ pub struct RuntimeService {
     pub(crate) loaded_tts_variant: Arc<RwLock<Option<ModelVariant>>>,
     pub(crate) max_loaded_models: Option<usize>,
     pub(crate) model_lifecycle: Arc<ModelLifecycleController>,
+    /// Asked before each model load; see
+    /// [`set_model_load_gate`](Self::set_model_load_gate).
+    pub(crate) model_load_gate: std::sync::OnceLock<crate::ModelLoadGate>,
     concurrency: ResolvedConcurrency,
 }
 

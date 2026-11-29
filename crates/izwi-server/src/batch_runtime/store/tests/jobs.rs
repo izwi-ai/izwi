@@ -23,6 +23,7 @@ async fn creates_runtime_foundation_records() {
             scan_status: "passed".to_string(),
             retention_policy: "default".to_string(),
             metadata_json: json!({"source": "test"}),
+            tenant_scope: "anonymous".to_string(),
         })
         .await
         .expect("media asset");
@@ -36,6 +37,7 @@ async fn creates_runtime_foundation_records() {
             safety_status: "allowed".to_string(),
             retention_policy: "default".to_string(),
             structure_json: json!({"kind": "plain"}),
+            tenant_scope: izwi_hooks::TenantScope::anonymous(),
         })
         .await
         .expect("text asset");
@@ -226,6 +228,7 @@ async fn acknowledged_job_survives_store_reconstruction_and_completes() {
             safety_status: "accepted".to_string(),
             retention_policy: "default".to_string(),
             structure_json: json!({}),
+            tenant_scope: izwi_hooks::TenantScope::anonymous(),
         })
         .await
         .expect("durable input");

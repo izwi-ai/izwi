@@ -135,6 +135,17 @@ pub fn create_router(state: AppState, serve_config: &ServeRuntimeConfig) -> Rout
 
     let app = apply_ui_fallback(app, serve_config)
         .layer(trace_layer)
+        // A tenant whose data is being purged writes nothing.
+        .layer(middleware::from_fn_with_state(
+            middleware_state.clone(),
+            crate::tenant_data::fence::write_fence,
+        ))
+        // Inside the request context: handlers act as the request's caller,
+        // and record routes pass data governance.
+        .layer(middleware::from_fn_with_state(
+            middleware_state.clone(),
+            crate::enterprise_actions::enterprise_actions_layer,
+        ))
         .layer(middleware::from_fn_with_state(
             middleware_state,
             attach_enterprise_request_context,
@@ -158,12 +169,17 @@ pub fn create_router(state: AppState, serve_config: &ServeRuntimeConfig) -> Rout
             HeaderValue::from_static("DENY"),
         ))
         // A `429` (admission queue timeout, speech quota) says when to
-        // come back, as a `503` does.
+        // come back, as a `503` does; a quota hook's refusal does not, since
+        // a quota does not reset in seconds.
         .layer(SetResponseHeaderLayer::if_not_present(
             header::RETRY_AFTER,
             |response: &Response| {
-                (response.status() == StatusCode::TOO_MANY_REQUESTS)
-                    .then(|| HeaderValue::from_static(TOO_MANY_REQUESTS_RETRY_AFTER_SECS))
+                (response.status() == StatusCode::TOO_MANY_REQUESTS
+                    && response
+                        .extensions()
+                        .get::<crate::error::QuotaExhausted>()
+                        .is_none())
+                .then(|| HeaderValue::from_static(TOO_MANY_REQUESTS_RETRY_AFTER_SECS))
             },
         ));
     // CORS is the outermost layer so browser preflights are answered before

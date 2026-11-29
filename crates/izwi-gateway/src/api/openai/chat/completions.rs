@@ -306,8 +306,9 @@ pub async fn gateway_completions(
     let profile = state.compat_profile;
     validate_chat_request_compatibility(&req, profile)?;
     let (execution_request, format) = prepare_execution_request(&req, &ctx, profile)?;
+    state.authorize_chat_model(&ctx, &execution_request).await?;
     let usage = state
-        .enforce_chat_rate_quota(&ctx, &execution_request)
+        .enforce_chat_rate_quota(&ctx, &execution_request, &tenant_work.limits())
         .await?;
     let tenant_work = tenant_work.take()?;
     let backend = GatewayChat {

@@ -47,6 +47,7 @@ pub mod chat_threads {
         /// The voice session whose agent memory this thread holds; such
         /// threads are not listed in Chat.
         pub voice_session_id: Option<String>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -68,6 +69,8 @@ pub mod chat_messages {
         pub model_id: Option<String>,
         pub finish_reason: Option<String>,
         pub reasoning_ms: Option<i64>,
+        /// The thread's scope, copied when the message is written.
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -84,6 +87,7 @@ pub mod voice_profiles {
         pub observational_memory_enabled: i64,
         pub created_at: i64,
         pub updated_at: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -101,6 +105,7 @@ pub mod voice_sessions {
         pub created_at: i64,
         pub updated_at: i64,
         pub ended_at: Option<i64>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -131,6 +136,8 @@ pub mod voice_turns {
         pub speaker: Option<String>,
         pub created_at: i64,
         pub updated_at: i64,
+        /// The session's scope, copied when the turn is written.
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -154,6 +161,8 @@ pub mod voice_observations {
         pub created_at: i64,
         pub updated_at: i64,
         pub forgotten_at: Option<i64>,
+        /// The profile's scope, copied when the observation is written.
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -167,6 +176,7 @@ pub mod onboarding_state {
         pub id: String,
         pub completed_at: Option<i64>,
         pub analytics_opt_in: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -211,6 +221,7 @@ pub mod transcription_records {
         pub target_language: Option<String>,
         pub keywords_json: String,
         pub transcript_style_json: Option<String>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -260,6 +271,7 @@ pub mod diarization_records {
         pub audio_filename: Option<String>,
         pub audio_storage_path: String,
         pub owner_node_id: Option<String>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -300,6 +312,7 @@ pub mod speech_history_records {
         pub references_json: Option<String>,
         pub seed: Option<i64>,
         pub parent_take_id: Option<String>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -326,6 +339,9 @@ pub mod saved_voices {
         pub permission_provenance: Option<String>,
         pub permission_revoked_at: Option<i64>,
         pub reference_language: Option<String>,
+        pub tenant_scope: String,
+        /// 1 for an operator's voice every tenant may use.
+        pub shared: i64,
     }
     empty_relation!();
 }
@@ -347,6 +363,7 @@ pub mod studio_projects {
         pub speaker: Option<String>,
         pub saved_voice_id: Option<String>,
         pub speed: Option<f64>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -367,6 +384,7 @@ pub mod studio_project_segments {
         pub saved_voice_id: Option<String>,
         pub speech_record_id: Option<String>,
         pub updated_at: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -383,6 +401,7 @@ pub mod studio_project_folders {
         pub name: String,
         pub parent_id: Option<String>,
         pub sort_order: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -399,6 +418,7 @@ pub mod studio_project_meta {
         pub default_export_format: String,
         pub last_render_job_id: Option<String>,
         pub last_rendered_at: Option<i64>,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -416,6 +436,7 @@ pub mod studio_project_pronunciations {
         pub locale: Option<String>,
         pub created_at: i64,
         pub updated_at: i64,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -431,6 +452,7 @@ pub mod studio_project_snapshots {
         pub created_at: i64,
         pub label: Option<String>,
         pub project_json: String,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }
@@ -448,6 +470,7 @@ pub mod studio_project_render_jobs {
         pub status: String,
         pub error_message: Option<String>,
         pub queued_segment_ids_json: String,
+        pub tenant_scope: String,
     }
     empty_relation!();
 }

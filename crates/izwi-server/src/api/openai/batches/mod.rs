@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::openai::files::tenant;
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceCheck, RequestContext};
 use crate::batch_api_store::{BatchRecord, BatchStatus};
 use crate::error::{store_api_error, ApiError, ApiJson, ErrorClass};
 use crate::file_store::FilePurpose;
@@ -270,9 +270,21 @@ pub async fn create_batch(
             ),
         ));
     }
+    crate::usage::govern_inference(
+        &state,
+        &ctx,
+        InferenceCheck::unspecified(izwi_hooks::usage_keys::route_class::BATCH_LINE),
+    )
+    .await?;
     let batch = state
         .batch_api_store
-        .create(&tenant, endpoint.path(), &input.id, metadata.as_ref())
+        .create(
+            &tenant,
+            endpoint.path(),
+            &input.id,
+            metadata.as_ref(),
+            Some(&crate::usage::PrincipalSnapshot::of(&ctx.principal)),
+        )
         .await
         .map_err(store_error)?;
     state.batch_api_wake.notify_waiters();

@@ -1536,6 +1536,7 @@ async fn long_takes_continue_across_stage_attempts() {
         .get_take(
             crate::speech_history_store::SpeechRouteKind::TextToSpeech,
             &take_id,
+            &crate::tenancy::RecordScope::All,
         )
         .await
         .unwrap()
@@ -1770,7 +1771,10 @@ async fn previous_take_refusals_come_before_any_load() {
     ] {
         ids.push(
             store
-                .create_record(record(route_kind, model, status))
+                .create_record(
+                    record(route_kind, model, status),
+                    &izwi_hooks::TenantScope::anonymous(),
+                )
                 .await
                 .unwrap()
                 .id,

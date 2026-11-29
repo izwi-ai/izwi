@@ -5,6 +5,13 @@
 //! when the request completes. Concurrent-work permits need a longer lifetime
 //! than the public response when worker teardown is not yet confirmed, so
 //! that separate safeguard is not modeled here.
+//!
+//! Every call names the [`RateLimits`] its tenant is held to: the
+//! configured defaults, or the quota hook's override for that tenant
+//! (`gateway_tenant_limits`). A bucket remembers the limits it was last
+//! charged under, so evicting it judges it by its own tenant's limits, and
+//! a bucket whose capacity shrank is clamped to the new capacity the next
+//! time it is read.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -99,6 +106,30 @@ impl GatewayRateQuotaConfig {
         )?
         .with_tokens_per_minute(Some(bounded_integer_env(TOKENS_PER_MINUTE_ENV, 0)?))
     }
+
+    /// The rate limits a tenant without an override is held to.
+    pub fn limits(&self) -> RateLimits {
+        RateLimits {
+            requests_per_minute: self.requests_per_minute,
+            burst_requests: self.burst_requests,
+            tokens_per_minute: self.tokens_per_minute,
+        }
+    }
+}
+
+/// The request and token rate one tenant is held to. Requests per minute
+/// and burst are at least 1; `tokens_per_minute: None` is no token limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimits {
+    pub requests_per_minute: u32,
+    pub burst_requests: u32,
+    pub tokens_per_minute: Option<u32>,
+}
+
+impl RateLimits {
+    fn request_capacity(&self) -> u128 {
+        u128::from(self.burst_requests.max(1)) * NANOS_PER_MINUTE
+    }
 }
 
 impl Default for GatewayRateQuotaConfig {
@@ -181,6 +212,14 @@ struct TokenBucket {
     /// Tokens in units of 1/`NANOS_PER_MINUTE` token.
     balance: i128,
     last_refill: Duration,
+    /// The token rate the bucket was last charged under.
+    tokens_per_minute: u32,
+}
+
+impl TokenBucket {
+    fn capacity(&self) -> i128 {
+        i128::from(self.tokens_per_minute) * NANOS_PER_MINUTE as i128
+    }
 }
 
 /// One limit's state for `x-ratelimit-*` headers.
@@ -211,6 +250,8 @@ struct TenantBucket {
     available_units: u128,
     last_refill: Duration,
     last_access_sequence: u64,
+    /// The limits the bucket was last charged under.
+    limits: RateLimits,
 }
 
 impl GatewayRateQuota {
@@ -224,15 +265,26 @@ impl GatewayRateQuota {
         }
     }
 
+    /// The limits of a tenant without an override.
+    pub fn default_limits(&self) -> RateLimits {
+        self.inner.config.limits()
+    }
+
+    /// Spends one request unit of the tenant's bucket under `limits`.
     pub fn check(
         &self,
         tenant_key: [u8; 32],
+        limits: RateLimits,
     ) -> Result<GatewayRateDecision, GatewayRateQuotaError> {
-        self.check_at(tenant_key, self.inner.started_at.elapsed())
+        self.check_at(tenant_key, limits, self.inner.started_at.elapsed())
     }
 
     /// Whether `check` would allow the tenant now, without spending a token.
-    pub fn peek(&self, tenant_key: [u8; 32]) -> Result<GatewayRateDecision, GatewayRateQuotaError> {
+    pub fn peek(
+        &self,
+        tenant_key: [u8; 32],
+        limits: RateLimits,
+    ) -> Result<GatewayRateDecision, GatewayRateQuotaError> {
         let now = self.inner.started_at.elapsed();
         let state = self
             .inner
@@ -242,9 +294,8 @@ impl GatewayRateQuota {
         let Some(bucket) = state.tenants.get(&tenant_key) else {
             return Ok(GatewayRateDecision::Allowed);
         };
-        let capacity = u128::from(self.inner.config.burst_requests) * NANOS_PER_MINUTE;
-        let available =
-            replenished_units(bucket, now, self.inner.config.requests_per_minute).min(capacity);
+        let available = replenished_units(bucket, now, limits.requests_per_minute)
+            .min(limits.request_capacity());
         Ok(if available < NANOS_PER_MINUTE {
             GatewayRateDecision::Limited
         } else {
@@ -255,6 +306,7 @@ impl GatewayRateQuota {
     fn check_at(
         &self,
         tenant_key: [u8; 32],
+        limits: RateLimits,
         now: Duration,
     ) -> Result<GatewayRateDecision, GatewayRateQuotaError> {
         let mut state = self
@@ -265,19 +317,20 @@ impl GatewayRateQuota {
         state.access_sequence = state.access_sequence.saturating_add(1);
         let access_sequence = state.access_sequence;
 
-        let capacity = u128::from(self.inner.config.burst_requests) * NANOS_PER_MINUTE;
+        let capacity = limits.request_capacity();
         if !state.tenants.contains_key(&tenant_key)
             && state.tenants.len() == self.inner.config.max_tracked_tenants
         {
             // Only a fully replenished bucket is inactive and safe to forget.
             // If all tracked tenants still carry rate-limit history, fail
             // closed instead of letting identity churn reset their budgets.
+            // Each bucket is judged by its own tenant's limits.
             let evicted = state
                 .tenants
                 .iter()
                 .filter(|(_, bucket)| {
-                    replenished_units(bucket, now, self.inner.config.requests_per_minute)
-                        >= capacity
+                    replenished_units(bucket, now, bucket.limits.requests_per_minute)
+                        >= bucket.limits.request_capacity()
                 })
                 .min_by_key(|(key, bucket)| (bucket.last_access_sequence, *key))
                 .map(|(key, _)| *key);
@@ -291,11 +344,13 @@ impl GatewayRateQuota {
             available_units: capacity,
             last_refill: now,
             last_access_sequence: access_sequence,
+            limits,
         });
         bucket.available_units =
-            replenished_units(bucket, now, self.inner.config.requests_per_minute).min(capacity);
+            replenished_units(bucket, now, limits.requests_per_minute).min(capacity);
         bucket.last_refill = now;
         bucket.last_access_sequence = access_sequence;
+        bucket.limits = limits;
 
         if bucket.available_units < NANOS_PER_MINUTE {
             return Ok(GatewayRateDecision::Limited);
@@ -313,8 +368,9 @@ impl GatewayRateQuota {
         &self,
         tenant_key: [u8; 32],
         estimate: u64,
+        limits: RateLimits,
     ) -> Result<(TokenDecision, Option<TokenReservation>), GatewayRateQuotaError> {
-        let Some(tokens_per_minute) = self.inner.config.tokens_per_minute else {
+        let Some(tokens_per_minute) = limits.tokens_per_minute.filter(|limit| *limit > 0) else {
             return Ok((TokenDecision::Allowed, None));
         };
         let now = self.inner.started_at.elapsed();
@@ -330,7 +386,9 @@ impl GatewayRateQuota {
             let evicted = state
                 .tokens
                 .iter()
-                .filter(|(_, bucket)| refilled_balance(bucket, now, tokens_per_minute) >= capacity)
+                .filter(|(_, bucket)| {
+                    refilled_balance(bucket, now, bucket.tokens_per_minute) >= bucket.capacity()
+                })
                 .map(|(key, _)| *key)
                 .next();
             let Some(evicted) = evicted else {
@@ -346,9 +404,11 @@ impl GatewayRateQuota {
         let bucket = state.tokens.entry(tenant_key).or_insert(TokenBucket {
             balance: capacity,
             last_refill: now,
+            tokens_per_minute,
         });
         bucket.balance = refilled_balance(bucket, now, tokens_per_minute).min(capacity);
         bucket.last_refill = now;
+        bucket.tokens_per_minute = tokens_per_minute;
         let reserved = i128::from(estimate) * NANOS_PER_MINUTE as i128;
         let needed = reserved.min(capacity);
         if bucket.balance < needed {
@@ -372,15 +432,14 @@ impl GatewayRateQuota {
         ))
     }
 
+    /// Settles a reservation, capped at the capacity of the limits the
+    /// bucket was last charged under.
     fn adjust_tokens(&self, tenant_key: [u8; 32], tokens: i128) {
-        let Some(tokens_per_minute) = self.inner.config.tokens_per_minute else {
-            return;
-        };
         let Ok(mut state) = self.inner.state.lock() else {
             return;
         };
         if let Some(bucket) = state.tokens.get_mut(&tenant_key) {
-            let capacity = i128::from(tokens_per_minute) * NANOS_PER_MINUTE as i128;
+            let capacity = bucket.capacity();
             bucket.balance = bucket
                 .balance
                 .saturating_add(tokens.saturating_mul(NANOS_PER_MINUTE as i128))
@@ -390,42 +449,44 @@ impl GatewayRateQuota {
 
     /// The tenant's request and token limits now, for `x-ratelimit-*`
     /// headers. Nothing is spent.
-    pub fn snapshot(&self, tenant_key: [u8; 32]) -> Option<RateLimitSnapshot> {
+    pub fn snapshot(&self, tenant_key: [u8; 32], limits: RateLimits) -> Option<RateLimitSnapshot> {
         let now = self.inner.started_at.elapsed();
         let state = self.inner.state.lock().ok()?;
-        let config = &self.inner.config;
-        let request_capacity = u128::from(config.burst_requests) * NANOS_PER_MINUTE;
+        let request_capacity = limits.request_capacity();
         let request_units = state
             .tenants
             .get(&tenant_key)
             .map_or(request_capacity, |bucket| {
-                replenished_units(bucket, now, config.requests_per_minute).min(request_capacity)
+                replenished_units(bucket, now, limits.requests_per_minute).min(request_capacity)
             });
         let requests = LimitWindow {
-            limit: u64::from(config.requests_per_minute),
+            limit: u64::from(limits.requests_per_minute),
             remaining: u64::try_from(request_units / NANOS_PER_MINUTE).unwrap_or(u64::MAX),
-            reset: units_duration(request_capacity - request_units, config.requests_per_minute),
+            reset: units_duration(request_capacity - request_units, limits.requests_per_minute),
             retry_after: units_duration(
                 NANOS_PER_MINUTE.saturating_sub(request_units),
-                config.requests_per_minute,
+                limits.requests_per_minute,
             ),
         };
-        let tokens = config.tokens_per_minute.map(|tokens_per_minute| {
-            let capacity = i128::from(tokens_per_minute) * NANOS_PER_MINUTE as i128;
-            let balance = state.tokens.get(&tenant_key).map_or(capacity, |bucket| {
-                refilled_balance(bucket, now, tokens_per_minute).min(capacity)
+        let tokens = limits
+            .tokens_per_minute
+            .filter(|limit| *limit > 0)
+            .map(|tokens_per_minute| {
+                let capacity = i128::from(tokens_per_minute) * NANOS_PER_MINUTE as i128;
+                let balance = state.tokens.get(&tenant_key).map_or(capacity, |bucket| {
+                    refilled_balance(bucket, now, tokens_per_minute).min(capacity)
+                });
+                LimitWindow {
+                    limit: u64::from(tokens_per_minute),
+                    remaining: u64::try_from(balance.max(0) / NANOS_PER_MINUTE as i128)
+                        .unwrap_or(u64::MAX),
+                    reset: units_duration((capacity - balance) as u128, tokens_per_minute),
+                    retry_after: units_duration(
+                        (NANOS_PER_MINUTE as i128 - balance).max(0) as u128,
+                        tokens_per_minute,
+                    ),
+                }
             });
-            LimitWindow {
-                limit: u64::from(tokens_per_minute),
-                remaining: u64::try_from(balance.max(0) / NANOS_PER_MINUTE as i128)
-                    .unwrap_or(u64::MAX),
-                reset: units_duration((capacity - balance) as u128, tokens_per_minute),
-                retry_after: units_duration(
-                    (NANOS_PER_MINUTE as i128 - balance).max(0) as u128,
-                    tokens_per_minute,
-                ),
-            }
-        });
         Some(RateLimitSnapshot { requests, tokens })
     }
 
@@ -507,27 +568,39 @@ mod tests {
         let quota = GatewayRateQuota::new(GatewayRateQuotaConfig::new(60, 2, 4).unwrap());
         let start = Duration::ZERO;
         assert_eq!(
-            quota.check_at(key(1), start).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), start)
+                .unwrap(),
             GatewayRateDecision::Allowed
         );
         assert_eq!(
-            quota.check_at(key(1), start).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), start)
+                .unwrap(),
             GatewayRateDecision::Allowed
         );
         assert_eq!(
-            quota.check_at(key(1), start).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), start)
+                .unwrap(),
             GatewayRateDecision::Limited
         );
         assert_eq!(
-            quota.check_at(key(1), Duration::from_millis(999)).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), Duration::from_millis(999))
+                .unwrap(),
             GatewayRateDecision::Limited
         );
         assert_eq!(
-            quota.check_at(key(1), Duration::from_secs(1)).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), Duration::from_secs(1))
+                .unwrap(),
             GatewayRateDecision::Allowed
         );
         assert_eq!(
-            quota.check_at(key(1), Duration::from_secs(1)).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), Duration::from_secs(1))
+                .unwrap(),
             GatewayRateDecision::Limited
         );
     }
@@ -536,30 +609,42 @@ mod tests {
     fn exhausted_tenant_does_not_affect_other_tenants() {
         let quota = GatewayRateQuota::new(GatewayRateQuotaConfig::new(60, 1, 4).unwrap());
         assert_eq!(
-            quota.check_at(key(1), Duration::ZERO).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), Duration::ZERO)
+                .unwrap(),
             GatewayRateDecision::Allowed
         );
         assert_eq!(
-            quota.check_at(key(1), Duration::ZERO).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), Duration::ZERO)
+                .unwrap(),
             GatewayRateDecision::Limited,
             "tenant 1 exhausts its own burst"
         );
         assert_eq!(
-            quota.check_at(key(2), Duration::ZERO).unwrap(),
+            quota
+                .check_at(key(2), quota.default_limits(), Duration::ZERO)
+                .unwrap(),
             GatewayRateDecision::Allowed,
             "tenant 2 is unaffected by tenant 1's exhaustion"
         );
         assert_eq!(
-            quota.check_at(key(2), Duration::ZERO).unwrap(),
+            quota
+                .check_at(key(2), quota.default_limits(), Duration::ZERO)
+                .unwrap(),
             GatewayRateDecision::Limited
         );
         assert_eq!(
-            quota.check_at(key(2), Duration::from_secs(1)).unwrap(),
+            quota
+                .check_at(key(2), quota.default_limits(), Duration::from_secs(1))
+                .unwrap(),
             GatewayRateDecision::Allowed,
             "tenants refill on their own clocks"
         );
         assert_eq!(
-            quota.check_at(key(1), Duration::from_secs(1)).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), Duration::from_secs(1))
+                .unwrap(),
             GatewayRateDecision::Allowed
         );
     }
@@ -568,32 +653,44 @@ mod tests {
     fn tenant_state_is_hard_bounded_and_evicts_least_recently_used() {
         let quota = GatewayRateQuota::new(GatewayRateQuotaConfig::new(60, 1, 2).unwrap());
         assert_eq!(
-            quota.check_at(key(1), Duration::ZERO).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), Duration::ZERO)
+                .unwrap(),
             GatewayRateDecision::Allowed
         );
         assert_eq!(
-            quota.check_at(key(2), Duration::ZERO).unwrap(),
+            quota
+                .check_at(key(2), quota.default_limits(), Duration::ZERO)
+                .unwrap(),
             GatewayRateDecision::Allowed
         );
         assert_eq!(
-            quota.check_at(key(1), Duration::from_secs(1)).unwrap(),
+            quota
+                .check_at(key(1), quota.default_limits(), Duration::from_secs(1))
+                .unwrap(),
             GatewayRateDecision::Allowed,
             "tenant 1 becomes the active most-recent entry"
         );
         assert_eq!(
-            quota.check_at(key(3), Duration::from_secs(1)).unwrap(),
+            quota
+                .check_at(key(3), quota.default_limits(), Duration::from_secs(1))
+                .unwrap(),
             GatewayRateDecision::Allowed,
             "fully replenished tenant 2 is safe to evict"
         );
         assert_eq!(quota.tracked_tenants().unwrap(), 2);
         assert_eq!(
-            quota.check_at(key(2), Duration::from_secs(1)).unwrap(),
+            quota
+                .check_at(key(2), quota.default_limits(), Duration::from_secs(1))
+                .unwrap(),
             GatewayRateDecision::Limited,
             "identity churn must fail closed while all tracked buckets are active"
         );
         assert_eq!(quota.tracked_tenants().unwrap(), 2);
         assert_eq!(
-            quota.check_at(key(2), Duration::from_secs(2)).unwrap(),
+            quota
+                .check_at(key(2), quota.default_limits(), Duration::from_secs(2))
+                .unwrap(),
             GatewayRateDecision::Allowed,
             "an inactive bucket can be reclaimed deterministically"
         );
@@ -608,10 +705,18 @@ mod tests {
                 .unwrap(),
         );
         let tenant = key(1);
-        let remaining =
-            |quota: &GatewayRateQuota| quota.snapshot(tenant).unwrap().tokens.unwrap().remaining;
+        let remaining = |quota: &GatewayRateQuota| {
+            quota
+                .snapshot(tenant, quota.default_limits())
+                .unwrap()
+                .tokens
+                .unwrap()
+                .remaining
+        };
 
-        let (decision, reservation) = quota.reserve_tokens(tenant, 40).unwrap();
+        let (decision, reservation) = quota
+            .reserve_tokens(tenant, 40, quota.default_limits())
+            .unwrap();
         assert_eq!(decision, TokenDecision::Allowed);
         assert!((60..=61).contains(&remaining(&quota)));
         reservation.unwrap().settle(10);
@@ -619,24 +724,32 @@ mod tests {
 
         // An unstarted request that fails is refunded in full; one that
         // started streaming keeps its estimate.
-        let (_, refunded) = quota.reserve_tokens(tenant, 50).unwrap();
+        let (_, refunded) = quota
+            .reserve_tokens(tenant, 50, quota.default_limits())
+            .unwrap();
         drop(refunded);
         assert!((90..=91).contains(&remaining(&quota)));
-        let (_, mut kept) = quota.reserve_tokens(tenant, 50).unwrap();
+        let (_, mut kept) = quota
+            .reserve_tokens(tenant, 50, quota.default_limits())
+            .unwrap();
         kept.as_mut().unwrap().mark_started();
         drop(kept);
         assert!((40..=41).contains(&remaining(&quota)));
 
         // An estimate beyond the balance is refused with the wait for it; an
         // estimate beyond a whole minute's budget needs only a full bucket.
-        let (decision, none) = quota.reserve_tokens(tenant, 80).unwrap();
+        let (decision, none) = quota
+            .reserve_tokens(tenant, 80, quota.default_limits())
+            .unwrap();
         assert!(none.is_none());
         let TokenDecision::Limited { retry_after } = decision else {
             panic!("an 80-token estimate exceeds a 40-token balance");
         };
         assert!(retry_after > Duration::from_secs(20), "{retry_after:?}");
         let fresh = key(2);
-        let (decision, reservation) = quota.reserve_tokens(fresh, 500).unwrap();
+        let (decision, reservation) = quota
+            .reserve_tokens(fresh, 500, quota.default_limits())
+            .unwrap();
         assert_eq!(decision, TokenDecision::Allowed);
         drop(reservation);
     }
@@ -644,23 +757,144 @@ mod tests {
     #[test]
     fn without_a_token_limit_nothing_is_reserved() {
         let quota = GatewayRateQuota::new(GatewayRateQuotaConfig::new(600, 64, 8).unwrap());
-        let (decision, reservation) = quota.reserve_tokens(key(1), u64::MAX).unwrap();
+        let (decision, reservation) = quota
+            .reserve_tokens(key(1), u64::MAX, quota.default_limits())
+            .unwrap();
         assert_eq!(decision, TokenDecision::Allowed);
         assert!(reservation.is_none());
-        assert!(quota.snapshot(key(1)).unwrap().tokens.is_none());
+        assert!(quota
+            .snapshot(key(1), quota.default_limits())
+            .unwrap()
+            .tokens
+            .is_none());
     }
 
     #[test]
     fn peek_reports_the_limit_without_spending() {
         let quota = GatewayRateQuota::new(GatewayRateQuotaConfig::new(1, 1, 8).unwrap());
         for _ in 0..3 {
-            assert_eq!(quota.peek(key(1)).unwrap(), GatewayRateDecision::Allowed);
+            assert_eq!(
+                quota.peek(key(1), quota.default_limits()).unwrap(),
+                GatewayRateDecision::Allowed
+            );
         }
-        assert_eq!(quota.check(key(1)).unwrap(), GatewayRateDecision::Allowed);
-        assert_eq!(quota.peek(key(1)).unwrap(), GatewayRateDecision::Limited);
-        let requests = quota.snapshot(key(1)).unwrap().requests;
+        assert_eq!(
+            quota.check(key(1), quota.default_limits()).unwrap(),
+            GatewayRateDecision::Allowed
+        );
+        assert_eq!(
+            quota.peek(key(1), quota.default_limits()).unwrap(),
+            GatewayRateDecision::Limited
+        );
+        let requests = quota
+            .snapshot(key(1), quota.default_limits())
+            .unwrap()
+            .requests;
         assert_eq!((requests.limit, requests.remaining), (1, 0));
         assert!(requests.retry_after > Duration::from_secs(59));
+    }
+
+    fn limits(requests_per_minute: u32, burst_requests: u32) -> RateLimits {
+        RateLimits {
+            requests_per_minute,
+            burst_requests,
+            tokens_per_minute: None,
+        }
+    }
+
+    #[test]
+    fn each_tenant_is_held_to_the_limits_it_is_charged_under() {
+        let quota = GatewayRateQuota::new(GatewayRateQuotaConfig::new(60, 64, 8).unwrap());
+        let now = Duration::ZERO;
+        for _ in 0..3 {
+            assert_eq!(
+                quota.check_at(key(1), limits(60, 3), now).unwrap(),
+                GatewayRateDecision::Allowed
+            );
+        }
+        assert_eq!(
+            quota.check_at(key(1), limits(60, 3), now).unwrap(),
+            GatewayRateDecision::Limited
+        );
+        assert_eq!(
+            quota.check_at(key(2), limits(60, 1), now).unwrap(),
+            GatewayRateDecision::Allowed
+        );
+        assert_eq!(
+            quota.peek(key(2), limits(60, 1)).unwrap(),
+            GatewayRateDecision::Limited
+        );
+        let snapshot = quota.snapshot(key(1), limits(120, 3)).unwrap();
+        assert_eq!(snapshot.requests.limit, 120);
+        assert_eq!(snapshot.requests.remaining, 0);
+    }
+
+    #[test]
+    fn a_bucket_is_clamped_when_its_capacity_shrinks() {
+        let quota = GatewayRateQuota::new(GatewayRateQuotaConfig::new(60, 64, 8).unwrap());
+        assert_eq!(
+            quota
+                .check_at(key(1), limits(60, 10), Duration::ZERO)
+                .unwrap(),
+            GatewayRateDecision::Allowed
+        );
+        // Nine units are left, but the burst is now two.
+        let shrunk = limits(60, 2);
+        assert_eq!(
+            quota.snapshot(key(1), shrunk).unwrap().requests.remaining,
+            2
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                quota.check_at(key(1), shrunk, Duration::ZERO).unwrap(),
+                GatewayRateDecision::Allowed
+            );
+        }
+        assert_eq!(
+            quota.check_at(key(1), shrunk, Duration::ZERO).unwrap(),
+            GatewayRateDecision::Limited
+        );
+    }
+
+    #[test]
+    fn eviction_judges_a_bucket_by_its_own_tenant_limits() {
+        let quota = GatewayRateQuota::new(GatewayRateQuotaConfig::new(60, 1, 1).unwrap());
+        // Tenant 1 refills a unit a second and is full again after one.
+        assert_eq!(
+            quota
+                .check_at(key(1), limits(60, 1), Duration::ZERO)
+                .unwrap(),
+            GatewayRateDecision::Allowed
+        );
+        // Tenant 2 refills a unit a minute; by its limits tenant 1 would
+        // still look busy and nothing could be evicted.
+        assert_eq!(
+            quota
+                .check_at(key(2), limits(1, 1), Duration::from_secs(1))
+                .unwrap(),
+            GatewayRateDecision::Allowed
+        );
+        assert_eq!(quota.tracked_tenants().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_tenant_token_limit_needs_no_default_one() {
+        let quota = GatewayRateQuota::new(GatewayRateQuotaConfig::new(600, 64, 8).unwrap());
+        let limited = RateLimits {
+            tokens_per_minute: Some(100),
+            ..quota.default_limits()
+        };
+        let (decision, reservation) = quota.reserve_tokens(key(1), 40, limited).unwrap();
+        assert_eq!(decision, TokenDecision::Allowed);
+        reservation.unwrap().settle(10);
+        let tokens = quota.snapshot(key(1), limited).unwrap().tokens.unwrap();
+        assert_eq!(tokens.limit, 100);
+        assert!((90..=91).contains(&tokens.remaining));
+        assert!(quota
+            .snapshot(key(1), quota.default_limits())
+            .unwrap()
+            .tokens
+            .is_none());
     }
 
     #[test]

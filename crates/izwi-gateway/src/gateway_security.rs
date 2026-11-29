@@ -214,6 +214,11 @@ impl GatewayPerimeterConfig {
         Some(self.principal.clone())
     }
 
+    /// The principal the perimeter key authenticates as.
+    pub fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
     /// Constant-time membership test of `candidate` against every perimeter
     /// credential. Scoped key provisioning uses this to reject material that
     /// would alias a perimeter credential.
@@ -397,6 +402,16 @@ enum SecretRefError {
     Reference,
     Missing,
     Invalid,
+}
+
+/// The secret a reference names (`env:VARIABLE` or `file:/absolute/path`),
+/// for credentials other modules configure.
+pub fn resolve_secret_reference(secret_ref: &str) -> Result<String, String> {
+    resolve_secret_ref(secret_ref).map_err(|error| match error {
+        SecretRefError::Reference => format!("`{secret_ref}` is not an env: or file: reference"),
+        SecretRefError::Missing => format!("`{secret_ref}` names no secret"),
+        SecretRefError::Invalid => format!("`{secret_ref}` holds no valid secret"),
+    })
 }
 
 /// The secret a reference names: `env:VARIABLE`, or `file:/absolute/path`

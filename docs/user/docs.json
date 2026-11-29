@@ -159,6 +159,7 @@
         "pages": [
           "api",
           "realtime-and-batch",
+          "multi-tenant",
           "troubleshooting"
         ]
       }

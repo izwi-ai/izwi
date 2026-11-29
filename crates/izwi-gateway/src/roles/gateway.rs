@@ -39,6 +39,23 @@ const MAX_GATEWAY_SHUTDOWN_BUDGET_SECS: u64 = 600;
 const GATEWAY_NDJSON_MAX_LINE_BYTES: usize = 1024 * 1024;
 const GATEWAY_NDJSON_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const GATEWAY_NDJSON_MAX_EVENTS: usize = 8192;
+const RATE_LIMIT_ALL_INFERENCE_ENV: &str = "IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE";
+
+/// `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE` (default off): whether audio
+/// inference, realtime opens, client-secret mints and batch creates spend a
+/// request unit of their tenant's rate, as chat does.
+fn rate_limit_all_inference_from_env() -> anyhow::Result<bool> {
+    match std::env::var(RATE_LIMIT_ALL_INFERENCE_ENV) {
+        Ok(value) => Ok(izwi_serving_protocol::env::parse_bool(
+            RATE_LIMIT_ALL_INFERENCE_ENV,
+            &value,
+        )?),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{RATE_LIMIT_ALL_INFERENCE_ENV} must be a boolean")
+        }
+    }
+}
 
 /// Apply a fleet partition to the per-gateway quota budgets.
 ///
@@ -110,6 +127,12 @@ pub async fn run_gateway(
     }
     let rate_quota = GatewayRateQuotaConfig::from_env()?;
     let tenant_concurrency = GatewayTenantConcurrencyConfig::from_env(args.gateway_max_in_flight)?;
+    // A tenant's override from the quota hook is a fleet total too, divided
+    // the same way when it is looked up.
+    let tenant_limits = crate::GatewayTenantLimitsConfig::from_env()
+        .map_err(anyhow::Error::msg)?
+        .with_partition(fleet_partition)
+        .with_capacity(rate_quota.max_tracked_tenants());
     let (rate_quota, tenant_concurrency) =
         apply_fleet_partition(rate_quota, tenant_concurrency, fleet_partition);
     perimeter.validate_public_ingress(&config.serve)?;
@@ -138,7 +161,12 @@ pub async fn run_gateway(
     let state = state
         .with_rate_quota_config(rate_quota)
         .with_tenant_concurrency_config(tenant_concurrency)
+        .with_tenant_limits_config(tenant_limits)
+        .with_rate_limit_all_inference(rate_limit_all_inference_from_env()?)
         .with_principal_keys(principal_keys)
+        .with_auth_hook(
+            crate::gateway_auth_hook::GatewayAuthHook::from_env().map_err(anyhow::Error::msg)?,
+        )
         .with_body_read_timeout(Duration::from_millis(args.gateway_body_read_timeout_ms));
     state.lifecycle.mark_ready();
 
@@ -664,6 +692,11 @@ pub async fn gateway_state(
     } else {
         state
     };
+    // The key the gateway signs each caller's identity with to its
+    // izwi-server upstreams, so they file the caller's records under its own
+    // tenant.
+    let identity_key = crate::gateway_identity::gateway_signer_from_env()
+        .map_err(|error| anyhow::anyhow!(error))?;
     let state = if args.gateway_openai_realtime_upstreams.is_empty() {
         state
     } else {
@@ -672,7 +705,8 @@ pub async fn gateway_state(
             args.gateway_openai_realtime_upstream_api_key.clone(),
             args.gateway_realtime_max_sessions,
         )
-        .map_err(|error| anyhow::anyhow!(error))?;
+        .map_err(|error| anyhow::anyhow!(error))?
+        .with_identity_key(identity_key.clone());
         info!(
             service = service_name(),
             version = SERVICE_VERSION,
@@ -707,7 +741,8 @@ pub async fn gateway_state(
             args.gateway_audio_shared_state,
             args.gateway_realtime_max_sessions,
         )
-        .map_err(|error| anyhow::anyhow!(error))?;
+        .map_err(|error| anyhow::anyhow!(error))?
+        .with_identity_key(identity_key.clone());
         info!(
             service = service_name(),
             version = SERVICE_VERSION,

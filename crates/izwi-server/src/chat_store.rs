@@ -1,6 +1,11 @@
 //! Persistent chat thread storage backed by SQLite.
+//!
+//! A thread belongs to the tenant that created it, and its messages carry
+//! the thread's scope. Every read and write names the [`RecordScope`] it may
+//! touch; a thread outside it reads as missing.
 
 use anyhow::{anyhow, Context};
+use izwi_hooks::TenantScope;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
@@ -17,6 +22,7 @@ use crate::db::{raw, write_transaction_options, StoreDatabase};
 use crate::entity::{chat_messages, chat_threads};
 use crate::error::StoreError;
 use crate::ids::new_uuid;
+use crate::tenancy::RecordScope;
 use crate::text_preview::plain_text_preview;
 
 pub(crate) const DEFAULT_THREAD_TITLE: &str = "New chat";
@@ -109,6 +115,9 @@ pub struct ChatTurn {
     /// `Some("")` clears the thread's system prompt; `None` keeps it.
     pub system_prompt_update: Option<String>,
     pub placement: TurnPlacement,
+    /// The threads the turn may write to: the one it commits to must still
+    /// be in it.
+    pub scope: RecordScope,
 }
 
 /// A stopped reply may be empty: the user's prompt is still kept.
@@ -165,13 +174,10 @@ impl ChatStore {
         thread_id: String,
         content: String,
         content_parts: Option<Vec<JsonValue>>,
+        scope: &RecordScope,
     ) -> anyhow::Result<ChatThreadMessage> {
         let db = self.db.connection().await?;
-        let thread = chat_threads::Entity::find_by_id(thread_id.clone())
-            .one(db)
-            .await
-            .context("Failed to load chat thread")?
-            .ok_or_else(|| StoreError::not_found("Thread not found"))?;
+        let thread = find_thread(db, &thread_id, scope).await?;
         let previous_timestamp = latest_thread_message_timestamp(db, &thread_id)
             .await?
             .unwrap_or(thread.updated_at)
@@ -193,18 +199,22 @@ impl ChatStore {
         })
     }
 
-    /// Every thread, unpaged; the API goes through `list_threads_page`.
+    /// Every tenant's threads, unpaged; the API goes through
+    /// `list_threads_page`.
     #[cfg(test)]
     pub async fn list_threads(&self) -> anyhow::Result<Vec<ChatThreadSummary>> {
         Ok(self
-            .list_threads_page(ChatThreadListQuery::default())
+            .list_threads_page(ChatThreadListQuery::default(), &RecordScope::All)
             .await?
             .threads)
     }
 
+    /// One page of `scope`'s Chat threads matching `query`, with the total
+    /// of `scope`'s that match.
     pub async fn list_threads_page(
         &self,
         query: ChatThreadListQuery,
+        scope: &RecordScope,
     ) -> anyhow::Result<ChatThreadPage> {
         let db = self.db.connection().await?;
         let pattern = query
@@ -220,17 +230,22 @@ impl ChatStore {
             .limit
             .map(|limit| i64::try_from(limit.clamp(1, 500)).unwrap_or(500) + 1)
             .unwrap_or(-1);
+        let mut values = vec![
+            pattern.clone().into(),
+            after.map(|cursor| u64_to_i64(cursor.updated_at)).into(),
+            after.map(|cursor| u64_to_i64(cursor.created_at)).into(),
+            after.map(|cursor| cursor.id.clone()).into(),
+            fetch_limit.into(),
+        ];
+        let mut count_values = vec![pattern.into()];
+        // The scope binds after every other value, so their numbers stand.
+        let page_in_scope = scope.and_condition("t.tenant_scope", &mut values);
+        let count_in_scope = scope.and_condition("t.tenant_scope", &mut count_values);
         let rows = db
             .query_all_raw(raw::statement(
                 db,
-                THREAD_SUMMARY_PAGE_SQL,
-                vec![
-                    pattern.clone().into(),
-                    after.map(|cursor| u64_to_i64(cursor.updated_at)).into(),
-                    after.map(|cursor| u64_to_i64(cursor.created_at)).into(),
-                    after.map(|cursor| cursor.id.clone()).into(),
-                    fetch_limit.into(),
-                ],
+                format!("{THREAD_SUMMARY_PAGE_SQL}{page_in_scope}{THREAD_SUMMARY_PAGE_ORDER_SQL}"),
+                values,
             )?)
             .await
             .context("Failed to list chat threads")?;
@@ -252,7 +267,11 @@ impl ChatStore {
         };
 
         let total_row = db
-            .query_one_raw(raw::statement(db, THREAD_COUNT_SQL, vec![pattern.into()])?)
+            .query_one_raw(raw::statement(
+                db,
+                format!("{THREAD_COUNT_SQL}{count_in_scope}"),
+                count_values,
+            )?)
             .await
             .context("Failed to count chat threads")?;
         let total_count = total_row
@@ -268,19 +287,24 @@ impl ChatStore {
         })
     }
 
-    pub async fn get_thread(&self, thread_id: String) -> anyhow::Result<Option<ChatThreadSummary>> {
+    /// The thread `thread_id`, if it is in `scope`.
+    pub async fn get_thread(
+        &self,
+        thread_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<ChatThreadSummary>> {
         let db = self.db.connection().await?;
-        fetch_thread_summary(db, &thread_id).await
+        fetch_thread_summary(db, &thread_id, scope).await
     }
 
-    /// A thread without a system prompt, for tests.
+    /// A thread of the anonymous scope without a system prompt, for tests.
     #[cfg(test)]
     pub async fn create_thread(
         &self,
         title: Option<String>,
         model_id: Option<String>,
     ) -> anyhow::Result<ChatThreadSummary> {
-        self.create_thread_with_system_prompt(title, model_id, None)
+        self.create_thread_with_system_prompt(title, model_id, None, &TenantScope::anonymous())
             .await
     }
 
@@ -289,32 +313,42 @@ impl ChatStore {
         title: Option<String>,
         model_id: Option<String>,
         system_prompt: Option<String>,
+        owner: &TenantScope,
     ) -> anyhow::Result<ChatThreadSummary> {
-        self.insert_thread(title, model_id, system_prompt, None)
+        self.insert_thread(title, model_id, system_prompt, None, owner)
             .await
     }
 
-    /// The thread holding a voice session's agent memory. It is not listed
-    /// in Chat, and goes when the voice session is deleted.
+    /// The thread holding a voice session's agent memory, in the session's
+    /// scope. It is not listed in Chat, and goes when the voice session is
+    /// deleted.
     pub async fn create_voice_thread(
         &self,
         voice_session_id: String,
         model_id: Option<String>,
+        owner: &TenantScope,
     ) -> anyhow::Result<ChatThreadSummary> {
         self.insert_thread(
             Some("Voice Session".to_string()),
             model_id,
             None,
             Some(voice_session_id),
+            owner,
         )
         .await
     }
 
-    /// Delete the threads of a voice session; returns how many went.
-    pub async fn delete_voice_threads(&self, voice_session_id: String) -> anyhow::Result<u64> {
+    /// Delete the threads of a voice session that are in `scope`; returns
+    /// how many went.
+    pub async fn delete_voice_threads(
+        &self,
+        voice_session_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<u64> {
         let db = self.db.connection().await?;
-        let result = chat_threads::Entity::delete_many()
-            .filter(chat_threads::Column::VoiceSessionId.eq(voice_session_id))
+        let delete = chat_threads::Entity::delete_many()
+            .filter(chat_threads::Column::VoiceSessionId.eq(voice_session_id));
+        let result = in_scope(delete, scope)
             .exec(db)
             .await
             .context("Failed to delete voice session threads")?;
@@ -327,6 +361,7 @@ impl ChatStore {
         model_id: Option<String>,
         system_prompt: Option<String>,
         voice_session_id: Option<String>,
+        owner: &TenantScope,
     ) -> anyhow::Result<ChatThreadSummary> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
@@ -342,6 +377,7 @@ impl ChatStore {
             created_at: Set(now),
             updated_at: Set(now),
             voice_session_id: Set(voice_session_id),
+            tenant_scope: Set(owner.as_str().to_string()),
         })
         .exec(db)
         .await
@@ -360,35 +396,52 @@ impl ChatStore {
         })
     }
 
-    pub async fn delete_thread(&self, thread_id: String) -> anyhow::Result<bool> {
+    /// Delete the thread `thread_id` (and its messages) if it is in `scope`.
+    pub async fn delete_thread(
+        &self,
+        thread_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<bool> {
         let db = self.db.connection().await?;
-        let result = chat_threads::Entity::delete_by_id(thread_id)
+        let delete =
+            chat_threads::Entity::delete_many().filter(chat_threads::Column::Id.eq(thread_id));
+        let result = in_scope(delete, scope)
             .exec(db)
             .await
             .context("Failed to delete chat thread")?;
         Ok(result.rows_affected > 0)
     }
 
-    pub async fn list_messages(&self, thread_id: String) -> anyhow::Result<Vec<ChatThreadMessage>> {
+    /// The messages of the thread `thread_id`, oldest first; none when the
+    /// thread is not in `scope`.
+    pub async fn list_messages(
+        &self,
+        thread_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Vec<ChatThreadMessage>> {
         let db = self.db.connection().await?;
+        let mut values = vec![thread_id.into()];
+        let in_scope = scope.and_condition("tenant_scope", &mut values);
         let rows = db
             .query_all_raw(raw::statement(
                 db,
-                CHAT_MESSAGES_LIST_SQL,
-                vec![thread_id.into()],
+                format!("{CHAT_MESSAGES_LIST_SQL}{in_scope}{CHAT_MESSAGES_LIST_ORDER_SQL}"),
+                values,
             )?)
             .await
             .context("Failed to list chat messages")?;
         rows.iter().map(map_thread_message).collect()
     }
 
-    /// Update thread-owned settings. `Some("")` explicitly clears the system
-    /// prompt, while `None` inherits the existing value.
+    /// Update thread-owned settings of a thread in `scope`. `Some("")`
+    /// explicitly clears the system prompt, while `None` inherits the
+    /// existing value.
     pub async fn update_thread_settings(
         &self,
         thread_id: String,
         title: Option<String>,
         system_prompt: Option<String>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<ChatThreadSummary>> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
@@ -407,8 +460,8 @@ impl ChatStore {
             );
         }
 
-        let result = update
-            .filter(chat_threads::Column::Id.eq(thread_id.clone()))
+        let update = update.filter(chat_threads::Column::Id.eq(thread_id.clone()));
+        let result = in_scope(update, scope)
             .exec(db)
             .await
             .context("Failed to update chat thread settings")?;
@@ -417,31 +470,37 @@ impl ChatStore {
             return Ok(None);
         }
 
-        fetch_thread_summary(db, &thread_id).await
+        fetch_thread_summary(db, &thread_id, scope).await
     }
 
     /// Set a generated title on a thread still called "New chat"; a thread
     /// renamed meanwhile keeps its name. Returns the thread as it now is, or
-    /// `None` when it does not exist. The thread keeps its place in the list.
+    /// `None` when it is not in `scope`. The thread keeps its place in the
+    /// list.
     pub async fn set_generated_title(
         &self,
         thread_id: String,
         title: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<ChatThreadSummary>> {
         let db = self.db.connection().await?;
-        chat_threads::Entity::update_many()
+        let update = chat_threads::Entity::update_many()
             .col_expr(
                 chat_threads::Column::Title,
                 Expr::value(sanitize_thread_title(Some(title.as_str()))),
             )
             .filter(chat_threads::Column::Id.eq(thread_id.clone()))
-            .filter(chat_threads::Column::Title.eq(DEFAULT_THREAD_TITLE))
+            .filter(chat_threads::Column::Title.eq(DEFAULT_THREAD_TITLE));
+        in_scope(update, scope)
             .exec(db)
             .await
             .context("Failed to set the chat thread title")?;
-        fetch_thread_summary(db, &thread_id).await
+        fetch_thread_summary(db, &thread_id, scope).await
     }
 
+    /// Append a message to a thread in `scope`; the message takes the
+    /// thread's scope.
+    #[allow(clippy::too_many_arguments)]
     pub async fn append_message(
         &self,
         thread_id: String,
@@ -451,6 +510,7 @@ impl ChatStore {
         model_id: Option<String>,
         tokens_generated: Option<usize>,
         generation_time_ms: Option<f64>,
+        scope: &RecordScope,
     ) -> anyhow::Result<ChatThreadMessage> {
         let db = self.db.connection().await?;
         let tx = db
@@ -458,11 +518,7 @@ impl ChatStore {
             .await
             .context("Failed to start chat message transaction")?;
 
-        let thread = chat_threads::Entity::find_by_id(thread_id.clone())
-            .one(&tx)
-            .await
-            .context("Failed to load chat thread")?
-            .ok_or_else(|| StoreError::not_found("Thread not found"))?;
+        let thread = find_thread(&tx, &thread_id, scope).await?;
 
         let previous_timestamp = latest_thread_message_timestamp(&tx, &thread_id)
             .await?
@@ -493,6 +549,7 @@ impl ChatStore {
             model_id: Set(message_model_id.clone()),
             finish_reason: Set(None),
             reasoning_ms: Set(None),
+            tenant_scope: Set(thread.tenant_scope.clone()),
         })
         .exec(&tx)
         .await
@@ -525,16 +582,22 @@ impl ChatStore {
         })
     }
 
-    /// Delete one message. Returns false when the thread has no such message.
+    /// Delete one message. Returns false when the thread has no such message
+    /// in `scope`.
     pub async fn delete_message(
         &self,
         thread_id: String,
         message_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<bool> {
         let db = self.db.connection().await?;
-        let result = chat_messages::Entity::delete_many()
+        let mut delete = chat_messages::Entity::delete_many()
             .filter(chat_messages::Column::ThreadId.eq(thread_id))
-            .filter(chat_messages::Column::Id.eq(message_id))
+            .filter(chat_messages::Column::Id.eq(message_id));
+        if let Some(tenant) = scope.tenant() {
+            delete = delete.filter(chat_messages::Column::TenantScope.eq(tenant.as_str()));
+        }
+        let result = delete
             .exec(db)
             .await
             .context("Failed to delete chat message")?;
@@ -566,6 +629,7 @@ impl ChatStore {
             finish_reason,
             system_prompt_update,
             placement: TurnPlacement::Append,
+            scope: RecordScope::All,
         })
         .await
     }
@@ -589,6 +653,7 @@ impl ChatStore {
             finish_reason,
             system_prompt_update,
             placement,
+            scope,
         } = turn;
         if user_message.role != "user" {
             return Err(anyhow!("Chat turn must start with a user message"));
@@ -610,11 +675,9 @@ impl ChatStore {
             .await
             .context("Failed to start chat turn transaction")?;
 
-        let thread = chat_threads::Entity::find_by_id(user_message.thread_id.clone())
-            .one(&tx)
-            .await
-            .context("Failed to load chat thread")?
-            .ok_or_else(|| StoreError::not_found("Thread not found"))?;
+        // The turn's thread is still in its scope, or the turn is not
+        // stored.
+        let thread = find_thread(&tx, &user_message.thread_id, &scope).await?;
         let requested_user_timestamp = i64::try_from(user_message.created_at)
             .context("Pending chat user timestamp is out of range")?;
         if placement == TurnPlacement::ReplaceFromUser {
@@ -654,8 +717,8 @@ impl ChatStore {
             reasoning_ms,
         };
 
-        insert_thread_message(&tx, &user_message).await?;
-        insert_thread_message(&tx, &assistant_message).await?;
+        insert_thread_message(&tx, &user_message, &thread.tenant_scope).await?;
+        insert_thread_message(&tx, &assistant_message, &thread.tenant_scope).await?;
 
         let mut thread_update = chat_threads::Entity::update_many()
             .col_expr(
@@ -683,6 +746,33 @@ impl ChatStore {
     }
 }
 
+/// The thread `thread_id` if it is in `scope`, else a not-found error.
+async fn find_thread<C>(
+    db: &C,
+    thread_id: &str,
+    scope: &RecordScope,
+) -> anyhow::Result<chat_threads::Model>
+where
+    C: ConnectionTrait,
+{
+    in_scope(
+        chat_threads::Entity::find_by_id(thread_id.to_string()),
+        scope,
+    )
+    .one(db)
+    .await
+    .context("Failed to load chat thread")?
+    .ok_or_else(|| StoreError::not_found("Thread not found").into())
+}
+
+/// `query` kept to the threads in `scope`.
+fn in_scope<Q: QueryFilter>(query: Q, scope: &RecordScope) -> Q {
+    match scope.tenant() {
+        Some(tenant) => query.filter(chat_threads::Column::TenantScope.eq(tenant.as_str())),
+        None => query,
+    }
+}
+
 async fn latest_thread_message_timestamp<C>(db: &C, thread_id: &str) -> anyhow::Result<Option<i64>>
 where
     C: ConnectionTrait,
@@ -697,7 +787,12 @@ where
         .map(|message| message.created_at))
 }
 
-async fn insert_thread_message<C>(db: &C, message: &ChatThreadMessage) -> anyhow::Result<()>
+/// Insert `message` under its thread's `tenant_scope`.
+async fn insert_thread_message<C>(
+    db: &C,
+    message: &ChatThreadMessage,
+    tenant_scope: &str,
+) -> anyhow::Result<()>
 where
     C: ConnectionTrait,
 {
@@ -720,6 +815,7 @@ where
         model_id: Set(message.model_id.clone()),
         finish_reason: Set(message.finish_reason.clone()),
         reasoning_ms: Set(message.reasoning_ms.map(u64_to_i64)),
+        tenant_scope: Set(tenant_scope.to_string()),
     })
     .exec(db)
     .await
@@ -760,7 +856,9 @@ macro_rules! thread_summary_columns {
     };
 }
 
-/// ?1 search pattern (or NULL), ?2-?4 cursor (or NULL), ?5 limit (-1 = all).
+/// ?1 search pattern (or NULL), ?2-?4 cursor (or NULL), ?5 limit (-1 =
+/// all, in THREAD_SUMMARY_PAGE_ORDER_SQL); the scope condition goes between
+/// the two.
 const THREAD_SUMMARY_PAGE_SQL: &str = concat!(
     "SELECT",
     thread_summary_columns!(),
@@ -781,10 +879,13 @@ const THREAD_SUMMARY_PAGE_SQL: &str = concat!(
         OR (t.updated_at = ?2 AND t.created_at < ?3)
         OR (t.updated_at = ?2 AND t.created_at = ?3 AND t.id < ?4)
     )
-    ORDER BY t.updated_at DESC, t.created_at DESC, t.id DESC
-    LIMIT ?5
     "#
 );
+
+const THREAD_SUMMARY_PAGE_ORDER_SQL: &str = r#"
+    ORDER BY t.updated_at DESC, t.created_at DESC, t.id DESC
+    LIMIT ?5
+"#;
 
 const THREAD_COUNT_SQL: &str = r#"
     SELECT COUNT(1)
@@ -824,18 +925,24 @@ const CHAT_MESSAGES_LIST_SQL: &str = r#"
         reasoning_ms
     FROM chat_messages
     WHERE thread_id = ?1
+"#;
+
+const CHAT_MESSAGES_LIST_ORDER_SQL: &str = r#"
     ORDER BY created_at ASC, id ASC
 "#;
 
 async fn fetch_thread_summary(
     db: &DatabaseConnection,
     thread_id: &str,
+    scope: &RecordScope,
 ) -> anyhow::Result<Option<ChatThreadSummary>> {
+    let mut values = vec![thread_id.into()];
+    let in_scope = scope.and_condition("t.tenant_scope", &mut values);
     let row = db
         .query_one_raw(raw::statement(
             db,
-            THREAD_SUMMARY_BY_ID_SQL,
-            vec![thread_id.into()],
+            format!("{THREAD_SUMMARY_BY_ID_SQL}{in_scope}"),
+            values,
         )?)
         .await
         .context("Failed to load chat thread summary")?;
@@ -993,7 +1100,11 @@ mod tests {
             let (_temp, store) = setup_store();
             let store = Arc::new(store);
             let thread = store
-                .create_voice_thread("voice-session-1".to_string(), None)
+                .create_voice_thread(
+                    "voice-session-1".to_string(),
+                    None,
+                    &TenantScope::anonymous(),
+                )
                 .await
                 .expect("voice thread");
             let session = AgentSession {
@@ -1003,7 +1114,7 @@ mod tests {
                 created_at: 0,
                 updated_at: 0,
             };
-            let memory = ThreadMemory::new(store.clone(), None);
+            let memory = ThreadMemory::new(store.clone(), RecordScope::anonymous(), None);
             let call = |id: &str, status: &str| ToolCallRecord {
                 call_id: id.to_string(),
                 name: "stock_level".to_string(),
@@ -1043,7 +1154,10 @@ mod tests {
                 .unwrap();
 
             // One assistant row a turn: the thread's readers see the reply.
-            let rows = store.list_messages(thread.id.clone()).await.unwrap();
+            let rows = store
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
+                .await
+                .unwrap();
             assert_eq!(rows.len(), 3);
             assert_eq!(rows[1].content, "Twelve.");
             assert_eq!(
@@ -1088,12 +1202,16 @@ mod tests {
                 .await
                 .expect("thread");
             let voice = store
-                .create_voice_thread("voice-session-1".to_string(), None)
+                .create_voice_thread(
+                    "voice-session-1".to_string(),
+                    None,
+                    &TenantScope::anonymous(),
+                )
                 .await
                 .expect("voice thread");
 
             let page = store
-                .list_threads_page(ChatThreadListQuery::default())
+                .list_threads_page(ChatThreadListQuery::default(), &RecordScope::anonymous())
                 .await
                 .expect("list");
             let listed: Vec<_> = page
@@ -1105,20 +1223,28 @@ mod tests {
             assert_eq!(page.total_count, 1);
             // The voice agent still reads its own thread.
             assert!(store
-                .get_thread(voice.id.clone())
+                .get_thread(voice.id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("get")
                 .is_some());
 
             assert_eq!(
                 store
-                    .delete_voice_threads("voice-session-1".to_string())
+                    .delete_voice_threads("voice-session-1".to_string(), &RecordScope::anonymous())
                     .await
                     .expect("delete"),
                 1
             );
-            assert!(store.get_thread(voice.id).await.expect("get").is_none());
-            assert!(store.get_thread(chat.id).await.expect("get").is_some());
+            assert!(store
+                .get_thread(voice.id, &RecordScope::anonymous())
+                .await
+                .expect("get")
+                .is_none());
+            assert!(store
+                .get_thread(chat.id, &RecordScope::anonymous())
+                .await
+                .expect("get")
+                .is_some());
             clear_env();
         })
         .await;
@@ -1131,7 +1257,11 @@ mod tests {
             let untitled = store.create_thread(None, None).await.expect("thread");
             assert_eq!(untitled.title, DEFAULT_THREAD_TITLE);
             let titled = store
-                .set_generated_title(untitled.id.clone(), "  Winter   plant care ".to_string())
+                .set_generated_title(
+                    untitled.id.clone(),
+                    "  Winter   plant care ".to_string(),
+                    &RecordScope::anonymous(),
+                )
                 .await
                 .expect("set title")
                 .expect("thread exists");
@@ -1144,14 +1274,22 @@ mod tests {
                 .await
                 .expect("thread");
             let kept = store
-                .set_generated_title(renamed.id.clone(), "Generated".to_string())
+                .set_generated_title(
+                    renamed.id.clone(),
+                    "Generated".to_string(),
+                    &RecordScope::anonymous(),
+                )
                 .await
                 .expect("set title")
                 .expect("thread exists");
             assert_eq!(kept.title, "My name");
 
             assert!(store
-                .set_generated_title("missing".to_string(), "Title".to_string())
+                .set_generated_title(
+                    "missing".to_string(),
+                    "Title".to_string(),
+                    &RecordScope::anonymous()
+                )
                 .await
                 .expect("set title")
                 .is_none());
@@ -1190,6 +1328,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        &RecordScope::anonymous(),
                     )
                     .await
                     .expect("message should append");
@@ -1200,7 +1339,7 @@ mod tests {
                 .list_threads_page(ChatThreadListQuery {
                     limit: Some(2),
                     ..ChatThreadListQuery::default()
-                })
+                }, &RecordScope::anonymous())
                 .await
                 .expect("first page");
             assert_eq!(first.threads.len(), 2);
@@ -1211,7 +1350,7 @@ mod tests {
                     limit: Some(2),
                     after: Some(cursor),
                     ..ChatThreadListQuery::default()
-                })
+                }, &RecordScope::anonymous())
                 .await
                 .expect("second page");
             assert_eq!(second.threads.len(), 1);
@@ -1242,7 +1381,7 @@ mod tests {
                 .list_threads_page(ChatThreadListQuery {
                     search: Some("zebra".to_string()),
                     ..ChatThreadListQuery::default()
-                })
+                }, &RecordScope::anonymous())
                 .await
                 .expect("search");
             assert_eq!(zebra.total_count, 1);
@@ -1251,7 +1390,7 @@ mod tests {
                 .list_threads_page(ChatThreadListQuery {
                     search: Some("100%".to_string()),
                     ..ChatThreadListQuery::default()
-                })
+                }, &RecordScope::anonymous())
                 .await
                 .expect("literal percent search");
             assert_eq!(percent.total_count, 1);
@@ -1259,7 +1398,7 @@ mod tests {
                 .list_threads_page(ChatThreadListQuery {
                     search: Some("BETA".to_string()),
                     ..ChatThreadListQuery::default()
-                })
+                }, &RecordScope::anonymous())
                 .await
                 .expect("title search");
             assert_eq!(title.threads.len(), 1);
@@ -1277,7 +1416,12 @@ mod tests {
                 .await
                 .expect("thread should create");
             let pending = store
-                .prepare_user_message(thread.id.clone(), "Hi".to_string(), None)
+                .prepare_user_message(
+                    thread.id.clone(),
+                    "Hi".to_string(),
+                    None,
+                    &RecordScope::anonymous(),
+                )
                 .await
                 .expect("pending user message");
             let (user, assistant) = store
@@ -1296,7 +1440,7 @@ mod tests {
             assert_eq!(assistant.model_id.as_deref(), Some("Qwen3.5-4B"));
 
             let messages = store
-                .list_messages(thread.id.clone())
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("messages should list");
             assert_eq!(messages[0].model_id, None);
@@ -1318,6 +1462,7 @@ mod tests {
             finish_reason: Some("stop".to_string()),
             system_prompt_update: None,
             placement: TurnPlacement::ReplaceFromUser,
+            scope: RecordScope::anonymous(),
         }
     }
 
@@ -1329,7 +1474,12 @@ mod tests {
             let mut turns = Vec::new();
             for (question, answer) in [("First?", "One"), ("Second?", "Two")] {
                 let pending = store
-                    .prepare_user_message(thread.id.clone(), question.into(), None)
+                    .prepare_user_message(
+                        thread.id.clone(),
+                        question.into(),
+                        None,
+                        &RecordScope::anonymous(),
+                    )
                     .await
                     .unwrap();
                 turns.push(
@@ -1356,7 +1506,10 @@ mod tests {
                 .unwrap();
             assert_eq!(user.id, first_user.id);
             assert_eq!(user.created_at, first_user.created_at);
-            let messages = store.list_messages(thread.id.clone()).await.unwrap();
+            let messages = store
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
+                .await
+                .unwrap();
             let contents = messages
                 .iter()
                 .map(|message| message.content.as_str())
@@ -1376,7 +1529,10 @@ mod tests {
                 .commit_turn(retried_turn(edited, "Edited answer"))
                 .await
                 .unwrap();
-            let messages = store.list_messages(thread.id.clone()).await.unwrap();
+            let messages = store
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
+                .await
+                .unwrap();
             let contents = messages
                 .iter()
                 .map(|message| message.content.as_str())
@@ -1394,7 +1550,12 @@ mod tests {
             let (_temp, store) = setup_store();
             let thread = store.create_thread(None, None).await.unwrap();
             let pending = store
-                .prepare_user_message(thread.id.clone(), "Tell me a story".into(), None)
+                .prepare_user_message(
+                    thread.id.clone(),
+                    "Tell me a story".into(),
+                    None,
+                    &RecordScope::anonymous(),
+                )
                 .await
                 .unwrap();
             store
@@ -1408,10 +1569,14 @@ mod tests {
                     finish_reason: Some(CANCELLED_FINISH_REASON.into()),
                     system_prompt_update: None,
                     placement: TurnPlacement::Append,
+                    scope: RecordScope::anonymous(),
                 })
                 .await
                 .expect("a stopped turn persists");
-            let messages = store.list_messages(thread.id.clone()).await.unwrap();
+            let messages = store
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
+                .await
+                .unwrap();
             assert_eq!(messages.len(), 2);
             assert_eq!(messages[0].content, "Tell me a story");
             assert_eq!(messages[1].content, "");
@@ -1432,7 +1597,12 @@ mod tests {
             let thread = store.create_thread(None, None).await.unwrap();
             let other = store.create_thread(None, None).await.unwrap();
             let pending = store
-                .prepare_user_message(thread.id.clone(), "Hi".into(), None)
+                .prepare_user_message(
+                    thread.id.clone(),
+                    "Hi".into(),
+                    None,
+                    &RecordScope::anonymous(),
+                )
                 .await
                 .unwrap();
             let (_, reply) = store
@@ -1449,18 +1619,33 @@ mod tests {
                 .unwrap();
 
             assert!(!store
-                .delete_message(other.id.clone(), reply.id.clone())
+                .delete_message(
+                    other.id.clone(),
+                    reply.id.clone(),
+                    &RecordScope::anonymous()
+                )
                 .await
                 .unwrap());
             assert!(store
-                .delete_message(thread.id.clone(), reply.id.clone())
+                .delete_message(
+                    thread.id.clone(),
+                    reply.id.clone(),
+                    &RecordScope::anonymous()
+                )
                 .await
                 .unwrap());
             assert!(!store
-                .delete_message(thread.id.clone(), reply.id.clone())
+                .delete_message(
+                    thread.id.clone(),
+                    reply.id.clone(),
+                    &RecordScope::anonymous()
+                )
                 .await
                 .unwrap());
-            let messages = store.list_messages(thread.id.clone()).await.unwrap();
+            let messages = store
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
+                .await
+                .unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].content, "Hi");
             clear_env();
@@ -1483,6 +1668,7 @@ mod tests {
                     Some("  A   thread title  ".to_string()),
                     Some("qwen".to_string()),
                     Some("  Be concise.  ".to_string()),
+                    &TenantScope::anonymous(),
                 )
                 .await
                 .expect("thread should create");
@@ -1500,6 +1686,7 @@ mod tests {
                     Some("qwen-updated".to_string()),
                     None,
                     None,
+                    &RecordScope::anonymous(),
                 )
                 .await
                 .expect("user message should append");
@@ -1534,6 +1721,7 @@ mod tests {
                     Some("qwen-updated".to_string()),
                     Some(42),
                     Some(12.5),
+                    &RecordScope::anonymous(),
                 )
                 .await
                 .expect("assistant message should append");
@@ -1544,7 +1732,7 @@ mod tests {
             );
 
             let messages = store
-                .list_messages(thread.id.clone())
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("messages should list");
             assert_eq!(messages.len(), 2);
@@ -1554,7 +1742,7 @@ mod tests {
             assert_eq!(messages[1].generation_time_ms, Some(12.5));
 
             let summary = store
-                .get_thread(thread.id.clone())
+                .get_thread(thread.id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("thread should load")
                 .expect("thread should exist");
@@ -1567,6 +1755,7 @@ mod tests {
                     thread.id.clone(),
                     Some("Renamed".to_string()),
                     Some("".to_string()),
+                    &RecordScope::anonymous(),
                 )
                 .await
                 .expect("title should update")
@@ -1575,11 +1764,11 @@ mod tests {
             assert!(updated.system_prompt.is_none());
 
             assert!(store
-                .delete_thread(thread.id.clone())
+                .delete_thread(thread.id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("thread should delete"));
             assert!(store
-                .list_messages(thread.id)
+                .list_messages(thread.id, &RecordScope::anonymous())
                 .await
                 .expect("messages should list")
                 .is_empty());
@@ -1601,6 +1790,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    &RecordScope::anonymous(),
                 )
                 .await
                 .expect_err("missing thread should fail");
@@ -1616,7 +1806,12 @@ mod tests {
             let (_temp, store) = setup_store();
             let thread = store.create_thread(None, None).await.unwrap();
             let pending = store
-                .prepare_user_message(thread.id.clone(), "hello".into(), None)
+                .prepare_user_message(
+                    thread.id.clone(),
+                    "hello".into(),
+                    None,
+                    &RecordScope::anonymous(),
+                )
                 .await
                 .unwrap();
             for text in ["", " \n\t"] {
@@ -1633,12 +1828,12 @@ mod tests {
                     .await;
                 assert!(result.is_err());
                 assert!(store
-                    .list_messages(thread.id.clone())
+                    .list_messages(thread.id.clone(), &RecordScope::anonymous())
                     .await
                     .unwrap()
                     .is_empty());
                 assert!(store
-                    .get_thread(thread.id.clone())
+                    .get_thread(thread.id.clone(), &RecordScope::anonymous())
                     .await
                     .unwrap()
                     .unwrap()
@@ -1678,12 +1873,13 @@ mod tests {
                     thread.id.clone(),
                     "hello".to_string(),
                     Some(content_parts.clone()),
+                    &RecordScope::anonymous(),
                 )
                 .await
                 .expect("pending user should prepare");
 
             assert!(store
-                .list_messages(thread.id.clone())
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("messages should list before commit")
                 .is_empty());
@@ -1704,7 +1900,7 @@ mod tests {
             assert!(assistant.created_at > user.created_at);
 
             let messages = store
-                .list_messages(thread.id.clone())
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("messages should list after commit");
             assert_eq!(messages.len(), 2);
@@ -1714,7 +1910,7 @@ mod tests {
             assert_eq!(messages[1].tokens_generated, Some(7));
 
             let summary = store
-                .get_thread(thread.id)
+                .get_thread(thread.id, &RecordScope::anonymous())
                 .await
                 .expect("thread should load")
                 .expect("thread should exist");
@@ -1730,11 +1926,21 @@ mod tests {
         with_env_lock(async {
             let (_temp, store) = setup_store();
             let thread = store
-                .create_thread_with_system_prompt(None, None, Some("original prompt".to_string()))
+                .create_thread_with_system_prompt(
+                    None,
+                    None,
+                    Some("original prompt".to_string()),
+                    &TenantScope::anonymous(),
+                )
                 .await
                 .expect("thread should create");
             let first_pending = store
-                .prepare_user_message(thread.id.clone(), "first".to_string(), None)
+                .prepare_user_message(
+                    thread.id.clone(),
+                    "first".to_string(),
+                    None,
+                    &RecordScope::anonymous(),
+                )
                 .await
                 .expect("first pending user");
             let (_, first_assistant) = store
@@ -1753,7 +1959,12 @@ mod tests {
             // Simulate a wall-clock tie or rollback. Transactional ordering
             // must advance past the already committed assistant timestamp.
             let mut second_pending = store
-                .prepare_user_message(thread.id.clone(), "second".to_string(), None)
+                .prepare_user_message(
+                    thread.id.clone(),
+                    "second".to_string(),
+                    None,
+                    &RecordScope::anonymous(),
+                )
                 .await
                 .expect("second pending user");
             second_pending.created_at = first_assistant.created_at;
@@ -1773,7 +1984,7 @@ mod tests {
             assert!(second_user.created_at > first_assistant.created_at);
             assert!(second_assistant.created_at > second_user.created_at);
             let messages = store
-                .list_messages(thread.id.clone())
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("messages");
             assert_eq!(
@@ -1784,7 +1995,7 @@ mod tests {
                 vec![true, true, true]
             );
             let summary = store
-                .get_thread(thread.id)
+                .get_thread(thread.id, &RecordScope::anonymous())
                 .await
                 .expect("thread lookup")
                 .expect("thread exists");
@@ -1799,11 +2010,21 @@ mod tests {
         with_env_lock(async {
             let (_temp, store) = setup_store();
             let thread = store
-                .create_thread_with_system_prompt(None, None, Some("original prompt".to_string()))
+                .create_thread_with_system_prompt(
+                    None,
+                    None,
+                    Some("original prompt".to_string()),
+                    &TenantScope::anonymous(),
+                )
                 .await
                 .expect("thread should create");
             let pending = store
-                .prepare_user_message(thread.id.clone(), "hello".to_string(), None)
+                .prepare_user_message(
+                    thread.id.clone(),
+                    "hello".to_string(),
+                    None,
+                    &RecordScope::anonymous(),
+                )
                 .await
                 .expect("pending user");
 
@@ -1821,12 +2042,12 @@ mod tests {
                 .expect_err("overflowing token metadata should fail the transaction");
 
             assert!(store
-                .list_messages(thread.id.clone())
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
                 .await
                 .expect("messages")
                 .is_empty());
             let summary = store
-                .get_thread(thread.id)
+                .get_thread(thread.id, &RecordScope::anonymous())
                 .await
                 .expect("thread lookup")
                 .expect("thread exists");
@@ -1847,7 +2068,7 @@ mod tests {
         with_env_lock(async {
             let (_temp, store) = setup_store();
             let thread = store
-                .create_thread_with_system_prompt(None, None, None)
+                .create_thread_with_system_prompt(None, None, None, &TenantScope::anonymous())
                 .await
                 .expect("thread should create");
 
@@ -1877,7 +2098,12 @@ mod tests {
             const TURNS: usize = 100;
             for turn in 0..TURNS {
                 let pending = store
-                    .prepare_user_message(thread.id.clone(), format!("question {turn}"), None)
+                    .prepare_user_message(
+                        thread.id.clone(),
+                        format!("question {turn}"),
+                        None,
+                        &RecordScope::anonymous(),
+                    )
                     .await
                     .expect("pending user");
                 store
@@ -1902,11 +2128,203 @@ mod tests {
             );
             assert_eq!(
                 store
-                    .list_messages(thread.id)
+                    .list_messages(thread.id, &RecordScope::anonymous())
                     .await
                     .expect("messages")
                     .len(),
                 TURNS * 2
+            );
+            clear_env();
+        })
+        .await;
+    }
+
+    /// A thread and its messages are its tenant's: another tenant neither
+    /// lists, counts, finds nor changes them, while every-tenant access (an
+    /// admin's) reaches them, and what it writes stays the owner's.
+    #[tokio::test]
+    async fn threads_and_messages_stay_in_their_tenants_scope() {
+        with_env_lock(async {
+            let (_temp, store) = setup_store();
+            let (a, b) = (TenantScope::for_tenant("a"), TenantScope::for_tenant("b"));
+            let (in_a, in_b) = (RecordScope::Tenant(a.clone()), RecordScope::Tenant(b));
+            let thread = store
+                .create_thread_with_system_prompt(Some("Secret plans".into()), None, None, &a)
+                .await
+                .unwrap();
+            let pending = store
+                .prepare_user_message(thread.id.clone(), "Secret question".into(), None, &in_a)
+                .await
+                .unwrap();
+            let (user, reply) = store
+                .commit_turn(ChatTurn {
+                    user_message: pending.clone(),
+                    assistant_content: "Secret answer".into(),
+                    model_id: "Qwen3.5-0.8B".into(),
+                    tokens_generated: Some(2),
+                    generation_time_ms: Some(1.0),
+                    reasoning_ms: None,
+                    finish_reason: Some("stop".into()),
+                    system_prompt_update: None,
+                    placement: TurnPlacement::Append,
+                    scope: in_a.clone(),
+                })
+                .await
+                .unwrap();
+
+            for search in [None, Some("Secret".to_string())] {
+                let page = store
+                    .list_threads_page(
+                        ChatThreadListQuery {
+                            search,
+                            ..ChatThreadListQuery::default()
+                        },
+                        &in_b,
+                    )
+                    .await
+                    .unwrap();
+                assert!(page.threads.is_empty());
+                assert_eq!(page.total_count, 0);
+            }
+            assert!(store
+                .get_thread(thread.id.clone(), &in_b)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(store
+                .list_messages(thread.id.clone(), &in_b)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(store
+                .update_thread_settings(thread.id.clone(), Some("Mine".into()), None, &in_b)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(store
+                .set_generated_title(thread.id.clone(), "Mine".into(), &in_b)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(!store
+                .delete_message(thread.id.clone(), reply.id.clone(), &in_b)
+                .await
+                .unwrap());
+            assert!(!store.delete_thread(thread.id.clone(), &in_b).await.unwrap());
+            let not_found = |err: anyhow::Error| StoreError::find(&err).is_some();
+            assert!(store
+                .prepare_user_message(thread.id.clone(), "Mine".into(), None, &in_b)
+                .await
+                .is_err_and(not_found));
+            assert!(store
+                .append_message(
+                    thread.id.clone(),
+                    "user".into(),
+                    "Mine".into(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &in_b,
+                )
+                .await
+                .is_err_and(not_found));
+            // A turn whose thread is not in its scope is not stored, even
+            // with the owner's prepared message.
+            assert!(store
+                .commit_turn(ChatTurn {
+                    scope: in_b.clone(),
+                    ..retried_turn(user.clone(), "Replaced")
+                })
+                .await
+                .is_err_and(not_found));
+
+            let owned = store
+                .get_thread(thread.id.clone(), &in_a)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owned.title, "Secret plans");
+            let messages = store.list_messages(thread.id.clone(), &in_a).await.unwrap();
+            assert_eq!(
+                messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                [user.id.as_str(), reply.id.as_str()]
+            );
+
+            // Every-tenant access reaches the thread; a message it appends
+            // is the thread owner's, not the anonymous scope's.
+            assert!(store
+                .get_thread(thread.id.clone(), &RecordScope::All)
+                .await
+                .unwrap()
+                .is_some());
+            store
+                .append_message(
+                    thread.id.clone(),
+                    "user".into(),
+                    "From an admin".into(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &RecordScope::All,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .list_messages(thread.id.clone(), &in_a)
+                    .await
+                    .unwrap()
+                    .len(),
+                3
+            );
+            assert!(store
+                .list_messages(thread.id.clone(), &RecordScope::anonymous())
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(store
+                .list_threads_page(ChatThreadListQuery::default(), &RecordScope::anonymous())
+                .await
+                .unwrap()
+                .threads
+                .is_empty());
+            assert!(store.delete_thread(thread.id.clone(), &in_a).await.unwrap());
+            clear_env();
+        })
+        .await;
+    }
+
+    /// Deleting a voice session's threads takes only those in scope.
+    #[tokio::test]
+    async fn voice_threads_are_deleted_only_in_scope() {
+        with_env_lock(async {
+            let (_temp, store) = setup_store();
+            let a = TenantScope::for_tenant("a");
+            let thread = store
+                .create_voice_thread("voice-session-1".into(), None, &a)
+                .await
+                .unwrap();
+            let in_b = RecordScope::Tenant(TenantScope::for_tenant("b"));
+            assert_eq!(
+                store
+                    .delete_voice_threads("voice-session-1".into(), &in_b)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert!(store
+                .get_thread(thread.id.clone(), &RecordScope::Tenant(a.clone()))
+                .await
+                .unwrap()
+                .is_some());
+            assert_eq!(
+                store
+                    .delete_voice_threads("voice-session-1".into(), &RecordScope::Tenant(a))
+                    .await
+                    .unwrap(),
+                1
             );
             clear_env();
         })

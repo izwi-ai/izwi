@@ -4,7 +4,7 @@ use crate::voice_defaults::{
 use crate::{current_timestamp_millis, raw, write_transaction_options};
 use anyhow::Context;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Migrator;
 
@@ -54,6 +54,10 @@ impl Schema {
                 (17, "uploaded and server-written files"),
                 (18, "batches and their finished lines"),
                 (19, "transcription transcript style"),
+                (20, "durable tenant scopes as digests"),
+                (21, "record tenant scopes"),
+                (22, "principals of deferred work"),
+                (23, "record expiry and tenant operations"),
             ],
             Self::Fleet => &[
                 (1, "fleet coordination"),
@@ -252,6 +256,36 @@ async fn apply_migration<C: ConnectionTrait>(
         (Schema::App, 19) => {
             ensure_column(db, &TRANSCRIPTION_STYLE_COLUMN).await?;
         }
+        (Schema::App, 20) => {
+            rekey_durable_tenant_scopes(db).await?;
+        }
+        (Schema::App, 21) => {
+            for table in RECORD_TENANT_SCOPE_TABLES {
+                ensure_column(db, &record_tenant_scope_column(table)).await?;
+            }
+            ensure_column(db, &SAVED_VOICE_SHARED_COLUMN).await?;
+            // Rows that already name their tenant keep it.
+            repair_record_tenant_scopes(db).await?;
+            for statement in RECORD_TENANT_SCOPE_INDEXES {
+                db.execute_unprepared(&dialect_ddl(backend, statement))
+                    .await?;
+            }
+        }
+        (Schema::App, 22) => {
+            for column in DEFERRED_WORK_PRINCIPAL_COLUMNS {
+                ensure_column(db, column).await?;
+            }
+        }
+        (Schema::App, 23) => {
+            for table in RECORD_TENANT_SCOPE_TABLES {
+                ensure_column(db, &record_expiry_column(table)).await?;
+                db.execute_unprepared(&record_expiry_index(table)).await?;
+            }
+            for statement in TENANT_OPERATIONS_SCHEMA {
+                db.execute_unprepared(&dialect_ddl(backend, statement))
+                    .await?;
+            }
+        }
         (Schema::App, 13) => {
             if backend == DbBackend::Postgres {
                 db.execute_unprepared(SAVED_VOICE_TRANSCRIPT_OPTIONAL)
@@ -294,10 +328,15 @@ pub fn dialect_ddl(backend: DbBackend, sql: &str) -> String {
     match backend {
         DbBackend::Sqlite => sql.to_string(),
         DbBackend::Postgres => {
-            let sql = sql.replace(
-                "ON saved_voices(name COLLATE NOCASE)",
-                "ON saved_voices(LOWER(name))",
-            );
+            let sql = sql
+                .replace(
+                    "ON saved_voices(name COLLATE NOCASE)",
+                    "ON saved_voices(LOWER(name))",
+                )
+                .replace(
+                    "ON saved_voices(tenant_scope, name COLLATE NOCASE)",
+                    "ON saved_voices(tenant_scope, LOWER(name))",
+                );
             let sql = replace_word(&sql, "COLLATE NOCASE", "");
             let sql = replace_word(&sql, "INTEGER", "BIGINT");
             replace_word(&sql, "REAL", "DOUBLE PRECISION")
@@ -1023,6 +1062,355 @@ const QUOTA_USAGE_BACKFILL: &[&str] = &[
     "INSERT INTO runtime_quota_usage (quota_kind, scope, used) SELECT 'provider_write', tenant_scope, COUNT(*) FROM provider_write_reservations WHERE 1 = 1 GROUP BY tenant_scope ON CONFLICT (quota_kind, scope) DO NOTHING",
     "INSERT INTO runtime_quota_usage (quota_kind, scope, used) SELECT 'provider_write', '', COUNT(*) FROM provider_write_reservations WHERE 1 = 1 ON CONFLICT (quota_kind, scope) DO NOTHING",
 ];
+
+/// Migration 20: durable idempotency keys and their per-tenant counts move
+/// from the readable principal namespace (`tenant:<id>`,
+/// `principal:local-anonymous`) to the digest every other durable store keys
+/// a tenant by ([`izwi_hooks::TenantScope`]). Only values with a `:` change,
+/// so running it again changes nothing. Where two old scopes name one tenant
+/// (its direct scope and a gateway's nested one) and both hold the same key,
+/// the row already moved wins; the counts are recounted from the rows.
+async fn rekey_durable_tenant_scopes<C: ConnectionTrait>(db: &C) -> anyhow::Result<()> {
+    let rows = db
+        .query_all_raw(raw::statement(
+            db,
+            "SELECT DISTINCT tenant_scope FROM durable_idempotency_keys_v2 WHERE tenant_scope LIKE ?1",
+            vec!["%:%".into()],
+        )?)
+        .await?;
+    for row in rows {
+        let old: String = row.try_get("", "tenant_scope")?;
+        let new = rekeyed_tenant_scope(&old);
+        db.execute_raw(raw::statement(
+            db,
+            "UPDATE durable_idempotency_keys_v2 SET tenant_scope = ?1 WHERE tenant_scope = ?2 \
+             AND NOT EXISTS (SELECT 1 FROM durable_idempotency_keys_v2 AS kept \
+             WHERE kept.tenant_scope = ?1 AND kept.operation = durable_idempotency_keys_v2.operation \
+             AND kept.idempotency_key = durable_idempotency_keys_v2.idempotency_key)",
+            vec![new.as_str().into(), old.as_str().into()],
+        )?)
+        .await?;
+        db.execute_raw(raw::statement(
+            db,
+            "DELETE FROM durable_idempotency_keys_v2 WHERE tenant_scope = ?1",
+            vec![old.as_str().into()],
+        )?)
+        .await?;
+    }
+    db.execute_unprepared(
+        "DELETE FROM runtime_quota_usage WHERE quota_kind = 'durable_idempotency'",
+    )
+    .await?;
+    for statement in &QUOTA_USAGE_BACKFILL[..2] {
+        db.execute_unprepared(statement).await?;
+    }
+    Ok(())
+}
+
+/// Migration 21: every table of first-party records gains the scope of the
+/// tenant that owns each row ([`izwi_hooks::TenantScope`]). Rows written
+/// before records had an owner belong to the local anonymous principal, so a
+/// single-user install keeps seeing all of them.
+pub const RECORD_TENANT_SCOPE_TABLES: &[&str] = &[
+    "chat_threads",
+    "chat_messages",
+    "voice_profiles",
+    "voice_sessions",
+    "voice_turns",
+    "voice_observations",
+    "onboarding_state",
+    "transcription_records",
+    "diarization_records",
+    "speech_history_records",
+    "saved_voices",
+    "voice_consents",
+    "studio_projects",
+    "studio_project_segments",
+    "studio_project_folders",
+    "studio_project_meta",
+    "studio_project_pronunciations",
+    "studio_project_snapshots",
+    "studio_project_render_jobs",
+    "media_assets",
+    "text_assets",
+    "runtime_jobs",
+];
+
+fn record_tenant_scope_column(table: &'static str) -> CompatibilityColumn {
+    CompatibilityColumn {
+        table,
+        column: "tenant_scope",
+        definition: "TEXT NOT NULL DEFAULT 'anonymous'",
+    }
+}
+
+/// Migration 21: an operator's voice every tenant may use.
+const SAVED_VOICE_SHARED_COLUMN: CompatibilityColumn = CompatibilityColumn {
+    table: "saved_voices",
+    column: "shared",
+    definition: "INTEGER NOT NULL DEFAULT 0",
+};
+
+/// Migration 22: who created work that runs later (`{id, tenant_id,
+/// roles}` as JSON), so what it uses is reported for them. Rows written
+/// before it have none.
+const DEFERRED_WORK_PRINCIPAL_COLUMNS: &[CompatibilityColumn] = &[
+    CompatibilityColumn {
+        table: "api_batches",
+        column: "principal_json",
+        definition: "TEXT",
+    },
+    CompatibilityColumn {
+        table: "studio_project_render_jobs",
+        column: "principal_json",
+        definition: "TEXT",
+    },
+];
+
+/// Migration 23: when a record expires, as epoch milliseconds; `NULL`
+/// (every row before it, and every row the data governance hook gives no
+/// retention days) never expires.
+fn record_expiry_column(table: &'static str) -> CompatibilityColumn {
+    CompatibilityColumn {
+        table,
+        column: "expires_at",
+        definition: "INTEGER NULL",
+    }
+}
+
+/// Migration 23: the retention sweep finds expired rows without scanning
+/// the rows that never expire.
+fn record_expiry_index(table: &str) -> String {
+    format!(
+        "CREATE INDEX IF NOT EXISTS idx_{table}_expires_at ON {table}(expires_at) WHERE expires_at IS NOT NULL"
+    )
+}
+
+/// Migration 23: an admin's purge, export or reassignment of one tenant's
+/// records, which a worker runs family by family under a lease
+/// (`owner_node_id` until `lease_expires_at`). `counts_json` holds each
+/// family's progress, saved after every batch, so a crash resumes where it
+/// stopped. An export's archive (`archive_key`, a media object) and the
+/// operation expire at `expires_at`. Its own table rather than a durable job
+/// kind: an older binary fails to map a job kind it does not know.
+const TENANT_OPERATIONS_SCHEMA: &[&str] = &[
+    r#"
+    CREATE TABLE IF NOT EXISTS tenant_operations (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        tenant_scope TEXT NOT NULL,
+        target_scope TEXT NULL,
+        tenant_id TEXT NULL,
+        families_json TEXT NOT NULL,
+        dry_run INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        counts_json TEXT NOT NULL DEFAULT '{}',
+        archive_key TEXT NULL,
+        error TEXT NULL,
+        requested_by_json TEXT NULL,
+        owner_node_id TEXT NULL,
+        lease_expires_at INTEGER NULL,
+        cancel_requested_at INTEGER NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        finished_at INTEGER NULL,
+        expires_at INTEGER NULL
+    );
+    "#,
+    "CREATE INDEX IF NOT EXISTS idx_tenant_operations_status ON tenant_operations(status, created_at);",
+    "CREATE INDEX IF NOT EXISTS idx_tenant_operations_tenant ON tenant_operations(tenant_scope, kind, status);",
+    "CREATE INDEX IF NOT EXISTS idx_tenant_operations_expires_at ON tenant_operations(expires_at) WHERE expires_at IS NOT NULL;",
+];
+
+/// Migration 21: lists filter by tenant first, in the order each lists in;
+/// child rows are found through their parent and need the scope only to be
+/// purged. A saved voice's name is unique within its tenant, and a tenant
+/// has one voice profile and one onboarding state.
+const RECORD_TENANT_SCOPE_INDEXES: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_chat_threads_tenant_updated ON chat_threads(tenant_scope, updated_at DESC, created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_tenant ON chat_messages(tenant_scope);",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_profiles_tenant ON voice_profiles(tenant_scope);",
+    "CREATE INDEX IF NOT EXISTS idx_voice_sessions_tenant_updated ON voice_sessions(tenant_scope, updated_at DESC, created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_voice_turns_tenant ON voice_turns(tenant_scope);",
+    "CREATE INDEX IF NOT EXISTS idx_voice_observations_tenant ON voice_observations(tenant_scope);",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_onboarding_state_tenant ON onboarding_state(tenant_scope);",
+    "CREATE INDEX IF NOT EXISTS idx_transcription_records_tenant_created ON transcription_records(tenant_scope, created_at DESC, id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_diarization_records_tenant_created ON diarization_records(tenant_scope, created_at DESC, id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_speech_history_tenant_route_created ON speech_history_records(tenant_scope, route_kind, created_at DESC, id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_saved_voices_tenant_updated ON saved_voices(tenant_scope, updated_at DESC, created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_saved_voices_shared ON saved_voices(shared, updated_at DESC);",
+    "DROP INDEX IF EXISTS idx_saved_voices_name_nocase;",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_voices_tenant_name_nocase ON saved_voices(tenant_scope, name COLLATE NOCASE);",
+    "CREATE INDEX IF NOT EXISTS idx_voice_consents_tenant_created ON voice_consents(tenant_scope, created_at DESC, id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_studio_projects_tenant_updated ON studio_projects(tenant_scope, updated_at DESC, id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_studio_project_segments_tenant ON studio_project_segments(tenant_scope);",
+    "CREATE INDEX IF NOT EXISTS idx_studio_project_folders_tenant ON studio_project_folders(tenant_scope, parent_id, sort_order);",
+    "CREATE INDEX IF NOT EXISTS idx_studio_project_meta_tenant ON studio_project_meta(tenant_scope);",
+    "CREATE INDEX IF NOT EXISTS idx_studio_project_pronunciations_tenant ON studio_project_pronunciations(tenant_scope);",
+    "CREATE INDEX IF NOT EXISTS idx_studio_project_snapshots_tenant ON studio_project_snapshots(tenant_scope);",
+    "CREATE INDEX IF NOT EXISTS idx_studio_project_render_jobs_tenant ON studio_project_render_jobs(tenant_scope, status, created_at);",
+    "CREATE INDEX IF NOT EXISTS idx_media_assets_tenant_created ON media_assets(tenant_scope, created_at DESC, id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_text_assets_tenant_created ON text_assets(tenant_scope, created_at DESC, id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_runtime_jobs_tenant ON runtime_jobs(tenant_scope, created_at DESC);",
+];
+
+/// Rows a tenant-scope repair moved out of `anonymous`, by table.
+pub type RecordTenantScopeRepair = BTreeMap<&'static str, u64>;
+
+/// Give each row still in `anonymous` the tenant it already names, and
+/// count the rows each table moved. Durable jobs take the tenant their
+/// request's `tenant_key` names (or a speech job's admission tenant),
+/// artifacts the tenant in their metadata, and the speech records,
+/// transcriptions, text and input media a durable job wrote take that
+/// job's. A value that is not a scope leaves its row with the local
+/// principal, so one malformed row fails nothing. Only `anonymous` rows
+/// change, so running it again moves nothing.
+///
+/// Migration 21 runs it once, when it adds the column. A node of an earlier
+/// release that writes to the same database afterwards stores every row in
+/// `anonymous`; run it again (`POST /v1/admin/tenant-scopes/repair`) to
+/// place the rows such a node wrote that name their tenant.
+pub async fn repair_record_tenant_scopes<C: ConnectionTrait>(
+    db: &C,
+) -> anyhow::Result<RecordTenantScopeRepair> {
+    use izwi_hooks::{TenantScope, ANONYMOUS_TENANT_SCOPE};
+
+    let mut moved = RecordTenantScopeRepair::new();
+    moved.insert("runtime_jobs", 0);
+    for (table, _) in RECORD_TENANT_SCOPE_BACKFILL {
+        moved.insert(*table, 0);
+    }
+
+    // Durable jobs: `request_json.tenant_key` (32 bytes) or the admission
+    // tenant of a speech job.
+    let jobs = db
+        .query_all_raw(raw::statement(
+            db,
+            "SELECT id, request_json, admission_tenant FROM runtime_jobs WHERE tenant_scope = ?1",
+            vec![ANONYMOUS_TENANT_SCOPE.into()],
+        )?)
+        .await?;
+    for job in jobs {
+        let id: String = job.try_get("", "id")?;
+        let request: Option<String> = job.try_get("", "request_json").ok();
+        let admission: Option<String> = job.try_get("", "admission_tenant").ok().flatten();
+        let scope = request
+            .as_deref()
+            .and_then(tenant_key_scope)
+            .or_else(|| admission.as_deref().and_then(TenantScope::parse));
+        if let Some(scope) = scope.filter(|scope| !scope.is_anonymous()) {
+            let result = db
+                .execute_raw(raw::statement(
+                    db,
+                    "UPDATE runtime_jobs SET tenant_scope = ?1 WHERE id = ?2 AND tenant_scope = ?3",
+                    vec![
+                        scope.as_str().into(),
+                        id.into(),
+                        ANONYMOUS_TENANT_SCOPE.into(),
+                    ],
+                )?)
+                .await?;
+            *moved.entry("runtime_jobs").or_default() += result.rows_affected();
+        }
+    }
+
+    // Artifacts: `metadata_json.artifact_store.tenant_id`.
+    let artifacts = db
+        .query_all_raw(raw::statement(
+            db,
+            "SELECT id, metadata_json FROM media_assets WHERE asset_kind = ?1 AND tenant_scope = ?2",
+            vec!["opaque_artifact".into(), ANONYMOUS_TENANT_SCOPE.into()],
+        )?)
+        .await?;
+    for artifact in artifacts {
+        let id: String = artifact.try_get("", "id")?;
+        let metadata: Option<String> = artifact.try_get("", "metadata_json").ok();
+        let scope = metadata.as_deref().and_then(|metadata| {
+            let value: serde_json::Value = serde_json::from_str(metadata).ok()?;
+            TenantScope::parse(value.pointer("/artifact_store/tenant_id")?.as_str()?)
+        });
+        if let Some(scope) = scope.filter(|scope| !scope.is_anonymous()) {
+            let result = db
+                .execute_raw(raw::statement(
+                    db,
+                    "UPDATE media_assets SET tenant_scope = ?1 WHERE id = ?2 AND tenant_scope = ?3",
+                    vec![
+                        scope.as_str().into(),
+                        id.into(),
+                        ANONYMOUS_TENANT_SCOPE.into(),
+                    ],
+                )?)
+                .await?;
+            *moved.entry("media_assets").or_default() += result.rows_affected();
+        }
+    }
+
+    for (table, statement) in RECORD_TENANT_SCOPE_BACKFILL {
+        let result = db.execute_unprepared(statement).await?;
+        *moved.entry(*table).or_default() += result.rows_affected();
+    }
+    Ok(moved)
+}
+
+/// The scope a durable request's `tenant_key` (32 bytes, as a JSON array or
+/// hex string) names; `None` when it names none.
+fn tenant_key_scope(request_json: &str) -> Option<izwi_hooks::TenantScope> {
+    let request: serde_json::Value = serde_json::from_str(request_json).ok()?;
+    let key = request.get("tenant_key")?;
+    if let Some(hex_key) = key.as_str() {
+        return izwi_hooks::TenantScope::parse(hex_key);
+    }
+    let bytes = key
+        .as_array()?
+        .iter()
+        .map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+        .collect::<Option<Vec<u8>>>()?;
+    let key: [u8; 32] = bytes.try_into().ok()?;
+    Some(izwi_hooks::TenantScope::from_key(Some(key)))
+}
+
+/// Migration 21: speech records with artifact audio, and what a durable job
+/// wrote, take the tenant those already name; each with the table it moves.
+const RECORD_TENANT_SCOPE_BACKFILL: &[(&str, &str)] = &[
+    (
+        "speech_history_records",
+        "UPDATE speech_history_records SET tenant_scope = audio_artifact_tenant WHERE tenant_scope = 'anonymous' AND audio_artifact_tenant IS NOT NULL AND audio_artifact_tenant <> '' AND audio_artifact_tenant <> 'anonymous' AND LENGTH(audio_artifact_tenant) = 64",
+    ),
+    (
+        "speech_history_records",
+        "UPDATE speech_history_records SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.route_record_id = speech_history_records.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.route_record_id = speech_history_records.id AND jobs.tenant_scope <> 'anonymous')",
+    ),
+    (
+        "transcription_records",
+        "UPDATE transcription_records SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.route_record_id = transcription_records.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.route_record_id = transcription_records.id AND jobs.tenant_scope <> 'anonymous')",
+    ),
+    (
+        "text_assets",
+        "UPDATE text_assets SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.input_text_asset_id = text_assets.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.input_text_asset_id = text_assets.id AND jobs.tenant_scope <> 'anonymous')",
+    ),
+    (
+        "media_assets",
+        "UPDATE media_assets SET tenant_scope = (SELECT MIN(jobs.tenant_scope) FROM runtime_jobs AS jobs WHERE jobs.input_media_asset_id = media_assets.id AND jobs.tenant_scope <> 'anonymous') WHERE tenant_scope = 'anonymous' AND EXISTS (SELECT 1 FROM runtime_jobs AS jobs WHERE jobs.input_media_asset_id = media_assets.id AND jobs.tenant_scope <> 'anonymous')",
+    ),
+];
+
+/// The digest scope of a readable one. A gateway's nested scope
+/// (`tenant:<upstream>/gateway:<digest>`) already embeds the digest the
+/// tenant now has.
+fn rekeyed_tenant_scope(old: &str) -> String {
+    if old == "principal:local-anonymous" {
+        return izwi_hooks::ANONYMOUS_TENANT_SCOPE.to_string();
+    }
+    if let Some(embedded) = old
+        .rsplit_once("/gateway:")
+        .and_then(|(_, digest)| izwi_hooks::TenantScope::parse(digest))
+    {
+        return embedded.as_str().to_string();
+    }
+    izwi_hooks::TenantScope::for_namespace(old)
+        .as_str()
+        .to_string()
+}
 
 /// Migration 3: pending artifact cleanup intents are counted in
 /// `runtime_quota_usage` from now on; seed the counts from the intents that
@@ -1975,6 +2363,27 @@ pub(crate) fn postgres_schema_sql() -> String {
     }
     // Migration 19.
     push(&add_column(&TRANSCRIPTION_STYLE_COLUMN));
+    // Migration 20 only re-keys rows; an empty schema has none.
+    // Migration 21.
+    for table in RECORD_TENANT_SCOPE_TABLES {
+        push(&add_column(&record_tenant_scope_column(table)));
+    }
+    push(&add_column(&SAVED_VOICE_SHARED_COLUMN));
+    for statement in RECORD_TENANT_SCOPE_INDEXES {
+        push(statement);
+    }
+    // Migration 22.
+    for column in DEFERRED_WORK_PRINCIPAL_COLUMNS {
+        push(&add_column(column));
+    }
+    // Migration 23.
+    for table in RECORD_TENANT_SCOPE_TABLES {
+        push(&add_column(&record_expiry_column(table)));
+        push(&record_expiry_index(table));
+    }
+    for statement in TENANT_OPERATIONS_SCHEMA {
+        push(statement);
+    }
     push(SCHEMA_MIGRATIONS_DDL);
     for (version, name) in Schema::App.migrations() {
         push(&format!(
@@ -2241,6 +2650,378 @@ mod tests {
                 .await
                 .unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn a_database_at_migration_19_moves_idempotency_keys_to_digest_scopes() {
+        let database = TestDatabase::new().await;
+        let store = database.database();
+        let db = store.connection().await.expect("connection");
+        let acme = izwi_hooks::TenantScope::for_tenant("acme");
+        let nested = format!("tenant:principal:local-anonymous/gateway:{acme}");
+        for (scope, key) in [
+            ("principal:local-anonymous", "local"),
+            ("tenant:acme", "direct"),
+            (nested.as_str(), "relayed"),
+            // The same key reached the server directly and through the
+            // gateway: one row survives.
+            (nested.as_str(), "direct"),
+            (acme.as_str(), "already-moved"),
+            ("principal:ops", "ops"),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO durable_idempotency_keys_v2 (tenant_scope, operation, \
+                 idempotency_key, created_at, updated_at, expires_at, digest_version, \
+                 request_digest, state, reservation_token) VALUES ('{scope}', 'speech', \
+                 '{key}', 1, 1, 9999999999999, 1, 'digest', 'committed', 'token')"
+            ))
+            .await
+            .expect("legacy idempotency row inserts");
+        }
+        db.execute_unprepared(
+            "INSERT INTO runtime_quota_usage (quota_kind, scope, used) VALUES \
+             ('durable_idempotency', 'tenant:acme', 1), \
+             ('provider_write', 'tenant:acme', 7) \
+             ON CONFLICT (quota_kind, scope) DO NOTHING",
+        )
+        .await
+        .expect("legacy counts insert");
+
+        for _ in 0..2 {
+            db.execute_unprepared(
+                "DELETE FROM schema_migrations WHERE component = 'app' AND version = 20",
+            )
+            .await
+            .expect("version row deletes");
+            Migrator::up(db).await.expect("the database upgrades");
+
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT COUNT(*) FROM durable_idempotency_keys_v2 WHERE tenant_scope LIKE '%:%'"
+                )
+                .await,
+                0,
+                "no readable scope is left"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT COUNT(*) FROM durable_idempotency_keys_v2 WHERE tenant_scope = 'anonymous'"
+                )
+                .await,
+                1
+            );
+            assert_eq!(
+                count(
+                    db,
+                    &format!(
+                        "SELECT COUNT(*) FROM durable_idempotency_keys_v2 WHERE tenant_scope = '{acme}'"
+                    )
+                )
+                .await,
+                3,
+                "the direct, relayed and already-moved keys share the tenant's scope"
+            );
+            let ops = izwi_hooks::TenantScope::for_namespace("principal:ops");
+            assert_eq!(
+                count(
+                    db,
+                    &format!(
+                        "SELECT COUNT(*) FROM durable_idempotency_keys_v2 WHERE tenant_scope = '{ops}'"
+                    )
+                )
+                .await,
+                1
+            );
+            assert_eq!(
+                count(
+                    db,
+                    &format!(
+                        "SELECT used FROM runtime_quota_usage WHERE quota_kind = 'durable_idempotency' AND scope = '{acme}'"
+                    )
+                )
+                .await,
+                3,
+                "counts are recounted from the rows"
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT used FROM runtime_quota_usage WHERE quota_kind = 'durable_idempotency' AND scope = ''"
+                )
+                .await,
+                5
+            );
+            assert_eq!(
+                count(
+                    db,
+                    "SELECT used FROM runtime_quota_usage WHERE quota_kind = 'provider_write' AND scope = 'tenant:acme'"
+                )
+                .await,
+                7,
+                "other quota kinds are left alone"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_at_migration_20_gives_every_record_a_tenant_scope() {
+        let database = TestDatabase::new().await;
+        let store = database.database();
+        let db = store.connection().await.expect("connection");
+        let acme = izwi_hooks::TenantScope::for_tenant("acme");
+        let key: Vec<u8> = acme.key().expect("digest").to_vec();
+        // Undo migration 21 as an existing database would have it: no scope
+        // columns and the global voice name index.
+        for statement in RECORD_TENANT_SCOPE_INDEXES {
+            if let Some(name) = statement
+                .strip_prefix("CREATE INDEX IF NOT EXISTS ")
+                .or_else(|| statement.strip_prefix("CREATE UNIQUE INDEX IF NOT EXISTS "))
+                .and_then(|rest| rest.split_whitespace().next())
+            {
+                db.execute_unprepared(&format!("DROP INDEX IF EXISTS {name}"))
+                    .await
+                    .expect("index drops");
+            }
+        }
+        for table in RECORD_TENANT_SCOPE_TABLES {
+            db.execute_unprepared(&format!("ALTER TABLE {table} DROP COLUMN tenant_scope"))
+                .await
+                .expect("column drops");
+        }
+        db.execute_unprepared("ALTER TABLE saved_voices DROP COLUMN shared")
+            .await
+            .expect("column drops");
+        db.execute_unprepared(&dialect_ddl(
+            db.get_database_backend(),
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_voices_name_nocase ON saved_voices(name COLLATE NOCASE);",
+        ))
+        .await
+        .expect("global name index");
+        // Rows from before records had an owner: a chat thread, a durable TTS
+        // job of tenant acme with its speech record and input text, and an
+        // artifact acme stored.
+        for statement in [
+            "INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES ('thread-1', 'Old chat', 1, 1)".to_string(),
+            "INSERT INTO text_assets (id, created_at, updated_at, raw_text, normalized_text, character_count) VALUES ('text-1', 1, 1, 'hello', 'hello', 5)".to_string(),
+            "INSERT INTO speech_history_records (id, created_at, route_kind, input_text, generation_time_ms, audio_mime_type, audio_storage_path) VALUES ('speech-1', 1, 'text_to_speech', 'hello', 1.0, 'audio/wav', '')".to_string(),
+            format!(
+                "INSERT INTO runtime_jobs (id, created_at, updated_at, job_kind, status, route_record_kind, route_record_id, input_text_asset_id, request_json) VALUES ('job-1', 1, 1, 'tts_speech', 'completed', 'speech_history', 'speech-1', 'text-1', '{{\"tenant_key\":{key:?}}}')"
+            ),
+            format!(
+                "INSERT INTO media_assets (id, created_at, updated_at, asset_kind, storage_namespace, storage_key, content_type, size_bytes, metadata_json) VALUES ('asset-1', 1, 1, 'opaque_artifact', 'artifact_store_v1', 'k/1', 'application/octet-stream', 1, '{{\"artifact_store\":{{\"tenant_id\":\"{acme}\"}}}}')"
+            ),
+            "INSERT INTO media_assets (id, created_at, updated_at, asset_kind, storage_namespace, storage_key, content_type, size_bytes, metadata_json) VALUES ('asset-2', 1, 1, 'opaque_artifact', 'artifact_store_v1', 'k/2', 'application/octet-stream', 1, 'not json')".to_string(),
+        ] {
+            db.execute_unprepared(&statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        db.execute_unprepared(
+            "DELETE FROM schema_migrations WHERE component = 'app' AND version = 21",
+        )
+        .await
+        .expect("version row deletes");
+
+        Migrator::up(db).await.expect("the database upgrades");
+
+        let scope_of = |table: &str, id: &str| {
+            format!("SELECT COUNT(*) FROM {table} WHERE id = '{id}' AND tenant_scope = '{acme}'")
+        };
+        assert_eq!(
+            count(
+                db,
+                "SELECT COUNT(*) FROM chat_threads WHERE tenant_scope = 'anonymous'"
+            )
+            .await,
+            1,
+            "a record from before owners belongs to the local principal"
+        );
+        assert_eq!(
+            count(
+                db,
+                "SELECT COUNT(*) FROM voice_profiles WHERE tenant_scope = 'anonymous'"
+            )
+            .await,
+            1,
+            "the seeded voice profile is the local principal's"
+        );
+        for (table, id) in [
+            ("runtime_jobs", "job-1"),
+            ("speech_history_records", "speech-1"),
+            ("text_assets", "text-1"),
+            ("media_assets", "asset-1"),
+        ] {
+            assert_eq!(
+                count(db, &scope_of(table, id)).await,
+                1,
+                "{table} keeps acme"
+            );
+        }
+        assert_eq!(
+            count(db, "SELECT COUNT(*) FROM media_assets WHERE id = 'asset-2' AND tenant_scope = 'anonymous'").await,
+            1,
+            "a malformed row stays with the local principal"
+        );
+
+        // A name is unique within a tenant only, ignoring case.
+        let voice = |id: &str, scope: &str, name: &str| {
+            format!(
+                "INSERT INTO saved_voices (id, created_at, updated_at, name, reference_text, audio_mime_type, audio_storage_path, tenant_scope) VALUES ('{id}', 1, 1, '{name}', 't', 'audio/wav', 'p-{id}', '{scope}')"
+            )
+        };
+        db.execute_unprepared(&voice("v1", "anonymous", "Narrator"))
+            .await
+            .expect("first voice");
+        db.execute_unprepared(&voice("v2", acme.as_str(), "Narrator"))
+            .await
+            .expect("another tenant may reuse a name");
+        assert!(db
+            .execute_unprepared(&voice("v3", acme.as_str(), "narrator"))
+            .await
+            .is_err());
+    }
+
+    /// Migration 23 gives every record table a nullable `expires_at` (rows
+    /// from before never expire) and adds `tenant_operations`; a second run
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_database_at_migration_22_gains_record_expiry_and_tenant_operations() {
+        let database = TestDatabase::new().await;
+        let store = database.database();
+        let db = store.connection().await.expect("connection");
+        for table in RECORD_TENANT_SCOPE_TABLES {
+            db.execute_unprepared(&format!("DROP INDEX IF EXISTS idx_{table}_expires_at"))
+                .await
+                .expect("index drops");
+            db.execute_unprepared(&format!("ALTER TABLE {table} DROP COLUMN expires_at"))
+                .await
+                .expect("column drops");
+        }
+        db.execute_unprepared("DROP TABLE tenant_operations")
+            .await
+            .expect("table drops");
+        db.execute_unprepared(
+            "INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES ('thread-1', 'Old chat', 1, 1)",
+        )
+        .await
+        .expect("an older record");
+        db.execute_unprepared(
+            "DELETE FROM schema_migrations WHERE component = 'app' AND version = 23",
+        )
+        .await
+        .expect("version row deletes");
+
+        Migrator::up(db).await.expect("the database upgrades");
+        Migrator::up(db)
+            .await
+            .expect("a second run changes nothing");
+
+        for table in RECORD_TENANT_SCOPE_TABLES {
+            assert!(
+                table_has_column(db, table, "expires_at").await.unwrap(),
+                "{table} has expires_at"
+            );
+        }
+        assert_eq!(
+            count(
+                db,
+                "SELECT COUNT(*) FROM chat_threads WHERE id = 'thread-1' AND expires_at IS NULL"
+            )
+            .await,
+            1,
+            "a record from before never expires"
+        );
+        assert!(has_table(db, "tenant_operations").await);
+        db.execute_unprepared(
+            "INSERT INTO tenant_operations (id, kind, tenant_scope, families_json, status, created_at, updated_at) VALUES ('op-1', 'purge', 'anonymous', '[]', 'queued', 1, 1)",
+        )
+        .await
+        .expect("an operation");
+        assert_eq!(
+            count(
+                db,
+                "SELECT COUNT(*) FROM tenant_operations WHERE id = 'op-1' AND dry_run = 0 AND counts_json = '{}'"
+            )
+            .await,
+            1
+        );
+    }
+
+    /// A node of an earlier release on a migrated database stores every row
+    /// in `anonymous`. The repair gives the rows that name their tenant that
+    /// tenant, counts them per table, leaves the rest with the local
+    /// principal, and moves nothing when it runs again.
+    #[tokio::test]
+    async fn the_tenant_scope_repair_places_rows_an_older_node_wrote() {
+        let database = TestDatabase::new().await;
+        let store = database.database();
+        let db = store.connection().await.expect("connection");
+        let acme = izwi_hooks::TenantScope::for_tenant("acme");
+        let key: Vec<u8> = acme.key().expect("digest").to_vec();
+        // acme's durable TTS job with its speech record and input text, its
+        // ASR job with its transcription and input media, and an artifact
+        // it stored; a job and a chat thread of the local principal's.
+        for statement in [
+            "INSERT INTO text_assets (id, created_at, updated_at, raw_text, normalized_text, character_count) VALUES ('text-1', 1, 1, 'hello', 'hello', 5)".to_string(),
+            "INSERT INTO speech_history_records (id, created_at, route_kind, input_text, generation_time_ms, audio_mime_type, audio_storage_path) VALUES ('speech-1', 1, 'text_to_speech', 'hello', 1.0, 'audio/wav', '')".to_string(),
+            "INSERT INTO transcription_records (id, created_at, processing_time_ms, audio_mime_type, audio_storage_path, transcription) VALUES ('transcript-1', 1, 1.0, 'audio/wav', 'uploads/t.wav', 'hello')".to_string(),
+            "INSERT INTO media_assets (id, created_at, updated_at, asset_kind, storage_namespace, storage_key, content_type, size_bytes) VALUES ('input-1', 1, 1, 'original', 'media', 'k/in', 'audio/wav', 1)".to_string(),
+            format!(
+                "INSERT INTO runtime_jobs (id, created_at, updated_at, job_kind, status, route_record_kind, route_record_id, input_text_asset_id, request_json) VALUES ('job-1', 1, 1, 'tts_speech', 'completed', 'text_to_speech', 'speech-1', 'text-1', '{{\"tenant_key\":{key:?}}}')"
+            ),
+            format!(
+                "INSERT INTO runtime_jobs (id, created_at, updated_at, job_kind, status, route_record_kind, route_record_id, input_media_asset_id, request_json) VALUES ('job-2', 1, 1, 'asr_transcription', 'completed', 'transcription', 'transcript-1', 'input-1', '{{\"tenant_key\":{key:?}}}')"
+            ),
+            format!(
+                "INSERT INTO media_assets (id, created_at, updated_at, asset_kind, storage_namespace, storage_key, content_type, size_bytes, metadata_json) VALUES ('artifact-1', 1, 1, 'opaque_artifact', 'artifact_store_v1', 'k/1', 'application/octet-stream', 1, '{{\"artifact_store\":{{\"tenant_id\":\"{acme}\"}}}}')"
+            ),
+            "INSERT INTO runtime_jobs (id, created_at, updated_at, job_kind, status, request_json) VALUES ('job-3', 1, 1, 'tts_speech', 'completed', '{\"tenant_key\":null}')".to_string(),
+            "INSERT INTO chat_threads (id, title, created_at, updated_at) VALUES ('thread-1', 'Chat', 1, 1)".to_string(),
+        ] {
+            db.execute_unprepared(&statement)
+                .await
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+
+        let moved = repair_record_tenant_scopes(db).await.expect("repair");
+        assert_eq!(
+            moved,
+            RecordTenantScopeRepair::from([
+                ("media_assets", 2),
+                ("runtime_jobs", 2),
+                ("speech_history_records", 1),
+                ("text_assets", 1),
+                ("transcription_records", 1),
+            ])
+        );
+        for (table, id) in [
+            ("runtime_jobs", "job-1"),
+            ("runtime_jobs", "job-2"),
+            ("speech_history_records", "speech-1"),
+            ("transcription_records", "transcript-1"),
+            ("text_assets", "text-1"),
+            ("media_assets", "input-1"),
+            ("media_assets", "artifact-1"),
+        ] {
+            let sql = format!(
+                "SELECT COUNT(*) FROM {table} WHERE id = '{id}' AND tenant_scope = '{acme}'"
+            );
+            assert_eq!(count(db, &sql).await, 1, "{table} {id} is acme's");
+        }
+        for (table, id) in [("runtime_jobs", "job-3"), ("chat_threads", "thread-1")] {
+            let sql = format!(
+                "SELECT COUNT(*) FROM {table} WHERE id = '{id}' AND tenant_scope = 'anonymous'"
+            );
+            assert_eq!(count(db, &sql).await, 1, "{table} {id} stays local");
+        }
+
+        let again = repair_record_tenant_scopes(db)
+            .await
+            .expect("second repair");
+        assert!(again.values().all(|moved| *moved == 0), "{again:?}");
+        assert_eq!(again.len(), moved.len(), "every table is reported");
     }
 
     #[tokio::test]

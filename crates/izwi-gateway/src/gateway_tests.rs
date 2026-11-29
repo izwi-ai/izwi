@@ -3,7 +3,7 @@ use axum::{body::Body, http::Request};
 use futures::StreamExt;
 use izwi_hooks::{
     AuthorizationDecision, AuthorizationRequest, EnterpriseAction, HookError, HookResult,
-    PolicyEngine, QuotaDecision, QuotaLimiter, QuotaRequest,
+    PolicyEngine, QuotaDecision, QuotaLimiter, QuotaRequest, ResourceDescriptor,
 };
 use izwi_model_catalog::ModelVariant;
 use izwi_serving_client::{WorkerClient, WorkerClientConfig};
@@ -1042,7 +1042,9 @@ async fn realtime_relay_forwards_a_cancel_while_the_client_is_not_reading() {
 
     let model = ModelVariant::Qwen354BGguf;
     let alias = ModelAlias::new(model.dir_name()).expect("static model alias");
-    let (state, _chat_worker) = registry_gateway_state(model).await;
+    let (mut state, _chat_worker) = registry_gateway_state(model).await;
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    state.enterprise_hooks = recorder.hooks();
     // A long synthesis that outruns any socket buffer, and a worker that
     // queues frames rather than dropping a slow gateway, so only a cancel
     // can end the session early.
@@ -1153,6 +1155,19 @@ async fn realtime_relay_forwards_a_cancel_while_the_client_is_not_reading() {
         "the cancel must reach the worker while the client is not reading"
     );
     drop(ws);
+    // The session ran on a gateway worker, so the gateway commits it, once,
+    // when the relay ends.
+    let usage = recorder.quota_usage_where(|_| true).await;
+    assert_eq!(usage.metadata["route_class"], "speech_stream");
+    assert_eq!(usage.metadata["model"], model.dir_name());
+    let duration: u64 = usage.metadata["duration_ms"].parse().unwrap();
+    assert!(duration >= 3_000, "duration_ms {duration}");
+    assert_eq!(
+        usage.principal.as_ref().unwrap().tenant_id.as_deref(),
+        Some("test-tenant")
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(recorder.quota_usages().len(), 1);
     server.abort();
 }
 
@@ -1840,7 +1855,9 @@ async fn gateway_metrics_require_their_own_key_and_have_fixed_redacted_cardinali
     assert!(body.contains("izwi_gateway_active_requests 0"));
     assert!(body.contains("izwi_gateway_active_tenant_work 0"));
     assert!(body.contains("izwi_gateway_auth_rejections_total 2"));
-    assert_eq!(body.matches("# TYPE ").count(), 23);
+    assert!(body.contains("izwi_quota_commit_dropped_total "));
+    assert!(body.contains("izwi_gateway_tenant_limits_fallbacks_total 0"));
+    assert_eq!(body.matches("# TYPE ").count(), 25);
     // Labels are the gateway's own fixed vocabulary, never caller text.
     let samples = izwi_prometheus::parse_exposition(&body).expect("valid exposition");
     for sample in &samples {
@@ -2559,7 +2576,10 @@ async fn gateway_quota_hook_receives_server_identity_and_effective_output_units(
     assert_eq!(principal.tenant_id.as_deref(), Some("test-tenant"));
     assert_eq!(
         captured.resource,
-        ResourceDescriptor::http_route(CHAT_COMPLETIONS_RESOURCE)
+        ResourceDescriptor::inference(
+            ModelVariant::Qwen354BGguf.dir_name(),
+            Some("test-tenant".to_string())
+        )
     );
     assert_eq!(captured.estimated_units, Some(16));
     let body = axum::body::to_bytes(response.into_body(), 4096)
@@ -2711,7 +2731,180 @@ async fn completed_chat_commits_its_usage_to_the_quota_hook() {
             usage.metadata.get("model").map(String::as_str),
             Some(ModelVariant::Qwen354BGguf.dir_name())
         );
+        assert_eq!(usage.metadata["route_class"], "chat");
+        assert_eq!(usage.metadata["outcome"], "completed");
+        assert_eq!(usage.metadata["units_kind"], "tokens");
+        assert!(!usage.metadata["correlation_id"].is_empty());
+        assert_eq!(
+            usage.resource.kind,
+            izwi_hooks::ResourceKind::InferenceRequest
+        );
+        assert_eq!(
+            usage.resource.model_id.as_deref(),
+            Some(ModelVariant::Qwen354BGguf.dir_name())
+        );
+        assert_eq!(usage.resource.tenant_id.as_deref(), Some("test-tenant"));
     }
+}
+
+/// A gateway on one worker running `script`, with the recording hooks.
+async fn recorded_gateway(
+    script: WorkerScript,
+) -> (Router, izwi_hooks::recording::RecordingHooks, TestWorker) {
+    let model = ModelVariant::Qwen354BGguf;
+    let worker_config = TestWorkerConfig {
+        public_model: ModelAlias::new(model.dir_name()).expect("static model alias"),
+        script,
+        cancellation_delay: Duration::from_millis(20),
+        ..TestWorkerConfig::default()
+    };
+    let credentials = worker_config.credentials.clone();
+    let worker = TestWorker::spawn(worker_config)
+        .await
+        .expect("test worker should bind");
+    let dispatcher = single_worker_dispatcher(model, &worker.endpoint(), credentials).await;
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    let state = GatewayState::new(dispatcher, recorder.hooks(), test_perimeter(), 2, 4);
+    state.lifecycle.mark_ready();
+    (
+        create_gateway_router(state, &GatewayServeConfig::default()),
+        recorder,
+        worker,
+    )
+}
+
+#[tokio::test]
+async fn a_chat_stream_the_client_leaves_commits_cancelled_usage_once() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::Hang).await;
+    let response = send(
+        app,
+        chat_request(json!({
+            "model": ModelVariant::Qwen354BGguf.dir_name(),
+            "messages": [{"role": "user", "content": "leaving early"}],
+            "max_tokens": 8,
+            "stream": true
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+
+    let usage = recorder.quota_usage_where(|_| true).await;
+    assert_eq!(usage.metadata["outcome"], "cancelled");
+    assert_eq!(usage.metadata["route_class"], "chat");
+    assert_eq!(usage.estimated_units, Some(8));
+    assert_eq!(
+        usage.principal.as_ref().unwrap().tenant_id.as_deref(),
+        Some("test-tenant")
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(recorder.quota_usages().len(), 1, "one commit per request");
+
+    // The quota hook was asked first, naming the model and route class.
+    let asked = recorder.quota_requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].metadata["route_class"], "chat");
+    assert_eq!(
+        asked[0].metadata["model"],
+        ModelVariant::Qwen354BGguf.dir_name()
+    );
+    assert_eq!(asked[0].metadata["units_kind"], "tokens");
+    assert_eq!(asked[0].estimated_units, Some(8));
+}
+
+/// Every chat completion is put to the policy hook twice: once as the
+/// request (`Inference` on the route, its admission) and once as the model
+/// it asks for (`InferenceModel`), never as a second admission.
+#[tokio::test]
+async fn a_chat_completion_passes_one_model_check_besides_its_admission() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::Complete).await;
+    let response = send(app, valid_chat_request(8)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
+
+    let admissions = recorder.authorizations_of(&EnterpriseAction::Inference);
+    assert_eq!(admissions.len(), 1, "one admission");
+    assert_eq!(
+        admissions[0].resource.kind,
+        izwi_hooks::ResourceKind::HttpRoute
+    );
+    let checks = recorder.authorizations_of(&EnterpriseAction::InferenceModel);
+    assert_eq!(checks.len(), 1, "one model check");
+    let check = &checks[0];
+    assert_eq!(check.principal.id, "test-gateway-principal");
+    assert_eq!(
+        check.resource,
+        ResourceDescriptor::inference(
+            ModelVariant::Qwen354BGguf.dir_name(),
+            Some("test-tenant".to_string())
+        )
+    );
+    assert_eq!(check.request, None);
+    assert_eq!(check.metadata["route_class"], "chat");
+    assert_eq!(check.metadata["route"], "/v1/chat/completions");
+    assert!(!check.metadata.contains_key("voice_kind"));
+    // The quota hook names the model too.
+    let asked = recorder.quota_requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].resource, check.resource);
+}
+
+#[tokio::test]
+async fn a_chat_model_the_policy_refuses_is_403_with_its_reason_and_audited() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::Hang).await;
+    recorder.deny_action(EnterpriseAction::InferenceModel);
+    let response = send(app, valid_chat_request(8)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("bounded body");
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["type"], "permission_denied_error");
+    assert_eq!(body["error"]["message"], "denied by the recording hooks");
+
+    let denied = recorder
+        .audit_where(|event| {
+            event.action == EnterpriseAction::InferenceModel
+                && event.outcome == izwi_hooks::AuditOutcome::Denied
+        })
+        .await;
+    assert_eq!(denied.category, izwi_hooks::AuditCategory::Inference);
+    assert_eq!(denied.metadata["reason"], "denied by the recording hooks");
+    assert_eq!(
+        denied.resource.and_then(|resource| resource.model_id),
+        Some(ModelVariant::Qwen354BGguf.dir_name().to_string())
+    );
+    // Nothing was charged: no quota question, no usage.
+    assert!(recorder.quota_requests().is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(recorder.quota_usages().is_empty());
+}
+
+#[tokio::test]
+async fn a_model_check_the_policy_cannot_answer_is_503() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::Hang).await;
+    recorder.fail_action(EnterpriseAction::InferenceModel);
+    let response = send(app, valid_chat_request(8)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("bounded body");
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "policy_unavailable");
+    assert!(recorder.quota_requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_chat_the_worker_loses_commits_failed_usage_once() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::LoseAfterAccept).await;
+    let response = send(app, valid_chat_request(32)).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
+    let usage = recorder.quota_usage_where(|_| true).await;
+    assert_eq!(usage.metadata["outcome"], "failed");
+    assert_eq!((usage.input_units, usage.output_units), (0, 0));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(recorder.quota_usages().len(), 1, "one commit per request");
 }
 
 #[tokio::test]
@@ -2772,7 +2965,10 @@ async fn local_tenant_rate_limit_runs_only_after_validated_chat_input() {
     .await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
-        state.rate_quota.check(tenant_key).unwrap(),
+        state
+            .rate_quota
+            .check(tenant_key, state.rate_quota.default_limits())
+            .unwrap(),
         GatewayRateDecision::Allowed,
         "invalid input must not spend a rate token"
     );
@@ -3740,4 +3936,776 @@ async fn files_batches_and_jobs_pass_through_with_shared_state() {
     ] {
         assert!(paths.contains_key(served), "{served}");
     }
+}
+
+/// An auth provider that maps bearer tokens to principals and records what
+/// it was shown.
+struct TokenAuth {
+    principals: BTreeMap<String, izwi_hooks::Principal>,
+    seen: Mutex<Vec<izwi_hooks::RequestEnvelope>>,
+}
+
+impl TokenAuth {
+    fn new(principals: &[(&str, izwi_hooks::Principal)]) -> Arc<Self> {
+        Arc::new(Self {
+            principals: principals
+                .iter()
+                .map(|(token, principal)| (token.to_string(), principal.clone()))
+                .collect(),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl izwi_hooks::AuthProvider for TokenAuth {
+    async fn authenticate(
+        &self,
+        request: &izwi_hooks::RequestEnvelope,
+    ) -> HookResult<izwi_hooks::Principal> {
+        self.seen.lock().unwrap().push(request.clone());
+        let token = request
+            .headers
+            .iter()
+            .find(|header| header.name == "authorization")
+            .and_then(|header| header.value.strip_prefix("Bearer "))
+            .ok_or_else(|| HookError::Denied("missing bearer token".into()))?;
+        self.principals
+            .get(token)
+            .cloned()
+            .ok_or_else(|| HookError::Denied("invalid bearer token".into()))
+    }
+}
+
+fn hook_principal(id: &str, tenant: &str, roles: &[&str]) -> izwi_hooks::Principal {
+    izwi_hooks::Principal {
+        id: id.into(),
+        display_name: None,
+        tenant_id: Some(tenant.into()),
+        roles: roles.iter().map(|role| role.to_string()).collect(),
+        attributes: Default::default(),
+    }
+}
+
+fn hooks_with_auth(auth: Arc<TokenAuth>) -> EnterpriseHooks {
+    let mut hooks = EnterpriseHooks::noop();
+    hooks.auth = auth;
+    hooks
+}
+
+#[tokio::test]
+async fn a_runtime_key_from_the_auth_hook_is_admitted_under_its_tenant() {
+    let auth = TokenAuth::new(&[
+        (
+            "izwi_acme_1",
+            hook_principal("key-acme-1", "acme", &["inference"]),
+        ),
+        (
+            "izwi_acme_2",
+            hook_principal("key-acme-2", "acme", &["inference"]),
+        ),
+        (
+            "izwi_globex",
+            hook_principal("key-globex", "globex", &["inference"]),
+        ),
+    ]);
+    let state = unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth))
+        .with_rate_quota_config(GatewayRateQuotaConfig::new(1, 1, 4).unwrap());
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+
+    let first = send_raw(app.clone(), chat_request_with_bearer("izwi_acme_1", 4)).await;
+    assert!(
+        !matches!(
+            first.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        ),
+        "a key the auth hook knows passes the gateway, got {}",
+        first.status()
+    );
+    // Another key of the same tenant spends the same bucket; another tenant
+    // has its own.
+    let same_tenant = send_raw(app.clone(), chat_request_with_bearer("izwi_acme_2", 4)).await;
+    assert_eq!(same_tenant.status(), StatusCode::TOO_MANY_REQUESTS);
+    let other_tenant = send_raw(app, chat_request_with_bearer("izwi_globex", 4)).await;
+    assert_ne!(other_tenant.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn the_auth_hook_sees_the_credential_and_acting_tenant_but_no_forged_identity() {
+    let auth = TokenAuth::new(&[(
+        "izwi_service",
+        hook_principal("svc", "acme", &["inference"]),
+    )]);
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth.clone()));
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+    let mut request = chat_request_with_bearer("izwi_service", 4);
+    for (name, value) in [
+        ("x-izwi-tenant", "acme"),
+        ("x-tenant-id", "forged"),
+        ("x-roles", "admin"),
+        ("x-izwi-gateway-tenant", "forged"),
+    ] {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let _ = send_raw(app, request).await;
+
+    let seen = auth.seen.lock().unwrap();
+    let names: Vec<&str> = seen[0].headers.iter().map(|h| h.name.as_str()).collect();
+    assert!(names.contains(&"authorization"), "{names:?}");
+    assert!(names.contains(&"x-izwi-tenant"), "{names:?}");
+    for forged in ["x-tenant-id", "x-roles", "x-izwi-gateway-tenant"] {
+        assert!(
+            !names.contains(&forged),
+            "{forged} reached the hook: {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn perimeter_keys_never_reach_the_auth_hook() {
+    let auth = TokenAuth::new(&[]);
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth.clone()));
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+    let response = send_raw(app, chat_request_with_bearer(TEST_API_KEY, 4)).await;
+    assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(auth.calls(), 0);
+}
+
+#[tokio::test]
+async fn an_unknown_key_is_refused_with_401_and_a_hook_principal_needs_the_inference_role() {
+    let auth = TokenAuth::new(&[(
+        "izwi_reader",
+        hook_principal("reader", "acme", &["admin:read"]),
+    )]);
+    let state = unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth));
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+
+    let unknown = send_raw(app.clone(), chat_request_with_bearer("izwi_unknown", 4)).await;
+    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unknown
+            .headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer realm=\"izwi-gateway\"")
+    );
+    let reader = send_raw(app, chat_request_with_bearer("izwi_reader", 4)).await;
+    assert_eq!(reader.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_hook_principal_may_not_claim_the_perimeter_tenant() {
+    let auth = TokenAuth::new(&[(
+        "izwi_test_tenant",
+        hook_principal("impostor", "test-tenant", &["inference"]),
+    )]);
+    let state = unreachable_gateway_state_with_hooks(test_perimeter(), hooks_with_auth(auth));
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+    let response = send_raw(app, chat_request_with_bearer("izwi_test_tenant", 4)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn relays_vouch_for_the_caller_with_a_signed_identity() {
+    use crate::app::audio_proxy::AudioUpstreams;
+    use crate::gateway_identity::{verify, GatewayIdentityKey};
+    use axum::http::{HeaderMap, Method, Uri};
+
+    let key = GatewayIdentityKey::new(&[42; 32]).unwrap();
+    // A stand-in izwi-server that trusts the key and answers with the
+    // tenant the signed identity names.
+    let verifying = key.clone();
+    let upstream_app = Router::new().fallback(
+        move |method: Method, uri: Uri, headers: HeaderMap| {
+            let verifying = verifying.clone();
+            async move {
+                let path = uri
+                    .path_and_query()
+                    .map(|path| path.as_str().to_string())
+                    .unwrap_or_default();
+                let verified = verify(&[verifying], method.as_str(), &path, &headers);
+                axum::Json(json!({
+                    "tenant": verified.clone().ok().flatten().and_then(|principal| principal.tenant_id),
+                    "refused": verified.is_err(),
+                }))
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, upstream_app).await });
+
+    let body = |response: Response| async move {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let signing = create_gateway_router(
+        unreachable_gateway_state(test_perimeter()).with_audio_upstreams(
+            AudioUpstreams::new(vec![upstream.clone()], None, true, 2)
+                .unwrap()
+                .with_identity_key(Some(key)),
+        ),
+        &GatewayServeConfig::default(),
+    );
+    let answer = body(send(signing, get("/v1/files?limit=5")).await).await;
+    assert_eq!(answer["tenant"], "test-tenant", "{answer}");
+    assert_eq!(answer["refused"], false);
+
+    // A gateway without a key vouches for nobody.
+    let unsigned = create_gateway_router(
+        unreachable_gateway_state(test_perimeter())
+            .with_audio_upstreams(AudioUpstreams::new(vec![upstream], None, true, 2).unwrap()),
+        &GatewayServeConfig::default(),
+    );
+    let answer = body(send(unsigned, get("/v1/files")).await).await;
+    assert_eq!(answer["tenant"], serde_json::Value::Null, "{answer}");
+}
+
+/// A relayed speech response holds the request's global admission permit and
+/// its tenant lease until the streamed body has been sent whole, or the
+/// client has gone: a tenant at its concurrent-work limit is refused while
+/// its first body still streams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audio_relay_holds_admission_until_the_body_ends() {
+    use crate::app::audio_proxy::AudioUpstreams;
+
+    // A stand-in izwi-server whose body stalls after its first chunk until
+    // the gate opens.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let speech = {
+        let gate = gate.clone();
+        move || {
+            let gate = gate.clone();
+            async move {
+                let body = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"first"));
+                    if let Ok(permit) = gate.acquire().await {
+                        permit.forget();
+                    }
+                    yield Ok(bytes::Bytes::from_static(b"second"));
+                };
+                ([("content-type", "audio/mpeg")], Body::from_stream(body)).into_response()
+            }
+        }
+    };
+    let upstream_app = Router::new().route("/v1/audio/speech", axum::routing::post(speech));
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+
+    let (state, _worker) = registry_gateway_state(ModelVariant::Qwen354BGguf).await;
+    let state = state
+        .with_tenant_concurrency_config(
+            GatewayTenantConcurrencyConfig::new(1, 4).expect("test tenant limit"),
+        )
+        .with_audio_upstreams(
+            AudioUpstreams::new(
+                vec![format!("http://127.0.0.1:{upstream_port}")],
+                None,
+                false,
+                2,
+            )
+            .unwrap(),
+        );
+    let total_permits = state.request_admission.available_permits();
+    let app = create_gateway_router(state.clone(), &GatewayServeConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::new();
+    let speak = || {
+        client
+            .post(format!("http://127.0.0.1:{port}/v1/audio/speech"))
+            .bearer_auth(TEST_API_KEY)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"Kokoro-82M","input":"hi"}"#)
+            .send()
+    };
+    let released = || async {
+        for _ in 0..200 {
+            if state.request_admission.available_permits() == total_permits
+                && state.tenant_concurrency.active_owned_work() == 0
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    };
+
+    // The response head is back and the body is still streaming.
+    let mut first = speak().await.unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.chunk().await.unwrap().unwrap().as_ref(), b"first");
+    assert_eq!(
+        state.request_admission.available_permits(),
+        total_permits - 1,
+        "the global permit is held while the body streams"
+    );
+    assert_eq!(state.tenant_concurrency.active_owned_work(), 1);
+    let refused = speak().await.unwrap();
+    assert_eq!(
+        refused.status(),
+        429,
+        "the tenant's one lease is held while the body streams"
+    );
+
+    // The body ends: both are released and the tenant is admitted again.
+    gate.add_permits(1);
+    assert_eq!(first.chunk().await.unwrap().unwrap().as_ref(), b"second");
+    assert!(first.chunk().await.unwrap().is_none());
+    assert!(released().await, "admission is released when the body ends");
+
+    // A client that goes away mid-body releases them too.
+    let abandoned = speak().await.unwrap();
+    assert_eq!(abandoned.status(), 200);
+    assert_eq!(state.tenant_concurrency.active_owned_work(), 1);
+    drop(abandoned);
+    assert!(
+        released().await,
+        "admission is released when the client drops the body"
+    );
+    gate.add_permits(8);
+    let again = speak().await.unwrap();
+    assert_eq!(again.status(), 200);
+    assert_eq!(again.text().await.unwrap(), "firstsecond");
+}
+
+/// A relayed session socket takes one tenant lease, not two: a tenant
+/// limited to one concurrent piece of work can open a speech stream or a
+/// realtime session, is refused a second while it is open, and is admitted
+/// again once it closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relayed_sockets_take_one_tenant_lease() {
+    use crate::app::audio_proxy::AudioUpstreams;
+    use crate::app::openai_realtime_proxy::OpenAiRealtimeUpstreams;
+    use axum::extract::ws::{Message as AxumMessage, WebSocketUpgrade};
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest, http::HeaderValue, Error as WsError,
+    };
+
+    let socket = |upgrade: WebSocketUpgrade| async move {
+        upgrade.on_upgrade(|mut socket| async move {
+            let _ = socket.send(AxumMessage::Text("open".into())).await;
+            while let Some(Ok(_)) = socket.next().await {}
+        })
+    };
+    let upstream_app = Router::new()
+        .route("/v1/realtime", axum::routing::get(socket))
+        .route("/v1/realtime/media-stream", axum::routing::get(socket))
+        .route("/v1/audio/speech/stream", axum::routing::get(socket));
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!(
+        "http://127.0.0.1:{}",
+        upstream_listener.local_addr().unwrap().port()
+    );
+    tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+
+    let (state, _worker) = registry_gateway_state(ModelVariant::Qwen354BGguf).await;
+    let state = state
+        .with_tenant_concurrency_config(
+            GatewayTenantConcurrencyConfig::new(1, 4).expect("test tenant limit"),
+        )
+        .with_audio_upstreams(AudioUpstreams::new(vec![upstream.clone()], None, false, 4).unwrap())
+        .with_openai_realtime(OpenAiRealtimeUpstreams::new(vec![upstream], None, 4).unwrap());
+    let total_permits = state.request_admission.available_permits();
+    let app = create_gateway_router(state.clone(), &GatewayServeConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let dial = |path: &'static str| async move {
+        let mut request = format!("ws://127.0.0.1:{port}{path}")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {TEST_API_KEY}")).unwrap(),
+        );
+        tokio_tungstenite::connect_async(request).await
+    };
+    for path in [
+        "/v1/audio/speech/stream",
+        "/v1/realtime",
+        "/v1/realtime/media-stream",
+    ] {
+        let (mut open, _) = dial(path)
+            .await
+            .unwrap_or_else(|error| panic!("{path}: one lease admits one session: {error}"));
+        let greeting = open.next().await.unwrap().unwrap();
+        assert_eq!(greeting.to_text().unwrap(), "open", "{path}");
+        assert_eq!(state.tenant_concurrency.active_owned_work(), 1, "{path}");
+        match dial(path).await {
+            Err(WsError::Http(response)) => assert_eq!(response.status(), 429, "{path}"),
+            other => panic!("{path}: a second session was not refused: {other:?}"),
+        }
+        open.close(None).await.unwrap();
+        drop(open);
+        let mut released = false;
+        for _ in 0..200 {
+            if state.tenant_concurrency.active_owned_work() == 0
+                && state.request_admission.available_permits() == total_permits
+            {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(released, "{path}: the lease is released with the session");
+    }
+}
+
+/// Hooks whose auth hook knows two keys of tenant `acme` and one of
+/// `globex`, with `recorder` as every other hook (the quota hook names the
+/// tenants' limits).
+fn tenant_limit_hooks(recorder: &izwi_hooks::recording::RecordingHooks) -> EnterpriseHooks {
+    let mut hooks = recorder.hooks();
+    hooks.auth = TokenAuth::new(&[
+        (
+            "izwi_acme",
+            hook_principal("key-acme", "acme", &["inference"]),
+        ),
+        (
+            "izwi_acme_2",
+            hook_principal("key-acme-2", "acme", &["inference"]),
+        ),
+        (
+            "izwi_globex",
+            hook_principal("key-globex", "globex", &["inference"]),
+        ),
+    ]);
+    hooks
+}
+
+fn request_limit(response: &Response) -> Option<String> {
+    response
+        .headers()
+        .get("x-ratelimit-limit-requests")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// The quota hook gives one tenant its own request rate: that tenant is
+/// limited by it, another keeps the gateway's default, the hook is asked
+/// once per tenant, and a partitioned fleet divides the override.
+#[tokio::test]
+async fn the_quota_hook_gives_a_tenant_its_own_request_rate() {
+    use crate::gateway_tenant_limits::GatewayTenantLimitsConfig;
+    use izwi_hooks::{TenantLimits, TenantScope};
+
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    recorder.set_tenant_limits(
+        TenantScope::for_tenant("acme"),
+        TenantLimits {
+            requests_per_minute: Some(6),
+            burst_requests: Some(1),
+            ..Default::default()
+        },
+    );
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), tenant_limit_hooks(&recorder))
+            .with_rate_quota_config(GatewayRateQuotaConfig::new(600, 64, 16).unwrap());
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+
+    let first = send_raw(app.clone(), chat_request_with_bearer("izwi_acme", 4)).await;
+    assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(request_limit(&first).as_deref(), Some("6"));
+    // Another key of the tenant shares its one-request burst.
+    let second = send_raw(app.clone(), chat_request_with_bearer("izwi_acme_2", 4)).await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(request_limit(&second).as_deref(), Some("6"));
+    for _ in 0..2 {
+        let other = send_raw(app.clone(), chat_request_with_bearer("izwi_globex", 4)).await;
+        assert_ne!(other.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(request_limit(&other).as_deref(), Some("600"));
+    }
+    let asked: Vec<TenantScope> = recorder
+        .tenant_limits_requests()
+        .into_iter()
+        .map(|request| request.tenant_scope)
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            TenantScope::for_tenant("acme"),
+            TenantScope::for_tenant("globex")
+        ],
+        "the hook is asked once per tenant, not per request"
+    );
+
+    // A gateway that is one of two in a partitioned fleet takes half.
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), tenant_limit_hooks(&recorder))
+            .with_tenant_limits_config(
+                GatewayTenantLimitsConfig::default()
+                    .with_partition(crate::FleetPartition::new(1, 2).ok()),
+            );
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+    let partitioned = send_raw(app, chat_request_with_bearer("izwi_acme", 4)).await;
+    assert_eq!(request_limit(&partitioned).as_deref(), Some("3"));
+}
+
+/// A new answer from the quota hook lands once the cached one is older than
+/// the TTL; when the hook then fails, the gateway keeps the last answer for
+/// a tenant it has seen and uses its defaults for one it has not, and counts
+/// both.
+#[tokio::test]
+async fn tenant_limits_follow_the_hook_after_the_ttl_and_survive_its_failure() {
+    use crate::gateway_tenant_limits::GatewayTenantLimitsConfig;
+    use izwi_hooks::{TenantLimits, TenantScope};
+
+    let rpm = |requests_per_minute| TenantLimits {
+        requests_per_minute: Some(requests_per_minute),
+        ..Default::default()
+    };
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    recorder.set_tenant_limits(TenantScope::for_tenant("acme"), rpm(6));
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), tenant_limit_hooks(&recorder))
+            .with_tenant_limits_config(
+                GatewayTenantLimitsConfig::default().with_ttl(Duration::from_millis(100)),
+            );
+    let app = create_gateway_router(state.clone(), &GatewayServeConfig::default());
+    let limit_of = |bearer: &'static str| {
+        let app = app.clone();
+        async move { request_limit(&send_raw(app, chat_request_with_bearer(bearer, 4)).await) }
+    };
+    let eventually = |bearer: &'static str, expected: &'static str| async move {
+        for _ in 0..100 {
+            if limit_of(bearer).await.as_deref() == Some(expected) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    };
+
+    assert_eq!(limit_of("izwi_acme").await.as_deref(), Some("6"));
+    recorder.set_tenant_limits(TenantScope::for_tenant("acme"), rpm(12));
+    assert_eq!(
+        limit_of("izwi_acme").await.as_deref(),
+        Some("6"),
+        "the cached answer holds within the TTL"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(eventually("izwi_acme", "12").await, "the change lands");
+
+    recorder.fail_tenant_limits();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(limit_of("izwi_acme").await.as_deref(), Some("12"));
+    for _ in 0..100 {
+        if state.tenant_limits.fallbacks() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        state.tenant_limits.fallbacks() > 0,
+        "the failure is counted"
+    );
+    assert_eq!(
+        limit_of("izwi_acme").await.as_deref(),
+        Some("12"),
+        "the last answer is kept"
+    );
+    let counted = state.tenant_limits.fallbacks();
+    assert_eq!(
+        limit_of("izwi_globex").await.as_deref(),
+        Some("600"),
+        "a tenant with no answer gets the defaults"
+    );
+    assert!(state.tenant_limits.fallbacks() > counted);
+}
+
+/// The quota hook gives one tenant more concurrent work than the default:
+/// with relayed audio holding its lease until the body ends, a tenant at
+/// the default of one is refused a second stream, while the other runs two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_quota_hook_gives_a_tenant_its_own_concurrency() {
+    use crate::app::audio_proxy::AudioUpstreams;
+    use izwi_hooks::{TenantLimits, TenantScope};
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let speech = {
+        let gate = gate.clone();
+        move || {
+            let gate = gate.clone();
+            async move {
+                let body = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"first"));
+                    if let Ok(permit) = gate.acquire().await {
+                        permit.forget();
+                    }
+                    yield Ok(bytes::Bytes::from_static(b"second"));
+                };
+                ([("content-type", "audio/mpeg")], Body::from_stream(body)).into_response()
+            }
+        }
+    };
+    let upstream_app = Router::new().route("/v1/audio/speech", axum::routing::post(speech));
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    recorder.set_tenant_limits(
+        TenantScope::for_tenant("globex"),
+        TenantLimits {
+            max_concurrent: Some(2),
+            ..Default::default()
+        },
+    );
+    let (mut state, _worker) = registry_gateway_state(ModelVariant::Qwen354BGguf).await;
+    state.enterprise_hooks = tenant_limit_hooks(&recorder);
+    let state = state
+        .with_tenant_concurrency_config(
+            GatewayTenantConcurrencyConfig::new(1, 4).expect("test tenant limit"),
+        )
+        .with_audio_upstreams(
+            AudioUpstreams::new(
+                vec![format!("http://127.0.0.1:{upstream_port}")],
+                None,
+                false,
+                4,
+            )
+            .unwrap(),
+        );
+    let app = create_gateway_router(state.clone(), &GatewayServeConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::new();
+    let speak = |bearer: &'static str| {
+        client
+            .post(format!("http://127.0.0.1:{port}/v1/audio/speech"))
+            .bearer_auth(bearer)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"Kokoro-82M","input":"hi"}"#)
+            .send()
+    };
+
+    let mut acme = speak("izwi_acme").await.unwrap();
+    assert_eq!(acme.status(), 200);
+    assert_eq!(acme.chunk().await.unwrap().unwrap().as_ref(), b"first");
+    assert_eq!(
+        speak("izwi_acme_2").await.unwrap().status(),
+        429,
+        "acme is held to the default of one"
+    );
+    let mut globex = Vec::new();
+    for _ in 0..2 {
+        let mut response = speak("izwi_globex").await.unwrap();
+        assert_eq!(response.status(), 200, "globex may run two");
+        assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"first");
+        globex.push(response);
+    }
+    assert_eq!(speak("izwi_globex").await.unwrap().status(), 429);
+    assert_eq!(state.tenant_concurrency.active_owned_work(), 3);
+
+    gate.add_permits(8);
+    assert_eq!(acme.chunk().await.unwrap().unwrap().as_ref(), b"second");
+    for mut response in globex {
+        assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"second");
+    }
+}
+
+/// With `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE` on, audio inference, batch
+/// creates, client-secret mints and realtime opens each spend a request
+/// unit of the tenant's rate, while file reads only check it; off, audio
+/// only checks it, as before.
+#[tokio::test]
+async fn every_inference_route_spends_a_request_when_rate_limited() {
+    use crate::app::audio_proxy::AudioUpstreams;
+    use crate::app::openai_realtime_proxy::OpenAiRealtimeUpstreams;
+
+    let upstream_app = Router::new()
+        .route(
+            "/v1/audio/speech",
+            axum::routing::post(|| async { "audio" }),
+        )
+        .route("/v1/files", axum::routing::get(|| async { "[]" }))
+        .route("/v1/batches", axum::routing::post(|| async { "{}" }))
+        .route(
+            "/v1/realtime/client_secrets",
+            axum::routing::post(|| async { "{}" }),
+        );
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!(
+        "http://127.0.0.1:{}",
+        upstream_listener.local_addr().unwrap().port()
+    );
+    tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+    let gateway = |all_inference: bool, burst: u32| {
+        let state = unreachable_gateway_state_sized(test_perimeter(), EnterpriseHooks::noop(), 8)
+            .with_rate_quota_config(GatewayRateQuotaConfig::new(1, burst, 16).unwrap())
+            .with_rate_limit_all_inference(all_inference)
+            .with_audio_upstreams(
+                AudioUpstreams::new(vec![upstream.clone()], None, true, 4).unwrap(),
+            )
+            .with_openai_realtime(
+                OpenAiRealtimeUpstreams::new(vec![upstream.clone()], None, 4).unwrap(),
+            );
+        create_gateway_router(state, &GatewayServeConfig::default())
+    };
+    let speech = || {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"model":"Kokoro-82M","input":"hi"}"#))
+            .unwrap()
+    };
+    // Each answer's body is read whole, so its tenant lease is released.
+    let status = |app: Router, request: Request<Body>| async move {
+        let response = send(app, request).await;
+        let status = response.status();
+        let _ = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+        status
+    };
+
+    let app = gateway(true, 3);
+    for _ in 0..3 {
+        assert_eq!(status(app.clone(), get("/v1/files")).await, StatusCode::OK);
+    }
+    assert_eq!(status(app.clone(), speech()).await, StatusCode::OK);
+    assert_eq!(
+        status(app.clone(), post("/v1/batches")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(app.clone(), post("/v1/realtime/client_secrets")).await,
+        StatusCode::OK
+    );
+    // The three spent the burst: a realtime open is refused before its
+    // upgrade, and a file read sees the empty bucket.
+    let open = send(app.clone(), get("/v1/realtime")).await;
+    assert_eq!(open.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(open.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(
+        status(app.clone(), get("/v1/files")).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let app = gateway(false, 1);
+    for _ in 0..3 {
+        assert_eq!(status(app.clone(), speech()).await, StatusCode::OK);
+    }
+    assert_ne!(
+        send(app, get("/v1/realtime")).await.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a realtime open is not rate limited by default"
+    );
 }

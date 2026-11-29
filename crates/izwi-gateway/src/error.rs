@@ -360,6 +360,25 @@ impl ApiError {
         Self::of(ErrorClass::Unavailable, msg)
     }
 
+    /// OpenAI `insufficient_quota`: the enterprise quota hook refused the
+    /// request. A `429` that waiting a few seconds does not fix, so its
+    /// response carries [`QuotaExhausted`] and no `Retry-After`.
+    pub fn insufficient_quota(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: msg.into(),
+            detail: Some(ApiErrorDetail {
+                param: None,
+                code: Some(INSUFFICIENT_QUOTA_CODE),
+            }),
+        }
+    }
+
+    /// Whether this is an [`Self::insufficient_quota`] refusal.
+    pub fn is_insufficient_quota(&self) -> bool {
+        self.detail.and_then(|detail| detail.code) == Some(INSUFFICIENT_QUOTA_CODE)
+    }
+
     /// OpenAI `model_not_found`: the requested model is not served here.
     pub fn model_not_found(msg: impl Into<String>) -> Self {
         Self::of(ErrorClass::ModelNotFound, msg)
@@ -436,10 +455,23 @@ impl ApiError {
     }
 }
 
+/// OpenAI's error code for a request the caller's quota does not allow.
+pub const INSUFFICIENT_QUOTA_CODE: &str = "insufficient_quota";
+
+/// Marks a `429` the quota hook answered: a layer that adds `Retry-After`
+/// to every `429` leaves this one alone, since a quota does not reset in
+/// seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaExhausted;
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = Json(self.openai_body());
+        let quota_exhausted = self.is_insufficient_quota();
         let mut response = (self.status, body).into_response();
+        if quota_exhausted {
+            response.extensions_mut().insert(QuotaExhausted);
+        }
         if self.status == StatusCode::SERVICE_UNAVAILABLE {
             response.headers_mut().insert(
                 header::RETRY_AFTER,
@@ -572,6 +604,26 @@ mod tests {
         assert!(ErrorClass::Unavailable.retryable());
         assert!(ErrorClass::RateLimited.retryable());
         assert!(!ErrorClass::Internal.retryable());
+    }
+
+    #[tokio::test]
+    async fn a_quota_refusal_is_insufficient_quota_without_retry_after() {
+        let error = ApiError::insufficient_quota("Monthly speech quota used up");
+        assert!(error.is_insufficient_quota());
+        assert!(!ApiError::too_many_requests("busy").is_insufficient_quota());
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().get(header::RETRY_AFTER).is_none());
+        assert_eq!(
+            response.extensions().get::<QuotaExhausted>(),
+            Some(&QuotaExhausted)
+        );
+        let body = body(response).await;
+        assert_eq!(body["error"]["code"], "insufficient_quota");
+        assert_eq!(body["error"]["message"], "Monthly speech quota used up");
+        assert_eq!(body["error"]["type"], "rate_limit_error");
+        let busy = ApiError::too_many_requests("busy").into_response();
+        assert!(busy.extensions().get::<QuotaExhausted>().is_none());
     }
 
     /// Worker rejections the gateway retries on another worker are exactly

@@ -1,6 +1,8 @@
 //! Runtime jobs: creation, lookup, manual retry and cancellation.
 
 use super::*;
+use crate::tenancy::RecordScope;
+use izwi_hooks::ANONYMOUS_TENANT_SCOPE;
 
 #[derive(Debug, Clone)]
 pub struct NewRuntimeJob {
@@ -33,16 +35,30 @@ pub(super) async fn get_job_with<C: ConnectionTrait>(db: &C, id: &str) -> anyhow
     row.as_ref().map(map_runtime_job).transpose()
 }
 
+/// The tenant a job stored under `stored` belongs to. Every node of this
+/// release stores the tenant its request names. A row an older node wrote
+/// on a shared database kept the column's default, `anonymous`, whatever
+/// its tenant, so an `anonymous` row is the tenant its request names
+/// (`anonymous` when it names none); a request key that does not parse
+/// belongs to nobody.
+fn job_owner(stored: &str, request: &serde_json::Value) -> Option<String> {
+    if stored != ANONYMOUS_TENANT_SCOPE {
+        return Some(stored.to_string());
+    }
+    request_tenant_scope(request).ok()
+}
+
 impl BatchRuntimeStore {
     pub async fn create_job(&self, input: NewRuntimeJob) -> anyhow::Result<RuntimeJob> {
         let db = self.db.connection().await?;
         let tx = db.begin_with_options(write_transaction_options()).await?;
+        // The job is the tenant's its request names, whatever its kind.
+        let tenant_scope = request_tenant_scope(&input.request_json)?;
         let admission_tenant = if input.job_kind == RuntimeJobKind::TtsSpeech {
-            let tenant = speech_admission_tenant(&input.request_json)?;
             if !is_terminal_job_status(input.status) {
-                self.check_tts_admission(&tx, &tenant).await?;
+                self.check_tts_admission(&tx, &tenant_scope).await?;
             }
-            Some(tenant)
+            Some(tenant_scope.clone())
         } else {
             None
         };
@@ -85,9 +101,10 @@ impl BatchRuntimeStore {
                 idempotency_key,
                 correlation_id,
                 cancellation_reason,
-                admission_tenant
+                admission_tenant,
+                tenant_scope
             )
-            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, NULL, NULL, 0, ?17, ?18, ?19, ?20, NULL, ?21)
+            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, NULL, NULL, 0, ?17, ?18, ?19, ?20, NULL, ?21, ?22)
             "#,
             vec![
                 id.clone().into(),
@@ -111,6 +128,7 @@ impl BatchRuntimeStore {
                 opt_string(input.idempotency_key),
                 opt_string(input.correlation_id),
                 opt_string(admission_tenant),
+                tenant_scope.into(),
             ],
         )?)
         .await
@@ -134,6 +152,38 @@ impl BatchRuntimeStore {
             .context("Failed to load runtime job")?;
 
         row.as_ref().map(map_runtime_job).transpose()
+    }
+
+    /// Job `id` when `scope` reaches it: one tenant's own jobs, or any job
+    /// for [`RecordScope::All`]. A job is the tenant's `job_owner` names.
+    pub async fn get_job_in_reach(
+        &self,
+        id: &str,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<RuntimeJob>> {
+        let Some(tenant) = scope.tenant() else {
+            return self.get_job(id).await;
+        };
+        let db = self.db.connection().await?;
+        let Some(row) = db
+            .query_one_raw(raw::statement(
+                db,
+                RUNTIME_JOB_BY_ID_IN_TENANT_SQL,
+                vec![
+                    id.into(),
+                    tenant.as_str().into(),
+                    ANONYMOUS_TENANT_SCOPE.into(),
+                ],
+            )?)
+            .await
+            .context("Failed to load runtime job")?
+        else {
+            return Ok(None);
+        };
+        let job = map_runtime_job(&row)?;
+        let stored: String = col(&row, "tenant_scope")?;
+        let owned = job_owner(&stored, &job.request_json).as_deref() == Some(tenant.as_str());
+        Ok(owned.then_some(job))
     }
 
     pub async fn list_active_jobs_by_kind(
@@ -297,7 +347,7 @@ impl BatchRuntimeStore {
         }
 
         let admission_tenant = if job.job_kind == RuntimeJobKind::TtsSpeech {
-            let tenant = speech_admission_tenant(&job.request_json)?;
+            let tenant = request_tenant_scope(&job.request_json)?;
             self.check_tts_admission(&tx, &tenant).await?;
             Some(tenant)
         } else {

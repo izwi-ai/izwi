@@ -19,6 +19,7 @@ use crate::{
     error::ApiError,
     speech_history_store::{SpeechHistoryProcessingStatus, SpeechRouteKind},
     state::AppState,
+    tenancy::RecordScope,
     transcription_store::TranscriptionProcessingStatus,
 };
 
@@ -109,7 +110,7 @@ pub async fn retry_job(
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::bad_request("Runtime job has no retryable stages"))?;
-    update_route_projection_for_retry(&state, &retried).await?;
+    update_route_projection_for_retry(&state, &ctx, &retried).await?;
     record_job_audit(
         &state,
         Some(&ctx),
@@ -123,8 +124,9 @@ pub async fn retry_job(
     Ok(Json(load_job_trace(&state, &job_id).await?))
 }
 
-/// Load a job the caller's tenant owns; another tenant's job (including its
-/// `request_json`) is reported as missing.
+/// Load a job in the caller's reach: its tenant's own, or any job for an
+/// admin. Another tenant's job (including its `request_json`) answers the
+/// same `404` as a missing one, before anything is cancelled or retried.
 async fn load_owned_job(
     state: &AppState,
     ctx: &RequestContext,
@@ -132,23 +134,10 @@ async fn load_owned_job(
 ) -> Result<RuntimeJob, ApiError> {
     state
         .batch_runtime_store
-        .get_job(job_id)
+        .get_job_in_reach(job_id, &RecordScope::reachable(ctx))
         .await
         .map_err(map_store_error)?
-        .filter(|job| job_owned_by(job, ctx))
         .ok_or_else(|| ApiError::not_found("Runtime job not found"))
-}
-
-/// Jobs record their tenant only as the server-authored
-/// `request_json.tenant_key` (the scheduling key; `None` for the anonymous
-/// local principal). Jobs without one belong to the anonymous tenant, and a
-/// malformed key belongs to nobody.
-fn job_owned_by(job: &RuntimeJob, ctx: &RequestContext) -> bool {
-    match job.request_json.get("tenant_key") {
-        None => ctx.tenant_key().is_none(),
-        Some(value) => serde_json::from_value::<Option<[u8; 32]>>(value.clone())
-            .is_ok_and(|tenant_key| tenant_key == ctx.tenant_key()),
-    }
 }
 
 pub(crate) async fn cancel_active_audio_jobs_for_model(
@@ -207,7 +196,15 @@ async fn load_job_trace(
     job_trace(state, job).await
 }
 
-async fn job_trace(state: &AppState, job: RuntimeJob) -> Result<RuntimeJobTraceResponse, ApiError> {
+async fn job_trace(
+    state: &AppState,
+    mut job: RuntimeJob,
+) -> Result<RuntimeJobTraceResponse, ApiError> {
+    // Who created the job is the server's own bookkeeping for the quota
+    // hook, not something to show another principal of the tenant.
+    if let Some(request) = job.request_json.as_object_mut() {
+        request.remove("principal");
+    }
     let stages = state
         .batch_runtime_store
         .list_stages_for_job(&job.id)
@@ -226,8 +223,11 @@ async fn job_trace(state: &AppState, job: RuntimeJob) -> Result<RuntimeJobTraceR
     })
 }
 
+/// Put the record a retried job projects back to pending. The record is
+/// the caller's job's, and is looked up in the caller's reach as well.
 async fn update_route_projection_for_retry(
     state: &AppState,
+    ctx: &RequestContext,
     job: &RuntimeJob,
 ) -> Result<(), ApiError> {
     match (
@@ -246,6 +246,7 @@ async fn update_route_projection_for_retry(
                     record_id.to_string(),
                     TranscriptionProcessingStatus::Pending,
                     None,
+                    &RecordScope::reachable(ctx),
                 )
                 .await
                 .map_err(map_store_error)?;
@@ -262,6 +263,7 @@ async fn update_route_projection_for_retry(
                     record_id.to_string(),
                     SpeechHistoryProcessingStatus::Pending,
                     None,
+                    &RecordScope::reachable(ctx),
                 )
                 .await
                 .map_err(map_store_error)?;
@@ -270,6 +272,16 @@ async fn update_route_projection_for_retry(
         _ => {}
     }
     Ok(())
+}
+
+/// The tenant of the principal that created `job` (the snapshot durable
+/// jobs keep in their request); `None` for a job stored before it was
+/// kept, or created by a principal with no tenant.
+fn job_owner_tenant(job: &RuntimeJob) -> Option<String> {
+    job.request_json
+        .pointer("/principal/tenant_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 async fn record_job_audit(
@@ -301,7 +313,9 @@ async fn record_job_audit(
         kind: ResourceKind::DataRecord,
         id: Some(job.id.clone()),
         model_id: job.model_id.clone(),
-        tenant_id: context.and_then(|ctx| ctx.principal.tenant_id.clone()),
+        // The job's owner, not the caller: an admin acting on another
+        // tenant's job audits that tenant.
+        tenant_id: job_owner_tenant(job),
         attributes: metadata.clone(),
     };
     let event = AuditEvent {

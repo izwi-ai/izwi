@@ -523,6 +523,16 @@ impl ModelManager {
         &self,
         variant: ModelVariant,
     ) -> Result<broadcast::Receiver<DownloadProgress>> {
+        self.spawn_download_with(variant, Default::default()).await
+    }
+
+    /// Start a background download from another endpoint or held to a
+    /// digest.
+    pub async fn spawn_download_with(
+        &self,
+        variant: ModelVariant,
+        options: crate::artifacts::DownloadOptions,
+    ) -> Result<broadcast::Receiver<DownloadProgress>> {
         if !variant.is_enabled() {
             return Err(Error::ConfigError(format!(
                 "Model {} is disabled and cannot be downloaded",
@@ -538,7 +548,10 @@ impl ModelManager {
             }
         }
 
-        let progress_rx = self.downloader.spawn_download(variant).await?;
+        let progress_rx = self
+            .downloader
+            .spawn_download_with(variant, options)
+            .await?;
 
         Ok(progress_rx)
     }
@@ -549,6 +562,16 @@ impl ModelManager {
         variant: ModelVariant,
     ) -> Result<broadcast::Receiver<DownloadProgress>> {
         self.downloader.subscribe_progress(variant).await
+    }
+
+    /// The SHA-256 of a downloaded model's files.
+    pub async fn model_digest(&self, variant: ModelVariant) -> Result<String> {
+        self.downloader.model_digest(variant).await
+    }
+
+    /// The Hub endpoint downloads use.
+    pub fn hub_endpoint(&self) -> String {
+        self.downloader.hub_endpoint().to_string()
     }
 
     /// Cancel an active download

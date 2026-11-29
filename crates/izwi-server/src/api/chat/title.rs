@@ -20,11 +20,12 @@ use izwi_core::{
 };
 
 use super::handlers::{get_thread_or_not_found, map_store_error};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext, UsageReporter};
 use crate::app::chat::parse_chat_model;
 use crate::chat_store::{ChatThreadMessage, ChatThreadSummary, DEFAULT_THREAD_TITLE};
 use crate::error::{ApiError, ApiJson};
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 
 const TITLE_MAX_TOKENS: usize = 32;
 const TITLE_MAX_CHARS: usize = 80;
@@ -41,15 +42,17 @@ pub struct GenerateThreadTitleRequest {
     pub model: Option<String>,
 }
 
-/// `POST /v1/chat/threads/{thread_id}/title`: title a thread still called
-/// "New chat" from its first exchange, and return the thread.
+/// `POST /v1/chat/threads/{thread_id}/title`: title a thread in the
+/// caller's reach still called "New chat" from its first exchange, and
+/// return the thread.
 pub async fn generate_thread_title(
     State(state): State<AppState>,
     Path(thread_id): Path<String>,
     Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<GenerateThreadTitleRequest>,
 ) -> Result<Json<ChatThreadSummary>, ApiError> {
-    let thread = get_thread_or_not_found(&state, &thread_id).await?;
+    let scope = RecordScope::reachable(&ctx);
+    let thread = get_thread_or_not_found(&state, &thread_id, &scope).await?;
     if thread.title != DEFAULT_THREAD_TITLE {
         return Ok(Json(thread));
     }
@@ -59,7 +62,7 @@ pub async fn generate_thread_title(
         let _turn = state.chat_store.lock_turn(&thread_id).await;
         state
             .chat_store
-            .list_messages(thread_id.clone())
+            .list_messages(thread_id.clone(), &scope)
             .await
             .map_err(map_store_error)?
     };
@@ -77,6 +80,23 @@ pub async fn generate_thread_title(
     };
     let answer = reply.map(|reply| stored_answer(&reply.content));
 
+    // A title is auxiliary work: when the quota hook refuses it (or cannot
+    // be asked), the thread gets the opening-words title instead.
+    let variant = match variant {
+        Some(variant) => crate::usage::govern_inference(
+            &state,
+            &ctx,
+            InferenceCheck::tokens(
+                izwi_hooks::usage_keys::route_class::AUXILIARY,
+                variant.dir_name(),
+                Some(TITLE_MAX_TOKENS as u64),
+            ),
+        )
+        .await
+        .ok()
+        .map(|()| variant),
+        None => None,
+    };
     let generated = match variant {
         Some(variant) => {
             generate_title(
@@ -84,7 +104,7 @@ pub async fn generate_thread_title(
                 variant,
                 &user.content,
                 answer.as_deref().unwrap_or(""),
-                &ctx.correlation_id,
+                &ctx.usage_reporter(&state.enterprise_hooks),
             )
             .await
         }
@@ -95,7 +115,7 @@ pub async fn generate_thread_title(
     };
     let thread = state
         .chat_store
-        .set_generated_title(thread_id, title)
+        .set_generated_title(thread_id, title, &scope)
         .await
         .map_err(map_store_error)?;
     thread
@@ -125,12 +145,14 @@ fn stored_answer(content: &str) -> String {
         .to_string()
 }
 
+/// The generated title, if the model wrote one. What the generation used is
+/// committed to the quota hook as auxiliary work of the caller.
 async fn generate_title(
     state: &AppState,
     variant: ModelVariant,
     user: &str,
     answer: &str,
-    correlation_id: &str,
+    usage: &UsageReporter,
 ) -> Option<String> {
     let variant = title_model(state, variant).await?;
     let permit = state
@@ -147,12 +169,20 @@ async fn generate_title(
                 top_p: 0.9,
                 ..Default::default()
             },
-            Some(correlation_id),
+            Some(usage.correlation_id()),
             permit.runtime_context(),
         )
         .await;
     match result {
-        Ok(generation) => normalize_generated_title(&generation.text),
+        Ok(generation) => {
+            usage.commit(&InferenceUsage::tokens(
+                izwi_hooks::usage_keys::route_class::AUXILIARY,
+                variant.dir_name(),
+                generation.prompt_tokens as u64,
+                generation.tokens_generated as u64,
+            ));
+            normalize_generated_title(&generation.text)
+        }
         Err(err) => {
             warn!(model = %variant, error = %err, "chat title generation failed");
             None

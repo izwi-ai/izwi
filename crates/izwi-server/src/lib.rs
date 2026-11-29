@@ -25,6 +25,9 @@ pub mod batch_runtime;
 mod chat_store;
 mod cli;
 mod diarization_store;
+mod enterprise_actions;
+#[cfg(test)]
+mod enterprise_hooks_tests;
 mod entity;
 mod env_config;
 mod error;
@@ -47,8 +50,11 @@ mod state;
 mod studio_project_store;
 #[cfg(test)]
 mod test_support;
+pub mod tenancy;
+mod tenant_data;
 mod text_preview;
 mod transcription_store;
+mod usage;
 mod voice_memory;
 mod voice_observation_store;
 mod voice_store;

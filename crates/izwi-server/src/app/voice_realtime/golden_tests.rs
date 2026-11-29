@@ -221,6 +221,7 @@ async fn scripted_session(protocol: Option<(&str, u16)>) -> Vec<String> {
             &out_tx,
             &mut conn,
             client_frame(frame + 1, 16_000, &samples),
+            &WebSocketSession::detached(),
         )
         .await
         {
@@ -457,6 +458,7 @@ async fn interruptions(typed: bool) -> Vec<String> {
         utterance_seq: 1,
         turn_record_id: "turn-1".to_string(),
         state: state.clone(),
+        scope: RecordScope::anonymous(),
         conversation: Arc::default(),
         task: running,
         control: TurnControl::new(Instant::now()),
@@ -473,6 +475,7 @@ async fn interruptions(typed: bool) -> Vec<String> {
         utterance_seq: 2,
         turn_record_id: "turn-2".to_string(),
         state: state.clone(),
+        scope: RecordScope::anonymous(),
         conversation: Arc::default(),
         task: finished,
         control: TurnControl::new(Instant::now()),

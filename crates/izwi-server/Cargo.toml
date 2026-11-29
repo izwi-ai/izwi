@@ -29,6 +29,9 @@ db-postgres = [
 [dependencies]
 izwi-env = { path = "../izwi-env" }
 tempfile = "3.10"
+# Tenant export archives (tenant_data/export.rs); izwi-core already links both.
+flate2 = "1"
+tar = "0.4"
 # Free and total disk space (std has no statvfs).
 fs4 = { version = "1.1", default-features = false }
 tokio = { workspace = true }
@@ -102,11 +105,13 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
+izwi-hooks = { path = "../izwi-hooks", features = ["test-support"] }
 izwi-core = { path = "../izwi-core", default-features = false, features = ["test-support"] }
 izwi-db = { path = "../izwi-db", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 izwi-serving-worker = { path = "../izwi-serving-worker", features = ["test-support"] }
 izwi-test-process = { path = "../izwi-test-process" }
+izwi-prometheus = { path = "../izwi-prometheus" }
 izwi-vad = { path = "../izwi-vad", features = ["test-signals"] }
 reqwest = { workspace = true }
 rustls = { workspace = true }

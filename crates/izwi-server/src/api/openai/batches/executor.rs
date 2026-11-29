@@ -40,6 +40,7 @@ use crate::batch_api_store::{
 };
 use crate::file_store::{FilePurpose, FileSpool, FileStore};
 use crate::state::AppState;
+use crate::usage::PrincipalSnapshot;
 
 /// Batches one server runs at a time; the rest wait their turn, oldest
 /// first.
@@ -57,6 +58,9 @@ const FILE_ID_LINE_BYTES: usize = 4096;
 #[derive(Debug)]
 pub(crate) struct LineJob {
     pub(crate) tenant: ArtifactTenant,
+    /// The principal that created the batch, when the batch remembers it:
+    /// what the line uses is committed to the quota hook for them.
+    pub(crate) principal: Option<izwi_hooks::Principal>,
     pub(crate) endpoint: BatchEndpoint,
     pub(crate) custom_id: String,
     /// The line's `batch_req_…` id, also its correlation id in the engine.
@@ -423,7 +427,14 @@ impl BatchExecutor {
                     }
                     match window.pop_front() {
                         Some((index, line)) => {
-                            running.push(self.run_line(tenant, endpoint, index, line, slot));
+                            running.push(self.run_line(
+                                tenant,
+                                batch.principal.as_ref(),
+                                endpoint,
+                                index,
+                                line,
+                                slot,
+                            ));
                         }
                         None => exhausted = true,
                     }
@@ -536,6 +547,7 @@ impl BatchExecutor {
     async fn run_line(
         &self,
         tenant: &ArtifactTenant,
+        principal: Option<&PrincipalSnapshot>,
         endpoint: BatchEndpoint,
         line_index: i64,
         line: Option<Vec<u8>>,
@@ -563,6 +575,7 @@ impl BatchExecutor {
         drop(line);
         let job = Arc::new(LineJob {
             tenant: tenant.clone(),
+            principal: principal.map(PrincipalSnapshot::principal),
             endpoint,
             custom_id: request.custom_id,
             request_id,

@@ -10,7 +10,9 @@ use izwi_core::audio::{
     decode_and_inspect_audio_bytes, decode_and_inspect_audio_bytes_canonical,
     resample_mono_high_quality, AudioEncoder, AudioFormat, AudioInspection, AudioSourceMetadata,
 };
-use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider, StoredMediaBytes};
+use izwi_hooks::{
+    HookMetadata, MediaNamespace, MediaStorageProvider, StoredMediaBytes, TenantScope,
+};
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
@@ -21,9 +23,20 @@ use crate::{
         types::MediaAsset,
     },
     persistence::{
-        delete_media_object, persist_audio_object, read_media_object, MediaStorageError,
+        delete_media_object, persist_audio_object, read_media_object, tenant_media_metadata,
+        MediaStorageError,
     },
+    tenancy::RecordScope,
 };
+
+/// The route of `/v1/media` uploads, as their media rows record it
+/// (`metadata_json.route`).
+pub const MEDIA_UPLOAD_ROUTE: &str = "/v1/media";
+/// The kind of the media row of a `/v1/media` upload that is not audio.
+const UPLOAD_ASSET_KIND: &str = "upload";
+/// The retention label of an upload that is not audio: the retention sweep
+/// leaves it alone, so it stays until its owner deletes it.
+const UPLOAD_RETENTION_POLICY: &str = "until_deleted";
 
 const DEFAULT_MAX_AUDIO_DURATION_SECS: f32 = 60.0 * 60.0;
 const DEFAULT_MAX_DECODED_SAMPLES: usize = 57_600_000;
@@ -165,6 +178,8 @@ pub struct MediaIngestRequest {
     pub namespace: String,
     pub record_id: String,
     pub route: String,
+    /// The tenant the media belongs to: its objects and rows carry it.
+    pub tenant: TenantScope,
 }
 
 #[derive(Debug)]
@@ -176,6 +191,9 @@ pub struct ExistingAudioIngestRequest {
     pub filename: Option<String>,
     pub record_id: String,
     pub route: String,
+    /// The scope of the record that owns object `storage_key`, as stored:
+    /// the derivative and both rows carry it.
+    pub tenant_scope: String,
 }
 
 #[derive(Debug, Clone)]
@@ -302,7 +320,9 @@ impl MediaIngestService {
             namespace,
             record_id,
             route,
+            tenant,
         } = request;
+        let tenant = tenant.as_str();
         if bytes.is_empty() {
             return Err(MediaIngestError::InvalidInput(
                 "Media payload cannot be empty".to_string(),
@@ -339,15 +359,37 @@ impl MediaIngestService {
                 filename.as_deref(),
                 &content_type,
                 source_bytes,
-                source_storage_metadata(&route, prepared.as_ref()),
+                source_storage_metadata(&route, prepared.as_ref(), tenant),
             )
             .await?;
 
         let Some(prepared) = prepared else {
+            // Only `/v1/media` takes media that is not audio. Its row is
+            // what lets the uploader, and no one else, reach it there.
+            let source_sha256 = sha256_hex(source_bytes);
+            let source_asset = match self
+                .register_upload_asset(
+                    &source_namespace,
+                    &original_storage_key,
+                    &content_type,
+                    filename.as_deref(),
+                    &route,
+                    source_size_bytes,
+                    source_sha256,
+                    tenant,
+                )
+                .await
+            {
+                Ok(asset) => asset,
+                Err(err) => {
+                    self.compensate_delete(&original_storage_key, tenant).await;
+                    return Err(err);
+                }
+            };
             return Ok(MediaIngestResult {
                 original_storage_key,
                 source_size_bytes,
-                source_asset: None,
+                source_asset: Some(source_asset),
                 canonical: None,
             });
         };
@@ -363,13 +405,13 @@ impl MediaIngestService {
                 canonical_filename.as_deref(),
                 canonical_profile.content_type(),
                 &prepared.canonical_bytes,
-                canonical_storage_metadata(&route, canonical_profile),
+                canonical_storage_metadata(&route, canonical_profile, tenant),
             )
             .await
         {
             Ok(key) => key,
             Err(err) => {
-                self.compensate_delete(&original_storage_key).await;
+                self.compensate_delete(&original_storage_key, tenant).await;
                 return Err(err);
             }
         };
@@ -382,13 +424,14 @@ impl MediaIngestService {
                 filename.as_deref(),
                 &route,
                 &prepared,
+                tenant,
             )
             .await
         {
             Ok(asset) => asset,
             Err(err) => {
-                self.compensate_delete(&canonical_storage_key).await;
-                self.compensate_delete(&original_storage_key).await;
+                self.compensate_delete(&canonical_storage_key, tenant).await;
+                self.compensate_delete(&original_storage_key, tenant).await;
                 return Err(err);
             }
         };
@@ -402,6 +445,7 @@ impl MediaIngestService {
                 canonical_profile,
                 &source_asset,
                 &prepared,
+                tenant,
             )
             .await
         {
@@ -409,12 +453,12 @@ impl MediaIngestService {
             Err(err) => {
                 // The original object remains valid because its asset row was committed. Remove
                 // only the unregistered canonical object to avoid leaving an orphan.
-                self.compensate_delete(&canonical_storage_key).await;
+                self.compensate_delete(&canonical_storage_key, tenant).await;
                 return Err(err);
             }
         };
         if canonical_asset.storage_key != canonical_storage_key {
-            self.compensate_delete(&canonical_storage_key).await;
+            self.compensate_delete(&canonical_storage_key, tenant).await;
         }
 
         info!(
@@ -460,7 +504,9 @@ impl MediaIngestService {
             filename,
             record_id: _,
             route,
+            tenant_scope,
         } = request;
+        let tenant = tenant_scope.as_str();
         if bytes.is_empty() {
             return Err(MediaIngestError::InvalidInput(
                 "Media payload cannot be empty".to_string(),
@@ -478,7 +524,7 @@ impl MediaIngestService {
                 canonical_filename.as_deref(),
                 canonical_profile.content_type(),
                 &prepared.canonical_bytes,
-                canonical_storage_metadata(&route, canonical_profile),
+                canonical_storage_metadata(&route, canonical_profile, tenant),
             )
             .await?;
 
@@ -490,12 +536,13 @@ impl MediaIngestService {
                 filename.as_deref(),
                 &route,
                 &prepared,
+                tenant,
             )
             .await
         {
             Ok(asset) => asset,
             Err(err) => {
-                self.compensate_delete(&canonical_storage_key).await;
+                self.compensate_delete(&canonical_storage_key, tenant).await;
                 return Err(err);
             }
         };
@@ -508,17 +555,18 @@ impl MediaIngestService {
                 canonical_profile,
                 &source_asset,
                 &prepared,
+                tenant,
             )
             .await
         {
             Ok(asset) => asset,
             Err(err) => {
-                self.compensate_delete(&canonical_storage_key).await;
+                self.compensate_delete(&canonical_storage_key, tenant).await;
                 return Err(err);
             }
         };
         if canonical_asset.storage_key != canonical_storage_key {
-            self.compensate_delete(&canonical_storage_key).await;
+            self.compensate_delete(&canonical_storage_key, tenant).await;
         }
 
         Ok(MediaIngestResult {
@@ -532,21 +580,29 @@ impl MediaIngestService {
         })
     }
 
-    pub async fn read_object(&self, key: &str) -> Result<StoredMediaBytes, MediaStorageError> {
-        read_media_object(&self.media_storage, key).await
+    /// Reads object `key`, sending `metadata` with the request (see
+    /// [`tenant_media_metadata`]).
+    pub async fn read_object(
+        &self,
+        key: &str,
+        metadata: HookMetadata,
+    ) -> Result<StoredMediaBytes, MediaStorageError> {
+        read_media_object(&self.media_storage, key, metadata).await
     }
 
     pub async fn read_object_stream(
         &self,
         key: &str,
+        metadata: HookMetadata,
     ) -> Result<izwi_hooks::StoredMediaStream, MediaStorageError> {
-        crate::persistence::read_media_stream(&self.media_storage, key).await
+        crate::persistence::read_media_stream(&self.media_storage, key, metadata).await
     }
 
-    pub async fn delete_object(&self, key: &str) -> anyhow::Result<()> {
-        delete_media_object(&self.media_storage, Some(key)).await
+    pub async fn delete_object(&self, key: &str, metadata: HookMetadata) -> anyhow::Result<()> {
+        delete_media_object(&self.media_storage, Some(key), metadata).await
     }
 
+    /// Stores generated speech audio as `owner`'s.
     pub async fn persist_generated_audio(
         &self,
         record_id: String,
@@ -554,8 +610,9 @@ impl MediaIngestService {
         content_type: &str,
         bytes: &[u8],
         route: &str,
+        owner: &TenantScope,
     ) -> Result<String, MediaIngestError> {
-        let mut metadata = HookMetadata::new();
+        let mut metadata = tenant_media_metadata(owner.as_str());
         metadata.insert("route".to_string(), route.to_string());
         self.persist(
             MediaNamespace::GeneratedSpeech,
@@ -568,6 +625,8 @@ impl MediaIngestService {
         .await
     }
 
+    /// Stores the generated speech audio file at `path` as `owner`'s.
+    #[allow(clippy::too_many_arguments)]
     pub async fn persist_generated_audio_file(
         &self,
         record_id: String,
@@ -576,8 +635,9 @@ impl MediaIngestService {
         path: std::path::PathBuf,
         content_length: u64,
         route: &str,
+        owner: &TenantScope,
     ) -> Result<String, MediaIngestError> {
-        let mut metadata = HookMetadata::new();
+        let mut metadata = tenant_media_metadata(owner.as_str());
         metadata.insert("route".to_string(), route.to_string());
         self.media_storage
             .put_file(
@@ -644,6 +704,52 @@ impl MediaIngestService {
         .map_err(MediaIngestError::Storage)
     }
 
+    /// Registers the media row of a `/v1/media` upload that is not audio.
+    #[allow(clippy::too_many_arguments)]
+    async fn register_upload_asset(
+        &self,
+        storage_namespace: &str,
+        storage_key: &str,
+        content_type: &str,
+        filename: Option<&str>,
+        route: &str,
+        size_bytes: u64,
+        sha256: String,
+        tenant: &str,
+    ) -> Result<MediaAsset, MediaIngestError> {
+        self.batch_store
+            .create_media_asset(NewMediaAsset {
+                asset_kind: UPLOAD_ASSET_KIND.to_string(),
+                storage_namespace: storage_namespace.to_string(),
+                storage_key: storage_key.to_string(),
+                content_type: content_type.to_string(),
+                filename: filename.map(ToOwned::to_owned),
+                size_bytes,
+                sha256: Some(sha256),
+                duration_secs: None,
+                sample_rate_hz: None,
+                channel_count: None,
+                peak_amplitude: None,
+                rms_amplitude: None,
+                source_asset_id: None,
+                canonical_profile_version: None,
+                scan_status: SECURITY_SCAN_STATUS_NOT_SCANNED.to_string(),
+                retention_policy: UPLOAD_RETENTION_POLICY.to_string(),
+                metadata_json: serde_json::json!({
+                    "media_contract_version": MEDIA_CONTRACT_VERSION,
+                    "route": route,
+                    "normalized": false,
+                    "security_scan": {
+                        "status": SECURITY_SCAN_STATUS_NOT_SCANNED
+                    }
+                }),
+                tenant_scope: tenant.to_string(),
+            })
+            .await
+            .map_err(MediaIngestError::AssetRegistration)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn register_source_asset(
         &self,
         storage_namespace: &str,
@@ -652,6 +758,7 @@ impl MediaIngestService {
         filename: Option<&str>,
         route: &str,
         prepared: &PreparedAudio,
+        tenant: &str,
     ) -> Result<MediaAsset, MediaIngestError> {
         let source_sha256 = sha256_hex(&prepared.source_bytes);
         let result = self
@@ -691,13 +798,16 @@ impl MediaIngestService {
                         "channel_count": prepared.source.channel_count
                     }
                 }),
+                tenant_scope: tenant.to_string(),
             })
             .await;
         match result {
             Ok(asset) => Ok(asset),
+            // Another ingest registered the same object first: the row is
+            // reused whoever registered it, provided its bytes are these.
             Err(create_error) => match self
                 .batch_store
-                .get_media_asset_by_storage_key(storage_key)
+                .get_media_asset_by_storage_key(storage_key, &RecordScope::All)
                 .await
             {
                 Ok(Some(asset)) if asset.sha256.as_deref() == Some(source_sha256.as_str()) => {
@@ -725,6 +835,7 @@ impl MediaIngestService {
         profile: CanonicalAudioProfile,
         source_asset: &MediaAsset,
         prepared: &PreparedAudio,
+        tenant: &str,
     ) -> Result<MediaAsset, MediaIngestError> {
         let canonical_sha256 = sha256_hex(&prepared.canonical_bytes);
         let result = self
@@ -767,6 +878,7 @@ impl MediaIngestService {
                         "channel_count": prepared.source.channel_count
                     }
                 }),
+                tenant_scope: tenant.to_string(),
             })
             .await;
         match result {
@@ -793,8 +905,14 @@ impl MediaIngestService {
         }
     }
 
-    async fn compensate_delete(&self, key: &str) {
-        if let Err(err) = delete_media_object(&self.media_storage, Some(key)).await {
+    async fn compensate_delete(&self, key: &str, tenant: &str) {
+        if let Err(err) = delete_media_object(
+            &self.media_storage,
+            Some(key),
+            tenant_media_metadata(tenant),
+        )
+        .await
+        {
             warn!(storage_key = key, error = %err, "failed compensating media object write");
         }
     }
@@ -873,8 +991,12 @@ fn prepare_audio_blocking(
     })
 }
 
-fn source_storage_metadata(route: &str, prepared: Option<&PreparedAudio>) -> HookMetadata {
-    let mut metadata = HookMetadata::new();
+fn source_storage_metadata(
+    route: &str,
+    prepared: Option<&PreparedAudio>,
+    tenant: &str,
+) -> HookMetadata {
+    let mut metadata = tenant_media_metadata(tenant);
     metadata.insert("route".to_string(), route.to_string());
     metadata.insert("normalized".to_string(), "false".to_string());
     if let Some(prepared) = prepared {
@@ -892,8 +1014,12 @@ fn source_storage_metadata(route: &str, prepared: Option<&PreparedAudio>) -> Hoo
     metadata
 }
 
-fn canonical_storage_metadata(route: &str, profile: CanonicalAudioProfile) -> HookMetadata {
-    let mut metadata = HookMetadata::new();
+fn canonical_storage_metadata(
+    route: &str,
+    profile: CanonicalAudioProfile,
+    tenant: &str,
+) -> HookMetadata {
+    let mut metadata = tenant_media_metadata(tenant);
     metadata.insert("route".to_string(), route.to_string());
     metadata.insert("normalized".to_string(), "true".to_string());
     metadata.insert("canonical_profile".to_string(), profile.id().to_string());
@@ -1040,6 +1166,8 @@ mod tests {
     struct RecordingMediaProvider {
         objects: Mutex<HashMap<String, Vec<u8>>>,
         deleted: Mutex<Vec<String>>,
+        /// The metadata of every write, in order.
+        written: Mutex<Vec<HookMetadata>>,
         next_key: AtomicUsize,
     }
 
@@ -1052,6 +1180,10 @@ mod tests {
         ) -> HookResult<StoredMediaObject> {
             let suffix = self.next_key.fetch_add(1, Ordering::AcqRel) + 1;
             let key = format!("test/{}/{suffix}", request.record_id);
+            self.written
+                .lock()
+                .expect("written")
+                .push(request.metadata.clone());
             self.objects
                 .lock()
                 .expect("objects")
@@ -1151,6 +1283,7 @@ mod tests {
             namespace: "test".to_string(),
             record_id: "record-1".to_string(),
             route: "/v1/media".to_string(),
+            tenant: TenantScope::anonymous(),
         }
     }
 
@@ -1277,6 +1410,7 @@ mod tests {
                     filename: Some("original.wav".to_string()),
                     record_id: "record-1".to_string(),
                     route: "speech_to_text".to_string(),
+                    tenant_scope: "anonymous".to_string(),
                 },
                 AudioIngestPolicy::media_upload(1_000_000),
                 CanonicalAudioProfile::SpeechRecognition16KhzMonoWav,
@@ -1309,6 +1443,7 @@ mod tests {
             filename: Some("reference.wav".to_string()),
             record_id: record_id.to_string(),
             route: "text_to_speech".to_string(),
+            tenant_scope: "anonymous".to_string(),
         };
 
         let (first, second) = tokio::join!(
@@ -1384,6 +1519,7 @@ mod tests {
                     namespace: "tts_reference".to_string(),
                     record_id: "record-1".to_string(),
                     route: "text_to_speech".to_string(),
+                    tenant: TenantScope::anonymous(),
                 },
                 AudioIngestPolicy::media_upload(1_000_000),
                 CanonicalAudioProfile::ReferenceVoiceSourceRateMonoWav,
@@ -1428,5 +1564,61 @@ mod tests {
         assert!(matches!(error, MediaIngestError::AssetRegistration(_)));
         assert!(provider.objects.lock().expect("objects").is_empty());
         assert_eq!(provider.deleted.lock().expect("deleted").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn every_write_and_row_carries_the_uploaders_tenant() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let provider = Arc::new(RecordingMediaProvider::default());
+        let store = Arc::new(BatchRuntimeStore::initialize_with_database(
+            StoreDatabase::new(temp.path().join("runtime.sqlite")),
+        ));
+        let service = MediaIngestService::with_decode_lane_capacity(provider.clone(), store, 1);
+        let tenant = TenantScope::for_tenant("acme");
+
+        let audio = service
+            .ingest(
+                MediaIngestRequest {
+                    tenant: tenant.clone(),
+                    ..request(stereo_wav_bytes())
+                },
+                AudioIngestPolicy::media_upload(1_000_000),
+                CanonicalAudioProfile::SpeechRecognition16KhzMonoWav,
+            )
+            .await
+            .expect("audio ingest");
+        let opaque = service
+            .ingest(
+                MediaIngestRequest {
+                    tenant: tenant.clone(),
+                    ..request(b"not audio at all".to_vec())
+                },
+                AudioIngestPolicy::media_upload(1_000_000),
+                CanonicalAudioProfile::SpeechRecognition16KhzMonoWav,
+            )
+            .await
+            .expect("opaque ingest");
+
+        let written = provider.written.lock().expect("written").clone();
+        assert_eq!(written.len(), 3, "original, canonical copy, opaque upload");
+        for metadata in &written {
+            assert_eq!(
+                metadata.get("tenant_id").map(String::as_str),
+                Some(tenant.as_str())
+            );
+        }
+        let audio_source = audio.source_asset.expect("audio source row");
+        let audio_canonical = audio.canonical.expect("canonical row").asset;
+        assert_eq!(audio_source.tenant_scope, tenant.as_str());
+        assert_eq!(audio_canonical.tenant_scope, tenant.as_str());
+        // An opaque upload now has a row of its own, which the retention
+        // sweep for unused input media leaves alone.
+        let upload = opaque.source_asset.expect("opaque upload row");
+        assert_eq!(upload.asset_kind, UPLOAD_ASSET_KIND);
+        assert_eq!(upload.retention_policy, UPLOAD_RETENTION_POLICY);
+        assert_eq!(upload.storage_key, opaque.original_storage_key);
+        assert_eq!(upload.tenant_scope, tenant.as_str());
+        assert_eq!(upload.metadata_json["route"], MEDIA_UPLOAD_ROUTE);
+        assert!(opaque.canonical.is_none());
     }
 }

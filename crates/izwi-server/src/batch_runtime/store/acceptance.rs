@@ -262,7 +262,9 @@ impl BatchRuntimeStore {
             "Durable text TTS resource hints",
         )
         .map_err(|err| StoreError::invalid(err.to_string()))?;
-        let admission_tenant = speech_admission_tenant(&input.request_json)?;
+        // The record, its input, the job and its admission are all the
+        // tenant's whose request this is.
+        let admission_tenant = request_tenant_scope(&input.request_json)?;
 
         if let Some(reservation) = input.reservation.as_ref() {
             validate_acceptance_reservation(reservation, input.idempotency_retention_ms)?;
@@ -302,6 +304,7 @@ impl BatchRuntimeStore {
             references: take.references.clone(),
             seed: take.seed,
             editable: false,
+            tenant_scope: admission_tenant.clone(),
         };
         // Persist only a bounded lookup key. Replays load the route projection
         // by ID, avoiding a second copy of potentially 1 MiB input text.
@@ -351,11 +354,11 @@ impl BatchRuntimeStore {
                 reference_text, generation_time_ms, audio_duration_secs, rtf,
                 tokens_generated, audio_mime_type, audio_filename, audio_storage_path,
                 audio_media_asset_id, audio_artifact_tenant, references_json, seed,
-                parent_take_id
+                parent_take_id, tenant_scope
             )
             VALUES (?1, ?2, 'text_to_speech', 'pending', NULL, NULL, NULL, ?3,
                     ?4, ?5, NULL, ?6, ?7, ?8, NULL, 0.0, NULL, NULL, NULL,
-                    ?9, ?10, '', NULL, NULL, ?11, ?12, ?13)
+                    ?9, ?10, '', NULL, NULL, ?11, ?12, ?13, ?14)
             "#,
             vec![
                 record_id.clone().into(),
@@ -373,6 +376,7 @@ impl BatchRuntimeStore {
                     .map(crate::speech_history_store::seed_to_db)
                     .into(),
                 opt_string(take.parent_take_id),
+                admission_tenant.clone().into(),
             ],
         )?)
         .await
@@ -385,9 +389,9 @@ impl BatchRuntimeStore {
             INSERT INTO text_assets (
                 id, created_at, updated_at, raw_text, normalized_text,
                 language_hint, character_count, sha256, safety_status,
-                retention_policy, structure_json
+                retention_policy, structure_json, tenant_scope
             )
-            VALUES (?1, ?2, ?2, ?3, ?3, ?4, ?5, ?6, 'unchecked', 'default', ?7)
+            VALUES (?1, ?2, ?2, ?3, ?3, ?4, ?5, ?6, 'unchecked', 'default', ?7, ?8)
             "#,
             vec![
                 text_asset_id.clone().into(),
@@ -397,6 +401,7 @@ impl BatchRuntimeStore {
                 u64_to_i64_value(input_text.chars().count() as u64)?,
                 text_sha256.clone().into(),
                 structure_json.into(),
+                admission_tenant.clone().into(),
             ],
         )?)
         .await
@@ -413,11 +418,12 @@ impl BatchRuntimeStore {
                 input_text_asset_id, request_json, model_snapshot_json,
                 progress_json, error_code, error_message, attempt_count,
                 max_attempts, retry_policy_json, idempotency_key,
-                correlation_id, cancellation_reason, admission_tenant
+                correlation_id, cancellation_reason, admission_tenant,
+                tenant_scope
             )
             VALUES (?1, ?2, ?2, ?2, NULL, NULL, 'tts_speech', 'queued', ?3,
                     ?4, 'tts', 'text_to_speech', ?5, NULL, ?6, ?7, ?8,
-                    NULL, NULL, NULL, 0, ?9, ?10, ?11, ?12, NULL, ?13)
+                    NULL, NULL, NULL, 0, ?9, ?10, ?11, ?12, NULL, ?13, ?13)
             "#,
             vec![
                 job_id.clone().into(),
@@ -645,11 +651,11 @@ impl BatchRuntimeStore {
             }
             None => None,
         };
-        let admission_tenant = if job.job_kind == RuntimeJobKind::TtsSpeech {
-            Some(speech_admission_tenant(&job.request_json)?)
-        } else {
-            None
-        };
+        // The job is the tenant's its request names (ASR and speech jobs
+        // alike), so `/v1/jobs` shows it to that tenant only.
+        let tenant_scope = request_tenant_scope(&job.request_json)?;
+        let admission_tenant =
+            (job.job_kind == RuntimeJobKind::TtsSpeech).then(|| tenant_scope.clone());
         let request_json = json_to_db_string(&job.request_json, "{}")?;
         let model_snapshot_json = json_to_db_string(&job.model_snapshot_json, "{}")?;
         let retry_policy_json = json_to_db_string(&job.retry_policy_json, "{}")?;
@@ -685,9 +691,9 @@ impl BatchRuntimeStore {
                 INSERT INTO text_assets (
                     id, created_at, updated_at, raw_text, normalized_text,
                     language_hint, character_count, sha256, safety_status,
-                    retention_policy, structure_json
+                    retention_policy, structure_json, tenant_scope
                 )
-                VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 "#,
                 vec![
                     text.id.into(),
@@ -700,6 +706,7 @@ impl BatchRuntimeStore {
                     text.asset.safety_status.into(),
                     text.asset.retention_policy.into(),
                     json_to_db_string(&text.asset.structure_json, "{}")?.into(),
+                    text.asset.tenant_scope.as_str().into(),
                 ],
             )?)
             .await
@@ -717,11 +724,12 @@ impl BatchRuntimeStore {
                 input_text_asset_id, request_json, model_snapshot_json,
                 progress_json, error_code, error_message, attempt_count,
                 max_attempts, retry_policy_json, idempotency_key,
-                correlation_id, cancellation_reason, admission_tenant
+                correlation_id, cancellation_reason, admission_tenant,
+                tenant_scope
             )
             VALUES (?1, ?2, ?2, ?2, NULL, NULL, ?3, 'queued', ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL, 0, ?13, ?14, ?15,
-                    ?16, NULL, ?17)
+                    ?16, NULL, ?17, ?18)
             "#,
             vec![
                 job_id.clone().into(),
@@ -741,6 +749,7 @@ impl BatchRuntimeStore {
                 opt_string(job.idempotency_key),
                 opt_string(job.correlation_id),
                 opt_string(admission_tenant),
+                tenant_scope.into(),
             ],
         )?)
         .await

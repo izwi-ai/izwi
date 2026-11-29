@@ -475,7 +475,7 @@ fn tenant_work() -> UnboundTenantWorkLease {
     crate::gateway_tenant_concurrency::GatewayTenantConcurrency::new(
         crate::gateway_tenant_concurrency::GatewayTenantConcurrencyConfig::new(1, 1).unwrap(),
     )
-    .try_reserve([7; 32])
+    .try_reserve([7; 32], 1)
     .unwrap()
 }
 

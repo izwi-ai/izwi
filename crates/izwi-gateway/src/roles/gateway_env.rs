@@ -154,6 +154,28 @@ pub static GATEWAY_ENV: &[EnvVar] = &[
         "8 (at most the gateway's max in flight)",
         "Concurrent requests per tenant.",
     ),
+    var(
+        "IZWI_GATEWAY_TENANT_LIMITS_TTL_SECS",
+        "30",
+        "How long a tenant's limits from the enterprise quota hook (`tenant_limits`) are kept before it is asked again (1 to 3600).",
+    ),
+    var(
+        "IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE",
+        "false",
+        "Audio inference POSTs, realtime opens, client-secret mints and batch creates each spend one request of the tenant's rate, as chat does; off, they only check it (realtime opens not at all).",
+    ),
+    // Signed caller identity to izwi-server upstreams (gateway_identity.rs)
+    var(
+        "IZWI_GATEWAY_IDENTITY_KEY_REF",
+        "",
+        "Secret reference (env:VAR or file:/path, at least 32 bytes) of the key the gateway signs each caller's identity with to its izwi-server upstreams; the servers list it in IZWI_TRUSTED_GATEWAY_KEY_REFS.",
+    ),
+    // Enterprise auth hook fallback (gateway_auth_hook.rs)
+    var(
+        "IZWI_GATEWAY_AUTH_HOOK_MAX_IN_FLIGHT",
+        "256",
+        "Enterprise auth hook calls in flight at once for credentials no gateway key matches; more answer 503.",
+    ),
     // Shared approvals and worker transport (izwi-gateway)
     var(
         "IZWI_GATEWAY_SHARED_APPROVALS_PATH",

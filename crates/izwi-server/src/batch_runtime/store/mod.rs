@@ -47,6 +47,7 @@ mod reconcile;
 mod retention;
 mod speech;
 mod sql;
+mod tenant_data;
 mod transitions;
 mod workers;
 #[cfg(test)]
@@ -64,6 +65,7 @@ pub use reconcile::*;
 pub use retention::*;
 pub(crate) use speech::*;
 pub use sql::*;
+pub use tenant_data::*;
 pub(crate) use transitions::*;
 pub use workers::*;
 

@@ -1,6 +1,8 @@
 //! Media and text assets, tombstones and the artifact cleanup outbox.
 
 use super::*;
+use crate::tenancy::RecordScope;
+use izwi_hooks::TenantScope;
 
 #[derive(Debug, Clone)]
 pub struct NewMediaAsset {
@@ -21,6 +23,9 @@ pub struct NewMediaAsset {
     pub scan_status: String,
     pub retention_policy: String,
     pub metadata_json: serde_json::Value,
+    /// The tenant whose object this is: the scope of the record or upload
+    /// it belongs to, or an artifact's tenant.
+    pub tenant_scope: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +70,8 @@ pub struct NewTextAsset {
     pub safety_status: String,
     pub retention_policy: String,
     pub structure_json: serde_json::Value,
+    /// The tenant whose job the text belongs to.
+    pub tenant_scope: TenantScope,
 }
 
 pub(super) const MAX_ARTIFACT_CLEANUP_INTENTS: u64 = 65_536;
@@ -308,9 +315,10 @@ impl BatchRuntimeStore {
                 scan_status,
                 retention_policy,
                 deleted_at,
-                metadata_json
+                metadata_json,
+                tenant_scope
             )
-            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, NULL, ?19)
+            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, NULL, ?19, ?20)
             "#,
             vec![
                 id.clone().into(),
@@ -332,6 +340,7 @@ impl BatchRuntimeStore {
                 input.scan_status.into(),
                 input.retention_policy.into(),
                 metadata_json.into(),
+                input.tenant_scope.into(),
             ],
         )?)
         .await
@@ -550,21 +559,71 @@ impl BatchRuntimeStore {
         }
     }
 
+    /// The live media row of object `storage_key`, if `scope` reaches it.
     pub async fn get_media_asset_by_storage_key(
         &self,
         storage_key: &str,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<MediaAsset>> {
         let db = self.db.connection().await?;
+        let mut values: Vec<Value> = vec![storage_key.into()];
+        let in_reach = scope.and_condition("tenant_scope", &mut values);
         let row = db
             .query_one_raw(raw::statement(
                 db,
-                MEDIA_ASSET_BY_STORAGE_KEY_SQL,
-                vec![storage_key.into()],
+                format!("{MEDIA_ASSET_BY_STORAGE_KEY_SQL}{in_reach}"),
+                values,
             )?)
             .await
             .context("Failed to load media asset by storage key")?;
 
         row.as_ref().map(map_media_asset).transpose()
+    }
+
+    /// Up to `limit` of `scope`'s live media rows that route `route`
+    /// registered (`metadata_json.route`), newest first.
+    pub async fn list_media_assets_by_route(
+        &self,
+        scope: &TenantScope,
+        route: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MediaAsset>> {
+        let db = self.db.connection().await?;
+        // The JSON is the compact text `json_to_db_string` writes, whose
+        // string values escape every `"`, so the pattern can only match the
+        // `route` member itself; each row is checked again once parsed.
+        let route_member = format!("\"route\":{}", serde_json::Value::from(route));
+        let rows = db
+            .query_all_raw(raw::statement(
+                db,
+                concat!(
+                    select_media_assets!(),
+                    " WHERE tenant_scope = ?1 AND deleted_at IS NULL",
+                    " AND metadata_json LIKE ?2 ESCAPE '\\'",
+                    " ORDER BY created_at DESC, id DESC LIMIT ?3"
+                ),
+                vec![
+                    scope.as_str().into(),
+                    raw::like_contains_pattern(&route_member).into(),
+                    i64::try_from(limit)?.into(),
+                ],
+            )?)
+            .await
+            .context("Failed to list media assets by route")?;
+        let assets = rows
+            .iter()
+            .map(map_media_asset)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(assets
+            .into_iter()
+            .filter(|asset| {
+                asset
+                    .metadata_json
+                    .get("route")
+                    .and_then(|value| value.as_str())
+                    == Some(route)
+            })
+            .collect())
     }
 
     pub async fn get_canonical_media_asset(
@@ -610,9 +669,10 @@ impl BatchRuntimeStore {
                 sha256,
                 safety_status,
                 retention_policy,
-                structure_json
+                structure_json,
+                tenant_scope
             )
-            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             "#,
             vec![
                 id.clone().into(),
@@ -625,6 +685,7 @@ impl BatchRuntimeStore {
                 input.safety_status.into(),
                 input.retention_policy.into(),
                 structure_json.into(),
+                input.tenant_scope.as_str().into(),
             ],
         )?)
         .await

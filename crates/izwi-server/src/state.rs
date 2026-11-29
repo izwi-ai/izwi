@@ -450,8 +450,13 @@ pub struct AppState {
     pub runtime: Arc<RuntimeService>,
     /// Enterprise integration hooks. Community builds use no-op hooks.
     pub enterprise_hooks: EnterpriseHooks,
-    /// Startup-resolved persistence providers. Older unit helpers may omit this.
-    pub persistence: Option<PersistenceContext>,
+    /// The gateway keys this server trusts a signed caller identity from
+    /// (`IZWI_TRUSTED_GATEWAY_KEY_REFS`). Empty: no gateway is trusted, and
+    /// the local anonymous principal owns everything, as on a single node.
+    pub trusted_gateway_keys: Arc<[izwi_gateway::gateway_identity::GatewayIdentityKey]>,
+    /// The directory the local media provider was built with, resolved once
+    /// with it; `None` when the startup-resolved media provider is not local.
+    pub local_media_root: Option<std::path::PathBuf>,
     /// Server lifecycle state used by readiness and liveness probes.
     pub lifecycle: ServerLifecycle,
     /// Concurrency limiter to prevent resource exhaustion
@@ -515,6 +520,13 @@ pub struct AppState {
     /// Turns `true` when shutdown ends the live chat streams with a
     /// terminal "shutting down" event.
     pub(crate) stream_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The media provider the stores write to: the tenant data worker
+    /// deletes, reads and archives a tenant's objects with it.
+    pub(crate) media_storage: Arc<dyn MediaStorageProvider>,
+    /// Wakes the tenant data worker when an admin queues an operation.
+    pub(crate) tenant_data_wake: Arc<tokio::sync::Notify>,
+    /// The tenants a purge refuses writes from while it runs.
+    pub(crate) tenant_write_fence: Arc<crate::tenant_data::fence::TenantWriteFence>,
 }
 
 impl AppState {
@@ -546,9 +558,9 @@ impl AppState {
         let batch_runtime_store = Arc::new(BatchRuntimeStore::initialize_with_database(
             store_database.clone(),
         ));
-        let media_storage: Arc<dyn MediaStorageProvider> = Arc::new(
-            LocalMediaStorageProvider::new(storage_layout::resolve_media_root()),
-        );
+        let local_media_root = storage_layout::resolve_media_root();
+        let media_storage: Arc<dyn MediaStorageProvider> =
+            Arc::new(LocalMediaStorageProvider::new(local_media_root.clone()));
         let artifact_store = Arc::new(ArtifactStore::new(
             batch_runtime_store.clone(),
             media_storage.clone(),
@@ -567,15 +579,21 @@ impl AppState {
             artifact_store.clone(),
         ));
         let media_ingest = Arc::new(MediaIngestService::new(
-            media_storage,
+            media_storage.clone(),
             batch_runtime_store.clone(),
         ));
         let batch_worker_health = BatchWorkerHealth::new("local-batch-worker");
 
+        let tenant_write_fence = Arc::new(crate::tenant_data::fence::TenantWriteFence::new(
+            batch_runtime_store.clone(),
+        ));
+        let runtime = Arc::new(runtime);
+        crate::enterprise_actions::install_model_load_gate(&runtime, &enterprise_hooks);
         Ok(Self {
-            runtime: Arc::new(runtime),
+            runtime,
             enterprise_hooks,
-            persistence: None,
+            trusted_gateway_keys: Arc::from(Vec::new()),
+            local_media_root: Some(local_media_root),
             lifecycle: ServerLifecycle::new(),
             request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests)),
             request_global_capacity: max_concurrent_requests,
@@ -607,7 +625,19 @@ impl AppState {
             media_ingest,
             batch_worker_health,
             stream_shutdown: Arc::new(tokio::sync::watch::Sender::new(false)),
+            tenant_write_fence,
+            media_storage,
+            tenant_data_wake: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// Trust a signed caller identity from a gateway holding one of `keys`.
+    pub fn with_trusted_gateway_keys(
+        mut self,
+        keys: Vec<izwi_gateway::gateway_identity::GatewayIdentityKey>,
+    ) -> Self {
+        self.trusted_gateway_keys = Arc::from(keys);
+        self
     }
 
     pub fn with_enterprise_hooks_and_persistence(
@@ -680,15 +710,21 @@ impl AppState {
             .with_node_identity(node),
         );
         let media_ingest = Arc::new(MediaIngestService::new(
-            media_storage,
+            media_storage.clone(),
             batch_runtime_store.clone(),
         ));
         let batch_worker_health = BatchWorkerHealth::new("local-batch-worker");
 
+        let tenant_write_fence = Arc::new(crate::tenant_data::fence::TenantWriteFence::new(
+            batch_runtime_store.clone(),
+        ));
+        let runtime = Arc::new(runtime);
+        crate::enterprise_actions::install_model_load_gate(&runtime, &enterprise_hooks);
         Ok(Self {
-            runtime: Arc::new(runtime),
+            runtime,
             enterprise_hooks,
-            persistence: Some(persistence),
+            trusted_gateway_keys: Arc::from(Vec::new()),
+            local_media_root: persistence.local_media_root().cloned(),
             lifecycle: ServerLifecycle::new(),
             request_semaphore: Arc::new(Semaphore::new(max_concurrent_requests)),
             request_global_capacity: max_concurrent_requests,
@@ -720,6 +756,9 @@ impl AppState {
             media_ingest,
             batch_worker_health,
             stream_shutdown: Arc::new(tokio::sync::watch::Sender::new(false)),
+            tenant_write_fence,
+            media_storage,
+            tenant_data_wake: Arc::new(tokio::sync::Notify::new()),
         })
     }
 

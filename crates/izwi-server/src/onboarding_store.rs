@@ -1,15 +1,33 @@
 //! Persistent first-run onboarding state backed by SQLite.
+//!
+//! Each tenant goes through first-run setup on its own: its state is one
+//! row, `default` for the local anonymous principal (a single-user
+//! install's) and the tenant's scope string for any other. The analytics
+//! choice is the install's, kept on the `default` row, and only an admin
+//! changes it.
 
 use anyhow::Context;
+use izwi_hooks::TenantScope;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{DatabaseConnection, EntityTrait, Set};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::StoreDatabase;
 use crate::entity::onboarding_state;
 
+/// The local anonymous principal's row, which also holds the install's
+/// analytics choice.
 const ONBOARDING_STATE_ID: &str = "default";
+
+/// The row of `owner`'s onboarding state.
+fn state_id(owner: &TenantScope) -> String {
+    if owner.is_anonymous() {
+        ONBOARDING_STATE_ID.to_string()
+    } else {
+        owner.as_str().to_string()
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OnboardingState {
@@ -34,17 +52,19 @@ impl OnboardingStore {
         Self { db }
     }
 
-    pub async fn get_state(&self) -> anyhow::Result<OnboardingState> {
+    /// `owner`'s onboarding state, with the install's analytics choice.
+    pub async fn get_state(&self, owner: &TenantScope) -> anyhow::Result<OnboardingState> {
         let db = self.db.connection().await?;
-        read_state(db).await
+        read_state(db, owner).await
     }
 
-    pub async fn mark_completed(&self) -> anyhow::Result<OnboardingState> {
+    pub async fn mark_completed(&self, owner: &TenantScope) -> anyhow::Result<OnboardingState> {
         let db = self.db.connection().await?;
         let completed_at = current_timestamp();
         let state = onboarding_state::ActiveModel {
-            id: Set(ONBOARDING_STATE_ID.to_string()),
+            id: Set(state_id(owner)),
             completed_at: Set(Some(completed_at as i64)),
+            tenant_scope: Set(owner.as_str().to_string()),
             ..Default::default()
         };
 
@@ -58,16 +78,17 @@ impl OnboardingStore {
             .await
             .context("Failed to mark onboarding completed")?;
 
-        read_state(db).await
+        read_state(db, owner).await
     }
 
-    /// Show first-run setup again ("Run setup again"); the analytics
-    /// choice stays.
-    pub async fn reset(&self) -> anyhow::Result<OnboardingState> {
+    /// Show `owner` first-run setup again ("Run setup again"); the
+    /// analytics choice stays.
+    pub async fn reset(&self, owner: &TenantScope) -> anyhow::Result<OnboardingState> {
         let db = self.db.connection().await?;
         let state = onboarding_state::ActiveModel {
-            id: Set(ONBOARDING_STATE_ID.to_string()),
+            id: Set(state_id(owner)),
             completed_at: Set(None),
+            tenant_scope: Set(owner.as_str().to_string()),
             ..Default::default()
         };
 
@@ -81,9 +102,11 @@ impl OnboardingStore {
             .await
             .context("Failed to reset onboarding")?;
 
-        read_state(db).await
+        read_state(db, owner).await
     }
 
+    /// Set the install's analytics choice (callers check that an admin
+    /// asks); returns the local anonymous principal's state.
     pub async fn set_analytics_opt_in(
         &self,
         analytics_opt_in: bool,
@@ -92,6 +115,7 @@ impl OnboardingStore {
         let state = onboarding_state::ActiveModel {
             id: Set(ONBOARDING_STATE_ID.to_string()),
             analytics_opt_in: Set(bool_to_i64(analytics_opt_in)),
+            tenant_scope: Set(TenantScope::anonymous().as_str().to_string()),
             ..Default::default()
         };
 
@@ -105,33 +129,39 @@ impl OnboardingStore {
             .await
             .context("Failed to update onboarding analytics preference")?;
 
-        read_state(db).await
+        read_state(db, &TenantScope::anonymous()).await
     }
 }
 
-async fn read_state(db: &DatabaseConnection) -> anyhow::Result<OnboardingState> {
-    let model = onboarding_state::Entity::find_by_id(ONBOARDING_STATE_ID.to_string())
-        .one(db)
-        .await
-        .context("Failed to load onboarding state")?;
-    Ok(model_to_state(model))
-}
-
-fn model_to_state(model: Option<onboarding_state::Model>) -> OnboardingState {
-    let Some(model) = model else {
-        return OnboardingState {
-            completed: false,
-            completed_at: None,
-            analytics_opt_in: false,
-        };
+async fn read_state(
+    db: &DatabaseConnection,
+    owner: &TenantScope,
+) -> anyhow::Result<OnboardingState> {
+    let own = find_state(db, owner).await?;
+    let install = if owner.is_anonymous() {
+        own.clone()
+    } else {
+        find_state(db, &TenantScope::anonymous()).await?
     };
-
-    let completed_at = model.completed_at.and_then(i64_to_u64);
-    OnboardingState {
+    let completed_at = own
+        .and_then(|model| model.completed_at)
+        .and_then(i64_to_u64);
+    Ok(OnboardingState {
         completed: completed_at.is_some(),
         completed_at,
-        analytics_opt_in: i64_to_bool(model.analytics_opt_in),
-    }
+        analytics_opt_in: install.is_some_and(|model| i64_to_bool(model.analytics_opt_in)),
+    })
+}
+
+async fn find_state(
+    db: &DatabaseConnection,
+    owner: &TenantScope,
+) -> anyhow::Result<Option<onboarding_state::Model>> {
+    onboarding_state::Entity::find_by_id(state_id(owner))
+        .filter(onboarding_state::Column::TenantScope.eq(owner.as_str()))
+        .one(db)
+        .await
+        .context("Failed to load onboarding state")
 }
 
 fn i64_to_u64(value: i64) -> Option<u64> {
@@ -194,7 +224,8 @@ mod tests {
     async fn onboarding_defaults_to_incomplete() {
         with_env_lock(async {
             let (_temp, store) = setup_store();
-            let state = store.get_state().await.expect("state should load");
+            let local = TenantScope::anonymous();
+            let state = store.get_state(&local).await.expect("state should load");
             assert!(!state.completed);
             assert!(state.completed_at.is_none());
             assert!(!state.analytics_opt_in);
@@ -207,12 +238,16 @@ mod tests {
     async fn mark_completed_sets_timestamp() {
         with_env_lock(async {
             let (_temp, store) = setup_store();
-            let state = store.mark_completed().await.expect("state should update");
+            let local = TenantScope::anonymous();
+            let state = store
+                .mark_completed(&local)
+                .await
+                .expect("state should update");
             assert!(state.completed);
             assert!(state.completed_at.is_some());
             assert!(!state.analytics_opt_in);
 
-            let reload = store.get_state().await.expect("state should reload");
+            let reload = store.get_state(&local).await.expect("state should reload");
             assert!(reload.completed);
             assert!(reload.completed_at.is_some());
             assert!(!reload.analytics_opt_in);
@@ -225,7 +260,8 @@ mod tests {
     async fn analytics_opt_in_updates_without_losing_completion_state() {
         with_env_lock(async {
             let (_temp, store) = setup_store();
-            let initial = store.get_state().await.expect("state should load");
+            let local = TenantScope::anonymous();
+            let initial = store.get_state(&local).await.expect("state should load");
             assert!(!initial.analytics_opt_in);
 
             let opted_in = store
@@ -236,7 +272,10 @@ mod tests {
             assert!(!opted_in.completed);
             assert!(opted_in.completed_at.is_none());
 
-            let completed = store.mark_completed().await.expect("state should complete");
+            let completed = store
+                .mark_completed(&local)
+                .await
+                .expect("state should complete");
             assert!(completed.analytics_opt_in);
             assert!(completed.completed);
             assert!(completed.completed_at.is_some());
@@ -257,14 +296,42 @@ mod tests {
     async fn reset_shows_setup_again_and_keeps_the_analytics_choice() {
         with_env_lock(async {
             let (_temp, store) = setup_store();
+            let local = TenantScope::anonymous();
             store.set_analytics_opt_in(true).await.expect("opt in");
-            store.mark_completed().await.expect("complete");
+            store.mark_completed(&local).await.expect("complete");
 
-            let reset = store.reset().await.expect("reset");
+            let reset = store.reset(&local).await.expect("reset");
             assert!(!reset.completed);
             assert!(reset.completed_at.is_none());
             assert!(reset.analytics_opt_in);
-            assert!(!store.get_state().await.expect("reload").completed);
+            assert!(!store.get_state(&local).await.expect("reload").completed);
+            clear_env();
+        })
+        .await;
+    }
+
+    /// Each tenant completes and resets setup on its own, and sees the
+    /// install's analytics choice.
+    #[tokio::test]
+    async fn each_tenant_has_its_own_setup_state() {
+        with_env_lock(async {
+            let (_temp, store) = setup_store();
+            let local = TenantScope::anonymous();
+            let acme = TenantScope::for_tenant("acme");
+            let globex = TenantScope::for_tenant("globex");
+            store.set_analytics_opt_in(true).await.expect("opt in");
+
+            let completed = store.mark_completed(&acme).await.expect("complete");
+            assert!(completed.completed);
+            assert!(completed.analytics_opt_in, "the install's choice");
+            assert!(!store.get_state(&local).await.expect("local").completed);
+            assert!(!store.get_state(&globex).await.expect("globex").completed);
+
+            store.mark_completed(&local).await.expect("complete");
+            let reset = store.reset(&acme).await.expect("reset");
+            assert!(!reset.completed);
+            assert!(reset.analytics_opt_in);
+            assert!(store.get_state(&local).await.expect("local").completed);
             clear_env();
         })
         .await;

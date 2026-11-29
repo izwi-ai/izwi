@@ -41,6 +41,7 @@ use super::session_config::{chat_tool, is_mcp_tool, mcp_requires_approval, Audio
 use crate::api::openai::tool_calls::{
     parse_answer, ToolCall, ToolCallFormat, ToolCallFunction, ToolCallParser, ToolChoice, ToolPlan,
 };
+use crate::api::request_context::{InferenceUsage, UsageOutcome, UsageReporter};
 use crate::app::agent_runtime::{
     cancel_with, drive_turn, finish_name, ChatAgentBackend, ThreadMemory, TurnTrace,
 };
@@ -53,6 +54,7 @@ use crate::app::voice_realtime::{
     TurnControl,
 };
 use crate::state::AppState;
+use crate::tenancy::RecordScope;
 use izwi_core::chat_tools::render_tool_calls;
 
 /// A reply's token budget when the client leaves it at `"inf"`.
@@ -219,6 +221,8 @@ impl ResponsePlan {
 pub(crate) struct ResponseContext {
     pub(crate) state: AppState,
     pub(crate) correlation_id: String,
+    /// Commits what the response used for the session's caller.
+    pub(crate) usage: UsageReporter,
     pub(crate) out: Outbound,
     pub(crate) items: Arc<Mutex<ItemStore>>,
     pub(crate) profile: RealtimeProfile,
@@ -230,6 +234,8 @@ pub(crate) struct ResponseContext {
     pub(crate) lane: Arc<tokio::sync::Mutex<()>>,
     /// The session's connections to its MCP servers.
     pub(crate) mcp: SharedMcp,
+    /// The records the caller that opened the socket reaches.
+    pub(crate) scope: RecordScope,
 }
 
 /// A session's MCP servers and the tools last listed from them.
@@ -849,6 +855,11 @@ impl Emitter {
         }
     }
 
+    /// What the response used so far.
+    pub(crate) fn usage(&self) -> Usage {
+        self.lock().usage.clone()
+    }
+
     /// Close what is open and send `response.done`.
     pub(crate) fn finish(&self, outcome: &Outcome) -> ResponseSummary {
         let item_status = match outcome {
@@ -1201,7 +1212,36 @@ pub(crate) async fn run_response(
             Err(_) => Outcome::Failed(format!("The response timed out after {} seconds", timeout.as_secs())),
         },
     };
-    emitter.finish(&outcome)
+    let summary = emitter.finish(&outcome);
+    ctx.usage.commit(&response_usage(
+        &ctx.profile,
+        &emitter.usage(),
+        summary.status,
+    ));
+    summary
+}
+
+/// What a response used, as the quota hook is told it: the reply model's
+/// text tokens and the audio it spoke. A unified model also heard the turn's
+/// audio; a modular response's input audio is what its transcriptions
+/// heard, and they commit it.
+fn response_usage(profile: &RealtimeProfile, usage: &Usage, status: &str) -> InferenceUsage {
+    let mut committed = InferenceUsage::tokens(
+        izwi_hooks::usage_keys::route_class::REALTIME,
+        profile.reply_model().dir_name(),
+        usage.input_text_tokens,
+        usage.output_text_tokens,
+    )
+    .with_audio_output(usage.output_audio_ms as f64 / 1000.0)
+    .with_outcome(match status {
+        "completed" | "incomplete" => UsageOutcome::Completed,
+        "cancelled" => UsageOutcome::Cancelled,
+        _ => UsageOutcome::Failed,
+    });
+    if profile.is_unified() {
+        committed = committed.with_audio_input(usage.input_audio_ms as f64 / 1000.0);
+    }
+    committed
 }
 
 /// A modular response: the chat model writes, `speak_reply` speaks.
@@ -1291,7 +1331,7 @@ async fn run_modular(
         };
         // The session's items are the conversation; nothing is read from
         // or written to the chat store.
-        let memory = ThreadMemory::new(state.chat_store.clone(), None);
+        let memory = ThreadMemory::new(state.chat_store.clone(), ctx.scope.clone(), None);
         let backend =
             ChatAgentBackend::new(state, ctx.correlation_id.clone()).with_tool_choice(choice);
         let (cancel, _cancel_link) = cancel_with(control);
@@ -1900,6 +1940,43 @@ mod tests {
         assert_eq!(usage["output_tokens"], 60);
         assert_eq!(usage["total_tokens"], 190);
         assert_eq!(usage["input_token_details"]["cached_tokens"], 40);
+    }
+
+    #[test]
+    fn a_response_commits_its_reply_models_tokens_and_spoken_audio() {
+        let usage = Usage {
+            input_text_tokens: 100,
+            cached_tokens: 40,
+            output_text_tokens: 20,
+            input_audio_ms: 3_000,
+            output_audio_ms: 2_000,
+        };
+        let modular = super::super::profiles::resolve_profile(None).expect("default profile");
+        assert!(!modular.is_unified());
+        let committed = response_usage(&modular, &usage, "completed");
+        let ProfileMode::Modular { text, .. } = &modular.mode else {
+            unreachable!()
+        };
+        assert_eq!(committed.model, text.dir_name());
+        assert_eq!(committed.route_class, "realtime");
+        assert_eq!((committed.input_units, committed.output_units), (100, 20));
+        assert_eq!(committed.audio_output_seconds, Some(2.0));
+        // The turn's audio is what its transcription heard, and commits.
+        assert_eq!(committed.audio_input_seconds, None);
+        assert_eq!(
+            response_usage(&modular, &usage, "cancelled").outcome,
+            UsageOutcome::Cancelled
+        );
+        assert_eq!(
+            response_usage(&modular, &usage, "failed").outcome,
+            UsageOutcome::Failed
+        );
+        // A unified model heard the turn itself.
+        let unified = super::super::profiles::resolve_profile(Some("izwi-voice-compact"))
+            .expect("compact profile");
+        let committed = response_usage(&unified, &usage, "completed");
+        assert_eq!(committed.audio_input_seconds, Some(3.0));
+        assert_eq!(committed.model, unified.speech_model().dir_name());
     }
 
     #[test]

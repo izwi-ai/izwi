@@ -2183,6 +2183,7 @@ async fn provider_write_cleanup_claim_is_exact_and_nonduplicating() {
                 scan_status: "not_required".into(),
                 retention_policy: "artifact_ephemeral".into(),
                 metadata_json: serde_json::json!({}),
+                tenant_scope: "anonymous".to_string(),
             },
         )
         .await
@@ -2872,6 +2873,7 @@ async fn input_media(
             scan_status: "not_scanned".to_string(),
             retention_policy: "default".to_string(),
             metadata_json: serde_json::json!({}),
+            tenant_scope: "anonymous".to_string(),
         })
         .await
         .unwrap()

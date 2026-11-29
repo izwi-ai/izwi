@@ -1,6 +1,8 @@
 //! Thread-based chat resources for first-party UI clients.
 
 mod handlers;
+#[cfg(test)]
+pub(crate) mod tenancy_tests;
 mod title;
 
 use axum::{

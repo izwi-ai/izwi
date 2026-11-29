@@ -2,6 +2,8 @@
 
 mod handlers;
 mod render;
+#[cfg(test)]
+mod tenancy_tests;
 
 pub use render::spawn_render_worker;
 

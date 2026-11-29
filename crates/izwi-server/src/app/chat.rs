@@ -3,13 +3,110 @@
 //! izwi-gateway, which both roles share.
 
 use futures::FutureExt;
-use izwi_core::{ChatGeneration, ChatGenerationControls, GenerationParams, WorkloadClass};
+use izwi_core::{
+    ChatGeneration, ChatGenerationControls, GenerationParams, ModelVariant, WorkloadClass,
+};
 use tokio::sync::mpsc;
 
 pub use izwi_gateway::app::chat::*;
 
+use crate::api::request_context::{InferenceUsage, UsageCell, UsageOutcome};
 use crate::error::ApiError;
 use crate::state::AppState;
+
+/// Where a local chat request reports what it used: its request's usage
+/// cell, as `route_class`, which the request middleware commits once the
+/// response body ends.
+#[derive(Clone)]
+pub(crate) struct ChatUsage {
+    cell: UsageCell,
+    route_class: &'static str,
+    variant: ModelVariant,
+    estimated_units: u64,
+}
+
+impl ChatUsage {
+    pub(crate) fn new(
+        cell: UsageCell,
+        route_class: &'static str,
+        request: &ChatExecutionRequest,
+    ) -> Self {
+        Self {
+            cell,
+            route_class,
+            variant: request.variant,
+            estimated_units: request.resolved_max_new_tokens() as u64,
+        }
+    }
+
+    fn record(&self, input: u64, output: u64, outcome: UsageOutcome) {
+        self.cell.record(
+            InferenceUsage::tokens(self.route_class, self.variant.dir_name(), input, output)
+                .with_estimate(Some(self.estimated_units))
+                .with_outcome(outcome),
+        );
+    }
+
+    fn completed(&self, generation: &ChatGeneration) {
+        self.record(
+            generation.prompt_tokens as u64,
+            generation.tokens_generated as u64,
+            UsageOutcome::Completed,
+        );
+    }
+
+    /// A guard for a stream of this request.
+    pub(crate) fn stream(self) -> ChatStreamUsage {
+        ChatStreamUsage {
+            usage: Some(self),
+            deltas: 0,
+        }
+    }
+}
+
+/// Reports a local chat stream's usage: on its terminal event, or, when the
+/// stream is dropped before one (the client went away), as `cancelled` with
+/// the text deltas sent so far as its output units.
+pub(crate) struct ChatStreamUsage {
+    usage: Option<ChatUsage>,
+    deltas: u64,
+}
+
+impl ChatStreamUsage {
+    /// A guard that reports nothing.
+    pub(crate) fn none() -> Self {
+        Self {
+            usage: None,
+            deltas: 0,
+        }
+    }
+}
+
+impl ChatStreamObserver for ChatStreamUsage {
+    fn record_delta(&mut self) {
+        self.deltas += 1;
+    }
+
+    fn record_completion(&mut self, generation: &ChatGeneration) {
+        if let Some(usage) = self.usage.take() {
+            usage.completed(generation);
+        }
+    }
+
+    fn record_failure(&mut self) {
+        if let Some(usage) = self.usage.take() {
+            usage.record(0, self.deltas, UsageOutcome::Failed);
+        }
+    }
+}
+
+impl Drop for ChatStreamUsage {
+    fn drop(&mut self) {
+        if let Some(usage) = self.usage.take() {
+            usage.record(0, self.deltas, UsageOutcome::Cancelled);
+        }
+    }
+}
 
 /// The engine generation parameters of a chat request: its resolved
 /// sampling, output budget and controls.
@@ -27,27 +124,36 @@ pub(crate) fn chat_generation_params(request: &ChatExecutionRequest) -> Generati
     )
 }
 
-/// Chat on this process's own runtime.
-pub(crate) struct LocalChat(pub(crate) AppState);
+/// Chat on this process's own runtime, reporting its usage to `.1`.
+pub(crate) struct LocalChat(pub(crate) AppState, pub(crate) Option<ChatUsage>);
 
 impl ChatBackend for LocalChat {
-    type StreamGuard = ();
+    type StreamGuard = ChatStreamUsage;
 
     async fn generate(self, request: ChatExecutionRequest) -> Result<ChatGeneration, ApiError> {
-        generate_chat(&self.0, request).await
+        generate_chat(&self.0, request, self.1.as_ref()).await
     }
 
     async fn stream(
         self,
         request: ChatExecutionRequest,
-    ) -> Result<(mpsc::Receiver<ChatStreamEvent>, ()), ApiError> {
-        Ok((start_chat_stream(self.0, request).await?, ()))
+    ) -> Result<(mpsc::Receiver<ChatStreamEvent>, ChatStreamUsage), ApiError> {
+        let events = start_chat_stream(self.0, request).await?;
+        Ok((
+            events,
+            self.1
+                .map(ChatUsage::stream)
+                .unwrap_or_else(ChatStreamUsage::none),
+        ))
     }
 }
 
+/// Generate a whole chat answer. Once the request is admitted, what it used
+/// is reported to `usage`: its tokens, or `failed` with none.
 pub async fn generate_chat(
     state: &AppState,
     request: ChatExecutionRequest,
+    usage: Option<&ChatUsage>,
 ) -> Result<ChatGeneration, ApiError> {
     let params = chat_generation_params(&request);
     let chat_config = request.resolved_chat_config();
@@ -56,7 +162,7 @@ pub async fn generate_chat(
     let correlation_id = request.correlation_id;
     let permit = state.admit_request(WorkloadClass::Interactive).await?;
 
-    state
+    let generation = state
         .runtime
         .chat_generate_with_runtime_context(
             variant,
@@ -67,7 +173,14 @@ pub async fn generate_chat(
             permit.runtime_context(),
         )
         .await
-        .map_err(chat_error)
+        .map_err(chat_error);
+    if let Some(usage) = usage {
+        match &generation {
+            Ok(generation) => usage.completed(generation),
+            Err(_) => usage.record(0, 0, UsageOutcome::Failed),
+        }
+    }
+    generation
 }
 
 /// A local chat failure as an API error. An overflow is about the request's
@@ -235,5 +348,209 @@ mod tests {
         assert_eq!(remote.status, local.status);
         assert_eq!(remote.message, local.message);
         assert_eq!(remote.detail, local.detail);
+    }
+}
+
+/// A chat route's usage reaches the quota hook once, when its response body
+/// ends, with how the answer ended.
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use crate::api::openai::chat::completions::{complete_chat, prepare_execution_request};
+    use crate::api::openai::chat::dto::ChatCompletionRequest;
+    use crate::api::request_context::{
+        attach_enterprise_request_context_with_hooks, RequestContext,
+    };
+    use axum::body::Body;
+    use axum::extract::Extension;
+    use axum::http::Request;
+    use axum::response::Response;
+    use axum::{middleware, routing::post, Json, Router};
+    use izwi_hooks::recording::RecordingHooks;
+    use std::time::Duration;
+    use tower::Service;
+
+    fn generation() -> ChatGeneration {
+        ChatGeneration {
+            latency_breakdown: None,
+            finish_reason: None,
+            text: "Hello".to_string(),
+            prompt_tokens: 5,
+            tokens_generated: 2,
+            generation_time_ms: 1.0,
+            cached_prompt_tokens: None,
+            logprobs: Vec::new(),
+        }
+    }
+
+    /// A backend that answers in two deltas: to the end, or
+    /// leaving the stream open when `completes` is false.
+    struct FakeChat {
+        usage: ChatUsage,
+        completes: bool,
+    }
+
+    impl ChatBackend for FakeChat {
+        type StreamGuard = ChatStreamUsage;
+
+        async fn generate(
+            self,
+            _request: ChatExecutionRequest,
+        ) -> Result<ChatGeneration, ApiError> {
+            let generation = generation();
+            self.usage.completed(&generation);
+            Ok(generation)
+        }
+
+        async fn stream(
+            self,
+            _request: ChatExecutionRequest,
+        ) -> Result<(mpsc::Receiver<ChatStreamEvent>, ChatStreamUsage), ApiError> {
+            let (tx, rx) = mpsc::channel(8);
+            let completes = self.completes;
+            tokio::spawn(async move {
+                let _ = tx.send(ChatStreamEvent::Started).await;
+                for text in ["Hel", "zzq"] {
+                    let _ = tx
+                        .send(ChatStreamEvent::Delta {
+                            text: text.to_string(),
+                            logprobs: Vec::new(),
+                        })
+                        .await;
+                }
+                if completes {
+                    let _ = tx
+                        .send(ChatStreamEvent::Completed(Box::new(generation())))
+                        .await;
+                } else {
+                    tx.closed().await;
+                }
+            });
+            Ok((rx, self.usage.stream()))
+        }
+    }
+
+    fn app(completes: bool) -> (Router, RecordingHooks) {
+        let recorder = RecordingHooks::new();
+        let hooks = recorder.hooks();
+        let route = post(
+            move |Extension(ctx): Extension<RequestContext>,
+                  Json(req): Json<ChatCompletionRequest>| async move {
+                let (execution_request, format) = prepare_execution_request(
+                    &req,
+                    &ctx,
+                    crate::api::openai::compat::compatibility_profile(),
+                )?;
+                let usage = ChatUsage::new(
+                    ctx.usage(),
+                    izwi_hooks::usage_keys::route_class::CHAT,
+                    &execution_request,
+                );
+                complete_chat(
+                    FakeChat { usage, completes },
+                    req,
+                    execution_request,
+                    format,
+                    ctx.stream_outcome.clone(),
+                )
+                .await
+            },
+        );
+        let app = Router::new()
+            .route("/v1/chat/completions", route)
+            .layer(middleware::from_fn(move |req, next| {
+                let hooks = hooks.clone();
+                async move {
+                    attach_enterprise_request_context_with_hooks(
+                        &hooks, None, None, true, req, next,
+                    )
+                    .await
+                }
+            }));
+        (app, recorder)
+    }
+
+    async fn send(app: Router, stream: bool) -> Response {
+        let body = serde_json::json!({
+            "model": "Qwen3.5-4B",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 32,
+            "stream": stream,
+        });
+        app.clone()
+            .as_service::<Body>()
+            .call(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn settled(recorder: &RecordingHooks) -> Vec<izwi_hooks::QuotaUsage> {
+        recorder.quota_usage_where(|_| true).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        recorder.quota_usages()
+    }
+
+    #[tokio::test]
+    async fn a_whole_answer_commits_its_tokens_once() {
+        let (app, recorder) = app(true);
+        let response = send(app, false).await;
+        assert!(response.status().is_success());
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let usages = settled(&recorder).await;
+        assert_eq!(usages.len(), 1);
+        let usage = &usages[0];
+        assert_eq!((usage.input_units, usage.output_units), (5, 2));
+        assert_eq!(usage.estimated_units, Some(32));
+        assert_eq!(usage.metadata["route_class"], "chat");
+        assert_eq!(usage.metadata["model"], "Qwen3.5-4B");
+        assert_eq!(usage.metadata["outcome"], "completed");
+        assert_eq!(usage.resource.model_id.as_deref(), Some("Qwen3.5-4B"));
+    }
+
+    #[tokio::test]
+    async fn a_streamed_answer_commits_once_when_its_stream_ends() {
+        let (app, recorder) = app(true);
+        let response = send(app, true).await;
+        let mut body = response.into_body().into_data_stream();
+        let _first = futures::StreamExt::next(&mut body).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            recorder.quota_usages().is_empty(),
+            "nothing is committed while the stream runs"
+        );
+        while futures::StreamExt::next(&mut body).await.is_some() {}
+        drop(body);
+        let usages = settled(&recorder).await;
+        assert_eq!(usages.len(), 1);
+        assert_eq!((usages[0].input_units, usages[0].output_units), (5, 2));
+        assert_eq!(usages[0].metadata["outcome"], "completed");
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_client_leaves_commits_cancelled_with_what_it_sent() {
+        let (app, recorder) = app(false);
+        let response = send(app, true).await;
+        let mut body = response.into_body().into_data_stream();
+        // The role chunk, then the two deltas; the stream then stays open.
+        let mut text = String::new();
+        while !text.contains("zzq") {
+            let frame =
+                tokio::time::timeout(Duration::from_secs(5), futures::StreamExt::next(&mut body))
+                    .await
+                    .expect("the deltas arrive")
+                    .expect("a frame")
+                    .unwrap();
+            text.push_str(&String::from_utf8_lossy(&frame));
+        }
+        drop(body);
+        let usages = settled(&recorder).await;
+        assert_eq!(usages.len(), 1);
+        assert_eq!(usages[0].metadata["outcome"], "cancelled");
+        assert_eq!((usages[0].input_units, usages[0].output_units), (0, 2));
     }
 }

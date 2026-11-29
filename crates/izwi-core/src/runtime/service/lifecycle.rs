@@ -384,6 +384,7 @@ impl RuntimeService {
             step_driver_wakeup: Arc::new(Notify::new()),
             step_driver_started: AtomicBool::new(false),
             diarization_audio_decodes: Arc::new(AtomicU64::new(0)),
+            model_load_gate: std::sync::OnceLock::new(),
             loaded_tts_variant,
             max_loaded_models,
             model_lifecycle,
@@ -426,6 +427,30 @@ impl RuntimeService {
         variant: ModelVariant,
     ) -> Result<broadcast::Receiver<DownloadProgress>> {
         self.model_manager.spawn_download(variant).await
+    }
+
+    /// Spawn a background download from another endpoint or held to a
+    /// digest (an enterprise model policy's `source_override` and
+    /// `required_sha256`).
+    pub async fn spawn_download_with(
+        &self,
+        variant: ModelVariant,
+        options: crate::artifacts::DownloadOptions,
+    ) -> Result<broadcast::Receiver<DownloadProgress>> {
+        self.model_manager
+            .spawn_download_with(variant, options)
+            .await
+    }
+
+    /// The SHA-256 of a downloaded model's files
+    /// ([`ModelDownloader::model_digest`](crate::artifacts::ModelDownloader::model_digest)).
+    pub async fn model_digest(&self, variant: ModelVariant) -> Result<String> {
+        self.model_manager.model_digest(variant).await
+    }
+
+    /// The Hub endpoint model downloads use.
+    pub fn hub_endpoint(&self) -> String {
+        self.model_manager.hub_endpoint()
     }
 
     /// Check if a download is active.

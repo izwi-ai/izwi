@@ -439,6 +439,9 @@ pub struct MediaAsset {
     pub retention_policy: String,
     pub deleted_at: Option<u64>,
     pub metadata_json: serde_json::Value,
+    /// The tenant whose object this is (`anonymous` for a single-user
+    /// install's, or for a row stored before media had a tenant).
+    pub tenant_scope: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

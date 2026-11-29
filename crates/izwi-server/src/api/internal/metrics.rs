@@ -50,6 +50,11 @@ pub async fn metrics_prometheus(State(state): State<AppState>) -> Response<Body>
         }
     }
     append_server_admission_prometheus_metrics(&mut payload, &state);
+    if !payload.is_empty() && !payload.ends_with('\n') {
+        payload.push('\n');
+    }
+    crate::api::request_context::usage::render_quota_commit_metrics(&mut payload);
+    crate::tenant_data::retention::render_retention_metrics(&mut payload);
     Response::builder()
         .header(
             header::CONTENT_TYPE,

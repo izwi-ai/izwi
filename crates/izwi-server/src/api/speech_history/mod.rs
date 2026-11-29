@@ -2,6 +2,8 @@
 //! Design, and Voice Cloning.
 
 mod handlers;
+#[cfg(test)]
+pub(crate) mod tenancy_tests;
 pub(crate) use handlers::durable::DurableSpeechProgress;
 
 use axum::{extract::DefaultBodyLimit, routing::get, Router};
@@ -9,8 +11,8 @@ use axum::{extract::DefaultBodyLimit, routing::get, Router};
 use crate::state::AppState;
 
 pub(crate) use handlers::{
-    batch_tts_stage_executor, synthesize_record, CreateSpeechHistoryRecordRequest,
-    BATCH_TTS_STAGE_KIND,
+    batch_tts_stage_executor, commit_speech_record_usage, synthesize_record,
+    CreateSpeechHistoryRecordRequest, BATCH_TTS_STAGE_KIND,
 };
 
 pub fn router() -> Router<AppState> {

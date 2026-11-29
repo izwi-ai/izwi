@@ -36,7 +36,7 @@ When `izwi serve` is running:
 | `/v1/jobs/*` | Preview | Durable batch runtime job trace, artifact, cancel, and retry APIs. |
 | `/v1/media*` | Preview | Local media lifecycle APIs with runtime asset registration for uploads. |
 | `/v1/metrics/batch-runtime` | Preview | Durable batch runtime queue, job, stage, and worker telemetry. |
-| `/v1/admin/*` | Preview | Local model-management APIs. Bind carefully on shared hosts. |
+| `/v1/admin/*` | Preview | Local model-management APIs, the tenant scope repair, and purging, exporting and reassigning a tenant's data. Bind carefully on shared hosts. |
 | WebSocket realtime routes | Preview | Browser-facing low-latency protocols that may evolve. |
 | `/v1/realtime`, `/v1/realtime/client_secrets` | Preview | OpenAI Realtime API (GA) over WebSocket, served by local models. |
 | `/v1/realtime/media-stream` | Preview | A phone call as a telephony media stream, run as a `/v1/realtime` session. |
@@ -83,6 +83,7 @@ JSON errors use OpenAI's envelope:
 | `413` | `invalid_request_error` | `payload_too_large` | The body or an input exceeded a size limit. |
 | `415` | `invalid_request_error` | `unsupported_media_type` | The endpoint expected JSON or multipart content but received another content type (writes with `text/plain` or form-encoded bodies are always rejected). |
 | `429` | `rate_limit_error` | `rate_limit_exceeded` | A rate, quota or admission limit was reached, or the server stayed at capacity for the whole admission queue timeout (`IZWI_ADMISSION_QUEUE_TIMEOUT_SECS`). These responses carry a `Retry-After` header. |
+| `429` | `rate_limit_error` | `insufficient_quota` | Enterprise builds only: the caller's quota does not allow the request (the message is the quota service's reason). It carries no `Retry-After`: waiting a few seconds does not help. A WebSocket that names its model after it opens answers this in-band as an `error` event with this code, then closes. |
 | `429` | `rate_limit_error` | `resource_unavailable` | A `flex` (batch-class) request found no free capacity within the admission queue timeout. The message starts with `Resource Unavailable`, as OpenAI's flex answer does. Retry later, or send the request at the default tier. |
 | `499` | `server_error` | `cancelled` | The request was cancelled. |
 | `500` | `server_error` | `server_error` | Runtime, model, storage or server failure. |
@@ -925,7 +926,8 @@ clients. They sit over the saved-voice store, so a voice made here is in
 
 `IZWI_VOICE_CONSENT_MODE` sets what `consent` must be:
 
-- `attestation`: any non-empty `consent`, kept as the voice's provenance.
+- `attestation`: any non-empty `consent`, kept as the voice's provenance (a
+  `cons_…` id must still name one of your consent recordings).
 - `recording`: the id of a consent recording.
 - `verified`: the id of a consent recording whose transcript matched a
   published phrase.
@@ -933,6 +935,16 @@ clients. They sit over the saved-voice store, so a voice made here is in
 Unset, a server protected by an API key uses `recording` and an open local
 server `attestation`. Speak a voice with `voice: {"id": "<id>"}` on
 `/v1/audio/speech`, or with `session.audio.output.voice` on `/v1/realtime`.
+
+Voices and consents belong to the caller's tenant. A tenant lists, names and
+speaks its own voices plus the ones an admin shared, and its own voice wins
+over a shared one of the same name. Only an admin may create a voice with
+`shared` set to `true` (a multipart field here, a JSON field on
+`/v1/voices`; anyone else gets `403`), and a shared voice carries
+`"shared": true`. A voice is made only with a consent recording of the
+caller's tenant. Another tenant's voice or consent id answers `404`, as a
+missing one does, and only a voice's owner (or an admin) deletes it, shared
+or not. Deleting a consent revokes only its own tenant's voices.
 
 ### Audio Transcriptions
 
@@ -1311,13 +1323,14 @@ between the batch ending and the delivery, so keep a poll as the fallback.
 to its audio upstreams only with `IZWI_GATEWAY_AUDIO_SHARED_STATE=true`,
 which says every upstream shares one records database and media store (a
 single upstream does). The upstream sees the gateway as one caller, so the
-gateway tells it which tenant each request is for (the key's `tenant_id`,
-or the key itself when it has none). Start every upstream with
-`IZWI_TRUST_GATEWAY_TENANT_HEADER=true` and each tenant sees only its own
-files and batches: another tenant's id answers `404`. Only the gateway may
-reach such an upstream, because anyone holding the upstream's API key could
-name any tenant. Without the setting, files and batches made through the
-gateway are shared by every gateway principal. Uploads stream through and
+gateway vouches for each request's caller with an identity it signs
+(`IZWI_GATEWAY_IDENTITY_KEY_REF`). List that key in every upstream's
+`IZWI_TRUSTED_GATEWAY_KEY_REFS` and each tenant sees only its own files and
+batches, the same ones it sees when it reaches an upstream directly: another
+tenant's id answers `404`. Only a gateway holding the key can vouch for a
+caller, so the upstream's API key alone names no tenant. Without a trusted
+key, files and batches made through the gateway are shared by every gateway
+principal. Uploads stream through and
 are bounded by the upstream's `IZWI_FILES_MAX_BYTES`.
 
 Transcribe recordings:
@@ -1445,6 +1458,16 @@ response.completed or response.failed
 
 These routes are preview APIs used by the web UI and desktop app. They are local, SQLite-backed stores unless otherwise noted.
 
+On a server for several tenants, these lists show the caller's own records.
+An admin may add `tenant_scope=<scope>` (another tenant's records) or
+`tenant_scope=*` (every tenant's) to `GET /v1/chat/threads`,
+`/v1/speech-to-text/jobs`, `/v1/diarizations`, `/v1/text-to-speech`,
+`/v1/voice-designs`, `/v1/voice-clones`, `/v1/voices`, `/v1/voice/sessions` and
+`/v1/studio/projects`; each item then carries its `tenant_scope`. Without the
+parameter the response is unchanged. Anyone else naming a scope but their own
+gets `403`, and a value that is not `*`, `anonymous` or a 64-character
+lowercase hex digest is `400`.
+
 Non-streaming first-party speech-to-text and text-to-speech create routes are
 backed by durable runtime jobs. Route-specific records remain the compatibility
 contract for web and desktop clients; the generic `/v1/jobs/*` APIs expose
@@ -1504,6 +1527,15 @@ routes:
 The `job_kind` query parameter is important for shared IDs and for clients that
 want a specific record family. `speaker_attributed_asr` and `saa` select the
 speaker-turn transcript mode.
+
+Speech-to-text jobs and diarizations (here and on `/v1/diarizations`) belong
+to the caller's tenant. A tenant lists, counts and searches only its own, and
+another tenant's record id answers `404` on every route, like an id that names
+nothing. An admin, including the local user of a single-user install, reaches
+every tenant's record by id but lists only its own. A rerun belongs to the
+source record's tenant, whoever starts it. The durable job behind a
+transcription is its record's tenant's, so `/v1/jobs/{job_id}` shows it to
+that tenant only.
 
 For transcription job creation, JSON and multipart requests accept
 `generate_summary`. It defaults to `false`; set it to `true` to generate an AI
@@ -1626,6 +1658,17 @@ Routes:
 | `GET`, `DELETE` | `/v1/{family}/{record_id}` |
 | `GET` | `/v1/{family}/{record_id}/audio` |
 
+Speech history records belong to the caller's tenant. A tenant lists, counts
+and searches only its own (a search matches a saved voice's name only for a
+voice the record's tenant can still use), and another tenant's record id
+answers `404` on every route, like an id that names nothing: the record, its
+audio, `DELETE`, `POST /v1/text-to-speech/{record_id}/cancel` and
+`GET /v1/text-to-speech/{record_id}/events` (which answered `403`). An admin,
+including the local user of a single-user install, reaches every tenant's
+record by id but lists only its own. A durable record, its job and its input
+text are the tenant's that made the request, so `/v1/jobs/{job_id}` shows the
+job to that tenant only.
+
 Non-streaming `/v1/text-to-speech` creates return `202` with a pending history
 record, then run through the durable batch worker. The runtime records the
 input text asset and generated WAV media asset/artifact before projecting the
@@ -1672,8 +1715,9 @@ the next one, in the context of what was already said.
 
   The fields are absent on other models' records and on Drama 3 takes made
   before take editing, which cannot be continued.
-- **Who can name a take.** Any record the route's `GET` returns; records
-  belong to no caller.
+- **Who can name a take.** A record of the route that belongs to the
+  requester's tenant. Another tenant's take answers like a missing one, also
+  for an admin: a take continues only its own tenant's takes.
 
 ```json
 {
@@ -1687,7 +1731,8 @@ the next one, in the context of what was already said.
 
 These are refused before any model loads:
 
-- `404` for an id that is not a record of the request's route;
+- `404` for an id that is not a record of the request's route in the
+  requester's tenant;
 - `400` for a take of another model;
 - `400` for a take that kept no codes: still pending or processing, failed, or
   made before take editing;
@@ -1719,6 +1764,13 @@ stage still has attempts left; a stage that used all of its attempts is not
 revived, so submit a new job instead. Stages and artifacts include IDs,
 capability/model metadata, attempt counts, timing/error fields, media/text
 asset references, and storage keys when available.
+
+A job belongs to the tenant it works for: the tenant whose request created
+it, or the record's tenant for a record's job. Another tenant's job id
+answers `404` on every route above, like an id that names nothing, and
+nothing is cancelled or retried for it. An admin, including the local user
+of a single-user install, reaches every tenant's job. See
+[Multi-tenant servers](/multi-tenant).
 
 A stage is one whole transcription or synthesis job. One that runs longer
 than `IZWI_BATCH_STAGE_TIMEOUT_SECS` (six hours by default, counted from the
@@ -1754,11 +1806,33 @@ voices default to `permission_scope: "local_owner"`,
 `consent_status: "granted"`, and `allowed_uses` containing `local_tts`.
 Migrated local voices use `permission_scope: "legacy_local"`. Reuse through
 `saved_voice_id` returns `403` when consent is not granted, the voice is
-revoked, or `local_tts` is not allowed.
+revoked, or `local_tts` is not allowed, and `404` for another tenant's voice.
+
+Saved voices belong to the caller's tenant, as described under
+[Audio Voices and Consents](#audio-voices-and-consents): a list shows the
+tenant's own voices and the shared ones, and `POST /v1/voices` takes
+`"shared": true` from an admin only.
 
 ### Studio
 
 Studio is the long-form TTS project API.
+
+Projects and folders belong to the caller's tenant, and a project's segments,
+metadata, pronunciations, snapshots, render jobs and audio with it. A tenant
+lists only its own projects and folders, and another tenant's project id
+answers `404` on every project route, like an id that names nothing. A
+project's lists of pronunciations, snapshots and render jobs answer `404` for
+a project that does not exist, too (they answered an empty list). An admin,
+including the local user of a single-user install, reaches every tenant's
+project by id but lists only its own; what it adds to another tenant's
+project belongs to that project's tenant.
+
+A project files only in its tenant's folders, and a folder nests only under
+its tenant's: `folder_id` or `parent_id` naming another tenant's folder, or
+none, answers `404`. A project speaks only saved voices its tenant can use,
+whoever edits it, and restoring a snapshot that names a saved voice the
+project's tenant can no longer use answers `404`. The server renders a
+project's paragraphs as its tenant, so their audio is that tenant's.
 
 Project and folder routes:
 
@@ -1838,6 +1912,15 @@ Durable local chat history:
 | `GET`, `PATCH`, `DELETE` | `/v1/chat/threads/{thread_id}` | Fetch, rename, or delete a thread. |
 | `GET`, `POST` | `/v1/chat/threads/{thread_id}/messages` | List messages or send a new user message. |
 
+Threads belong to the caller's tenant, and their messages with them. A tenant
+lists, counts and searches (`q`) only its own threads, and another tenant's
+thread id answers `404` on every thread route, like an id that names nothing:
+the thread, its messages, rename, delete, title, and sending, editing,
+deleting or regenerating a message. Such a request never waits for that
+thread's running turn. An admin, including the local user of a single-user
+install, reaches every tenant's thread by id but lists only its own; a message
+it sends to another tenant's thread belongs to that thread's tenant.
+
 Send-message request fields:
 
 | Field | Notes |
@@ -1873,7 +1956,7 @@ Voice-mode persisted state:
 | `GET`, `DELETE` | `/v1/voice/observations` | List or clear remembered observations. `limit` controls list size. |
 | `DELETE` | `/v1/voice/observations/{observation_id}` | Forget one observation. |
 | `GET` | `/v1/voice/sessions` | List voice sessions. |
-| `POST` | `/v1/voice/sessions` | Create a persisted session shell. Defaults to the default profile, `modular` mode, and the profile system prompt. |
+| `POST` | `/v1/voice/sessions` | Create a persisted session shell. Defaults to the caller's profile, `modular` mode, and the profile system prompt. |
 | `GET` | `/v1/voice/sessions/{session_id}` | Fetch a session with turns. |
 | `PATCH` | `/v1/voice/sessions/{session_id}` | Update `system_prompt` and/or set `ended: true`. |
 | `DELETE` | `/v1/voice/sessions/{session_id}` | Delete a session and its stored turns. |
@@ -1883,13 +1966,28 @@ Voice-mode persisted state:
 
 Observational memory is applied to modular voice conversations. Updates are stored locally and can be cleared by the user.
 
+Each tenant has one voice profile of its own, made with the default name and
+prompt on first use; the local user of a single-user install keeps
+`voice_profile_default`. The profile routes, the remembered observations and a
+new session all act on the caller's profile: a `profile_id` that names any
+other profile answers `404`, and so does another tenant's observation id.
+Sessions and their turns belong to the caller's tenant. A tenant lists only
+its own sessions, and another tenant's session id answers `404` on every
+session route, like an id that names nothing: the session, its turns, update,
+end, export and delete. Deleting a session also deletes the agent's memory of
+it. An admin, including the local user of a single-user install, reaches every
+tenant's session by id but lists only its own. `/v1/voice/realtime/ws` and a
+persisted `/v1/realtime` session keep their profile, session, turns, the
+agent's memory and observations in the tenant of the caller that opened the
+socket.
+
 ### Media
 
 Media lifecycle routes:
 
 | Method | Path | Notes |
 |--------|------|-------|
-| `GET` | `/v1/media?limit=100` | List media objects when the server is using local media storage; provider-backed storage can return `501` if listing is unavailable. |
+| `GET` | `/v1/media?limit=100` | List the caller's own uploads, newest first. An admin lists every object under the local media root instead; with provider-backed storage that list returns `501`. |
 | `POST` | `/v1/media` | Upload a base64 media object. |
 | `GET` | `/v1/media/{path}` | Download a persisted media object. |
 | `DELETE` | `/v1/media/{path}` | Delete a persisted media object. |
@@ -1897,6 +1995,16 @@ Media lifecycle routes:
 Serves persisted media objects used by chat attachments and local workflows.
 The server route is a catch-all, so `{path}` can contain nested segments such as
 `images/example.png` or `chat/thread-1/attachment.wav`.
+
+Uploads belong to the caller's tenant. A tenant lists, downloads and deletes
+only the objects its own `POST /v1/media` uploads stored (an audio upload's
+`path` and `canonical_path`); any other path answers `404`, like one that
+names nothing. That includes another tenant's uploads, the bytes behind
+`/v1/files` and batch outputs, and record audio such as saved voice clips,
+consent recordings, transcription uploads and generated speech: those are
+reached through their own routes. The `namespace` an upload names is only part
+of its path, not a boundary between tenants. An admin, including the local
+user of a single-user install, reaches every path, as before.
 
 Upload request:
 
@@ -1936,8 +2044,14 @@ Small first-party UI state APIs:
 |--------|------|----------|
 | `GET` | `/v1/onboarding` | `{ completed, completed_at, analytics_opt_in }` |
 | `POST` | `/v1/onboarding/complete` | Marks onboarding complete and returns state. |
+| `POST` | `/v1/onboarding/reset` | Shows first-run setup again; the analytics choice stays. |
 | `GET` | `/v1/preferences` | `{ analytics_opt_in }` |
-| `PUT` | `/v1/preferences/analytics` | Body `{ "opt_in": true }`; returns preferences. |
+| `PUT` | `/v1/preferences/analytics` | Body `{ "opt_in": true }`; returns preferences. Admin only. |
+
+Each tenant completes and resets first-run setup on its own. The analytics
+choice is the install's: every caller reads it (also as `analytics_opt_in` in
+the onboarding state), and only an admin, such as the local user of a
+single-user install, changes it; anyone else gets `403`.
 
 ## Operator APIs
 
@@ -2197,6 +2311,123 @@ Download progress SSE payload:
 ```
 
 Progress `status` can be `downloading`, `completed`, `error`, or `cancelled`.
+
+### Tenant Scope Repair
+
+`POST /v1/admin/tenant-scopes/repair` gives the records still in the
+`anonymous` scope the tenant they already name, as the upgrade to tenant
+scopes did: durable jobs by the tenant their request names, stored artifacts
+by their metadata, and the speech records, transcriptions, text and input
+media a durable job wrote by that job. Run it once every node on a shared
+database runs this release, to place what a node of an earlier release
+wrote ([Multi-tenant servers](/multi-tenant#upgrade-every-node-together)).
+It runs in one transaction, changes nothing on a second run, and answers the
+rows each table moved:
+
+```json
+{
+  "repaired": {
+    "media_assets": 0,
+    "runtime_jobs": 3,
+    "speech_history_records": 2,
+    "text_assets": 1,
+    "transcription_records": 0
+  }
+}
+```
+
+Only an admin may call it (a principal with the `admin` role, or the local
+user of a server that trusts no gateway key); anyone else gets `403`.
+
+### Tenant Data
+
+An admin purges, exports or moves one tenant's stored records. Each route
+queues an operation and answers `202` with it; a worker runs it family by
+family, 500 records at a time, and saves its progress after every batch, so a
+restart resumes where it stopped. Only an admin may call these routes; anyone
+else gets `403`.
+
+| Method | Route | Purpose |
+|---|---|---|
+| `POST` | `/v1/admin/tenants/{tenant_scope}/purge` | Delete the tenant's records. Body (optional): `{ "dry_run": false, "families": [...], "tenant_id": "acme" }`. |
+| `POST` | `/v1/admin/tenants/{tenant_scope}/export` | Write the tenant's records and media to an archive. Body (optional): `{ "families": [...], "tenant_id": "acme" }`. |
+| `POST` | `/v1/admin/tenants/{tenant_scope}/reassign` | Move the tenant's records to another scope. Body: `{ "to_tenant_scope": "<scope>", "families": [...], "dry_run": false }`. |
+| `GET` | `/v1/admin/tenant-operations/{id}` | The operation and each family's progress. |
+| `GET` | `/v1/admin/tenant-operations/{id}/archive` | A finished export's archive (`application/gzip`); `409` while it runs. |
+| `POST` | `/v1/admin/tenant-operations/{id}/cancel` | A queued operation ends at once; a running one stops after its current batch. |
+
+`{tenant_scope}` is the stored scope ([how a tenant's records are
+named](/multi-tenant#how-a-tenants-records-are-named)): `anonymous`, or the
+64-character hex digest of the tenant. The optional `tenant_id` is handed to
+the enterprise hooks and must name that scope, or the request is `400`.
+`families` defaults to every family:
+
+| Family | Records |
+|---|---|
+| `voices`, `consents` | Saved voices (shared ones included) and consent recordings, with their audio. |
+| `transcriptions`, `diarizations` | Speech-to-text jobs and diarizations, with their audio. |
+| `speech_history` | Text-to-speech, voice design and voice clone records, with their audio. |
+| `chat` | Chat threads and their messages. |
+| `voice` | The voice profile, sessions with their turns, observations, and the chat threads that hold a session's memory. |
+| `onboarding` | First-run state. |
+| `studio` | Studio projects with every segment, setting, pronunciation, snapshot and render job, their audio, and folders. |
+| `media` | Every media object the tenant still has: uploads, job input and output, derived audio. |
+| `text_assets` | Input text of durable jobs. |
+| `files`, `batches`, `jobs` | `/v1/files` with their bytes, `/v1/batches` with their lines, durable jobs with their stages and artifacts. |
+| `idempotency`, `quota_usage` | Durable idempotency keys, and the tenant's rows of the server's record counters. |
+| `responses` | `/v1/responses`, kept in memory on the node that runs the operation. |
+
+```json
+{
+  "id": "tenantop_8f0c…",
+  "object": "tenant_operation",
+  "kind": "purge",
+  "tenant_scope": "1b4f…",
+  "families": ["chat", "voices"],
+  "dry_run": false,
+  "status": "completed_with_skips",
+  "counts": {
+    "chat": { "rows": 0, "media": 0, "skipped": "legal hold", "done": true },
+    "voices": { "rows": 3, "media": 3, "done": true }
+  },
+  "archive_available": false,
+  "cancel_requested": false,
+  "created_at": 1795919512070,
+  "updated_at": 1795919512169,
+  "finished_at": 1795919512169
+}
+```
+
+`status` is `queued`, `running`, `completed`, `completed_with_skips`, `failed`
+(with `error`) or `cancelled`. Each family's `rows` and `media` count the
+records and media objects deleted, exported or moved (for a dry run, what
+would be), `conflicts` the records a reassignment left in place, and `skipped`
+why a family was left alone: the data governance hook refused it (a legal
+hold), or work still running when the purge ended.
+
+- **Purge.** It first cancels the tenant's queued and running durable jobs,
+  Studio renders and batches. It deletes media before the records that name
+  it, so no object outlives its record, and makes a final pass for records
+  written while it ran. While a purge is queued or running, every write from
+  that tenant (any request but `GET`, `HEAD` and `OPTIONS`) answers `409`
+  "Tenant data is being purged."; revoke the tenant's access first anyway.
+  `dry_run` only counts.
+- **Export.** A `tar.gz` with `manifest.json` (scope, families, counts, time,
+  Izwi version), one `<family>.jsonl` per family (a record per line, in the
+  shape its `GET` route returns, or as stored where no route returns it), and
+  the media the records name under `media/<key>`. The archive and its
+  operation are deleted `IZWI_TENANT_EXPORT_RETENTION_HOURS` (default 168)
+  after it finishes (`expires_at`).
+- **Reassign.** Moves records stored before tenants (in `anonymous`) to the
+  tenant they belong to, with their children and the artifacts that go with
+  them. A voice whose name the target already uses, or an idempotency key it
+  already has, stays and counts as a conflict. Voice sessions and
+  observations move onto the target's own voice profile; first-run state does
+  not move.
+
+Records also expire on their own when the data governance hook gives them
+retention days as they are created; with no hook (or the no-op hook), nothing
+expires.
 
 ## Realtime WebSocket APIs
 

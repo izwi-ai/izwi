@@ -22,7 +22,7 @@ use crate::api::idempotency::{
     replay_record_id, reservation_lost, DurableIdempotencyStart, DURABLE_IDEMPOTENCY_RETENTION_MS,
 };
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext, UsageReporter};
 use crate::api::saved_voices::resolve_saved_voice_reference;
 use crate::api::tts_long_form::{
     expand_generation_requests_for_long_form, generate_long_form_tts, SegmentVoiceAnchor,
@@ -55,6 +55,7 @@ use crate::media_ingest::{
     AudioIngestPolicy, CanonicalAudioProfile, ExistingAudioIngestRequest, MediaIngestError,
     MediaIngestRequest, MediaIngestResult,
 };
+use crate::persistence::tenant_media_metadata;
 use crate::speech_history_store::{
     CompleteSpeechHistoryRecord, NewSpeechHistoryRecord, SpeechHistoryListFilter,
     SpeechHistoryProcessingStatus, SpeechHistoryRecord, SpeechHistoryRecordListCursor,
@@ -62,6 +63,8 @@ use crate::speech_history_store::{
     StoredSpeechAudio,
 };
 use crate::state::AppState;
+use crate::tenancy::{self, RecordScope};
+use crate::usage::{work_principal, PrincipalSnapshot};
 use izwi_core::audio::{inspect_audio_bytes, AudioEncoder, AudioFormat};
 #[cfg(test)]
 use izwi_core::runtime_models::architectures::vibevoice::tts::vibevoice_tts_auto_max_frames_for_text;
@@ -71,7 +74,7 @@ use izwi_core::{
     parse_tts_model_variant, AudioChunk, GenerationConfig, GenerationRequest, ModelVariant,
     TtsStopReason, WorkloadClass,
 };
-use izwi_hooks::Principal;
+use izwi_hooks::TenantScope;
 
 const HISTORY_LIST_LIMIT: usize = 200;
 const STREAM_CLIENT_DISCONNECTED_MESSAGE: &str = "Streaming client disconnected before completion";
@@ -115,6 +118,9 @@ pub struct SpeechHistoryRecordListResponse {
 pub struct SpeechHistoryListParams {
     #[serde(default)]
     pub limit: Option<usize>,
+    /// An admin's `tenant_scope` filter (`*` for every tenant).
+    #[serde(default)]
+    pub tenant_scope: Option<String>,
     #[serde(default)]
     pub cursor: Option<String>,
     /// Case-insensitive search over the input text and speaker name.
@@ -243,6 +249,12 @@ struct BatchSpeechRequest {
     /// from an HTTP client. Missing identity preserves legacy anonymous jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tenant_key: Option<[u8; 32]>,
+    /// The principal that created the job, for the quota hook's usage
+    /// commit. Server-authored like `tenant_key`, never in the idempotency
+    /// digest; a job written before it existed commits for the background
+    /// principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    principal: Option<PrincipalSnapshot>,
     route_kind: SpeechRouteKind,
     model_id: String,
     input_text: String,
@@ -268,6 +280,7 @@ impl BatchSpeechRequest {
         }
         Self {
             tenant_key: None,
+            principal: None,
             route_kind,
             model_id,
             input_text,
@@ -526,86 +539,102 @@ async fn prepare_stream_pcm(
 
 pub async fn list_text_to_speech_records(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(params): Query<SpeechHistoryListParams>,
-) -> Result<Json<SpeechHistoryRecordListResponse>, ApiError> {
-    list_records(state, SpeechRouteKind::TextToSpeech, params).await
+) -> Result<axum::response::Response, ApiError> {
+    list_records(state, &ctx, SpeechRouteKind::TextToSpeech, params).await
 }
 
 pub async fn list_voice_design_records(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(params): Query<SpeechHistoryListParams>,
-) -> Result<Json<SpeechHistoryRecordListResponse>, ApiError> {
-    list_records(state, SpeechRouteKind::VoiceDesign, params).await
+) -> Result<axum::response::Response, ApiError> {
+    list_records(state, &ctx, SpeechRouteKind::VoiceDesign, params).await
 }
 
 pub async fn list_voice_cloning_records(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Query(params): Query<SpeechHistoryListParams>,
-) -> Result<Json<SpeechHistoryRecordListResponse>, ApiError> {
-    list_records(state, SpeechRouteKind::VoiceCloning, params).await
+) -> Result<axum::response::Response, ApiError> {
+    list_records(state, &ctx, SpeechRouteKind::VoiceCloning, params).await
 }
 
 pub async fn get_text_to_speech_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<SpeechHistoryRecord>, ApiError> {
-    get_record(state, SpeechRouteKind::TextToSpeech, record_id).await
+    get_record(state, &ctx, SpeechRouteKind::TextToSpeech, record_id).await
 }
 
 pub async fn get_voice_design_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<SpeechHistoryRecord>, ApiError> {
-    get_record(state, SpeechRouteKind::VoiceDesign, record_id).await
+    get_record(state, &ctx, SpeechRouteKind::VoiceDesign, record_id).await
 }
 
 pub async fn get_voice_cloning_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<SpeechHistoryRecord>, ApiError> {
-    get_record(state, SpeechRouteKind::VoiceCloning, record_id).await
+    get_record(state, &ctx, SpeechRouteKind::VoiceCloning, record_id).await
 }
 
 pub async fn get_text_to_speech_record_audio(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
     Query(query): Query<RecordAudioQuery>,
 ) -> Result<Response, ApiError> {
-    get_record_audio(state, SpeechRouteKind::TextToSpeech, record_id, query).await
+    get_record_audio(state, &ctx, SpeechRouteKind::TextToSpeech, record_id, query).await
 }
 
 pub async fn get_voice_design_record_audio(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
     Query(query): Query<RecordAudioQuery>,
 ) -> Result<Response, ApiError> {
-    get_record_audio(state, SpeechRouteKind::VoiceDesign, record_id, query).await
+    get_record_audio(state, &ctx, SpeechRouteKind::VoiceDesign, record_id, query).await
 }
 
 pub async fn get_voice_cloning_record_audio(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
     Query(query): Query<RecordAudioQuery>,
 ) -> Result<Response, ApiError> {
-    get_record_audio(state, SpeechRouteKind::VoiceCloning, record_id, query).await
+    get_record_audio(state, &ctx, SpeechRouteKind::VoiceCloning, record_id, query).await
 }
 
 pub async fn delete_text_to_speech_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<DeleteSpeechHistoryRecordResponse>, ApiError> {
-    delete_record(state, SpeechRouteKind::TextToSpeech, record_id).await
+    delete_record(state, &ctx, SpeechRouteKind::TextToSpeech, record_id).await
 }
 
 pub async fn cancel_text_to_speech_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<CancelSpeechHistoryRecordResponse>, ApiError> {
+    // Only a record in reach is cancelled: nothing is aborted for anyone
+    // else's.
+    let scope = RecordScope::reachable(&ctx);
+    find_record(&state, SpeechRouteKind::TextToSpeech, &record_id, &scope).await?;
     let record = cancel_speech_history_job(
         &state,
         SpeechRouteKind::TextToSpeech,
         &record_id,
         "Cancelled by speech history request",
+        &scope,
     )
     .await?;
     // A stream runs in this process, not as a durable job: abort its task,
@@ -618,6 +647,7 @@ pub async fn cancel_text_to_speech_record(
                 record_id.clone(),
                 SpeechHistoryProcessingStatus::Failed,
                 Some("Cancelled by user.".to_string()),
+                &scope,
             )
             .await
             .map_err(map_store_error)?,
@@ -627,7 +657,7 @@ pub async fn cancel_text_to_speech_record(
         Some(record) => record,
         None => state
             .speech_history_store
-            .get_record(SpeechRouteKind::TextToSpeech, record_id.clone())
+            .get_record(SpeechRouteKind::TextToSpeech, record_id.clone(), &scope)
             .await
             .map_err(map_store_error)?
             .filter(|record| {
@@ -648,16 +678,18 @@ pub async fn cancel_text_to_speech_record(
 
 pub async fn delete_voice_design_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<DeleteSpeechHistoryRecordResponse>, ApiError> {
-    delete_record(state, SpeechRouteKind::VoiceDesign, record_id).await
+    delete_record(state, &ctx, SpeechRouteKind::VoiceDesign, record_id).await
 }
 
 pub async fn delete_voice_cloning_record(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     Path(record_id): Path<String>,
 ) -> Result<Json<DeleteSpeechHistoryRecordResponse>, ApiError> {
-    delete_record(state, SpeechRouteKind::VoiceCloning, record_id).await
+    delete_record(state, &ctx, SpeechRouteKind::VoiceCloning, record_id).await
 }
 
 pub async fn create_text_to_speech_record(
@@ -695,9 +727,11 @@ pub async fn create_voice_cloning_record(
 
 async fn list_records(
     state: AppState,
+    ctx: &RequestContext,
     route_kind: SpeechRouteKind,
     params: SpeechHistoryListParams,
-) -> Result<Json<SpeechHistoryRecordListResponse>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(ctx, params.tenant_scope.as_deref())?;
     let filter = params.filter()?;
     let query = CursorPaginationQuery {
         limit: params.limit,
@@ -707,36 +741,58 @@ async fn list_records(
     let cursor = query.decode_cursor::<SpeechHistoryRecordListCursor>()?;
     let page = state
         .speech_history_store
-        .list_records_filtered(route_kind, limit, cursor, &filter)
+        .list_records_filtered(route_kind, limit, cursor, &filter, &listing.scope)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(SpeechHistoryRecordListResponse {
-        records: page.records,
-        pagination: CursorPagination {
-            has_more: page.next_cursor.is_some(),
-            next_cursor: page.next_cursor.map(|value| encode_cursor(&value)),
-            limit,
+    crate::tenancy::list_response(
+        &state,
+        &listing,
+        &["speech_history_records"],
+        "records",
+        SpeechHistoryRecordListResponse {
+            records: page.records,
+            pagination: CursorPagination {
+                has_more: page.next_cursor.is_some(),
+                next_cursor: page.next_cursor.map(|value| encode_cursor(&value)),
+                limit,
+            },
+            total: page.total,
         },
-        total: page.total,
-    }))
+    )
+    .await
 }
 
 async fn get_record(
     state: AppState,
+    ctx: &RequestContext,
     route_kind: SpeechRouteKind,
     record_id: String,
 ) -> Result<Json<SpeechHistoryRecord>, ApiError> {
-    let record = state
+    let scope = RecordScope::reachable(ctx);
+    find_record(&state, route_kind, &record_id, &scope)
+        .await
+        .map(Json)
+}
+
+/// The record `record_id` of `route_kind` in `scope`; one outside it
+/// answers the same `404` as an id that names nothing.
+async fn find_record(
+    state: &AppState,
+    route_kind: SpeechRouteKind,
+    record_id: &str,
+    scope: &RecordScope,
+) -> Result<SpeechHistoryRecord, ApiError> {
+    state
         .speech_history_store
-        .get_record(route_kind, record_id)
+        .get_record(route_kind, record_id.to_string(), scope)
         .await
         .map_err(map_store_error)?
-        .ok_or_else(|| ApiError::not_found("History record not found"))?;
-    Ok(Json(record))
+        .ok_or_else(|| ApiError::not_found("History record not found"))
 }
 
 async fn get_record_audio(
     state: AppState,
+    ctx: &RequestContext,
     route_kind: SpeechRouteKind,
     record_id: String,
     query: RecordAudioQuery,
@@ -753,7 +809,7 @@ async fn get_record_audio(
     };
     let audio = state
         .speech_history_store
-        .get_audio_stream(route_kind, record_id)
+        .get_audio_stream(route_kind, record_id, &RecordScope::reachable(ctx))
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("History audio not found"))?;
@@ -824,14 +880,20 @@ async fn get_record_audio(
 
 async fn delete_record(
     state: AppState,
+    ctx: &RequestContext,
     route_kind: SpeechRouteKind,
     record_id: String,
 ) -> Result<Json<DeleteSpeechHistoryRecordResponse>, ApiError> {
+    // Ownership first: another tenant's job is neither cancelled nor its
+    // replay cleaned up.
+    let scope = RecordScope::reachable(ctx);
+    find_record(&state, route_kind, &record_id, &scope).await?;
     let _ = cancel_speech_history_job(
         &state,
         route_kind,
         &record_id,
         "Cancelled because the speech history record was deleted",
+        &scope,
     )
     .await?;
     durable::cleanup_record_replay(&state, route_kind, &record_id)
@@ -839,7 +901,7 @@ async fn delete_record(
         .map_err(map_store_error)?;
     let deleted = state
         .speech_history_store
-        .delete_record(route_kind, record_id.clone())
+        .delete_record(route_kind, record_id.clone(), &scope)
         .await
         .map_err(map_store_error)?;
 
@@ -853,11 +915,14 @@ async fn delete_record(
     }))
 }
 
+/// Cancel the active durable job of record `record_id`, which the caller
+/// has found in `scope`, and return the record as it now is.
 async fn cancel_speech_history_job(
     state: &AppState,
     route_kind: SpeechRouteKind,
     record_id: &str,
     reason: &str,
+    scope: &RecordScope,
 ) -> Result<Option<SpeechHistoryRecord>, ApiError> {
     let Some(job) = state
         .batch_runtime_store
@@ -883,7 +948,7 @@ async fn cancel_speech_history_job(
     // only if the durable job really became terminal.
     state
         .speech_history_store
-        .get_record(route_kind, record_id.to_string())
+        .get_record(route_kind, record_id.to_string(), scope)
         .await
         .map_err(map_store_error)
 }
@@ -920,11 +985,21 @@ async fn create_record(
         .map_err(core_api_error)?;
     }
     validate_reference_voice_selection(&req)?;
-    // The takes it continues, read now so a missing or unusable one is
-    // refused before anything is queued or loaded; the stage reads them
-    // again.
+    crate::enterprise_actions::authorize_request_reference_audio(
+        &state.enterprise_hooks,
+        &model_id,
+        req.reference_audio.as_deref(),
+        req.references
+            .iter()
+            .filter_map(|reference| reference.audio.as_deref()),
+    )
+    .await?;
+    // The takes it continues (the caller's own: its stage reads them in its
+    // tenant's scope), read now so a missing or unusable one is refused
+    // before anything is queued or loaded; the stage reads them again.
     let previous_codes_sha256 = crate::api::speech_takes::load_previous_takes(
         &state,
+        &RecordScope::Tenant(tenancy::owner(&ctx)),
         route_kind,
         variant,
         &req.previous_take_ids,
@@ -933,6 +1008,23 @@ async fn create_record(
     .into_iter()
     .map(|take| take.codes_sha256)
     .collect::<Vec<_>>();
+    let (voice_kind, voice_id) = crate::usage::speech_voice(
+        req.saved_voice_id.as_deref(),
+        req.reference_audio.is_some() || !req.references.is_empty(),
+        req.speaker.as_deref(),
+        req.voice_description.is_some(),
+    );
+    crate::usage::govern_inference(
+        &state,
+        &ctx,
+        InferenceCheck::speech(
+            izwi_hooks::usage_keys::route_class::TTS_JOB,
+            variant.dir_name(),
+            &input_text,
+        )
+        .with_voice(voice_kind, voice_id),
+    )
+    .await?;
     if route_kind == SpeechRouteKind::TextToSpeech
         && idempotency_key.is_some()
         && req.stream.unwrap_or(false)
@@ -941,7 +1033,10 @@ async fn create_record(
             "Idempotency-Key is not supported for streaming text-to-speech requests",
         ));
     }
-    req = resolve_saved_voice_selection(&state, variant, req).await?;
+    // The saved voices the caller reaches; the durable enqueue re-reads the
+    // chosen voice's recording in the same reach.
+    let voices = RecordScope::reachable(&ctx);
+    req = resolve_saved_voice_selection(&state, &voices, variant, req).await?;
     req = normalize_for_model_capabilities(route_kind, variant, req)?;
     if req.stream.unwrap_or(false) && route_kind != SpeechRouteKind::TextToSpeech {
         return Err(ApiError::bad_request(
@@ -988,7 +1083,7 @@ async fn create_record(
                 match begin_durable_idempotency(
                     &state.batch_runtime_store,
                     DurableIdempotencyRequest {
-                        tenant_scope: ctx.tenant_scope(),
+                        tenant_scope: ctx.tenant_scope().to_string(),
                         operation: DURABLE_TTS_IDEMPOTENCY_OPERATION.to_string(),
                         idempotency_key,
                         digest_version: DURABLE_IDEMPOTENCY_DIGEST_VERSION,
@@ -1001,7 +1096,7 @@ async fn create_record(
                 {
                     DurableIdempotencyStart::Reserved(reservation) => Some(reservation),
                     DurableIdempotencyStart::Replay(replay) => {
-                        return replay_text_to_speech_record(&state, &replay).await;
+                        return replay_text_to_speech_record(&state, &ctx, &replay).await;
                     }
                 }
             }
@@ -1014,6 +1109,7 @@ async fn create_record(
             model_id.as_str(),
             input_text.as_str(),
             &req,
+            &tenancy::owner(&ctx),
         )
         .await
         {
@@ -1045,7 +1141,9 @@ async fn create_record(
             route_kind,
             model_id,
             input_text,
+            &voices,
             ctx.tenant_key(),
+            PrincipalSnapshot::of(&ctx.principal),
             Some(ctx.correlation_id.clone()),
             reservation.clone(),
         )
@@ -1059,13 +1157,15 @@ async fn create_record(
                     placeholder.id.clone(),
                     SpeechHistoryProcessingStatus::Failed,
                     Some(err.message.clone()),
+                    &RecordScope::All,
                 )
                 .await;
             return Err(err);
         }
 
         if req.stream.unwrap_or(false) {
-            return durable::replay_response(state, ctx.tenant_key(), placeholder.id, None).await;
+            let own = RecordScope::Tenant(tenancy::owner(&ctx));
+            return durable::replay_response(state, &own, placeholder.id, None).await;
         }
         return Ok((StatusCode::ACCEPTED, Json(placeholder)).into_response());
     }
@@ -1073,7 +1173,6 @@ async fn create_record(
     let (record, _, stop_reason) = synthesize_record_internal(
         &state,
         &ctx,
-        ctx.tenant_key(),
         req,
         route_kind,
         variant,
@@ -1086,6 +1185,11 @@ async fn create_record(
         None,
     )
     .await?;
+    commit_speech_record_usage(
+        &ctx.usage_reporter(&state.enterprise_hooks),
+        izwi_hooks::usage_keys::route_class::TTS_JOB,
+        &record,
+    );
 
     let mut response = Json(record).into_response();
     if let Some(stop_reason) = stop_reason {
@@ -1134,6 +1238,7 @@ async fn accept_durable_text_tts_record(
         req.clone(),
     );
     request_snapshot.tenant_key = ctx.tenant_key();
+    request_snapshot.principal = Some(PrincipalSnapshot::of(&ctx.principal));
     let request_json = serde_json::to_value(&request_snapshot)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
@@ -1143,7 +1248,7 @@ async fn accept_durable_text_tts_record(
         match begin_durable_idempotency(
             &state.batch_runtime_store,
             DurableIdempotencyRequest {
-                tenant_scope: ctx.tenant_scope(),
+                tenant_scope: ctx.tenant_scope().to_string(),
                 operation: DURABLE_TTS_IDEMPOTENCY_OPERATION.to_string(),
                 idempotency_key,
                 digest_version: DURABLE_IDEMPOTENCY_DIGEST_VERSION,
@@ -1156,7 +1261,7 @@ async fn accept_durable_text_tts_record(
         {
             DurableIdempotencyStart::Reserved(reservation) => Some(reservation),
             DurableIdempotencyStart::Replay(replay) => {
-                return replay_text_to_speech_record(state, &replay).await;
+                return replay_text_to_speech_record(state, ctx, &replay).await;
             }
         }
     } else {
@@ -1256,14 +1361,20 @@ async fn accept_durable_text_tts_record(
     }
 }
 
-/// Answer a keyed retry with the record its first request created.
+/// Answer a keyed retry with the record its first request created: the
+/// caller's own, since keys are kept per tenant.
 async fn replay_text_to_speech_record(
     state: &AppState,
+    ctx: &RequestContext,
     replay: &DurableIdempotencyReplay,
 ) -> Result<Response, ApiError> {
     let record = state
         .speech_history_store
-        .get_record(SpeechRouteKind::TextToSpeech, replay_record_id(replay)?)
+        .get_record(
+            SpeechRouteKind::TextToSpeech,
+            replay_record_id(replay)?,
+            &RecordScope::Tenant(tenancy::owner(ctx)),
+        )
         .await
         .map_err(map_store_error)?
         .ok_or_else(|| {
@@ -1328,33 +1439,51 @@ async fn create_pending_record(
     model_id: &str,
     input_text: &str,
     req: &CreateSpeechHistoryRecordRequest,
+    owner: &TenantScope,
 ) -> Result<SpeechHistoryRecord, ApiError> {
-    state
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        state,
+        owner,
+        &crate::tenant_data::retention::SPEECH,
+    )
+    .await?;
+    let record = state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: None,
-            route_kind,
-            processing_status: SpeechHistoryProcessingStatus::Pending,
-            processing_error: None,
-            model_id: Some(model_id.to_string()),
-            speaker: req.speaker.clone(),
-            language: req.language.clone(),
-            saved_voice_id: req.saved_voice_id.clone(),
-            speed: req.speed.map(f64::from),
-            input_text: input_text.to_string(),
-            voice_description: req.voice_description.clone(),
-            reference_text: req.reference_text.clone(),
-            generation_time_ms: 0.0,
-            audio_duration_secs: None,
-            rtf: None,
-            tokens_generated: None,
-            audio_mime_type: AudioEncoder::content_type(AudioFormat::Wav).to_string(),
-            audio_filename: Some(default_audio_filename(route_kind, "wav")),
-            audio_bytes: Vec::new(),
-            take: record_take_inputs(model_id, req),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: None,
+                route_kind,
+                processing_status: SpeechHistoryProcessingStatus::Pending,
+                processing_error: None,
+                model_id: Some(model_id.to_string()),
+                speaker: req.speaker.clone(),
+                language: req.language.clone(),
+                saved_voice_id: req.saved_voice_id.clone(),
+                speed: req.speed.map(f64::from),
+                input_text: input_text.to_string(),
+                voice_description: req.voice_description.clone(),
+                reference_text: req.reference_text.clone(),
+                generation_time_ms: 0.0,
+                audio_duration_secs: None,
+                rtf: None,
+                tokens_generated: None,
+                audio_mime_type: AudioEncoder::content_type(AudioFormat::Wav).to_string(),
+                audio_filename: Some(default_audio_filename(route_kind, "wav")),
+                audio_bytes: Vec::new(),
+                take: record_take_inputs(model_id, req),
+            },
+            owner,
+        )
         .await
-        .map_err(map_store_error)
+        .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        state,
+        &crate::tenant_data::retention::SPEECH,
+        &record.id,
+        expiry,
+    )
+    .await;
+    Ok(record)
 }
 
 /// What a new record of `model_id` keeps of `req` for take editing.
@@ -1368,13 +1497,16 @@ fn record_take_inputs(
 }
 
 /// One reference's audio as a durable input: a saved voice's stored audio
-/// (`saved_voice_id`), else the request's base64 clip.
+/// (`saved_voice_id`, among the voices `voices` reaches), else the request's
+/// base64 clip.
 async fn ingest_batch_reference_audio(
     state: &AppState,
     placeholder: &SpeechHistoryRecord,
     route_kind: SpeechRouteKind,
     reference_audio: Option<&str>,
     saved_voice_id: Option<&str>,
+    voices: &RecordScope,
+    owner: &TenantScope,
 ) -> Result<Option<MediaIngestResult>, ApiError> {
     let Some(reference_audio) = reference_audio else {
         return Ok(None);
@@ -1385,7 +1517,7 @@ async fn ingest_batch_reference_audio(
     if let Some(saved_voice_id) = saved_voice_id {
         let saved_audio = state
             .saved_voice_store
-            .get_audio(saved_voice_id.to_string())
+            .get_audio(saved_voice_id.to_string(), voices)
             .await
             .map_err(map_store_error)?
             .ok_or_else(|| ApiError::not_found("Saved voice audio not found"))?;
@@ -1400,6 +1532,8 @@ async fn ingest_batch_reference_audio(
                     filename: saved_audio.audio_filename,
                     record_id: placeholder.id.clone(),
                     route: route_kind.as_db_value().to_string(),
+                    // The recording is the voice owner's, shared or not.
+                    tenant_scope: saved_audio.tenant_scope,
                 },
                 policy,
                 profile,
@@ -1424,6 +1558,7 @@ async fn ingest_batch_reference_audio(
                 namespace: "tts_reference".to_string(),
                 record_id: placeholder.id.clone(),
                 route: route_kind.as_db_value().to_string(),
+                tenant: owner.clone(),
             },
             policy,
             profile,
@@ -1440,7 +1575,9 @@ async fn enqueue_batch_speech_job(
     route_kind: SpeechRouteKind,
     model_id: String,
     input_text: String,
+    voices: &RecordScope,
     tenant_key: Option<[u8; 32]>,
+    principal: PrincipalSnapshot,
     correlation_id: Option<String>,
     reservation: Option<DurableIdempotencyReservation>,
 ) -> Result<(), ApiError> {
@@ -1449,12 +1586,15 @@ async fn enqueue_batch_speech_job(
         .preflight_speech_admission(tenant_key)
         .await
         .map_err(map_store_error)?;
+    let owner = TenantScope::from_key(tenant_key);
     let reference_ingest = ingest_batch_reference_audio(
         state,
         placeholder,
         route_kind,
         req.reference_audio.as_deref(),
         req.saved_voice_id.as_deref(),
+        voices,
+        &owner,
     )
     .await?;
     // Each dialogue reference is its own pair of input artifacts, numbered
@@ -1467,6 +1607,8 @@ async fn enqueue_batch_speech_job(
             route_kind,
             reference.audio.as_deref(),
             reference.saved_voice_id.as_deref(),
+            voices,
+            &owner,
         )
         .await?
         .ok_or_else(|| ApiError::internal("A dialogue reference reached enqueue without audio"))?;
@@ -1488,6 +1630,7 @@ async fn enqueue_batch_speech_job(
     let mut request_snapshot =
         BatchSpeechRequest::for_durable_job(route_kind, model_id.clone(), input_text.clone(), req);
     request_snapshot.tenant_key = tenant_key;
+    request_snapshot.principal = Some(principal);
     let request_json = serde_json::to_value(&request_snapshot)
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
 
@@ -1581,6 +1724,7 @@ async fn enqueue_batch_speech_job(
                         "source": "tts_input",
                         "route_record_id": placeholder.id.clone()
                     }),
+                    tenant_scope: owner.clone(),
                 },
             }),
             artifacts,
@@ -1736,18 +1880,21 @@ async fn execute_batch_tts_stage(
         .transpose()?;
     let mut request: BatchSpeechRequest = serde_json::from_value(claimed.job.request_json.clone())
         .context("Failed to decode TTS batch request")?;
-    hydrate_batch_reference_audio(state, &claimed, &mut request.request).await?;
+    let owner = TenantScope::from_key(request.tenant_key);
+    hydrate_batch_reference_audio(state, &claimed, &owner, &mut request.request).await?;
     // A job queued before its model's support was removed runs on the
     // supported counterpart (stored data normalizes on read, P1.0).
     let variant = parse_tts_model_variant(&izwi_core::normalize_stored_model_id(&request.model_id))
         .map_err(|err| anyhow::anyhow!("Unsupported TTS model: {err}"))?;
-    let ctx = RequestContext::new(
+    // The stage acts for the tenant whose request queued the job (H5): it
+    // reads that tenant's takes and stores its record and audio.
+    let ctx = RequestContext::for_scope(
         claimed
             .job
             .correlation_id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-        Principal::local_anonymous(),
+        owner,
     );
 
     if let Some(projection_attempt) = projection_attempt.as_ref() {
@@ -1775,14 +1922,20 @@ async fn execute_batch_tts_stage(
                 record_id.clone(),
                 SpeechHistoryProcessingStatus::Processing,
                 None,
+                &RecordScope::All,
             )
             .await;
     }
 
-    let (_record, output_artifact, _) = match synthesize_record_internal(
+    // What the job uses is committed for the principal that created it.
+    let usage = UsageReporter::new(
+        &state.enterprise_hooks,
+        work_principal(request.principal.as_ref()),
+        ctx.correlation_id.clone(),
+    );
+    let (record, output_artifact, _) = match synthesize_record_internal(
         state,
         &ctx,
-        request.tenant_key,
         request.request,
         request.route_kind,
         variant,
@@ -1826,6 +1979,7 @@ async fn execute_batch_tts_stage(
                             record_id,
                             SpeechHistoryProcessingStatus::Failed,
                             Some(err.message.clone()),
+                            &RecordScope::All,
                         )
                         .await;
                 }
@@ -1847,10 +2001,45 @@ async fn execute_batch_tts_stage(
         }
     };
 
+    commit_speech_record_usage(
+        &usage,
+        izwi_hooks::usage_keys::route_class::TTS_JOB,
+        &record,
+    );
     let output_artifact = output_artifact
         .ok_or_else(|| anyhow::anyhow!("TTS stage did not publish its primary audio"))?;
 
     StageExecutionOutcome::try_new(vec![output_artifact.id])
+}
+
+/// Commit what a completed speech history record used to the quota hook,
+/// for `usage`'s principal: the characters it spoke, the audio it produced
+/// and its output tokens.
+pub(crate) fn commit_speech_record_usage(
+    usage: &UsageReporter,
+    route_class: &'static str,
+    record: &SpeechHistoryRecord,
+) {
+    let model = record
+        .model_id
+        .as_deref()
+        .map(|model| {
+            parse_tts_model_variant(model)
+                .map(|variant| variant.dir_name().to_string())
+                .unwrap_or_else(|_| model.to_string())
+        })
+        .unwrap_or_default();
+    let mut committed = InferenceUsage::tokens(
+        route_class,
+        model,
+        0,
+        record.tokens_generated.unwrap_or(0) as u64,
+    )
+    .with_characters_of(&record.input_text);
+    if let Some(seconds) = record.audio_duration_secs {
+        committed = committed.with_audio_output(seconds);
+    }
+    usage.commit(&committed);
 }
 
 fn runtime_projection_attempt(
@@ -1867,9 +2056,14 @@ fn runtime_projection_attempt(
     ))
 }
 
+/// Put each reference's audio back into `request` from the job's input
+/// artifacts. Each is read as the scope its media asset is stored under: the
+/// job owner's for a request's own clip, the voice owner's for a saved
+/// voice's recording (`owner` when the asset row is gone).
 async fn hydrate_batch_reference_audio(
     state: &AppState,
     claimed: &ClaimedStage,
+    owner: &TenantScope,
     request: &mut CreateSpeechHistoryRecordRequest,
 ) -> anyhow::Result<()> {
     // Enqueueing stores every reference's audio as an input artifact and
@@ -1915,9 +2109,18 @@ async fn hydrate_batch_reference_audio(
         let storage_key = artifact.storage_key.as_deref().ok_or_else(|| {
             anyhow::anyhow!("Canonical TTS reference artifact is missing storage_key")
         })?;
+        let asset_scope = match artifact.media_asset_id.as_deref() {
+            Some(asset_id) => state
+                .batch_runtime_store
+                .get_media_asset(asset_id)
+                .await?
+                .map(|asset| asset.tenant_scope),
+            None => None,
+        }
+        .unwrap_or_else(|| owner.as_str().to_string());
         let stored = state
             .media_ingest
-            .read_object(storage_key)
+            .read_object(storage_key, tenant_media_metadata(&asset_scope))
             .await
             .context("Failed to read canonical TTS reference artifact")?;
         if let Some(expected) = artifact.sha256.as_deref() {
@@ -1957,6 +2160,7 @@ async fn publish_speech_audio_runtime_artifact(
     record_id: &str,
     completion: &CompleteSpeechHistoryRecord,
     attempt: Option<&StageExecutionContext>,
+    owner: &TenantScope,
 ) -> anyhow::Result<(crate::batch_runtime::types::RuntimeArtifact, String)> {
     let inspection = inspect_audio_bytes(completion.audio_bytes.as_slice())
         .context("Failed to inspect generated speech audio")?;
@@ -1968,6 +2172,7 @@ async fn publish_speech_audio_runtime_artifact(
             &completion.audio_mime_type,
             &completion.audio_bytes,
             route_kind.as_db_value(),
+            owner,
         )
         .await
         .context("Failed to persist generated speech output")?;
@@ -1994,12 +2199,16 @@ async fn publish_speech_audio_runtime_artifact(
                 "route_record_id": record_id,
                 "route_kind": route_kind.as_db_value()
             }),
+            tenant_scope: owner.as_str().to_string(),
         })
         .await
     {
         Ok(asset) => asset,
         Err(err) => {
-            let _ = state.media_ingest.delete_object(&storage_key).await;
+            let _ = state
+                .media_ingest
+                .delete_object(&storage_key, tenant_media_metadata(owner.as_str()))
+                .await;
             return Err(err);
         }
     };
@@ -2047,9 +2256,12 @@ async fn publish_speech_audio_runtime_artifact(
     Ok((artifact, storage_key))
 }
 
+/// Synthesizes `req` as `ctx`, speaking a saved voice among those `voices`
+/// reaches.
 pub(crate) async fn synthesize_record(
     state: &AppState,
     ctx: &RequestContext,
+    voices: &RecordScope,
     req: CreateSpeechHistoryRecordRequest,
     route_kind: SpeechRouteKind,
 ) -> Result<SpeechHistoryRecord, ApiError> {
@@ -2060,12 +2272,11 @@ pub(crate) async fn synthesize_record(
         .map_err(|err| ApiError::bad_request(format!("Unsupported TTS model: {err}")))?;
 
     validate_reference_voice_selection(&req)?;
-    req = resolve_saved_voice_selection(state, variant, req).await?;
+    req = resolve_saved_voice_selection(state, voices, variant, req).await?;
     req = normalize_for_model_capabilities(route_kind, variant, req)?;
     synthesize_record_internal(
         state,
         ctx,
-        ctx.tenant_key(),
         req,
         route_kind,
         variant,
@@ -2096,10 +2307,11 @@ async fn unless_cancelled<T>(
     }
 }
 
+/// Synthesizes `req` for `ctx`'s tenant, whose record and audio it is: the
+/// caller's, or the queued job's when a stage runs it.
 async fn synthesize_record_internal(
     state: &AppState,
     ctx: &RequestContext,
-    tenant_key: Option<[u8; 32]>,
     req: CreateSpeechHistoryRecordRequest,
     route_kind: SpeechRouteKind,
     variant: ModelVariant,
@@ -2122,7 +2334,6 @@ async fn synthesize_record_internal(
         return durable::synthesize_fish_record(
             state,
             ctx,
-            tenant_key,
             req,
             route_kind,
             variant,
@@ -2161,6 +2372,7 @@ async fn synthesize_record_internal(
         .load_model(variant)
         .await
         .map_err(core_api_error)?;
+    let tenant_key = ctx.tenant_key();
     let mut runtime_context = permit.runtime_context();
     runtime_context.tenant_key = tenant_key;
     generation_request = generation_request.with_runtime_context(runtime_context);
@@ -2197,6 +2409,8 @@ async fn synthesize_record_internal(
             .map_err(|err| ApiError::internal(err.to_string()))?;
     }
 
+    // The record and its audio are the tenant's whose request this is.
+    let owner = TenantScope::from_key(tenant_key);
     if let Some(record_id) = target_record_id {
         let mut completion = CompleteSpeechHistoryRecord {
             stop_reason: stop_reason.map(|reason| reason.as_str().to_string()),
@@ -2227,6 +2441,7 @@ async fn synthesize_record_internal(
                     &record_id,
                     &completion,
                     attempt,
+                    &owner,
                 )
                 .await
                 .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -2250,13 +2465,14 @@ async fn synthesize_record_internal(
                         record_id,
                         projection_attempt,
                         completion,
+                        &owner,
                     )
                     .await
             }
             None => {
                 state
                     .speech_history_store
-                    .complete_record(route_kind, record_id, completion)
+                    .complete_record(route_kind, record_id, completion, &owner)
                     .await
             }
         }
@@ -2265,33 +2481,49 @@ async fn synthesize_record_internal(
         return Ok((record, output_artifact, stop_reason));
     }
 
-    state
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        state,
+        &owner,
+        &crate::tenant_data::retention::SPEECH,
+    )
+    .await?;
+    let record = state
         .speech_history_store
-        .create_record(NewSpeechHistoryRecord {
-            stop_reason: stop_reason.map(|reason| reason.as_str().to_string()),
-            route_kind,
-            processing_status: SpeechHistoryProcessingStatus::Ready,
-            processing_error: None,
-            model_id: Some(model_id),
-            speaker: req.speaker,
-            language: req.language,
-            saved_voice_id: req.saved_voice_id,
-            speed: req.speed.map(f64::from),
-            input_text,
-            voice_description: req.voice_description,
-            reference_text: req.reference_text,
-            generation_time_ms: output.total_time_ms as f64,
-            audio_duration_secs: Some(output.duration_secs() as f64),
-            rtf: Some(output.rtf() as f64),
-            tokens_generated: Some(output.total_tokens),
-            audio_mime_type: AudioEncoder::content_type(AudioFormat::Wav).to_string(),
-            audio_filename: Some(default_audio_filename(route_kind, "wav")),
-            audio_bytes: encoded_audio,
-            take: Default::default(),
-        })
+        .create_record(
+            NewSpeechHistoryRecord {
+                stop_reason: stop_reason.map(|reason| reason.as_str().to_string()),
+                route_kind,
+                processing_status: SpeechHistoryProcessingStatus::Ready,
+                processing_error: None,
+                model_id: Some(model_id),
+                speaker: req.speaker,
+                language: req.language,
+                saved_voice_id: req.saved_voice_id,
+                speed: req.speed.map(f64::from),
+                input_text,
+                voice_description: req.voice_description,
+                reference_text: req.reference_text,
+                generation_time_ms: output.total_time_ms as f64,
+                audio_duration_secs: Some(output.duration_secs() as f64),
+                rtf: Some(output.rtf() as f64),
+                tokens_generated: Some(output.total_tokens),
+                audio_mime_type: AudioEncoder::content_type(AudioFormat::Wav).to_string(),
+                audio_filename: Some(default_audio_filename(route_kind, "wav")),
+                audio_bytes: encoded_audio,
+                take: Default::default(),
+            },
+            &owner,
+        )
         .await
-        .map_err(map_store_error)
-        .map(|record| (record, None, stop_reason))
+        .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        state,
+        &crate::tenant_data::retention::SPEECH,
+        &record.id,
+        expiry,
+    )
+    .await;
+    Ok((record, None, stop_reason))
 }
 
 async fn stream_record_creation(
@@ -2306,6 +2538,7 @@ async fn stream_record_creation(
 ) -> Result<Response, ApiError> {
     let stream_entry_started = std::time::Instant::now();
     let tenant_key = ctx.tenant_key();
+    let usage = ctx.usage_reporter(&state.enterprise_hooks);
     let mut generation_request = build_generation_request(
         req.clone(),
         ctx.correlation_id,
@@ -2386,6 +2619,7 @@ async fn stream_record_creation(
                         record_id,
                         SpeechHistoryProcessingStatus::Failed,
                         Some(message.clone()),
+                        &RecordScope::All,
                     )
                     .await;
                 let _ = send_stream_event(
@@ -2461,6 +2695,7 @@ async fn stream_record_creation(
                 placeholder_record_id.clone(),
                 SpeechHistoryProcessingStatus::Processing,
                 None,
+                &RecordScope::All,
             )
             .await;
 
@@ -2769,11 +3004,17 @@ async fn stream_record_creation(
                                 preexisting_audio_storage_path: None,
                                 generated_codes_json: None,
                             },
+                            &TenantScope::from_key(tenant_key),
                         )
                         .await;
 
                     match record_result {
                         Ok(Some(record)) => {
+                            commit_speech_record_usage(
+                                &usage,
+                                izwi_hooks::usage_keys::route_class::TTS_JOB,
+                                &record,
+                            );
                             let _ = send_stream_event(
                                 &event_tx,
                                 SpeechStreamEvent {
@@ -2886,17 +3127,20 @@ fn speech_dialogue(
     }
 }
 
+/// Fills in the clip and transcript of the saved voices `req` names, among
+/// those `scope` reaches; one out of reach answers `404`.
 async fn resolve_saved_voice_selection(
     state: &AppState,
+    scope: &RecordScope,
     variant: ModelVariant,
     mut req: CreateSpeechHistoryRecordRequest,
 ) -> Result<CreateSpeechHistoryRecordRequest, ApiError> {
-    crate::api::speech_dialogue::resolve_saved_voices(state, &mut req.references).await?;
+    crate::api::speech_dialogue::resolve_saved_voices(state, scope, &mut req.references).await?;
     let Some(saved_voice_id) = req.saved_voice_id.as_deref() else {
         return Ok(req);
     };
 
-    let saved_voice = resolve_saved_voice_reference(state, saved_voice_id).await?;
+    let saved_voice = resolve_saved_voice_reference(state, scope, saved_voice_id).await?;
     req.saved_voice_id = Some(saved_voice.voice_id);
     req.reference_audio = Some(saved_voice.reference_audio_base64);
     req.reference_text = saved_voice.reference_text;
@@ -3545,6 +3789,9 @@ mod tests {
             first,
         );
         first.tenant_key = Some([1; 32]);
+        first.principal = Some(PrincipalSnapshot::of(
+            &izwi_hooks::Principal::local_anonymous(),
+        ));
 
         let mut equivalent = base_request();
         equivalent.stream = Some(false);
@@ -3833,6 +4080,7 @@ mod tests {
         request.reference_text = Some("Reference words".to_string());
         let json = serde_json::to_value(BatchSpeechRequest {
             tenant_key: None,
+            principal: None,
             route_kind: SpeechRouteKind::TextToSpeech,
             model_id: "Qwen3-TTS-12Hz-1.7B-Base".to_string(),
             input_text: "Hello".to_string(),
@@ -3874,6 +4122,36 @@ mod tests {
                 .unwrap()
                 .tenant_key,
             None
+        );
+    }
+
+    #[test]
+    fn the_job_remembers_its_creator_and_a_legacy_job_has_none() {
+        let mut job = BatchSpeechRequest::for_durable_job(
+            SpeechRouteKind::TextToSpeech,
+            "FishAudio-S2-Pro".into(),
+            "hello".into(),
+            base_request(),
+        );
+        assert_eq!(job.principal, None, "only the server names the creator");
+        let unstored = serde_json::to_value(&job).unwrap();
+        assert!(unstored.get("principal").is_none());
+        let mut creator = izwi_hooks::Principal::local_anonymous();
+        creator.id = "a-user".into();
+        creator.tenant_id = Some("acme".into());
+        job.principal = Some(PrincipalSnapshot::of(&creator));
+        let restored: BatchSpeechRequest =
+            serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(
+            work_principal(restored.principal.as_ref())
+                .tenant_id
+                .as_deref(),
+            Some("acme")
+        );
+        let legacy: BatchSpeechRequest = serde_json::from_value(unstored).unwrap();
+        assert_eq!(
+            work_principal(legacy.principal.as_ref()).id,
+            crate::api::request_context::BACKGROUND_PRINCIPAL
         );
     }
 

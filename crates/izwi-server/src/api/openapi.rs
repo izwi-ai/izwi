@@ -458,6 +458,94 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "Where models are stored, the free and total space of that volume, and the disk downloaded models use.",
         json_schema_response("AdminStorageResponse", "Model storage"),
     );
+    add_operation(
+        paths,
+        "/v1/admin/tenant-scopes/repair",
+        "post",
+        "Admin",
+        "Repair record tenant scopes",
+        "Give the records still in the `anonymous` scope the tenant they already name, as migration 21 did: durable jobs take the tenant their request names, artifacts the tenant in their metadata, and the speech records, transcriptions, text and input media a durable job wrote take that job's. For rows a node of an earlier release wrote to a shared database. Idempotent; answers `{\"repaired\": {table: rows}}`. Admin only (`403` otherwise).",
+        response_with_statuses(&[
+            ("200", "Rows moved out of `anonymous`, by table"),
+            ("403", "The caller is not an admin"),
+            ("500", "Server error"),
+        ]),
+    );
+    for (action, summary, description) in [
+        (
+            "purge",
+            "Delete tenant data",
+            "Queue a purge of the tenant's records, family by family: its running work is cancelled, media goes before the records that name it, and a final pass catches late writes. While it runs the tenant's writes answer `409`. Body (optional): `{dry_run, families, tenant_id}`. Answers `202` with the operation. Admin only (`403` otherwise).",
+        ),
+        (
+            "export",
+            "Create tenant export",
+            "Queue an export of the tenant's records and media to a `tar.gz` archive (`manifest.json`, `<family>.jsonl`, `media/<key>`), kept for `IZWI_TENANT_EXPORT_RETENTION_HOURS`. Body (optional): `{families, tenant_id}`. Answers `202` with the operation. Admin only (`403` otherwise).",
+        ),
+        (
+            "reassign",
+            "Start tenant reassignment",
+            "Queue a move of the tenant's records to `to_tenant_scope` (records stored before tenants, in `anonymous`, to their tenant); records that would collide with the target's stay and count as conflicts. Body: `{to_tenant_scope, families, dry_run}`. Answers `202` with the operation. Admin only (`403` otherwise).",
+        ),
+    ] {
+        add_operation_with_params(
+            paths,
+            &format!("/v1/admin/tenants/{{tenant_scope}}/{action}"),
+            "post",
+            "Admin",
+            summary,
+            description,
+            &[("tenant_scope", "The tenant's stored scope: `anonymous` or a 64-character hex digest")],
+            response_with_statuses(&[
+                ("202", "The queued operation"),
+                ("400", "Not a scope, an unknown family, or a tenant id that names another scope"),
+                ("403", "The caller is not an admin"),
+            ]),
+        );
+    }
+    add_operation_with_params(
+        paths,
+        "/v1/admin/tenant-operations/{id}",
+        "get",
+        "Admin",
+        "Get tenant operation",
+        "A purge, export or reassignment and each family's progress: rows and media deleted, exported or moved, conflicts, and why a family was skipped. Admin only (`403` otherwise).",
+        &[("id", "Tenant operation identifier")],
+        response_with_statuses(&[
+            ("200", "The operation"),
+            ("403", "The caller is not an admin"),
+            ("404", "No such operation"),
+        ]),
+    );
+    add_operation_with_params(
+        paths,
+        "/v1/admin/tenant-operations/{id}/archive",
+        "get",
+        "Admin",
+        "Download tenant export",
+        "A finished export's archive (`application/gzip`). Admin only (`403` otherwise).",
+        &[("id", "Tenant operation identifier")],
+        response_with_statuses(&[
+            ("200", "The archive"),
+            ("403", "The caller is not an admin"),
+            ("404", "No such operation, or it has no archive"),
+            ("409", "The export is not finished yet"),
+        ]),
+    );
+    add_operation_with_params(
+        paths,
+        "/v1/admin/tenant-operations/{id}/cancel",
+        "post",
+        "Admin",
+        "Cancel tenant operation",
+        "A queued operation ends at once; a running one stops after its current batch. Admin only (`403` otherwise).",
+        &[("id", "Tenant operation identifier")],
+        response_with_statuses(&[
+            ("200", "The operation"),
+            ("403", "The caller is not an admin"),
+            ("404", "No such operation"),
+        ]),
+    );
 
     add_collection(
         paths,
@@ -893,7 +981,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Voice",
         "Get voice profile",
-        "Fetch voice profile settings.",
+        "Fetch the caller's voice profile settings (each tenant has its own profile).",
         preview_response(),
     );
     add_operation(
@@ -902,7 +990,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "patch",
         "Voice",
         "Update voice profile",
-        "Update voice profile settings.",
+        "Update the caller's voice profile settings.",
         preview_response(),
     );
     add_operation(
@@ -920,7 +1008,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Voice",
         "List voice observations",
-        "List voice memory observations.",
+        "List what the caller's voice profile remembers.",
         preview_response(),
     );
     add_operation(
@@ -929,7 +1017,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "delete",
         "Voice",
         "Clear voice observations",
-        "Clear voice memory observations.",
+        "Clear what the caller's voice profile remembers.",
         preview_response(),
     );
     add_operation_with_params(
@@ -948,7 +1036,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Voice",
         "List voice sessions",
-        "List persisted voice sessions.",
+        "List the caller's own persisted voice sessions. Another tenant's session id answers 404 on every session route; an admin reaches any by id.",
         preview_response(),
     );
     add_operation(
@@ -1027,7 +1115,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Media",
         "List media",
-        "List media objects when the server is using local media storage. Provider-backed storage may return 501 if listing is unavailable.",
+        "List the caller's own media uploads. An admin lists every object under the local media root instead; provider-backed storage returns 501 to an admin.",
         media_list_response(),
     );
     add_operation(
@@ -1045,7 +1133,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Media",
         "Download media",
-        "Fetch persisted local media by catch-all relative path. The path may contain slashes.",
+        "Fetch persisted media by catch-all relative path. The path may contain slashes. A caller reaches only its own uploads (404 otherwise); an admin reaches any path.",
         &[(
             "path",
             "Catch-all relative media path, including nested segments",
@@ -1058,7 +1146,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "delete",
         "Media",
         "Delete media",
-        "Delete a persisted local media object by catch-all relative path.",
+        "Delete a persisted media object by catch-all relative path. A caller deletes only its own uploads (404 otherwise); an admin deletes any path.",
         &[(
             "path",
             "Catch-all relative media path, including nested segments",
@@ -1071,7 +1159,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Preferences",
         "Get onboarding state",
-        "Fetch first-run onboarding state.",
+        "Fetch the caller's first-run onboarding state, with the install's analytics choice.",
         preview_response(),
     );
     add_operation(
@@ -1080,7 +1168,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "post",
         "Preferences",
         "Complete onboarding",
-        "Mark first-run onboarding complete.",
+        "Mark the caller's first-run onboarding complete.",
         preview_response(),
     );
     add_operation(
@@ -1098,7 +1186,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "get",
         "Preferences",
         "Get preferences",
-        "Fetch user preferences.",
+        "Fetch the install's preferences.",
         preview_response(),
     );
     add_operation(
@@ -1107,7 +1195,7 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
         "put",
         "Preferences",
         "Update analytics preference",
-        "Update analytics opt-in preference.",
+        "Update the install's analytics opt-in preference. Admin only: anyone else gets 403.",
         preview_response(),
     );
 
@@ -1345,8 +1433,8 @@ fn add_speech_api_paths(paths: &mut Map<String, Value>) {
         "get",
         "OpenAI Compatible",
         "List voices",
-        "Every saved voice, as OpenAI `audio.voice` objects in `data` and SGLang-Omni's \
-         `voices`/`uploaded_voices`.",
+        "The caller's saved voices and the shared ones, as OpenAI `audio.voice` objects in \
+         `data` and SGLang-Omni's `voices`/`uploaded_voices`.",
         preview_response(),
     );
     add_operation(
@@ -1357,7 +1445,8 @@ fn add_speech_api_paths(paths: &mut Map<String, Value>) {
         "Create a voice",
         "Multipart `name`, `audio_sample` (at most 10 MiB) and `consent` (a consent id from \
          /v1/audio/voice_consents, or an attestation, per IZWI_VOICE_CONSENT_MODE); optional \
-         `ref_text`, `reference_language`. Speak it with `voice: {\"id\": ...}`.",
+         `ref_text`, `reference_language`, and `shared` (an admin offers the voice to every \
+         tenant). Speak it with `voice: {\"id\": ...}`.",
         preview_response(),
     );
     add_operation(
@@ -3409,6 +3498,7 @@ mod tests {
             "Regenerate",
             "Render",
             "Reorder",
+            "Repair",
             "Replace",
             "Reset",
             "Restore",

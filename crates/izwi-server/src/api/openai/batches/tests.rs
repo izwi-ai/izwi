@@ -343,7 +343,7 @@ async fn batches_are_created_read_listed_and_cancelled() {
 }
 
 #[tokio::test]
-async fn a_trusted_gateway_tenant_header_keeps_each_tenants_batches_apart() {
+async fn a_signed_gateway_identity_keeps_each_tenants_batches_apart() {
     let server = TestServer::behind_gateway("batches-gateway-tenants", true);
     let batch = create(&server, "tenant-a", TRANSCRIPTIONS, &input(&["one"])).await;
     let id = batch["id"].as_str().unwrap();
@@ -1043,6 +1043,135 @@ async fn speech_lines_write_the_speech_routes_audio_to_files() {
     executor.abort();
 }
 
+/// A batch's speech line commits what it used once, for the principal that
+/// created the batch, though the line runs later with no request behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_speech_line_commits_its_usage_for_the_batch_creator() {
+    use izwi_core::runtime_models::architectures::fish_drama3::test_support::write_lifecycle_synthetic_model;
+    use izwi_core::ModelVariant;
+
+    let _load = crate::api::fish_drama3_speech_tests::LOADS.lock().await;
+    let root = std::env::temp_dir().join(format!("izwi-batches-usage-{}", uuid::Uuid::new_v4()));
+    let models_dir = root.join("models");
+    write_lifecycle_synthetic_model(
+        &models_dir.join(ModelVariant::FishAudioDrama3.dir_name()),
+        5,
+    );
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    let server = TestServer::recorded(root, models_dir, &recorder);
+    let body = |seed: u64| {
+        json!({
+            "model": "FishAudio-Drama-3",
+            "input": "hello world.",
+            "voice": "alloy",
+            "temperature": 2.0,
+            "max_tokens": 160,
+            "seed": seed,
+        })
+    };
+    let mut spoken = None;
+    for seed in 0..24 {
+        let response = server.post_json(SPEECH, "a", body(seed)).await;
+        let ok = response.status() == StatusCode::OK;
+        let _ = bytes(response).await;
+        if ok {
+            spoken = Some(seed);
+            break;
+        }
+    }
+    let seed = spoken.expect("a seed whose audio ends on eos");
+    // The route's own commit has arrived; only the line's counts below.
+    recorder.quota_usage_where(|_| true).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    recorder.clear();
+
+    let executor = start(
+        &server,
+        super::runner::audio_line_runner(server.state.clone()),
+        config(),
+    );
+    let batch = create(&server, "a", SPEECH, &line("spoken", SPEECH, body(seed))).await;
+    let done = wait_for_status(&server, "a", batch["id"].as_str().unwrap(), "completed").await;
+    assert_eq!(done["request_counts"]["completed"], 1);
+    let usage = recorder.quota_usage_where(|_| true).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(recorder.quota_usages().len(), 1, "one commit per line");
+    assert_eq!(usage.metadata["route_class"], "batch_line");
+    assert_eq!(usage.metadata["model"], "FishAudio-Drama-3");
+    assert!(usage.metadata["correlation_id"].starts_with("batch_req_"));
+    let principal = usage.principal.expect("a principal");
+    assert_eq!(principal.id, "a-user");
+    assert_eq!(principal.tenant_id.as_deref(), Some("a"));
+    executor.abort();
+}
+
+/// A batch's quota is asked about when it is created, before any line is
+/// read; each line's model (and a speech line's voice) passes the model
+/// check when the line runs, for the principal that created the batch. A
+/// line the policy refuses is a line error carrying the policy's reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_whose_model_is_refused_becomes_a_line_error() {
+    use izwi_hooks::EnterpriseAction::InferenceModel;
+    let root = std::env::temp_dir().join(format!("izwi-batches-models-{}", uuid::Uuid::new_v4()));
+    let models_dir = root.join("models");
+    std::fs::create_dir_all(&models_dir).expect("models dir");
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    let server = TestServer::recorded(root, models_dir, &recorder);
+    let wav = AudioEncoder::new(16_000, 1)
+        .encode(&[0.0; 1600], AudioFormat::Wav)
+        .unwrap();
+    let audio = server.upload_ok("a", "user_data", "clip.wav", &wav).await;
+    recorder.deny_action(InferenceModel);
+    let executor = start(
+        &server,
+        super::runner::audio_line_runner(server.state.clone()),
+        config(),
+    );
+    for (endpoint, body, voice) in [
+        (
+            SPEECH,
+            json!({"model": "Kokoro-82M", "input": "hello", "voice": "af_heart"}),
+            Some("af_heart"),
+        ),
+        (
+            TRANSCRIPTIONS,
+            json!({"model": "Parakeet-TDT-0.6B-v3", "file_id": audio}),
+            None,
+        ),
+    ] {
+        recorder.clear();
+        let batch = create(&server, "a", endpoint, &line("refused", endpoint, body)).await;
+        let done = wait_for_status(&server, "a", batch["id"].as_str().unwrap(), "completed").await;
+        assert_eq!(
+            done["request_counts"],
+            json!({"total": 1, "completed": 0, "failed": 1}),
+            "{endpoint}"
+        );
+        let errors = file_lines(&server, "a", &done["error_file_id"]).await;
+        assert_eq!(errors[0]["response"]["status_code"], 403, "{endpoint}");
+        assert_eq!(
+            errors[0]["error"]["message"], "denied by the recording hooks",
+            "{endpoint}"
+        );
+
+        // The batch itself named no model; the line was checked once.
+        let checks = recorder.authorizations_of(&InferenceModel);
+        assert_eq!(checks.len(), 1, "{endpoint}: {checks:#?}");
+        let check = &checks[0];
+        assert_eq!(check.principal.id, "a-user", "{endpoint}");
+        assert_eq!(check.resource.tenant_id.as_deref(), Some("a"));
+        assert!(check.resource.model_id.is_some(), "{endpoint}");
+        assert_eq!(check.metadata["route_class"], "batch_line");
+        assert!(!check.metadata.contains_key("route"), "{endpoint}");
+        match voice {
+            Some(voice) => assert_eq!(check.metadata["voice_id"], voice),
+            None => assert!(!check.metadata.contains_key("voice_id")),
+        }
+        assert_eq!(recorder.quota_requests().len(), 1, "asked once, at create");
+    }
+    executor.abort();
+}
+
 /// A batch of `tenant` over a new one-line input file, announced to
 /// `webhook_url`. It is written to the store as the route writes it: the
 /// route itself refuses a webhook while the test process has no secret.
@@ -1060,6 +1189,7 @@ async fn create_with_webhook(server: &TestServer, tenant: &str, webhook_url: &st
             &template.endpoint,
             &template.input_file_id,
             Some(&json!({"webhook_url": webhook_url})),
+            template.principal.as_ref(),
         )
         .await
         .unwrap();

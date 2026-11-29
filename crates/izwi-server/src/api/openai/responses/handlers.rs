@@ -22,10 +22,11 @@ use crate::api::openai::tool_calls::{
 use crate::api::openai::tool_response::{
     reject_deferred_tool_results, ToolResponseDialect, ToolResponses, ToolResult,
 };
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceCheck, RequestContext};
 use crate::app::chat::{
     chat_top_k, generate_chat, resolve_chat_request_config, start_chat_stream,
-    validate_chat_request_ranges, ChatExecutionRequest, ChatStreamEvent,
+    validate_chat_request_ranges, ChatExecutionRequest, ChatStreamEvent, ChatStreamObserver,
+    ChatStreamUsage, ChatUsage,
 };
 use crate::app::chat_content::validate_media_inputs_for_variant;
 use crate::error::{ApiError, ApiJson, ErrorScope};
@@ -159,6 +160,21 @@ pub async fn create_response(
     tool_policy.apply(&mut execution_request);
     validate_chat_request_ranges(&execution_request)?;
 
+    crate::usage::govern_inference(
+        &state,
+        &ctx,
+        InferenceCheck::tokens(
+            izwi_hooks::usage_keys::route_class::RESPONSES,
+            model_variant.dir_name(),
+            Some(execution_request.resolved_max_new_tokens() as u64),
+        ),
+    )
+    .await?;
+    let usage = ChatUsage::new(
+        ctx.usage(),
+        izwi_hooks::usage_keys::route_class::RESPONSES,
+        &execution_request,
+    );
     if req.stream.unwrap_or(false) {
         let event_rx = start_chat_stream(state.clone(), execution_request).await?;
         let stream = response_event_stream(
@@ -169,12 +185,13 @@ pub async fn create_response(
                 model: model_variant.dir_name().to_string(),
                 metadata: req.metadata,
                 store: req.store,
-                tenant_scope: ctx.tenant_scope(),
+                tenant_scope: ctx.tenant_scope().to_string(),
                 input_items,
                 tool_format,
                 opened_in_prompt,
             },
             event_rx,
+            usage.stream(),
         );
         return Ok(Response::builder()
             .status(StatusCode::OK)
@@ -184,7 +201,7 @@ pub async fn create_response(
             .unwrap());
     }
 
-    let output = generate_chat(&state, execution_request).await?;
+    let output = generate_chat(&state, execution_request, Some(&usage)).await?;
 
     let response_id = new_prefixed_id("resp_");
     let created_at = now_unix_secs();
@@ -222,7 +239,7 @@ pub async fn create_response(
         &state,
         StoredResponseRecord {
             id: response_id,
-            tenant_scope: ctx.tenant_scope(),
+            tenant_scope: ctx.tenant_scope().to_string(),
             created_at,
             status: "completed".to_string(),
             model: model_variant.dir_name().to_string(),
@@ -303,7 +320,7 @@ fn function_call_item(call: &StoredFunctionCall) -> ResponseOutputItem {
 /// Whether the caller's tenant owns a stored response. Another tenant's
 /// record is reported as missing, so ids do not leak across tenants.
 fn owned_by(record: &StoredResponseRecord, ctx: &RequestContext) -> bool {
-    record.tenant_scope == ctx.tenant_scope()
+    record.tenant_scope == ctx.tenant_scope().as_str()
 }
 
 fn response_not_found() -> ApiError {
@@ -701,6 +718,7 @@ fn response_event_stream(
     state: AppState,
     request: ResponseStreamRequest,
     mut event_rx: mpsc::Receiver<ChatStreamEvent>,
+    mut usage: ChatStreamUsage,
 ) -> impl Stream<Item = Result<String, Infallible>> {
     // The body is polled after the handler returns, outside the request's
     // error scope; capture it here.
@@ -775,11 +793,15 @@ fn response_event_stream(
             match event {
                 ChatStreamEvent::Started => {}
                 ChatStreamEvent::Delta { text, .. } => {
+                    if !text.is_empty() {
+                        usage.record_delta();
+                    }
                     for event in output.push(text) {
                         yield Ok(event);
                     }
                 }
                 ChatStreamEvent::Completed(generation) => {
+                    usage.record_completion(&generation);
                     let finished = output.finish(&generation.text);
                     for event in finished.events {
                         yield Ok(event);
@@ -825,6 +847,7 @@ fn response_event_stream(
                     break;
                 }
                 ChatStreamEvent::Failed(error) => {
+                    usage.record_failure();
                     persist_response(
                         &state,
                         record(
@@ -847,6 +870,7 @@ fn response_event_stream(
             }
         }
         if let Some(payload) = response_stream_interruption_payload(&response_id, saw_terminal) {
+            usage.record_failure();
             persist_response(
                 &state,
                 record(
@@ -1567,7 +1591,7 @@ mod tests {
         let (owner, other) = (context("tenant-a"), context("tenant-b"));
         let mut record = response_record("resp-a");
         record.status = "in_progress".to_string();
-        record.tenant_scope = owner.0.tenant_scope();
+        record.tenant_scope = owner.0.tenant_scope().to_string();
         state.store_response_record(record).await;
         let id = || Path("resp-a".to_string());
         let status = |err: ApiError| err.status;
@@ -1633,10 +1657,11 @@ mod tests {
             tool_format,
             opened_in_prompt: false,
         };
-        let chunks: Vec<String> = response_event_stream(state.clone(), request, rx)
-            .map(|chunk| chunk.unwrap())
-            .collect()
-            .await;
+        let chunks: Vec<String> =
+            response_event_stream(state.clone(), request, rx, ChatStreamUsage::none())
+                .map(|chunk| chunk.unwrap())
+                .collect()
+                .await;
         chunks
             .iter()
             .filter_map(|chunk| chunk.lines().find_map(|line| line.strip_prefix("data: ")))

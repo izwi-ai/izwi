@@ -1,10 +1,15 @@
 //! Persistent diarization history storage backed by SQLite.
+//!
+//! Every record belongs to the tenant that created it ([`TenantScope`]):
+//! request-facing reads, updates and deletes take a [`RecordScope`], and a
+//! record outside it is reported as missing. A record's own pipeline and
+//! summary tasks write by record id.
 
 use anyhow::{anyhow, Context};
-use izwi_hooks::{HookMetadata, MediaNamespace, MediaStorageProvider};
+use izwi_hooks::{MediaNamespace, MediaStorageProvider, TenantScope};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryResult, Set,
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryResult, Set, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,9 +25,11 @@ use crate::{
     ids::new_uuid,
     node_identity::{NodeIdentity, RecoveryScope},
     persistence::{
-        delete_media_object, persist_audio_object, read_media_object, LocalMediaStorageProvider,
+        delete_media_object, persist_audio_object, read_media_object, tenant_media_metadata,
+        LocalMediaStorageProvider,
     },
     storage_layout,
+    tenancy::RecordScope,
 };
 
 /// The error of a record whose in-process job died with the server (P1V-1).
@@ -184,6 +191,9 @@ pub struct DiarizationRecord {
     pub speaker_name_overrides: BTreeMap<String, String>,
     pub audio_mime_type: String,
     pub audio_filename: Option<String>,
+    /// The tenant that owns the record; a rerun's record stays its.
+    #[serde(skip)]
+    pub tenant_scope: String,
 }
 
 #[derive(Debug, Clone)]
@@ -313,32 +323,35 @@ impl DiarizationStore {
         self
     }
 
+    /// One unfiltered page of `scope`'s records, newest first.
     pub async fn list_records_page(
         &self,
         limit: usize,
         cursor: Option<DiarizationRecordListCursor>,
+        scope: &RecordScope,
     ) -> anyhow::Result<(
         Vec<DiarizationRecordSummary>,
         Option<DiarizationRecordListCursor>,
     )> {
         let page = self
-            .list_records_filtered(limit, cursor, &SpeechTextListFilter::default())
+            .list_records_filtered(limit, cursor, &SpeechTextListFilter::default(), scope)
             .await?;
         Ok((page.records, page.next_cursor))
     }
 
-    /// One page of records matching `filter`, newest first, with the total
-    /// that match. Every diarization identifies speakers, so
-    /// `with_speakers` never excludes one.
+    /// One page of `scope`'s records matching `filter`, newest first, with
+    /// the total of `scope`'s that match. Every diarization identifies
+    /// speakers, so `with_speakers` never excludes one.
     pub async fn list_records_filtered(
         &self,
         limit: usize,
         cursor: Option<DiarizationRecordListCursor>,
         filter: &SpeechTextListFilter,
+        scope: &RecordScope,
     ) -> anyhow::Result<DiarizationRecordPage> {
         let db = self.db.connection().await?;
         let page_limit = limit.clamp(1, 500);
-        let filter_values: Vec<sea_orm::Value> =
+        let mut filter_values: Vec<Value> =
             vec![filter.search_pattern().into(), filter.status_list().into()];
         let mut values = filter_values.clone();
         values.push(
@@ -349,8 +362,15 @@ impl DiarizationStore {
         );
         values.push(cursor.map(|cursor| cursor.id).into());
         values.push(i64::try_from(page_limit + 1).unwrap_or(501).into());
+        // The scope binds after every other value, so their numbers stand.
+        let page_in_scope = scope.and_condition("tenant_scope", &mut values);
+        let count_in_scope = scope.and_condition("tenant_scope", &mut filter_values);
         let rows = db
-            .query_all_raw(raw::statement(db, DIARIZATION_PAGE_SQL, values)?)
+            .query_all_raw(raw::statement(
+                db,
+                format!("{DIARIZATION_PAGE_SQL}{page_in_scope}{DIARIZATION_PAGE_ORDER_SQL}"),
+                values,
+            )?)
             .await
             .context("Failed to list diarization records")?;
         let mut records = rows
@@ -367,7 +387,11 @@ impl DiarizationStore {
             None
         };
         let total = db
-            .query_one_raw(raw::statement(db, DIARIZATION_COUNT_SQL, filter_values)?)
+            .query_one_raw(raw::statement(
+                db,
+                format!("{DIARIZATION_COUNT_SQL}{count_in_scope}"),
+                filter_values,
+            )?)
             .await
             .context("Failed to count diarization records")?
             .map(|row| row.try_get_by_index::<i64>(0))
@@ -381,25 +405,36 @@ impl DiarizationStore {
         })
     }
 
-    pub async fn get_record(&self, record_id: String) -> anyhow::Result<Option<DiarizationRecord>> {
+    /// The record `record_id`, if it is in `scope`.
+    pub async fn get_record(
+        &self,
+        record_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<Option<DiarizationRecord>> {
         let db = self.db.connection().await?;
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, scope).await
     }
 
+    /// The upload of record `record_id`, if the record is in `scope`.
     pub async fn get_audio(
         &self,
         record_id: String,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<StoredDiarizationAudio>> {
         let db = self.db.connection().await?;
+        let mut values: Vec<Value> = vec![record_id.into()];
+        let owned = scope.and_condition("tenant_scope", &mut values);
         let audio = db
             .query_one_raw(raw::statement(
                 db,
-                r#"
-                SELECT audio_storage_path, audio_mime_type, audio_filename
+                format!(
+                    r#"
+                SELECT audio_storage_path, audio_mime_type, audio_filename, tenant_scope
                 FROM diarization_records
-                WHERE id = ?1
-                "#,
-                vec![record_id.into()],
+                WHERE id = ?1{owned}
+                "#
+                ),
+                values,
             )?)
             .await
             .context("Failed to load diarization audio metadata")?;
@@ -410,9 +445,14 @@ impl DiarizationStore {
         let audio_storage_path: String = row.try_get_by_index(0)?;
         let audio_mime_type: String = row.try_get_by_index(1)?;
         let audio_filename: Option<String> = row.try_get_by_index(2)?;
-        let audio = read_media_object(&self.media_storage, audio_storage_path.as_str())
-            .await
-            .context("Failed to read diarization media")?;
+        let tenant_scope: String = row.try_get_by_index(3)?;
+        let audio = read_media_object(
+            &self.media_storage,
+            audio_storage_path.as_str(),
+            tenant_media_metadata(&tenant_scope),
+        )
+        .await
+        .context("Failed to read diarization media")?;
 
         Ok(Some(StoredDiarizationAudio {
             audio_bytes: audio.bytes,
@@ -421,9 +461,11 @@ impl DiarizationStore {
         }))
     }
 
+    /// Stores `record` and its upload, as `owner`'s.
     pub async fn create_record(
         &self,
         record: NewDiarizationRecord,
+        owner: &TenantScope,
     ) -> anyhow::Result<DiarizationRecord> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
@@ -502,7 +544,7 @@ impl DiarizationStore {
             audio_filename.as_deref(),
             audio_mime_type.as_str(),
             &record.audio_bytes,
-            HookMetadata::new(),
+            tenant_media_metadata(owner.as_str()),
         )
         .await?;
 
@@ -556,43 +598,66 @@ impl DiarizationStore {
             audio_filename: Set(audio_filename),
             audio_storage_path: Set(audio_storage_path.clone()),
             owner_node_id: Set(Some(self.node.id().to_string())),
+            tenant_scope: Set(owner.as_str().to_string()),
         })
         .exec(db)
         .await
         {
-            let _ =
-                delete_media_object(&self.media_storage, Some(audio_storage_path.as_str())).await;
+            let _ = delete_media_object(
+                &self.media_storage,
+                Some(audio_storage_path.as_str()),
+                tenant_media_metadata(owner.as_str()),
+            )
+            .await;
             return Err(err).context("Failed to insert diarization record");
         }
 
-        fetch_record_without_audio(db, &record_id)
+        fetch_record_without_audio(db, &record_id, &RecordScope::Tenant(owner.clone()))
             .await?
             .ok_or_else(|| anyhow!("Failed to fetch created diarization record"))
     }
 
-    pub async fn delete_record(&self, record_id: String) -> anyhow::Result<bool> {
+    /// Delete record `record_id` and its upload; `false` when no record in
+    /// `scope` has that id.
+    pub async fn delete_record(
+        &self,
+        record_id: String,
+        scope: &RecordScope,
+    ) -> anyhow::Result<bool> {
         let db = self.db.connection().await?;
-        let audio_storage_path = fetch_audio_storage_path(db, &record_id).await?.flatten();
-        let result = diarization_records::Entity::delete_many()
-            .filter(diarization_records::Column::Id.eq(record_id))
+        let Some((audio_storage_path, tenant_scope)) =
+            fetch_audio_storage_path(db, &record_id, scope).await?
+        else {
+            return Ok(false);
+        };
+        let delete = diarization_records::Entity::delete_many()
+            .filter(diarization_records::Column::Id.eq(record_id));
+        let result = in_scope(delete, scope)
             .exec(db)
             .await
             .context("Failed to delete diarization record")?;
 
         if result.rows_affected > 0 {
-            delete_media_object(&self.media_storage, audio_storage_path.as_deref()).await?;
+            delete_media_object(
+                &self.media_storage,
+                audio_storage_path.as_deref(),
+                tenant_media_metadata(&tenant_scope),
+            )
+            .await?;
         }
 
         Ok(result.rows_affected > 0)
     }
 
+    /// Rename speakers of record `record_id`, if it is in `scope`.
     pub async fn update_speaker_name_overrides(
         &self,
         record_id: String,
         speaker_name_overrides: BTreeMap<String, String>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<DiarizationRecord>> {
         let db = self.db.connection().await?;
-        let existing = fetch_record_without_audio(db, &record_id).await?;
+        let existing = fetch_record_without_audio(db, &record_id, scope).await?;
         let Some(existing) = existing else {
             return Ok(None);
         };
@@ -608,23 +673,26 @@ impl DiarizationStore {
         let speaker_name_overrides_json = serde_json::to_string(&sanitized_overrides)
             .context("Failed serializing speaker name overrides")?;
 
-        diarization_records::Entity::update_many()
+        let update = diarization_records::Entity::update_many()
             .col_expr(
                 diarization_records::Column::SpeakerNameOverridesJson,
                 Expr::value(speaker_name_overrides_json),
             )
-            .filter(diarization_records::Column::Id.eq(record_id))
+            .filter(diarization_records::Column::Id.eq(record_id));
+        in_scope(update, scope)
             .exec(db)
             .await
             .context("Failed updating speaker name overrides")?;
 
-        fetch_record_without_audio(db, &existing.id).await
+        fetch_record_without_audio(db, &existing.id, scope).await
     }
 
+    /// Set the summary of record `record_id`, if it is in `scope`.
     pub async fn update_summary(
         &self,
         record_id: String,
         update: UpdateDiarizationSummary,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<DiarizationRecord>> {
         let db = self.db.connection().await?;
         let now = now_unix_millis_i64();
@@ -661,7 +729,7 @@ impl DiarizationStore {
                 .into(),
             );
         }
-        let result = update_query
+        let update_query = update_query
             .col_expr(
                 diarization_records::Column::SummaryStatus,
                 Expr::value(summary_status.as_db_value()),
@@ -682,7 +750,8 @@ impl DiarizationStore {
                 diarization_records::Column::SummaryUpdatedAt,
                 Expr::value(summary_updated_at),
             )
-            .filter(diarization_records::Column::Id.eq(record_id.clone()))
+            .filter(diarization_records::Column::Id.eq(record_id.clone()));
+        let result = in_scope(update_query, scope)
             .exec(db)
             .await
             .context("Failed updating diarization summary")?;
@@ -691,7 +760,7 @@ impl DiarizationStore {
             return Ok(None);
         }
 
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, scope).await
     }
 
     /// Fail the jobs a previous run of this node left pending or processing
@@ -753,18 +822,20 @@ impl DiarizationStore {
     }
 
     /// Move a pending or processing record to `status`. Returns `None` when
-    /// the record is missing or already terminal (ready or failed).
+    /// no record in `scope` has that id or it is already terminal (ready or
+    /// failed).
     pub async fn update_processing_status(
         &self,
         record_id: String,
         status: DiarizationProcessingStatus,
         error: Option<String>,
+        scope: &RecordScope,
     ) -> anyhow::Result<Option<DiarizationRecord>> {
         let db = self.db.connection().await?;
         let processing_error = sanitize_optional_text(error.as_deref(), 1_000);
         let processing_status = normalize_processing_status(status, processing_error.as_deref());
 
-        let result = diarization_records::Entity::update_many()
+        let update = diarization_records::Entity::update_many()
             .col_expr(
                 diarization_records::Column::ProcessingStatus,
                 Expr::value(processing_status.as_db_value()),
@@ -779,7 +850,8 @@ impl DiarizationStore {
             .filter(
                 diarization_records::Column::ProcessingStatus
                     .is_in(["pending".to_string(), "processing".to_string()]),
-            )
+            );
+        let result = in_scope(update, scope)
             .exec(db)
             .await
             .context("Failed updating diarization processing status")?;
@@ -788,7 +860,7 @@ impl DiarizationStore {
             return Ok(None);
         }
 
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, scope).await
     }
 
     pub async fn complete_record(
@@ -968,7 +1040,7 @@ impl DiarizationStore {
             return Ok(None);
         }
 
-        fetch_record_without_audio(db, &record_id).await
+        fetch_record_without_audio(db, &record_id, &RecordScope::All).await
     }
 }
 
@@ -982,7 +1054,8 @@ macro_rules! diarization_filter {
     };
 }
 
-/// Filter ?1-?2, cursor ?3/?4 (or NULL), limit ?5.
+/// Filter ?1-?2, cursor ?3/?4 (or NULL); then the caller's scope condition,
+/// then [`DIARIZATION_PAGE_ORDER_SQL`].
 const DIARIZATION_PAGE_SQL: &str = concat!(
     r#"
     SELECT
@@ -1005,12 +1078,16 @@ const DIARIZATION_PAGE_SQL: &str = concat!(
     FROM diarization_records"#,
     diarization_filter!(),
     r#"
-      AND (?3 IS NULL OR created_at < ?3 OR (created_at = ?3 AND id < ?4))
-    ORDER BY created_at DESC, id DESC
-    LIMIT ?5
-"#
+      AND (?3 IS NULL OR created_at < ?3 OR (created_at = ?3 AND id < ?4))"#
 );
 
+/// Limit ?5.
+const DIARIZATION_PAGE_ORDER_SQL: &str = r#"
+    ORDER BY created_at DESC, id DESC
+    LIMIT ?5
+"#;
+
+/// Filter ?1-?2; then the caller's scope condition.
 const DIARIZATION_COUNT_SQL: &str = concat!(
     "SELECT COUNT(1) FROM diarization_records",
     diarization_filter!()
@@ -1053,39 +1130,60 @@ const DIARIZATION_RECORD_COLUMNS: &str = r#"
     audio_filename,
     warnings_json,
     language,
-    vad_gate
+    vad_gate,
+    tenant_scope
 "#;
 
 async fn fetch_record_without_audio(
     db: &sea_orm::DatabaseConnection,
     record_id: &str,
+    scope: &RecordScope,
 ) -> anyhow::Result<Option<DiarizationRecord>> {
+    let mut values: Vec<Value> = vec![record_id.into()];
+    let owned = scope.and_condition("tenant_scope", &mut values);
     let row = db
         .query_one_raw(raw::statement(
             db,
-            format!("SELECT {DIARIZATION_RECORD_COLUMNS} FROM diarization_records WHERE id = ?1"),
-            vec![record_id.into()],
+            format!(
+                "SELECT {DIARIZATION_RECORD_COLUMNS} FROM diarization_records \
+                 WHERE id = ?1{owned}"
+            ),
+            values,
         )?)
         .await
         .context("Failed to load diarization record")?;
     row.as_ref().map(map_diarization_record).transpose()
 }
 
+/// The upload path and owner of record `record_id`, if it is in `scope`.
 async fn fetch_audio_storage_path(
     db: &sea_orm::DatabaseConnection,
     record_id: &str,
-) -> anyhow::Result<Option<Option<String>>> {
+    scope: &RecordScope,
+) -> anyhow::Result<Option<(Option<String>, String)>> {
+    let mut values: Vec<Value> = vec![record_id.into()];
+    let owned = scope.and_condition("tenant_scope", &mut values);
     let row = db
         .query_one_raw(raw::statement(
             db,
-            "SELECT audio_storage_path FROM diarization_records WHERE id = ?1",
-            vec![record_id.into()],
+            format!(
+                "SELECT audio_storage_path, tenant_scope FROM diarization_records \
+                 WHERE id = ?1{owned}"
+            ),
+            values,
         )?)
         .await
         .context("Failed to load diarization media path")?;
-    row.map(|row| row.try_get_by_index::<Option<String>>(0))
+    row.map(|row| -> anyhow::Result<_> { Ok((row.try_get_by_index(0)?, row.try_get_by_index(1)?)) })
         .transpose()
-        .map_err(Into::into)
+}
+
+/// `query` kept to the records in `scope`.
+fn in_scope<Q: QueryFilter>(query: Q, scope: &RecordScope) -> Q {
+    match scope.tenant() {
+        Some(tenant) => query.filter(diarization_records::Column::TenantScope.eq(tenant.as_str())),
+        None => query,
+    }
 }
 
 fn map_diarization_summary(row: &QueryResult) -> anyhow::Result<DiarizationRecordSummary> {
@@ -1203,6 +1301,7 @@ fn map_diarization_record(row: &QueryResult) -> anyhow::Result<DiarizationRecord
         vad_gate: row
             .try_get_by_index::<Option<i64>>(36)?
             .map(|value| value != 0),
+        tenant_scope: row.try_get_by_index(37)?,
     })
 }
 
@@ -1648,7 +1747,7 @@ pub(crate) mod tests {
         let (store, root) = build_test_store();
 
         let created = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
         assert_eq!(created.corrected_speaker_count, 2);
@@ -1666,6 +1765,7 @@ pub(crate) mod tests {
                     ("SPEAKER_00".to_string(), "Alice".to_string()),
                     ("SPEAKER_01".to_string(), "Alice".to_string()),
                 ]),
+                &RecordScope::All,
             )
             .await
             .expect("update should succeed")
@@ -1678,7 +1778,7 @@ pub(crate) mod tests {
         );
 
         let (summaries, next_cursor) = store
-            .list_records_page(10, None)
+            .list_records_page(10, None, &RecordScope::All)
             .await
             .expect("list should succeed");
         assert_eq!(summaries.len(), 1);
@@ -1709,7 +1809,7 @@ pub(crate) mod tests {
         record.audio_bytes = vec![0x49, 0x44, 0x33, 0x04];
 
         let created = store
-            .create_record(record)
+            .create_record(record, &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -1717,7 +1817,7 @@ pub(crate) mod tests {
         assert_eq!(created.audio_filename.as_deref(), Some("board-review.mp3"));
 
         let audio = store
-            .get_audio(created.id.clone())
+            .get_audio(created.id.clone(), &RecordScope::All)
             .await
             .expect("audio should load")
             .expect("audio should exist");
@@ -1733,7 +1833,7 @@ pub(crate) mod tests {
     async fn updates_summary_fields() {
         let (store, root) = build_test_store();
         let created = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -1747,6 +1847,7 @@ pub(crate) mod tests {
                     error: None,
                     updated_at: None,
                 },
+                &RecordScope::All,
             )
             .await
             .expect("summary update should succeed")
@@ -1764,7 +1865,7 @@ pub(crate) mod tests {
     async fn rejects_unknown_speaker_overrides() {
         let (store, root) = build_test_store();
         let created = store
-            .create_record(sample_record())
+            .create_record(sample_record(), &TenantScope::anonymous())
             .await
             .expect("record should be created");
 
@@ -1772,6 +1873,7 @@ pub(crate) mod tests {
             .update_speaker_name_overrides(
                 created.id,
                 BTreeMap::from([("UNKNOWN".to_string(), "Alice".to_string())]),
+                &RecordScope::All,
             )
             .await
             .expect_err("unknown speaker should fail");
@@ -1806,7 +1908,7 @@ pub(crate) mod tests {
         pending.utterances = Vec::new();
 
         let created = store
-            .create_record(pending)
+            .create_record(pending, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
         assert_eq!(
@@ -1819,6 +1921,7 @@ pub(crate) mod tests {
                 created.id.clone(),
                 DiarizationProcessingStatus::Processing,
                 None,
+                &RecordScope::All,
             )
             .await
             .expect("processing update should succeed")
@@ -1861,7 +1964,7 @@ pub(crate) mod tests {
         pending.processing_status = DiarizationProcessingStatus::Pending;
         pending.asr_text = long_text.clone();
         let created = store
-            .create_record(pending)
+            .create_record(pending, &TenantScope::anonymous())
             .await
             .expect("record should be created");
         assert_eq!(created.asr_text, long_text);
@@ -1884,7 +1987,7 @@ pub(crate) mod tests {
             .expect("record should exist");
 
         let stored = store
-            .get_record(created.id)
+            .get_record(created.id, &RecordScope::All)
             .await
             .expect("record lookup should succeed")
             .expect("record should exist");
@@ -1909,13 +2012,16 @@ pub(crate) mod tests {
             let mut record = sample_record();
             record.language = language.clone();
             record.vad_gate = vad_gate;
-            let created = store.create_record(record).await.expect("record");
+            let created = store
+                .create_record(record, &TenantScope::anonymous())
+                .await
+                .expect("record");
             assert_eq!(
                 (created.language.clone(), created.vad_gate),
                 (language.clone(), vad_gate)
             );
             let stored = store
-                .get_record(created.id)
+                .get_record(created.id, &RecordScope::All)
                 .await
                 .expect("lookup")
                 .expect("record");
@@ -1948,7 +2054,7 @@ pub(crate) mod tests {
         pending.utterances = Vec::new();
 
         let created = store
-            .create_record(pending)
+            .create_record(pending, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
 
@@ -1957,6 +2063,7 @@ pub(crate) mod tests {
                 created.id.clone(),
                 DiarizationProcessingStatus::Failed,
                 Some("Cancelled by user.".to_string()),
+                &RecordScope::All,
             )
             .await
             .expect("cancel status update should succeed")
@@ -1976,7 +2083,7 @@ pub(crate) mod tests {
         );
 
         let current = store
-            .get_record(created.id)
+            .get_record(created.id, &RecordScope::All)
             .await
             .expect("record lookup should succeed")
             .expect("record should exist");
@@ -2011,7 +2118,10 @@ pub(crate) mod tests {
                 record.summary_status = DiarizationSummaryStatus::Pending;
                 record.summary_text = None;
             }
-            let created = store.create_record(record).await.expect("record");
+            let created = store
+                .create_record(record, &TenantScope::anonymous())
+                .await
+                .expect("record");
             ids.push(created.id);
         }
 
@@ -2025,7 +2135,7 @@ pub(crate) mod tests {
 
         for id in &ids[..2] {
             let record = store
-                .get_record(id.clone())
+                .get_record(id.clone(), &RecordScope::All)
                 .await
                 .expect("record lookup")
                 .expect("record");
@@ -2039,7 +2149,7 @@ pub(crate) mod tests {
             );
         }
         let ready = store
-            .get_record(ids[2].clone())
+            .get_record(ids[2].clone(), &RecordScope::All)
             .await
             .expect("record lookup")
             .expect("record");
@@ -2078,9 +2188,18 @@ pub(crate) mod tests {
             record.summary_text = None;
             record
         };
-        let a_job = node_a.create_record(processing()).await.expect("A job");
-        let b_job = node_b.create_record(processing()).await.expect("B job");
-        let legacy = node_a.create_record(processing()).await.expect("legacy");
+        let a_job = node_a
+            .create_record(processing(), &TenantScope::anonymous())
+            .await
+            .expect("A job");
+        let b_job = node_b
+            .create_record(processing(), &TenantScope::anonymous())
+            .await
+            .expect("B job");
+        let legacy = node_a
+            .create_record(processing(), &TenantScope::anonymous())
+            .await
+            .expect("legacy");
         let db = store.db.connection().await.expect("db");
         db.execute_raw(
             raw::statement(
@@ -2096,7 +2215,10 @@ pub(crate) mod tests {
         let mut finished = sample_record();
         finished.summary_status = DiarizationSummaryStatus::NotRequested;
         finished.summary_text = None;
-        let b_summary = node_a.create_record(finished).await.expect("finished");
+        let b_summary = node_a
+            .create_record(finished, &TenantScope::anonymous())
+            .await
+            .expect("finished");
         // B asks for a summary of A's running job: A still runs the job.
         for id in [&b_summary.id, &a_job.id] {
             node_b
@@ -2109,6 +2231,7 @@ pub(crate) mod tests {
                         error: None,
                         updated_at: None,
                     },
+                    &RecordScope::All,
                 )
                 .await
                 .expect("summary update")
@@ -2118,7 +2241,11 @@ pub(crate) mod tests {
             let store = store.clone();
             let id = id.clone();
             async move {
-                let record = store.get_record(id).await.expect("lookup").expect("record");
+                let record = store
+                    .get_record(id, &RecordScope::All)
+                    .await
+                    .expect("lookup")
+                    .expect("record");
                 (record.processing_status, record.summary_status)
             }
         };
@@ -2170,7 +2297,7 @@ pub(crate) mod tests {
         let mut pending = sample_record();
         pending.processing_status = DiarizationProcessingStatus::Pending;
         let created = store
-            .create_record(pending)
+            .create_record(pending, &TenantScope::anonymous())
             .await
             .expect("pending record should be created");
         store
@@ -2178,6 +2305,7 @@ pub(crate) mod tests {
                 created.id.clone(),
                 DiarizationProcessingStatus::Failed,
                 Some("Cancelled by user.".to_string()),
+                &RecordScope::All,
             )
             .await
             .expect("cancel status update should succeed")
@@ -2191,14 +2319,14 @@ pub(crate) mod tests {
             (DiarizationProcessingStatus::Processing, None),
         ] {
             let late = store
-                .update_processing_status(created.id.clone(), status, error)
+                .update_processing_status(created.id.clone(), status, error, &RecordScope::All)
                 .await
                 .expect("late status update should execute");
             assert!(late.is_none(), "{status:?} overwrote a terminal record");
         }
 
         let current = store
-            .get_record(created.id)
+            .get_record(created.id, &RecordScope::All)
             .await
             .expect("record lookup should succeed")
             .expect("record should exist");
