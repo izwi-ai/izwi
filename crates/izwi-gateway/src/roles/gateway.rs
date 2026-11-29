@@ -39,6 +39,23 @@ const MAX_GATEWAY_SHUTDOWN_BUDGET_SECS: u64 = 600;
 const GATEWAY_NDJSON_MAX_LINE_BYTES: usize = 1024 * 1024;
 const GATEWAY_NDJSON_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const GATEWAY_NDJSON_MAX_EVENTS: usize = 8192;
+const RATE_LIMIT_ALL_INFERENCE_ENV: &str = "IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE";
+
+/// `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE` (default off): whether audio
+/// inference, realtime opens, client-secret mints and batch creates spend a
+/// request unit of their tenant's rate, as chat does.
+fn rate_limit_all_inference_from_env() -> anyhow::Result<bool> {
+    match std::env::var(RATE_LIMIT_ALL_INFERENCE_ENV) {
+        Ok(value) => Ok(izwi_serving_protocol::env::parse_bool(
+            RATE_LIMIT_ALL_INFERENCE_ENV,
+            &value,
+        )?),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{RATE_LIMIT_ALL_INFERENCE_ENV} must be a boolean")
+        }
+    }
+}
 
 /// Apply a fleet partition to the per-gateway quota budgets.
 ///
@@ -145,6 +162,7 @@ pub async fn run_gateway(
         .with_rate_quota_config(rate_quota)
         .with_tenant_concurrency_config(tenant_concurrency)
         .with_tenant_limits_config(tenant_limits)
+        .with_rate_limit_all_inference(rate_limit_all_inference_from_env()?)
         .with_principal_keys(principal_keys)
         .with_auth_hook(
             crate::gateway_auth_hook::GatewayAuthHook::from_env().map_err(anyhow::Error::msg)?,

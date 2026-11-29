@@ -9,7 +9,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, MethodRouter},
     Json, Router,
 };
 use izwi_hooks::{usage_keys, EnterpriseHooks};
@@ -72,6 +72,10 @@ pub struct GatewayState {
     /// Each tenant's override of the rate and concurrency defaults, from the
     /// quota hook.
     tenant_limits: GatewayTenantLimits,
+    /// `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE`: audio inference, realtime
+    /// opens, client-secret mints and batch creates spend a request unit,
+    /// as chat does, instead of only checking the bucket.
+    rate_limit_all_inference: bool,
     max_output_tokens: u32,
     /// Deadline for reading a request body, so a slow upload cannot hold a
     /// global admission permit for long.
@@ -124,6 +128,7 @@ impl GatewayState {
             rate_quota: GatewayRateQuota::new(GatewayRateQuotaConfig::default()),
             tenant_concurrency: GatewayTenantConcurrency::new(tenant_concurrency_config),
             tenant_limits: GatewayTenantLimits::default(),
+            rate_limit_all_inference: false,
             max_output_tokens,
             body_read_timeout: DEFAULT_GATEWAY_BODY_READ_TIMEOUT,
             metrics: GatewayMetrics::default(),
@@ -244,6 +249,15 @@ impl GatewayState {
         config: crate::gateway_tenant_limits::GatewayTenantLimitsConfig,
     ) -> Self {
         self.tenant_limits = GatewayTenantLimits::new(config);
+        self
+    }
+
+    /// Whether every inference route spends a request unit of its tenant's
+    /// rate (`IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE`). Off, only chat spends
+    /// one; the other routes check the bucket, and realtime opens are not
+    /// rate limited.
+    pub fn with_rate_limit_all_inference(mut self, enabled: bool) -> Self {
+        self.rate_limit_all_inference = enabled;
         self
     }
 
@@ -1463,6 +1477,65 @@ async fn tenant_pre_admission(
     with_rate_limit_headers(state.rate_quota.snapshot(tenant_key, limits.rate), response)
 }
 
+/// With `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE`, an inference route other
+/// than chat spends one request unit of its tenant's rate here, after
+/// admission, as chat does once its body validates. Routes behind
+/// [`tenant_pre_admission`] use the limits it resolved; realtime opens,
+/// which have no pre-admission, resolve them here.
+async fn spend_tenant_request(
+    State(state): State<GatewayState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(context) = request.extensions().get::<RequestContext>() else {
+        return ApiError::service_unavailable("Gateway tenant identity is unavailable")
+            .into_response();
+    };
+    let Some(tenant_key) = context.tenant_key() else {
+        return ApiError::service_unavailable("Gateway tenant identity is unavailable")
+            .into_response();
+    };
+    let limits = match request.extensions().get::<PreAdmittedTenantWork>() {
+        Some(tenant_work) => tenant_work.limits(),
+        None => {
+            state
+                .tenant_limits_for(&context.principal, tenant_key)
+                .await
+        }
+    };
+    match state.rate_quota.check(tenant_key, limits.rate) {
+        Ok(GatewayRateDecision::Allowed) => next.run(request).await,
+        Ok(GatewayRateDecision::Limited) => {
+            state
+                .metrics
+                .inner
+                .quota_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            with_rate_limit_headers(
+                state.rate_quota.snapshot(tenant_key, limits.rate),
+                ApiError::too_many_requests("Gateway tenant rate limit exceeded").into_response(),
+            )
+        }
+        Err(_) => {
+            ApiError::service_unavailable("Gateway tenant rate limiter unavailable").into_response()
+        }
+    }
+}
+
+/// `route`, spending a request unit first when every inference route is
+/// rate limited ([`spend_tenant_request`]); unchanged otherwise. Methods
+/// added to the returned router afterwards do not spend.
+fn spending(state: &GatewayState, route: MethodRouter<GatewayState>) -> MethodRouter<GatewayState> {
+    if state.rate_limit_all_inference {
+        route.route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            spend_tenant_request,
+        ))
+    } else {
+        route
+    }
+}
+
 /// OpenAI's `x-ratelimit-*` headers for the tenant's request (and, when
 /// configured, token) limits on every chat response, and `Retry-After` on
 /// 429 and 503 answers that do not carry one.
@@ -1609,7 +1682,7 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
             Router::new()
                 .route(
                     "/realtime/ws",
-                    get(crate::app::realtime_relay::relay_socket),
+                    spending(&state, get(crate::app::realtime_relay::relay_socket)),
                 )
                 // Alias of the single-node transcription socket path so a
                 // public realtime client can repoint at the gateway without
@@ -1617,7 +1690,7 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
                 // offer.
                 .route(
                     "/speech-to-text/realtime/ws",
-                    get(crate::app::realtime_relay::relay_socket),
+                    spending(&state, get(crate::app::realtime_relay::relay_socket)),
                 )
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
@@ -1630,11 +1703,14 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
             Router::new()
                 .route(
                     "/realtime",
-                    get(crate::app::openai_realtime_proxy::proxy_socket),
+                    spending(&state, get(crate::app::openai_realtime_proxy::proxy_socket)),
                 )
                 .route(
                     "/realtime/media-stream",
-                    get(crate::app::openai_realtime_proxy::proxy_media_stream),
+                    spending(
+                        &state,
+                        get(crate::app::openai_realtime_proxy::proxy_media_stream),
+                    ),
                 )
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
@@ -1647,7 +1723,10 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
             Router::new()
                 .route(
                     "/realtime/client_secrets",
-                    post(crate::app::openai_realtime_proxy::proxy_client_secret),
+                    spending(
+                        &state,
+                        post(crate::app::openai_realtime_proxy::proxy_client_secret),
+                    ),
                 )
                 .route(
                     "/realtime/capabilities",
@@ -1667,13 +1746,18 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
         inference_routes.layer(DefaultBodyLimit::max(state.perimeter.max_chat_body_bytes()));
     if let Some(audio) = state.audio_upstreams.clone() {
         use crate::app::audio_proxy::{proxy_http, proxy_speech_lookup, proxy_speech_stream};
+        // Inference spends a request unit when every inference route is
+        // rate limited; lookups and records only check the bucket.
         let mut audio_routes = Router::new()
-            .route("/audio/speech", post(proxy_http))
-            .route("/audio/speech/batch", post(proxy_http))
-            .route("/audio/speech/stream", get(proxy_speech_stream))
+            .route("/audio/speech", spending(&state, post(proxy_http)))
+            .route("/audio/speech/batch", spending(&state, post(proxy_http)))
+            .route(
+                "/audio/speech/stream",
+                spending(&state, get(proxy_speech_stream)),
+            )
             .route("/audio/speech/{speech_id}", get(proxy_speech_lookup))
-            .route("/audio/transcriptions", post(proxy_http))
-            .route("/audio/translations", post(proxy_http));
+            .route("/audio/transcriptions", spending(&state, post(proxy_http)))
+            .route("/audio/translations", spending(&state, post(proxy_http)));
         if audio.shared_state() {
             audio_routes = audio_routes
                 .route("/audio/voices", get(proxy_http).post(proxy_http))
@@ -1695,7 +1779,10 @@ pub fn create_gateway_router(state: GatewayState, serve_config: &GatewayServeCon
                     .route("/files", get(proxy_http).post(proxy_http))
                     .route("/files/{file_id}", get(proxy_http).delete(proxy_http))
                     .route("/files/{file_id}/content", get(proxy_http))
-                    .route("/batches", get(proxy_http).post(proxy_http))
+                    .route(
+                        "/batches",
+                        spending(&state, post(proxy_http)).get(proxy_http),
+                    )
                     .route("/batches/{batch_id}", get(proxy_http))
                     .route("/batches/{batch_id}/cancel", post(proxy_http))
                     .route("/jobs/{job_id}", get(proxy_http))

@@ -159,6 +159,11 @@ pub static GATEWAY_ENV: &[EnvVar] = &[
         "30",
         "How long a tenant's limits from the enterprise quota hook (`tenant_limits`) are kept before it is asked again (1 to 3600).",
     ),
+    var(
+        "IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE",
+        "false",
+        "Audio inference POSTs, realtime opens, client-secret mints and batch creates each spend one request of the tenant's rate, as chat does; off, they only check it (realtime opens not at all).",
+    ),
     // Signed caller identity to izwi-server upstreams (gateway_identity.rs)
     var(
         "IZWI_GATEWAY_IDENTITY_KEY_REF",

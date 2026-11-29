@@ -4624,3 +4624,91 @@ async fn the_quota_hook_gives_a_tenant_its_own_concurrency() {
         assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"second");
     }
 }
+
+/// With `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE` on, audio inference, batch
+/// creates, client-secret mints and realtime opens each spend a request
+/// unit of the tenant's rate, while file reads only check it; off, audio
+/// only checks it, as before.
+#[tokio::test]
+async fn every_inference_route_spends_a_request_when_rate_limited() {
+    use crate::app::audio_proxy::AudioUpstreams;
+    use crate::app::openai_realtime_proxy::OpenAiRealtimeUpstreams;
+
+    let upstream_app = Router::new()
+        .route(
+            "/v1/audio/speech",
+            axum::routing::post(|| async { "audio" }),
+        )
+        .route("/v1/files", axum::routing::get(|| async { "[]" }))
+        .route("/v1/batches", axum::routing::post(|| async { "{}" }))
+        .route(
+            "/v1/realtime/client_secrets",
+            axum::routing::post(|| async { "{}" }),
+        );
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!(
+        "http://127.0.0.1:{}",
+        upstream_listener.local_addr().unwrap().port()
+    );
+    tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+    let gateway = |all_inference: bool, burst: u32| {
+        let state = unreachable_gateway_state_sized(test_perimeter(), EnterpriseHooks::noop(), 8)
+            .with_rate_quota_config(GatewayRateQuotaConfig::new(1, burst, 16).unwrap())
+            .with_rate_limit_all_inference(all_inference)
+            .with_audio_upstreams(
+                AudioUpstreams::new(vec![upstream.clone()], None, true, 4).unwrap(),
+            )
+            .with_openai_realtime(
+                OpenAiRealtimeUpstreams::new(vec![upstream.clone()], None, 4).unwrap(),
+            );
+        create_gateway_router(state, &GatewayServeConfig::default())
+    };
+    let speech = || {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"model":"Kokoro-82M","input":"hi"}"#))
+            .unwrap()
+    };
+    // Each answer's body is read whole, so its tenant lease is released.
+    let status = |app: Router, request: Request<Body>| async move {
+        let response = send(app, request).await;
+        let status = response.status();
+        let _ = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+        status
+    };
+
+    let app = gateway(true, 3);
+    for _ in 0..3 {
+        assert_eq!(status(app.clone(), get("/v1/files")).await, StatusCode::OK);
+    }
+    assert_eq!(status(app.clone(), speech()).await, StatusCode::OK);
+    assert_eq!(
+        status(app.clone(), post("/v1/batches")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(app.clone(), post("/v1/realtime/client_secrets")).await,
+        StatusCode::OK
+    );
+    // The three spent the burst: a realtime open is refused before its
+    // upgrade, and a file read sees the empty bucket.
+    let open = send(app.clone(), get("/v1/realtime")).await;
+    assert_eq!(open.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(open.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(
+        status(app.clone(), get("/v1/files")).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let app = gateway(false, 1);
+    for _ in 0..3 {
+        assert_eq!(status(app.clone(), speech()).await, StatusCode::OK);
+    }
+    assert_ne!(
+        send(app, get("/v1/realtime")).await.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a realtime open is not rate limited by default"
+    );
+}
