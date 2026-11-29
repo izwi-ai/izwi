@@ -444,11 +444,7 @@ pub async fn speech(
     crate::usage::govern_inference(
         &state,
         &ctx,
-        InferenceCheck::speech(
-            izwi_hooks::usage_keys::route_class::SPEECH,
-            prepared.job.variant.dir_name(),
-            &prepared.job.req.input,
-        ),
+        prepared.inference_check(izwi_hooks::usage_keys::route_class::SPEECH),
     )
     .await?;
     run_prepared_speech(state, prepared).await
@@ -472,6 +468,18 @@ impl PreparedSpeech {
 
     pub(crate) fn is_streamed(&self) -> bool {
         self.delivery != SpeechDelivery::Buffered
+    }
+
+    /// What the hooks are asked before this speech runs, as `route_class`:
+    /// its model, the characters it speaks and the voice it speaks with.
+    pub(crate) fn inference_check(&self, route_class: &'static str) -> InferenceCheck {
+        let (kind, id) = speech_voice(&self.job.req);
+        InferenceCheck::speech(
+            route_class,
+            self.job.variant.dir_name(),
+            &self.job.req.input,
+        )
+        .with_voice(kind, id)
     }
 
     /// Report what the request uses to `cell`, as `route_class`, when it
@@ -521,6 +529,22 @@ pub(crate) struct ValidatedSpeech {
     pub(crate) variant: ModelVariant,
     pub(crate) output: SpeechOutput,
     delivery: SpeechDelivery,
+}
+
+/// How a validated request names the voice it speaks with, for the model
+/// check ([`crate::usage::speech_voice`]): a saved voice (its id), reference
+/// audio (inline, from a URL or per dialogue speaker), a speaker by name,
+/// a voice described in `instructions`, or the model's default.
+pub(crate) fn speech_voice(req: &SpeechRequest) -> (&'static str, Option<String>) {
+    crate::usage::speech_voice(
+        req.saved_voice_id.as_deref(),
+        req.reference_audio
+            .as_deref()
+            .is_some_and(has_non_empty_text)
+            || !req.references.is_empty(),
+        req.voice.as_ref().and_then(SpeechVoice::name),
+        req.instructions.as_deref().is_some_and(has_non_empty_text),
+    )
 }
 
 /// Validates `req` (everything that needs no model work, with the saved

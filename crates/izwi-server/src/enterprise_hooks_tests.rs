@@ -1150,6 +1150,71 @@ async fn a_speech_socket_acts_as_the_caller_that_opened_it() {
     assert!(!loads[0].metadata.contains_key("trigger"));
 }
 
+/// A speech socket names its model and voice only in `session.config`: the
+/// model check runs then, for the caller that opened the socket, and a
+/// refusal is an error event and a close, before the model loads.
+#[tokio::test]
+async fn a_speech_socket_whose_model_is_refused_gets_an_error_event_and_a_close() {
+    let recorder = RecordingHooks::new();
+    recorder.deny_action(EnterpriseAction::InferenceModel);
+    let server = serve_with_hooks(recorder.hooks()).await;
+    let mut client = open(&server, "/v1/audio/speech/stream").await;
+    text(
+        &mut client,
+        json!({"type": "session.config", "model": MODEL, "voice": "af_heart"}),
+    )
+    .await;
+    let mut error = None;
+    let mut closed = false;
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(message)) = client.next().await {
+            match message {
+                WsMessage::Text(text) => {
+                    let event: serde_json::Value =
+                        serde_json::from_str(text.as_str()).expect("json event");
+                    if event["type"] == "error" {
+                        error = Some(event);
+                    }
+                }
+                WsMessage::Close(_) => {
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let error = error.expect("an error event");
+    assert_eq!(error["code"], "permission_denied");
+    assert_eq!(error["message"], "denied by the recording hooks");
+    assert_eq!(error["fatal"], true);
+    assert!(closed, "the server closes the socket");
+
+    let checks = recorder.authorizations_of(&EnterpriseAction::InferenceModel);
+    assert_eq!(checks.len(), 1, "one model check");
+    let check = &checks[0];
+    assert_eq!(check.principal.id, "local-anonymous");
+    assert_eq!(
+        check.resource,
+        izwi_hooks::ResourceDescriptor::inference(MODEL, None)
+    );
+    assert_eq!(check.metadata["route_class"], "speech_stream");
+    assert_eq!(check.metadata["route"], "/v1/audio/speech/stream");
+    assert_eq!(check.metadata["voice_kind"], "built_in");
+    assert_eq!(check.metadata["voice_id"], "af_heart");
+    assert!(
+        recorder
+            .authorizations_of(&EnterpriseAction::ModelLoad)
+            .is_empty(),
+        "the refused model never loads"
+    );
+    assert!(recorder.quota_requests().is_empty());
+    let ended = session_end(&recorder, "/v1/audio/speech/stream").await;
+    assert_eq!(ended.outcome, AuditOutcome::Failure);
+    assert_eq!(ended.metadata["close_reason"], "permission_denied");
+}
+
 /// Both ways of building the server's state put model loads under the
 /// hooks: the engine takes one gate, so a second cannot be installed.
 #[tokio::test]

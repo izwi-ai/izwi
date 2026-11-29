@@ -997,6 +997,12 @@ async fn create_record(
     .into_iter()
     .map(|take| take.codes_sha256)
     .collect::<Vec<_>>();
+    let (voice_kind, voice_id) = crate::usage::speech_voice(
+        req.saved_voice_id.as_deref(),
+        req.reference_audio.is_some() || !req.references.is_empty(),
+        req.speaker.as_deref(),
+        req.voice_description.is_some(),
+    );
     crate::usage::govern_inference(
         &state,
         &ctx,
@@ -1004,7 +1010,8 @@ async fn create_record(
             izwi_hooks::usage_keys::route_class::TTS_JOB,
             variant.dir_name(),
             &input_text,
-        ),
+        )
+        .with_voice(voice_kind, voice_id),
     )
     .await?;
     if route_kind == SpeechRouteKind::TextToSpeech

@@ -13,6 +13,8 @@ pub(crate) mod idempotency;
 pub mod internal;
 pub mod jobs;
 pub mod media;
+#[cfg(test)]
+mod model_check_tests;
 pub mod onboarding;
 pub mod openai;
 pub mod openapi;

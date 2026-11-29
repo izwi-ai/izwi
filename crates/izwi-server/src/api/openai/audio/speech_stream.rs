@@ -954,8 +954,10 @@ impl Session {
             }
         };
         let config = parse_stream_config(&self.state, &self.voices, fields, self.dialect).await?;
-        // The model is named only now: the quota hook is asked here, and a
-        // refusal ends the session in-band.
+        // The model and voice are named only now: the policy and quota
+        // hooks are asked here, and a refusal ends the session in-band.
+        let (voice_kind, voice_id) =
+            crate::api::openai::audio::speech::speech_voice(&config.speech.req);
         if let Err(error) = crate::usage::govern_inference_for(
             &self.state,
             &self.usage,
@@ -963,7 +965,8 @@ impl Session {
                 izwi_hooks::usage_keys::route_class::SPEECH_STREAM,
                 config.speech.variant.dir_name(),
                 None,
-            ),
+            )
+            .with_voice(voice_kind, voice_id),
         )
         .await
         {

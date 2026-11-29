@@ -17,7 +17,7 @@ use crate::api::openai::audio::resolve_audio_upload_limit_bytes;
 use crate::api::openai::audio::speech::{prepare_speech, run_prepared_speech, SpeechRequest};
 use crate::api::openai::audio::transcriptions::{self, BatchAudio};
 use crate::api::openai::service_tier::ServiceTier;
-use crate::api::request_context::{background_principal, commit_usage, UsageCell};
+use crate::api::request_context::{background_principal, commit_usage, UsageCell, UsageReporter};
 use crate::api::saved_voices::VoiceScope;
 use crate::error::{store_api_error, ApiError};
 use crate::file_store::{FilePurpose, FileSpool};
@@ -61,6 +61,17 @@ pub(crate) fn audio_line_runner(state: AppState) -> LineRunner {
     })
 }
 
+/// The caller a line acts for in the hooks: the principal that created the
+/// batch (the background principal for a batch stored before it was
+/// remembered), with the line's `batch_req_…` id as its correlation id.
+fn line_caller(state: &AppState, job: &LineJob) -> UsageReporter {
+    UsageReporter::new(
+        &state.enterprise_hooks,
+        job.principal.clone().unwrap_or_else(background_principal),
+        job.request_id.clone(),
+    )
+}
+
 /// Every line is batch work.
 fn batch_tier() -> ServiceTier {
     ServiceTier::default().or_flex()
@@ -92,6 +103,15 @@ async fn speech_line(
         usage.clone(),
         izwi_hooks::usage_keys::route_class::BATCH_LINE,
     );
+    // The batch's quota was asked about when it was created; each line's
+    // model and voice pass the model check as it runs. A refused line is a
+    // line error.
+    crate::usage::authorize_model_for(
+        state,
+        &line_caller(state, job),
+        &prepared.inference_check(izwi_hooks::usage_keys::route_class::BATCH_LINE),
+    )
+    .await?;
     let output = prepared.output().clone();
     let response = run_prepared_speech(state.clone(), prepared).await?;
     let audio = to_bytes(response.into_body(), usize::MAX)
@@ -139,7 +159,8 @@ async fn transcription_line(
             tenant_key: job.tenant.scheduling_key(),
             usage: usage.clone(),
             route_class: izwi_hooks::usage_keys::route_class::BATCH_LINE,
-            quota: None,
+            governed: line_caller(state, job),
+            evaluate_quota: false,
         },
         request,
         audio,

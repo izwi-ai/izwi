@@ -243,6 +243,63 @@ impl SessionSpec {
     }
 }
 
+/// The model checks of what a session config `next` names that `before`
+/// did not: the speaking model with its voice when the voice changes (a
+/// conversation), and the transcription model when it changes. The socket
+/// passed the model check of its replying (or transcribing) model when it
+/// opened; these are asked as `session.update`, a client secret's session
+/// or a call's parameters name more.
+pub(crate) fn changed_model_checks(
+    profile: &RealtimeProfile,
+    kind: SessionKind,
+    before: &SessionConfig,
+    next: &SessionConfig,
+) -> Vec<InferenceCheck> {
+    use izwi_hooks::model_check::voice_kind;
+    use izwi_hooks::usage_keys::route_class;
+    let mut checks = Vec::new();
+    if kind == SessionKind::Realtime && next.voice != before.voice {
+        let (voice, id) = match &next.voice {
+            Voice::Named(name) => (voice_kind::BUILT_IN, name.clone()),
+            Voice::Custom(id) => (voice_kind::SAVED, id.clone()),
+        };
+        checks.push(
+            InferenceCheck::tokens(
+                route_class::REALTIME,
+                profile.speech_model().dir_name(),
+                None,
+            )
+            .with_voice(voice, Some(id)),
+        );
+    }
+    let transcribing = |config: &SessionConfig| {
+        let transcription = config.transcription.as_ref()?;
+        transcription_model(profile, transcription.model.as_deref()).ok()
+    };
+    if let Some(model) =
+        transcribing(next).filter(|model| Some(model) != transcribing(before).as_ref())
+    {
+        checks.push(InferenceCheck::audio(
+            route_class::REALTIME_TRANSCRIPTION,
+            izwi_core::resolve_asr_model_variant(Some(&model)).dir_name(),
+            None,
+        ));
+    }
+    checks
+}
+
+/// The realtime error event of a model check the policy refused or could
+/// not answer.
+fn model_check_refusal(error: &crate::error::ApiError) -> RealtimeError {
+    RealtimeError {
+        kind: error.class().openai_type(),
+        code: Some(crate::usage::refusal_code(error).to_string()),
+        message: error.message.clone(),
+        param: None,
+        event_id: None,
+    }
+}
+
 /// Run one `/v1/realtime` socket to its end, speaking the saved voices
 /// `voices` reaches.
 pub(crate) async fn handle_socket(
@@ -649,13 +706,23 @@ impl Session {
                 object.retain(|key, _| key == "type" || key == "audio" || key == "include");
             }
         }
-        let outcome = self.config.apply_update(&update, self.voice_locked)?;
+        let mut next = self.config.clone();
+        let outcome = next.apply_update(&update, self.voice_locked)?;
         for ignored in &outcome.ignored {
             debug!("realtime session.update ignored {ignored}");
         }
-        if self.kind == SessionKind::Transcription && self.config.transcription.is_none() {
-            self.config.transcription = Some(Default::default());
+        if self.kind == SessionKind::Transcription && next.transcription.is_none() {
+            next.transcription = Some(Default::default());
         }
+        // A voice or transcription model the session did not use yet passes
+        // the model check first; a refused update leaves the session as it
+        // was.
+        for check in changed_model_checks(&self.profile, self.kind, &self.config, &next) {
+            crate::usage::authorize_model_for(&self.state, &self.usage, &check)
+                .await
+                .map_err(|error| model_check_refusal(&error))?;
+        }
+        self.config = next;
         if outcome.input_changed {
             self.input = input_for(&self.config);
             self.speech = None;

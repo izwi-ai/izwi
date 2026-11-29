@@ -305,9 +305,12 @@ pub(crate) struct TranscriptionCaller {
     pub(crate) tenant_key: Option<[u8; 32]>,
     pub(crate) usage: UsageCell,
     pub(crate) route_class: &'static str,
-    /// The caller the quota hook is asked about before the model runs;
-    /// none for a batch line, whose batch was asked when it was created.
-    pub(crate) quota: Option<UsageReporter>,
+    /// The caller the hooks are asked about before the model runs: the
+    /// model check, then the quota hook.
+    pub(crate) governed: UsageReporter,
+    /// Whether the quota hook is asked too; not for a batch line, whose
+    /// batch was asked when it was created.
+    pub(crate) evaluate_quota: bool,
 }
 
 impl TranscriptionCaller {
@@ -316,7 +319,8 @@ impl TranscriptionCaller {
         Self {
             tenant_key: ctx.tenant_key(),
             usage: ctx.usage(),
-            quota: Some(ctx.usage_reporter(&state.enterprise_hooks)),
+            governed: ctx.usage_reporter(&state.enterprise_hooks),
+            evaluate_quota: true,
             correlation_id: ctx.correlation_id,
             route_class,
         }
@@ -479,17 +483,15 @@ async fn transcribe(
         .unwrap_or("json")
         .to_ascii_lowercase();
     validate_transcription_response_format(&response_format)?;
-    if let Some(quota) = &caller.quota {
-        crate::usage::govern_inference_for(
-            &state,
-            quota,
-            InferenceCheck::audio(
-                caller.route_class,
-                resolve_asr_model_variant(req.model.as_deref()).dir_name(),
-                None,
-            ),
-        )
-        .await?;
+    let check = InferenceCheck::audio(
+        caller.route_class,
+        resolve_asr_model_variant(req.model.as_deref()).dir_name(),
+        None,
+    );
+    if caller.evaluate_quota {
+        crate::usage::govern_inference_for(&state, &caller.governed, check).await?;
+    } else {
+        crate::usage::authorize_model_for(&state, &caller.governed, &check).await?;
     }
 
     if req.stream {

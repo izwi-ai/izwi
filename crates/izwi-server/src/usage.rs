@@ -1,21 +1,26 @@
-//! Whether inference may run, and who it is for, as the quota hook is
-//! told it.
+//! Whether inference may run, and who it is for, as the policy and quota
+//! hooks are told it.
 //!
-//! [`govern_inference`] asks the hook before an inference is admitted.
+//! [`govern_inference`] asks the hooks before an inference is admitted:
+//! the policy hook whether the caller may run the model (the model check,
+//! `InferenceModel`), then the quota hook whether it may use that much.
 //!
 //! Work that runs after its request has answered (a durable job, a batch's
 //! lines, a Studio render) keeps a [`PrincipalSnapshot`] of the caller that
 //! created it, so what it uses is committed for them and not for the
 //! background principal the work acts as.
 
+use axum::http::StatusCode;
+use izwi_hooks::model_check::voice_kind;
 use izwi_hooks::Principal;
 use serde::{Deserialize, Serialize};
 
-use crate::api::request_context::usage::MAX_QUOTA_EVALUATE_TIME;
+use crate::api::request_context::usage::{MAX_QUOTA_EVALUATE_TIME, POLICY_UNAVAILABLE_CODE};
 use crate::api::request_context::{
     background_principal, evaluate_quota, InferenceCheck, QuotaRefusal, RequestContext,
     UsageReporter,
 };
+use crate::enterprise_actions::{authorize_inference, Actor};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -25,22 +30,31 @@ pub(crate) const INSUFFICIENT_QUOTA: &str = "insufficient_quota";
 /// The error code of a socket that refuses an inference in-band because
 /// the quota hook failed or did not answer in time.
 pub(crate) const QUOTA_UNAVAILABLE: &str = "quota_unavailable";
+/// The error code of a socket that refuses an inference in-band because
+/// the policy hook does not allow its model (or voice).
+pub(crate) const PERMISSION_DENIED: &str = "permission_denied";
+/// The error code of a socket that refuses an inference in-band because
+/// the policy hook failed or did not answer the model check in time.
+pub(crate) const POLICY_UNAVAILABLE: &str = POLICY_UNAVAILABLE_CODE;
 
 /// Whether the caller may run this inference, asked of the enterprise
 /// hooks after the request's body is parsed and its model resolved, and
 /// before it is admitted (durable work: before it is queued).
 ///
-/// - The quota hook (`QuotaLimiter::evaluate`, at most 2 s) refusing it is
-///   `429` with OpenAI's code `insufficient_quota` and the hook's reason.
-///   The response carries no `Retry-After`: a quota does not reset in
-///   seconds.
-/// - The hook failing or not answering in time is `503`.
+/// - First the model check ([`authorize_inference`]): the policy hook
+///   (`InferenceModel`, at most 2 s) refusing the model is `403` with its
+///   reason, and audited; the hook failing or not answering is `503`.
+/// - Then the quota hook (`QuotaLimiter::evaluate`, at most 2 s) refusing
+///   it is `429` with OpenAI's code `insufficient_quota` and the hook's
+///   reason. The response carries no `Retry-After`: a quota does not reset
+///   in seconds. The hook failing or not answering in time is `503`.
 pub(crate) async fn govern_inference(
     state: &AppState,
     ctx: &RequestContext,
     check: InferenceCheck,
 ) -> Result<(), ApiError> {
-    govern_inference_as(state, &ctx.principal, &ctx.correlation_id, check).await
+    authorize_model(state, ctx, &check).await?;
+    govern_quota(state, ctx, check).await
 }
 
 /// [`govern_inference`] for the caller a socket or task kept (`usage`).
@@ -49,10 +63,48 @@ pub(crate) async fn govern_inference_for(
     usage: &UsageReporter,
     check: InferenceCheck,
 ) -> Result<(), ApiError> {
-    govern_inference_as(state, usage.principal(), usage.correlation_id(), check).await
+    authorize_model_for(state, usage, &check).await?;
+    evaluate(state, usage.principal(), usage.correlation_id(), check).await
 }
 
-async fn govern_inference_as(
+/// Only the model check of [`govern_inference`], for the caller of `ctx`:
+/// for one item of a request whose quota is asked about as a whole (a
+/// speech batch's items), or a request that runs no inference itself (a
+/// realtime client secret).
+pub(crate) async fn authorize_model(
+    state: &AppState,
+    ctx: &RequestContext,
+    check: &InferenceCheck,
+) -> Result<(), ApiError> {
+    authorize_inference(&state.enterprise_hooks, &Actor::of(ctx), check, ctx.route()).await
+}
+
+/// [`authorize_model`] for the caller a socket or task kept (`usage`): a
+/// socket whose model or voice changes after it opened, or a `/v1/batches`
+/// line, whose batch's quota was asked about when it was created.
+pub(crate) async fn authorize_model_for(
+    state: &AppState,
+    usage: &UsageReporter,
+    check: &InferenceCheck,
+) -> Result<(), ApiError> {
+    let actor = Actor {
+        principal: usage.principal().clone(),
+        correlation_id: Some(usage.correlation_id().to_string()),
+    };
+    authorize_inference(&state.enterprise_hooks, &actor, check, usage.route()).await
+}
+
+/// Only the quota half of [`govern_inference`]: for a request whose model
+/// checks happen per item (a speech batch).
+pub(crate) async fn govern_quota(
+    state: &AppState,
+    ctx: &RequestContext,
+    check: InferenceCheck,
+) -> Result<(), ApiError> {
+    evaluate(state, &ctx.principal, &ctx.correlation_id, check).await
+}
+
+async fn evaluate(
     state: &AppState,
     principal: &Principal,
     correlation_id: &str,
@@ -82,8 +134,42 @@ async fn govern_inference_as(
 pub(crate) fn refusal_code(error: &ApiError) -> &'static str {
     if error.is_insufficient_quota() {
         INSUFFICIENT_QUOTA
+    } else if error.status == StatusCode::FORBIDDEN {
+        PERMISSION_DENIED
+    } else if error.detail.and_then(|detail| detail.code) == Some(POLICY_UNAVAILABLE) {
+        POLICY_UNAVAILABLE
     } else {
         QUOTA_UNAVAILABLE
+    }
+}
+
+/// How a speech request names the voice it speaks with, for the model
+/// check (`izwi_hooks::model_check::voice_kind`), and the voice's id when
+/// it has one: a saved voice, else reference audio sent with it, else a
+/// speaker by name, else a voice described in words, else the model's
+/// default.
+pub(crate) fn speech_voice(
+    saved_voice_id: Option<&str>,
+    reference_audio: bool,
+    speaker: Option<&str>,
+    described: bool,
+) -> (&'static str, Option<String>) {
+    let present = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(id) = present(saved_voice_id) {
+        (voice_kind::SAVED, Some(id))
+    } else if reference_audio {
+        (voice_kind::REFERENCE, None)
+    } else if let Some(name) = present(speaker) {
+        (voice_kind::BUILT_IN, Some(name))
+    } else if described {
+        (voice_kind::DESIGNED, None)
+    } else {
+        (voice_kind::DEFAULT, None)
     }
 }
 
@@ -177,6 +263,45 @@ mod tests {
     fn the_local_anonymous_principal_comes_back_as_itself() {
         let snapshot = PrincipalSnapshot::of(&Principal::local_anonymous());
         assert!(snapshot.principal().is_local_anonymous());
+    }
+
+    #[test]
+    fn a_speech_voice_is_named_by_what_the_request_speaks_with() {
+        assert_eq!(
+            speech_voice(Some("voice-1"), true, Some("alloy"), true),
+            ("saved", Some("voice-1".to_string()))
+        );
+        assert_eq!(
+            speech_voice(Some(" "), true, Some("alloy"), false),
+            ("reference", None)
+        );
+        assert_eq!(
+            speech_voice(None, false, Some("af_heart"), true),
+            ("built_in", Some("af_heart".to_string()))
+        );
+        assert_eq!(speech_voice(None, false, None, true), ("designed", None));
+        assert_eq!(
+            speech_voice(None, false, Some(""), false),
+            ("default", None)
+        );
+    }
+
+    #[test]
+    fn an_in_band_refusal_names_the_hook_that_refused() {
+        use crate::api::request_context::policy_unavailable;
+        assert_eq!(
+            refusal_code(&ApiError::insufficient_quota("spent")),
+            "insufficient_quota"
+        );
+        assert_eq!(
+            refusal_code(&ApiError::forbidden("not this model")),
+            "permission_denied"
+        );
+        assert_eq!(refusal_code(&policy_unavailable()), "policy_unavailable");
+        assert_eq!(
+            refusal_code(&ApiError::service_unavailable("quota down")),
+            "quota_unavailable"
+        );
     }
 
     #[test]

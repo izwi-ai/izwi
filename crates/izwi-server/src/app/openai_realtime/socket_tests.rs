@@ -873,3 +873,101 @@ async fn capabilities_report_how_each_model_transcribes() {
         assert_eq!(profile["transcription_mode"], "turn", "{profile}");
     }
 }
+
+/// The socket passes the model check of its replying model when it opens.
+/// A `session.update` that names a voice the session does not use yet asks
+/// about the speaking model with that voice; a refused one is an error
+/// event, and the session keeps the voice it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_voice_passes_the_model_check_and_a_refused_one_changes_nothing() {
+    use izwi_hooks::EnterpriseAction::InferenceModel;
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    let server = serve_with_hooks(recorder.hooks()).await;
+    let mut client = connect(&server, "?model=gpt-realtime").await;
+    handshake(&mut client).await;
+    let opened = recorder.authorizations_of(&InferenceModel);
+    assert_eq!(opened.len(), 1, "the open check: {opened:#?}");
+    assert_eq!(opened[0].metadata["route_class"], "realtime");
+    assert_eq!(opened[0].metadata["route"], "/v1/realtime");
+    assert!(!opened[0].metadata.contains_key("voice_kind"));
+
+    recorder.clear();
+    send(
+        &mut client,
+        json!({"type": "session.update", "session": {"type": "realtime",
+               "audio": {"output": {"voice": "cedar"}}}}),
+    )
+    .await;
+    let updated = next(&mut client).await;
+    assert_eq!(updated["type"], "session.updated", "{updated}");
+    assert_eq!(updated["session"]["audio"]["output"]["voice"], "cedar");
+    let checks = recorder.authorizations_of(&InferenceModel);
+    assert_eq!(checks.len(), 1, "{checks:#?}");
+    assert_eq!(checks[0].principal.id, "local-anonymous");
+    assert_eq!(
+        checks[0].resource.kind,
+        izwi_hooks::ResourceKind::InferenceRequest
+    );
+    assert!(checks[0].resource.model_id.is_some());
+    assert_eq!(checks[0].metadata["route_class"], "realtime");
+    assert_eq!(checks[0].metadata["voice_kind"], "built_in");
+    assert_eq!(checks[0].metadata["voice_id"], "cedar");
+
+    recorder.clear();
+    recorder.deny_action(InferenceModel);
+    send(
+        &mut client,
+        json!({"type": "session.update", "session": {"type": "realtime",
+               "audio": {"output": {"voice": "marin"}}}}),
+    )
+    .await;
+    let refused = next(&mut client).await;
+    assert_eq!(refused["type"], "error", "{refused}");
+    assert_eq!(refused["error"]["code"], "permission_denied");
+    assert_eq!(refused["error"]["message"], "denied by the recording hooks");
+    // An update that changes no model or voice asks nothing, and shows the
+    // voice the session kept.
+    send(
+        &mut client,
+        json!({"type": "session.update", "session": {"type": "realtime", "instructions": "Still here."}}),
+    )
+    .await;
+    let kept = next(&mut client).await;
+    assert_eq!(kept["type"], "session.updated", "{kept}");
+    assert_eq!(kept["session"]["audio"]["output"]["voice"], "cedar");
+    assert_eq!(recorder.authorizations_of(&InferenceModel).len(), 1);
+}
+
+/// A client secret is minted only for a session its caller may run: one
+/// model check, with the voice the session names, and a refusal is `403`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_secret_passes_the_model_check_with_its_voice() {
+    use izwi_hooks::EnterpriseAction::InferenceModel;
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    let server = serve_with_hooks(recorder.hooks()).await;
+    let http = reqwest::Client::new();
+    let mint = || {
+        http.post(format!("http://{}/v1/realtime/client_secrets", server.addr))
+            .json(&json!({
+                "session": {"type": "realtime", "model": "izwi-voice-compact",
+                            "audio": {"output": {"voice": "cedar"}}},
+            }))
+            .send()
+    };
+    let minted = mint().await.expect("mint");
+    assert_eq!(minted.status(), 200);
+    let checks = recorder.authorizations_of(&InferenceModel);
+    // A unified profile speaks with its replying model: one check, with
+    // the voice.
+    assert_eq!(checks.len(), 1, "{checks:#?}");
+    assert_eq!(checks[0].metadata["route_class"], "realtime");
+    assert_eq!(checks[0].metadata["route"], "/v1/realtime/client_secrets");
+    assert_eq!(checks[0].metadata["voice_kind"], "built_in");
+    assert_eq!(checks[0].metadata["voice_id"], "cedar");
+
+    recorder.deny_action(InferenceModel);
+    let refused = mint().await.expect("mint");
+    assert_eq!(refused.status(), 403);
+    let body: Value = refused.json().await.expect("json");
+    assert_eq!(body["error"]["message"], "denied by the recording hooks");
+}

@@ -526,9 +526,10 @@ pub async fn create_studio_project_render_job(
     Ok(Json(job))
 }
 
-/// Ask the quota hook about rendering `segment_ids` of a project (every
-/// paragraph that needs it when `None`) before they are queued. A project
-/// out of reach is left for the queue to answer `404`.
+/// Ask the hooks about rendering `segment_ids` of a project (every
+/// paragraph that needs it when `None`) before they are queued: the model
+/// check of its model and voice, then the quota hook. A project out of
+/// reach is left for the queue to answer `404`.
 async fn govern_render(
     state: &AppState,
     ctx: &RequestContext,
@@ -561,6 +562,14 @@ async fn govern_render(
                 .unwrap_or_else(|_| model.to_string())
         })
         .unwrap_or_default();
+    let (voice_kind, voice_id) = match project.voice_mode {
+        StudioProjectVoiceMode::Saved => {
+            crate::usage::speech_voice(project.saved_voice_id.as_deref(), false, None, false)
+        }
+        StudioProjectVoiceMode::BuiltIn => {
+            crate::usage::speech_voice(None, false, project.speaker.as_deref(), false)
+        }
+    };
     crate::usage::govern_inference(
         state,
         ctx,
@@ -568,7 +577,8 @@ async fn govern_render(
             izwi_hooks::usage_keys::route_class::STUDIO_RENDER,
             model,
             &text,
-        ),
+        )
+        .with_voice(voice_kind, voice_id),
     )
     .await
 }

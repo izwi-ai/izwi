@@ -24,18 +24,19 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceCheck, RequestContext};
 use crate::api::saved_voices::VoiceScope;
 use crate::app::media_stream::{self, CallParams};
+use crate::app::openai_realtime::connection::changed_model_checks;
 use crate::app::openai_realtime::events::Ids;
 use crate::app::openai_realtime::live::{transcribes_live, transcription_mode};
 use crate::app::openai_realtime::profiles::{
     configured_specs, resolve_profile, transcribes_input, transcription_model, validate_spec,
-    ProfileMode,
+    ProfileMode, RealtimeProfile,
 };
 use crate::app::openai_realtime::secrets;
 use crate::app::openai_realtime::session_config::SessionConfig;
-use crate::app::openai_realtime::{handle_socket, SessionSpec};
+use crate::app::openai_realtime::{handle_socket, SessionKind, SessionSpec};
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::voice_defaults::DEFAULT_VOICE_AGENT_SYSTEM_PROMPT;
@@ -210,8 +211,11 @@ struct ClientSecretRequest {
     session: Option<Value>,
 }
 
-/// `POST /v1/realtime/client_secrets`.
+/// `POST /v1/realtime/client_secrets`. The secret is minted only for a
+/// session whose models (and voice) the caller may use: the model check
+/// runs here as it would when the socket opens, and again then.
 async fn create_client_secret(
+    State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Json(request): Json<ClientSecretRequest>,
 ) -> Result<Json<Value>, ApiError> {
@@ -268,6 +272,7 @@ async fn create_client_secret(
         DEFAULT_VOICE_AGENT_SYSTEM_PROMPT.to_string(),
         0,
     );
+    let opened = config.clone();
     let mut update = session.clone();
     if session_type == "transcription" {
         update["type"] = json!("realtime");
@@ -278,6 +283,9 @@ async fn create_client_secret(
     config
         .apply_update(&update, false)
         .map_err(|err| ApiError::bad_request(err.message))?;
+    for check in client_secret_model_checks(&profile, session_type, opened, config.clone()) {
+        crate::usage::authorize_model(&state, &ctx, &check).await?;
+    }
     let (value, expires_at) = secrets::mint(session.clone(), ttl, Some(ctx.principal.clone()))
         .map_err(ApiError::bad_request)?;
     config.expires_at = expires_at;
@@ -294,6 +302,47 @@ async fn create_client_secret(
     Ok(Json(
         json!({"value": value, "expires_at": expires_at, "session": effective}),
     ))
+}
+
+/// The model checks a client secret's session asks for: the model its
+/// socket is checked for when it opens (the replying model, or the
+/// transcribing one), and the voice and transcription model its config
+/// names. A voice on the replying model itself (a unified profile) joins
+/// that model's check rather than asking twice.
+fn client_secret_model_checks(
+    profile: &RealtimeProfile,
+    session_type: &str,
+    mut opened: SessionConfig,
+    mut config: SessionConfig,
+) -> Vec<InferenceCheck> {
+    let kind = if session_type == "transcription" {
+        // A transcription session always transcribes, as its socket does.
+        opened.transcription.get_or_insert_with(Default::default);
+        config.transcription.get_or_insert_with(Default::default);
+        SessionKind::Transcription
+    } else {
+        SessionKind::Realtime
+    };
+    let spec = SessionSpec {
+        profile: profile.clone(),
+        requested_model: profile.id.clone(),
+        kind,
+        bound_session: None,
+    };
+    let mut checks = vec![spec.inference_check()];
+    for check in changed_model_checks(profile, kind, &opened, &config) {
+        match checks
+            .iter_mut()
+            .find(|open| open.route_class == check.route_class && open.model == check.model)
+        {
+            Some(open) => {
+                open.voice_kind = check.voice_kind;
+                open.voice_id = check.voice_id;
+            }
+            None => checks.push(check),
+        }
+    }
+    checks
 }
 
 /// `GET /v1/realtime/capabilities`.

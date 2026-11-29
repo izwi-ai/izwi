@@ -17,7 +17,7 @@ use std::future::Future;
 use std::sync::Weak;
 
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use izwi_core::{ModelVariant, RuntimeService};
@@ -29,7 +29,8 @@ use izwi_hooks::{
 };
 use tracing::warn;
 
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::usage::MAX_MODEL_CHECK_TIME;
+use crate::api::request_context::{policy_unavailable, InferenceCheck, ModelCheck, RequestContext};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -113,6 +114,12 @@ impl AuthorizedAction {
         self.record(AuditOutcome::Failure, Some(reason.to_string()));
     }
 
+    /// Record nothing more: the action's outcome is its request's, audited
+    /// when the request ends (the model check).
+    pub(crate) fn unaudited(mut self) {
+        self.recorded = true;
+    }
+
     /// Record `result`'s outcome.
     pub(crate) fn finish<T, E: Display>(self, result: &Result<T, E>) {
         match result {
@@ -156,7 +163,7 @@ impl Drop for AuthorizedAction {
 /// artifact policy (`resource.model_id` names the model, `metadata["source"]`
 /// where its files come from) and a record action to data governance. A
 /// refusal from either is audited as `Denied` and answered `403`; a hook
-/// that fails answers `500` (`400` for a request it calls malformed), and
+/// that fails answers `503` (`400` for a request it calls malformed), and
 /// the action does not happen.
 pub(crate) async fn authorize_action(
     hooks: &EnterpriseHooks,
@@ -258,7 +265,7 @@ fn audit_category(action: &EnterpriseAction) -> AuditCategory {
         | EnterpriseAction::DataDelete
         | EnterpriseAction::DataExport
         | EnterpriseAction::VoiceClone => AuditCategory::Data,
-        EnterpriseAction::Inference => AuditCategory::Inference,
+        EnterpriseAction::Inference | EnterpriseAction::InferenceModel => AuditCategory::Inference,
         EnterpriseAction::AgentToolExecute => AuditCategory::Agent,
         _ => AuditCategory::Admin,
     }
@@ -307,6 +314,48 @@ fn record_audit(hooks: &EnterpriseHooks, event: AuditEvent) {
             warn!(%error, "Enterprise audit hook failed for an action");
         }
     });
+}
+
+/// Ask the policy hook whether `actor` may run `check`'s model: the model
+/// check, `InferenceModel` on `ResourceDescriptor::inference(model,
+/// tenant)` with the `izwi_hooks::model_check` metadata (`route` when the
+/// inference came in on one). The hook has 2 s.
+///
+/// A refusal is audited (`Inference`, `Denied`, with its `reason`) and is
+/// `403` with the hook's reason. A hook that fails or does not answer in
+/// time is `503` (code `policy_unavailable`). An allowed check records
+/// nothing more: its request is audited when it ends. It is a check, never
+/// an admission, so a policy must not count it as a request. A check that
+/// names no model yet (a `/v1/batches` batch) passes; its lines are
+/// checked as they run.
+pub(crate) async fn authorize_inference(
+    hooks: &EnterpriseHooks,
+    actor: &Actor,
+    check: &InferenceCheck,
+    route: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(ModelCheck { resource, metadata }) = check.model_check(&actor.principal, route) else {
+        return Ok(());
+    };
+    let asked = authorize_action(
+        hooks,
+        actor,
+        EnterpriseAction::InferenceModel,
+        resource,
+        metadata,
+    );
+    match tokio::time::timeout(MAX_MODEL_CHECK_TIME, asked).await {
+        Ok(Ok(allowed)) => {
+            allowed.unaudited();
+            Ok(())
+        }
+        Ok(Err(error)) if error.status == StatusCode::FORBIDDEN => Err(error),
+        Ok(Err(_)) => Err(policy_unavailable()),
+        Err(_) => {
+            warn!("Enterprise model check timed out");
+            Err(policy_unavailable())
+        }
+    }
 }
 
 /// The resource of a model action: the model by its catalog id.

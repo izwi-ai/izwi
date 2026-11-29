@@ -170,9 +170,9 @@ pub async fn speech_batch(
         merged.push(fields);
     }
 
-    crate::usage::govern_inference(&state, &ctx, batch_check(&merged)).await?;
-    let tenant_key = ctx.tenant_key();
-    let voices = VoiceScope::of(&ctx);
+    // The quota hook is asked once, about the whole batch; the policy hook
+    // checks each item's model and voice once the item is validated.
+    crate::usage::govern_quota(&state, &ctx, batch_check(&merged)).await?;
     let budget = tuning.batch_max_output_bytes;
     let total = merged.len();
     let jobs: Vec<_> = merged
@@ -181,8 +181,7 @@ pub async fn speech_batch(
         .map(|(index, fields)| {
             run_item(
                 state.clone(),
-                voices.clone(),
-                tenant_key,
+                &ctx,
                 format!("{}-{index}", ctx.correlation_id),
                 index,
                 fields,
@@ -291,11 +290,10 @@ fn batch_check(items: &[Map<String, Value>]) -> InferenceCheck {
     )
 }
 
-/// Run one item, and say what it used.
+/// Run one item for the caller of `ctx`, and say what it used.
 async fn run_item(
     state: AppState,
-    voices: VoiceScope,
-    tenant_key: Option<[u8; 32]>,
+    ctx: &RequestContext,
     correlation_id: String,
     index: usize,
     fields: Map<String, Value>,
@@ -304,8 +302,7 @@ async fn run_item(
     let usage = UsageCell::detached();
     let result = run_item_with_usage(
         state,
-        voices,
-        tenant_key,
+        ctx,
         correlation_id,
         index,
         fields,
@@ -318,8 +315,7 @@ async fn run_item(
 
 async fn run_item_with_usage(
     state: AppState,
-    voices: VoiceScope,
-    tenant_key: Option<[u8; 32]>,
+    ctx: &RequestContext,
     correlation_id: String,
     index: usize,
     fields: Map<String, Value>,
@@ -338,8 +334,8 @@ async fn run_item_with_usage(
     };
     let prepared = match prepare_speech(
         &state,
-        &voices,
-        tenant_key,
+        &VoiceScope::of(ctx),
+        ctx.tenant_key(),
         correlation_id,
         req,
         Some(SpeechMode::BatchItem),
@@ -352,6 +348,11 @@ async fn run_item_with_usage(
         }
         Err(error) => return SpeechBatchResult::failure(index, None, &error),
     };
+    // An item whose model or voice the policy refuses fails on its own.
+    let check = prepared.inference_check(izwi_hooks::usage_keys::route_class::SPEECH_BATCH);
+    if let Err(error) = crate::usage::authorize_model(&state, ctx, &check).await {
+        return SpeechBatchResult::failure(index, Some(prepared.speech_id().to_string()), &error);
+    }
     debug_assert!(!prepared.is_streamed());
     let id = prepared.speech_id().to_string();
     let output = prepared.output().clone();
