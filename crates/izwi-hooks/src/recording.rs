@@ -11,7 +11,8 @@ use crate::{
     DataGovernanceDecision, DataGovernanceProvider, DataGovernanceRequest, EnterpriseAction,
     EnterpriseHooks, HookError, HookResult, ModelArtifactDecision, ModelArtifactOperation,
     ModelArtifactPolicy, ModelArtifactRequest, ObservabilityEvent, ObservabilitySink, PolicyEngine,
-    QuotaDecision, QuotaLimiter, QuotaRequest, QuotaUsage,
+    QuotaDecision, QuotaLimiter, QuotaRequest, QuotaUsage, TenantLimits, TenantLimitsRequest,
+    TenantScope,
 };
 
 /// How long [`RecordingHooks::audit_where`] and its siblings wait for an
@@ -35,6 +36,10 @@ struct Recorded {
     quota_usages: Vec<QuotaUsage>,
     quota_rule: QuotaRule,
     quota_commit_delay: Option<Duration>,
+    tenant_limits_requests: Vec<TenantLimitsRequest>,
+    tenant_limits: Vec<(TenantScope, TenantLimits)>,
+    tenant_limits_fail: bool,
+    tenant_limits_delay: Option<Duration>,
 }
 
 /// How the quota hook answers `evaluate`.
@@ -150,6 +155,27 @@ impl RecordingHooks {
         self.lock().quota_commit_delay = Some(delay);
     }
 
+    /// The quota hook's `tenant_limits` answers `limits` for the tenant
+    /// `scope` from now on; other tenants keep the gateway defaults
+    /// (`Ok(None)`).
+    pub fn set_tenant_limits(&self, scope: TenantScope, limits: TenantLimits) {
+        let mut recorded = self.lock();
+        recorded.tenant_limits.retain(|(set, _)| *set != scope);
+        recorded.tenant_limits.push((scope, limits));
+    }
+
+    /// The quota hook's `tenant_limits` fails (`HookError::Failed`) from
+    /// now on, until everything is allowed again.
+    pub fn fail_tenant_limits(&self) {
+        self.lock().tenant_limits_fail = true;
+    }
+
+    /// The quota hook's `tenant_limits` records the request, then takes
+    /// `delay` before it answers, from now on.
+    pub fn delay_tenant_limits(&self, delay: Duration) {
+        self.lock().tenant_limits_delay = Some(delay);
+    }
+
     /// Allow everything again.
     pub fn allow_all(&self) {
         let mut recorded = self.lock();
@@ -161,6 +187,8 @@ impl RecordingHooks {
         recorded.denied_data.clear();
         recorded.quota_rule = QuotaRule::Allow;
         recorded.quota_commit_delay = None;
+        recorded.tenant_limits_fail = false;
+        recorded.tenant_limits_delay = None;
     }
 
     /// Forget what was recorded so far; the deny rules stay.
@@ -173,6 +201,7 @@ impl RecordingHooks {
         recorded.data_requests.clear();
         recorded.quota_requests.clear();
         recorded.quota_usages.clear();
+        recorded.tenant_limits_requests.clear();
     }
 
     pub fn authorizations(&self) -> Vec<AuthorizationRequest> {
@@ -203,6 +232,11 @@ impl RecordingHooks {
     /// The quota hook's `commit` calls.
     pub fn quota_usages(&self) -> Vec<QuotaUsage> {
         self.lock().quota_usages.clone()
+    }
+
+    /// The quota hook's `tenant_limits` calls.
+    pub fn tenant_limits_requests(&self) -> Vec<TenantLimitsRequest> {
+        self.lock().tenant_limits_requests.clone()
     }
 
     /// The first usage commit `matches` accepts, waiting for it to arrive:
@@ -334,6 +368,32 @@ impl QuotaLimiter for RecordingHooks {
         }
         Ok(())
     }
+
+    async fn tenant_limits(
+        &self,
+        request: &TenantLimitsRequest,
+    ) -> HookResult<Option<TenantLimits>> {
+        let (answer, delay) = {
+            let mut recorded = self.lock();
+            recorded.tenant_limits_requests.push(request.clone());
+            let answer = if recorded.tenant_limits_fail {
+                Err(HookError::Failed(
+                    "failed by the recording hooks".to_string(),
+                ))
+            } else {
+                Ok(recorded
+                    .tenant_limits
+                    .iter()
+                    .find(|(scope, _)| *scope == request.tenant_scope)
+                    .map(|(_, limits)| limits.clone()))
+            };
+            (answer, recorded.tenant_limits_delay)
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        answer
+    }
 }
 
 #[async_trait]
@@ -424,5 +484,39 @@ mod tests {
                 .allowed
         );
         assert_eq!(recorder.authorizations().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn tenant_limits_answer_per_tenant_and_fail_until_allowed_again() {
+        let recorder = RecordingHooks::new();
+        let acme = TenantScope::for_tenant("acme");
+        let ask = |scope: &TenantScope| TenantLimitsRequest {
+            principal: Principal::local_anonymous(),
+            tenant_scope: scope.clone(),
+        };
+        let limits = TenantLimits {
+            requests_per_minute: Some(5),
+            ..Default::default()
+        };
+        recorder.set_tenant_limits(acme.clone(), limits.clone());
+        assert_eq!(
+            recorder.tenant_limits(&ask(&acme)).await.unwrap(),
+            Some(limits)
+        );
+        let globex = TenantScope::for_tenant("globex");
+        assert_eq!(recorder.tenant_limits(&ask(&globex)).await.unwrap(), None);
+        recorder.fail_tenant_limits();
+        assert!(matches!(
+            recorder.tenant_limits(&ask(&acme)).await,
+            Err(HookError::Failed(_))
+        ));
+        recorder.allow_all();
+        assert!(recorder.tenant_limits(&ask(&acme)).await.unwrap().is_some());
+        let asked: Vec<_> = recorder
+            .tenant_limits_requests()
+            .into_iter()
+            .map(|request| request.tenant_scope)
+            .collect();
+        assert_eq!(asked, [acme.clone(), globex, acme.clone(), acme]);
     }
 }

@@ -424,6 +424,54 @@ impl QuotaDecision {
     }
 }
 
+/// The tenant [`QuotaLimiter::tenant_limits`] is asked about. Izwi builds
+/// it; fields may be added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantLimitsRequest {
+    /// The caller whose request needed the limits. The answer is kept per
+    /// tenant, so the other principals of `tenant_scope` share it.
+    pub principal: Principal,
+    /// The tenant key the gateway counts the caller's requests and
+    /// concurrent work under, as a [`TenantScope`]:
+    /// [`TenantScope::for_tenant`] of the principal's tenant, or
+    /// [`TenantScope::for_principal`] for a principal with no tenant.
+    pub tenant_scope: TenantScope,
+}
+
+/// One tenant's gateway limits, in place of the gateway's
+/// `IZWI_GATEWAY_TENANT_*` defaults. A `None` field keeps the default for
+/// that limit.
+///
+/// Values mean what the environment variables mean: totals for the whole
+/// fleet, which a gateway in a partitioned fleet divides by the fleet size.
+/// The gateway clamps each one to its hard caps, and `max_concurrent` to its
+/// maximum in-flight requests; a `0` request rate, burst or concurrency
+/// counts as `1`, and `tokens_per_minute: Some(0)` turns the token limit
+/// off for the tenant.
+///
+/// Fields may be added, so build it with `..Default::default()`:
+///
+/// ```
+/// let limits = izwi_hooks::TenantLimits {
+///     requests_per_minute: Some(120),
+///     max_concurrent: Some(2),
+///     ..Default::default()
+/// };
+/// assert_eq!(limits.burst_requests, None);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TenantLimits {
+    /// Requests per minute (`IZWI_GATEWAY_TENANT_REQUESTS_PER_MINUTE`).
+    pub requests_per_minute: Option<u32>,
+    /// Request burst (`IZWI_GATEWAY_TENANT_BURST_REQUESTS`).
+    pub burst_requests: Option<u32>,
+    /// Chat tokens per minute (`IZWI_GATEWAY_TENANT_TOKENS_PER_MINUTE`).
+    pub tokens_per_minute: Option<u32>,
+    /// Concurrent requests (`IZWI_GATEWAY_TENANT_MAX_CONCURRENT`).
+    pub max_concurrent: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRequest {
     pub key: String,
@@ -721,6 +769,23 @@ pub trait QuotaLimiter: Send + Sync {
     /// failure here is logged, never surfaced to the caller.
     async fn commit(&self, _usage: &QuotaUsage) -> HookResult<()> {
         Ok(())
+    }
+
+    /// The gateway limits of the tenant `request` names: its request rate,
+    /// token rate and concurrent requests. `Ok(None)` (the default) keeps
+    /// the gateway's defaults for every limit.
+    ///
+    /// The gateway keeps the answer for each tenant for
+    /// `IZWI_GATEWAY_TENANT_LIMITS_TTL_SECS` (30 s by default), asks again
+    /// for one tenant at most once at a time, and gives each call 2 s. When
+    /// a call fails or runs out of time it keeps the answer it had, or uses
+    /// its defaults when it had none. This is not a request admission: it
+    /// must not count as one.
+    async fn tenant_limits(
+        &self,
+        _request: &TenantLimitsRequest,
+    ) -> HookResult<Option<TenantLimits>> {
+        Ok(None)
     }
 }
 
@@ -1186,6 +1251,40 @@ mod tests {
             })
             .await
             .expect("noop commit should succeed");
+    }
+
+    #[tokio::test]
+    async fn noop_quota_keeps_the_gateway_default_limits() {
+        let principal = Principal {
+            id: "key-1".to_string(),
+            display_name: None,
+            tenant_id: Some("acme".to_string()),
+            roles: vec!["inference".to_string()],
+            attributes: HookMetadata::new(),
+        };
+        let limits = EnterpriseHooks::noop()
+            .quotas
+            .tenant_limits(&TenantLimitsRequest {
+                tenant_scope: TenantScope::for_principal(&principal),
+                principal,
+            })
+            .await
+            .expect("noop tenant limits should succeed");
+        assert_eq!(limits, None);
+    }
+
+    #[test]
+    fn tenant_limits_leave_unnamed_limits_at_their_defaults() {
+        let limits: TenantLimits =
+            serde_json::from_value(serde_json::json!({"max_concurrent": 2})).unwrap();
+        assert_eq!(
+            limits,
+            TenantLimits {
+                max_concurrent: Some(2),
+                ..Default::default()
+            }
+        );
+        assert_eq!(TenantLimits::default().requests_per_minute, None);
     }
 
     #[test]
