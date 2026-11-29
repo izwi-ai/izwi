@@ -12,6 +12,7 @@
 //! `#[tokio::main]`, make `main` synchronous, build the hooks without
 //! `.await`, and call `run_from_cli_blocking`.
 
+pub mod model_check;
 #[cfg(feature = "test-support")]
 pub mod recording;
 mod tenant_scope;
@@ -103,7 +104,18 @@ pub struct RequestEnvelope {
 #[serde(rename_all = "snake_case")]
 pub enum EnterpriseAction {
     HttpRequest,
+    /// The gateway's once-per-request admission of an inference request
+    /// (resource: the route), and the action of quota requests, usage
+    /// commits and WebSocket session-end events.
     Inference,
+    /// May this caller run this model: asked once per inference, after the
+    /// request is parsed and its model resolved, with an `InferenceRequest`
+    /// resource naming the model and the caller's tenant
+    /// ([`ResourceDescriptor::inference`]) and the [`model_check`] metadata.
+    /// It is a check, not an admission: a policy must not count it as a
+    /// request (the request was admitted, and counted, by its `HttpRequest`
+    /// or `Inference` call).
+    InferenceModel,
     ModelDownload,
     ModelLoad,
     /// Taking a loaded model out of memory.
@@ -1108,6 +1120,38 @@ mod tests {
         assert_eq!(resource.model_id.as_deref(), Some("Qwen3.5-4B"));
         assert_eq!(resource.tenant_id.as_deref(), Some("acme"));
         assert!(resource.attributes.is_empty());
+    }
+
+    #[test]
+    fn the_model_check_is_its_own_action_on_the_wire() {
+        assert_eq!(
+            serde_json::to_value(EnterpriseAction::InferenceModel).unwrap(),
+            serde_json::json!("inference_model")
+        );
+        assert_ne!(
+            EnterpriseAction::InferenceModel,
+            EnterpriseAction::Inference
+        );
+        assert_eq!(model_check::ROUTE_CLASS, usage_keys::ROUTE_CLASS);
+    }
+
+    #[tokio::test]
+    async fn noop_policy_allows_the_model_check() {
+        let decision = EnterpriseHooks::noop()
+            .policy
+            .authorize(&AuthorizationRequest {
+                principal: Principal::local_anonymous(),
+                action: EnterpriseAction::InferenceModel,
+                resource: ResourceDescriptor::inference("Qwen3.5-4B", None),
+                request: None,
+                metadata: HookMetadata::from([(
+                    model_check::ROUTE_CLASS.to_string(),
+                    usage_keys::route_class::CHAT.to_string(),
+                )]),
+            })
+            .await
+            .expect("noop policy should succeed");
+        assert!(decision.allowed);
     }
 
     #[tokio::test]

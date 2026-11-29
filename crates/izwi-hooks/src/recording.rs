@@ -26,6 +26,7 @@ struct Recorded {
     model_requests: Vec<ModelArtifactRequest>,
     data_requests: Vec<DataGovernanceRequest>,
     denied_actions: Vec<EnterpriseAction>,
+    failed_actions: Vec<EnterpriseAction>,
     model_decisions: Vec<(ModelArtifactOperation, ModelArtifactDecision)>,
     denied_data: Vec<DataGovernanceAction>,
     quota_requests: Vec<QuotaRequest>,
@@ -76,6 +77,12 @@ impl RecordingHooks {
         self.lock().denied_actions.push(action);
     }
 
+    /// The policy hook fails (`HookError::Failed`) for `action` from now
+    /// on.
+    pub fn fail_action(&self, action: EnterpriseAction) {
+        self.lock().failed_actions.push(action);
+    }
+
     /// The model artifact hook denies `operation` from now on.
     pub fn deny_model(&self, operation: ModelArtifactOperation) {
         self.decide_model(
@@ -124,6 +131,7 @@ impl RecordingHooks {
     pub fn allow_all(&self) {
         let mut recorded = self.lock();
         recorded.denied_actions.clear();
+        recorded.failed_actions.clear();
         recorded.model_decisions.clear();
         recorded.denied_data.clear();
         recorded.quota_rule = QuotaRule::Allow;
@@ -239,6 +247,11 @@ impl PolicyEngine for RecordingHooks {
     async fn authorize(&self, request: &AuthorizationRequest) -> HookResult<AuthorizationDecision> {
         let mut recorded = self.lock();
         recorded.authorizations.push(request.clone());
+        if recorded.failed_actions.contains(&request.action) {
+            return Err(HookError::Failed(
+                "failed by the recording hooks".to_string(),
+            ));
+        }
         Ok(if recorded.denied_actions.contains(&request.action) {
             AuthorizationDecision::deny("denied by the recording hooks")
         } else {
@@ -324,5 +337,49 @@ impl DataGovernanceProvider for RecordingHooks {
         } else {
             DataGovernanceDecision::allow()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Principal, ResourceDescriptor};
+
+    fn request(action: EnterpriseAction) -> AuthorizationRequest {
+        AuthorizationRequest {
+            principal: Principal::local_anonymous(),
+            action,
+            resource: ResourceDescriptor::inference("Kokoro-82M", None),
+            request: None,
+            metadata: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_action_fails_until_everything_is_allowed_again() {
+        let recorder = RecordingHooks::new();
+        recorder.fail_action(EnterpriseAction::InferenceModel);
+        assert!(matches!(
+            recorder
+                .authorize(&request(EnterpriseAction::InferenceModel))
+                .await,
+            Err(HookError::Failed(_))
+        ));
+        assert!(
+            recorder
+                .authorize(&request(EnterpriseAction::Inference))
+                .await
+                .expect("another action is answered")
+                .allowed
+        );
+        recorder.allow_all();
+        assert!(
+            recorder
+                .authorize(&request(EnterpriseAction::InferenceModel))
+                .await
+                .expect("answered again")
+                .allowed
+        );
+        assert_eq!(recorder.authorizations().len(), 3);
     }
 }
