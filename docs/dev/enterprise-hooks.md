@@ -31,7 +31,7 @@ metadata keys and enum variants it does not know.
 | `ObservabilitySink` | yes | Request end (`http_request`) and WebSocket session end (`websocket_session`). |
 | `ModelArtifactPolicy` | yes | Model download, load, unload and delete. |
 | `DataGovernanceProvider` | yes | Reading, exporting and deleting stored records; creating one (`Write`, whose retention days set its expiry); each family a tenant purge, export or reassignment touches; each pass of the retention sweep. See [Stored records](#stored-records) and [Tenant data](#tenant-data). |
-| `QuotaLimiter` | yes | Before every inference request runs (`evaluate`), and once when it has run (`commit`, with what it used). See [Usage and quotas](#usage-and-quotas). |
+| `QuotaLimiter` | yes | Before every inference request runs (`evaluate`), and once when it has run (`commit`, with what it used). See [Usage and quotas](#usage-and-quotas). On the gateway, a tenant's rate and concurrency limits (`tenant_limits`), once per tenant per TTL. See [Tenant limits](#tenant-limits). |
 | `DatabaseProvider`, `MediaStorageResolver` | yes | Once, at startup. |
 | `SecretProvider`, `AgentToolPolicy`, `AdminWorkflowHooks`, `DesktopPolicyProvider`, `EditionCapabilities` | no | Nothing calls them yet. An implementation may provide them; they have no effect. |
 
@@ -305,6 +305,43 @@ A key that does not apply is absent.
 | `outcome` | – | yes | `completed`, `failed` or `cancelled`. |
 | `duration_ms` | – | sessions | How long a relayed realtime session ran. |
 
+## Tenant limits
+
+The gateway holds every tenant to its `IZWI_GATEWAY_TENANT_*` limits: requests per minute, burst, chat tokens
+per minute and concurrent requests. `QuotaLimiter::tenant_limits` can name other limits for one tenant (a plan,
+a licence). Its default body answers `Ok(None)`, so every tenant keeps the defaults and an implementation that
+does not override it compiles and behaves as before.
+
+- The request is a `TenantLimitsRequest`: the `principal` whose request needed the limits, and `tenant_scope`,
+  the tenant key the gateway counts the caller under (`TenantScope::for_tenant(id)`, or
+  `TenantScope::for_principal` for a principal with no tenant). The answer is the whole tenant's: every key of
+  it shares one request bucket and one concurrency count.
+- The answer is a `TenantLimits` whose fields are all `Option`: `requests_per_minute`, `burst_requests`,
+  `tokens_per_minute` and `max_concurrent`. `None` keeps the default for that limit. Build it with
+  `..Default::default()`. Fields may be added, the one exception to the compatibility rule: a new field is
+  always an `Option` whose `None` keeps the gateway's own limit.
+- Values mean what the environment variables mean. They are fleet totals: a gateway in a partitioned fleet
+  (`IZWI_GATEWAY_FLEET_SIZE`) takes its share, as it does of the defaults. Each is clamped to the gateway's
+  hard caps (1,000,000 requests a minute, a burst of 100,000, 1,000,000,000 tokens a minute, 100,000 concurrent
+  requests), and concurrency also to `--gateway-max-in-flight`. A `0` request rate, burst or concurrency
+  counts as `1`; `tokens_per_minute: Some(0)` turns the token limit off for the tenant.
+- The gateway keeps each answer for `IZWI_GATEWAY_TENANT_LIMITS_TTL_SECS` (30 s by default), for at most as
+  many tenants as it tracks (`IZWI_GATEWAY_MAX_TRACKED_TENANTS`). A tenant seen for the first time waits for
+  the call; later requests read the kept answer. An expired answer keeps serving while one call refreshes it
+  in the background, so a change lands within about one TTL. At most one call per tenant runs at a time, and
+  each gets 2 s.
+- A hook error or timeout keeps the last answer, or uses the defaults for a tenant that has none, and the
+  tenant is asked again 5 s later. Each fallback is logged and counted in
+  `izwi_gateway_tenant_limits_fallbacks_total` (no labels). No request fails because of it.
+- It is not an admission and must not count as a request. Only the gateway calls it, and only for an
+  authenticated tenant; a local server does not.
+- Chat always spends a request unit and reserves tokens. The other inference routes only check that the
+  tenant's bucket is not empty, and realtime opens are not rate limited, unless
+  `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE` is on: then audio inference, realtime opens, client-secret mints and
+  batch creates each spend one unit too. Every inference route takes a lease within the tenant's concurrency,
+  and relayed audio holds it until its response body ends. The `x-ratelimit-*` headers report the tenant's
+  own limits.
+
 ## WebSocket sessions
 
 A WebSocket's request is not over when its `101` is written. For `/v1/realtime`, `/v1/realtime/media-stream`,
@@ -511,6 +548,7 @@ operation id) when it starts or resumes an operation (metadata `phase` `started`
 policy, audit, observability, model artifact, data governance and quota hooks, and can be told to deny an
 action, a model operation, a data action or a quota (`deny_quota`), to refuse an action with an error
 (`refuse_action`), to answer a data action with a decision of its own for one `record_kind`, retention days
-included (`decide_data`), to fail an action's policy check (`fail_action`) or quota checks (`fail_quota`), and
-to make commits slow (`delay_quota_commits`). The server's own tests use it; an implementation's contract
+included (`decide_data`), to fail an action's policy check (`fail_action`) or quota checks (`fail_quota`), to make commits slow
+(`delay_quota_commits`), and to answer `tenant_limits` for one tenant (`set_tenant_limits`), fail it
+(`fail_tenant_limits`) or answer it slowly (`delay_tenant_limits`). The server's own tests use it; an implementation's contract
 tests can too.

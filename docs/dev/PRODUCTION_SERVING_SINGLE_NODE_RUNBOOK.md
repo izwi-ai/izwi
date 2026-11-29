@@ -571,6 +571,16 @@ has finished.
   and is settled to the worker's reported usage when it completes; a request
   that fails before streaming is refunded, and one that started streaming
   keeps its estimate. The fleet partition divides it like the request rate.
+- An enterprise quota hook can give one tenant limits of its own
+  (`QuotaLimiter::tenant_limits`; see the Tenant limits section of
+  `docs/dev/enterprise-hooks.md`). The gateway keeps each answer for
+  `IZWI_GATEWAY_TENANT_LIMITS_TTL_SECS` (default 30) and divides it by the
+  fleet partition like the defaults; a failing hook leaves the last answer or
+  the defaults in place.
+- Only chat spends a unit of the request rate; other inference routes check
+  that the bucket is not empty, and realtime opens are not rate limited. Set
+  `IZWI_GATEWAY_RATE_LIMIT_ALL_INFERENCE=true` for audio inference, realtime
+  opens, client-secret mints and batch creates to spend one too.
 - The tenant checks run before the global permit: a tenant over its request
   rate or concurrent-work limit is refused before it takes one of the
   gateway's `--gateway-max-in-flight` permits or sends its body, so one
