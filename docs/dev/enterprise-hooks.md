@@ -26,7 +26,7 @@ metadata keys and enum variants it does not know.
 | Hook | Called | Where |
 |---|---|---|
 | `AuthProvider` | yes | Every request to the local server. On the gateway, every request whose credential no gateway key matches. |
-| `PolicyEngine` | yes | Every request (`HttpRequest` on the local server, `Inference` on the gateway), and every typed action below. |
+| `PolicyEngine` | yes | Every request (`HttpRequest` on the local server, `Inference` on the gateway), the model of every inference (`InferenceModel`, see [Model check](#model-check)), and every typed action below. |
 | `AuditSink` | yes | Request end, denied requests, WebSocket session end, typed actions, job cancel and retry. |
 | `ObservabilitySink` | yes | Request end (`http_request`) and WebSocket session end (`websocket_session`). |
 | `ModelArtifactPolicy` | yes | Model download, load, unload and delete. |
@@ -120,7 +120,8 @@ acts for that principal:
 - The principal carries the attributes `credential_type = gateway_assertion`, `gateway_correlation_id` and
   `izwi.gateway_admitted = true`. The gateway has already admitted the request (its policy `Inference` call, its
   rate limits and its tenant concurrency), so a policy hook must not count it against the tenant's rate again. A
-  per-server limit, such as a licence's concurrency cap, still applies.
+  per-server limit, such as a licence's concurrency cap, still applies. The server's own
+  [model check](#model-check) of the request is not an admission either.
 - An identity the server cannot verify answers `401`: a key it does not list, a signature over another method,
   path or query, one more than 60 s from the server's clock, half of the header pair, or any signed identity
   on a server that trusts no key. A principal whose `id` or `tenant_id` contains `/` is refused.
@@ -165,6 +166,56 @@ Roles:
 - The other `/v1/admin` routes (models, storage) have no role gate on the server; gate them with the policy
   hook (`route_group` `model_admin`).
 
+## Model check
+
+Before an inference runs, the policy hook is asked whether its caller may run the model it asked for, and,
+for speech, with the voice it named. This is the model check: `PolicyEngine::authorize` with action
+**`InferenceModel`**.
+
+- **The request.** The principal is the caller, the resource is `ResourceDescriptor::inference(model_id,
+  tenant_id)` (kind `InferenceRequest`, `model_id` the canonical model id, `tenant_id` the principal's own),
+  `request` is `None`, and the metadata is (`izwi_hooks::model_check`):
+
+  | Key | Value |
+  |---|---|
+  | `route_class` | What kind of inference it is: the same [`route_class`](#metadata-keys) its quota request and usage commit carry. |
+  | `route` | The route template it came in on (`/v1/audio/speech`); absent for a `/v1/batches` line. |
+  | `voice_kind` | Speech only: `built_in` (a speaker by name), `saved` (a saved voice), `reference` (reference audio sent with the request), `designed` (a voice described in `instructions`) or `default` (the model's own). |
+  | `voice_id` | Speech only, when the voice has one: the saved voice's id, or the speaker's name. |
+  | `trigger` | `background`, for work acting as `izwi-background` (a batch stored before batches remembered their creator). |
+
+- **It is a check, not an admission.** A policy must not count `InferenceModel` as a request, nor admit the
+  tenant again on it: the request was admitted, and counted, once already, by `HttpRequest` on the server and
+  by `Inference` on the gateway, which stays the gateway's once-per-request admission. A policy that has no
+  rule for `InferenceModel` should allow it.
+- **When.** Once per inference, after the request's body is parsed and its model resolved, and before the
+  quota hook's `evaluate`, before the request is admitted to the engine, before its first streamed byte and
+  before a socket's `101`. It runs wherever [`evaluate`](#before-evaluate) runs, including durable work at
+  creation (but not when a `/v1/batches` batch is created: it names no model yet), and also:
+  - for each item of `/v1/audio/speech/batch`, once the item is validated (the batch's quota is asked about as
+    a whole first); a refused item fails on its own in the batch's results;
+  - for each line of a `/v1/batches` batch, when the line runs, for the principal that created the batch,
+    with the line's `batch_req_…` id as the audit correlation id; a refused line is a line error (`403`) in
+    the batch's error file, and a `503` is retried like a line the server had no capacity for;
+  - when a realtime client secret is minted (`POST /v1/realtime/client_secrets`), for the session it binds;
+  - in-band, on a socket that names its model after its `101`: the speech stream's `session.config`, the
+    media stream's `start`, the voice socket's `input_stream_start` and the speech-to-text socket's
+    `session_start` refuse with an error event (code `permission_denied`, or `policy_unavailable`) and close;
+  - when a realtime `session.update` (or the session a client secret or a call binds) names a voice or a
+    transcription model the session does not use yet: the speaking model with the new voice, or the new
+    transcription model. A refused update is an error event (`permission_denied`) and the session keeps the
+    config it had.
+
+  A chat thread title the policy refuses gets the thread's opening words instead, as a quota refusal does.
+- **Answers.** `allowed: true` records nothing more; the request is audited when it ends. `allowed: false`
+  answers `403` with the hook's `reason` as the OpenAI error message (type `permission_denied_error`) and is
+  audited (`Inference`, action `InferenceModel`, `Denied`, with `reason`); nothing is charged and nothing runs.
+  The hook failing, or not answering within 2 s, answers `503` with code `policy_unavailable`.
+- **The gateway** checks the chat completions it runs on its workers, after the request is parsed and before
+  its rate limits and quota, with `route_class` `chat` and `route` `/v1/chat/completions`. It does not check
+  the audio it relays to izwi-servers: the server checks it, for the principal the gateway signed.
+- The no-op policy allows every model, so a community build answers as before.
+
 ## Usage and quotas
 
 `QuotaLimiter` hears about every inference the server runs, and about the inference the gateway runs on
@@ -174,7 +225,7 @@ runs and committed once after.
 ### Before: `evaluate`
 
 The server calls `QuotaLimiter::evaluate` after a request's body is parsed and its model resolved, and
-before it is admitted. Durable work is asked about when it is queued, not when it runs: speech-to-text and
+before it is admitted, right after the [model check](#model-check) allowed it. Durable work is asked about when it is queued, not when it runs: speech-to-text and
 text-to-speech records, diarizations, Studio renders and `/v1/batches` (one call per batch, which names no
 model, since its lines are read later; the lines are not asked about again).
 
@@ -195,8 +246,8 @@ model, since its lines are read later; the lines are not asked about again).
 - A chat thread title is auxiliary: a refusal gives the thread its opening-words title instead of an
   error.
 
-The gateway asks before every chat completion, after its own rate limits, with the same metadata keys; its
-resource is still the route `/v1/chat/completions`.
+The gateway asks before every chat completion, after its own rate limits, with the same metadata keys and
+the same resource, `ResourceDescriptor::inference(model_id, tenant_id)`.
 
 ### After: `commit`
 
@@ -285,7 +336,7 @@ Beyond "this HTTP request", the server asks about specific actions through one h
 1. `PolicyEngine::authorize` with the action, the resource and `request: None`.
 2. For a model action, `ModelArtifactPolicy::evaluate`; for a record action, `DataGovernanceProvider::evaluate`.
 3. A refusal from either is audited (`Denied`, with `reason`) and answers `403`. A hook error answers `403`
-   (`Denied`), `400` (`Invalid`) or `500`, and the action does not happen.
+   (`Denied`), `400` (`Invalid`) or `503`, and the action does not happen.
 4. When the action ends, one `AuditEvent` with outcome `Success` or `Failure` (with `reason`). An action whose
    caller stopped waiting is a `Failure` with reason `abandoned`.
 
@@ -302,8 +353,10 @@ single role `background`, and its metadata carries `trigger: background`.
 | `ModelDelete` | same | `ModelArtifactPolicy` (`Delete`) | `DELETE /v1/admin/models/{variant}` |
 | `VoiceClone` | `VoiceProfile` | none | Storing a voice, and reference audio sent with a synthesis request (below). |
 | `DataRead`, `DataExport`, `DataDelete` | `DataRecord` | `DataGovernanceProvider` (`Read`, `Export`, `Delete`) | Record routes (below). |
+| `InferenceModel` | `InferenceRequest`, `model_id` the model, `tenant_id` the caller's | none | Every inference: the [model check](#model-check), with its own rules (2 s, `503` for any hook error, no audit record when allowed). |
 
-Audit categories: `Model` for model actions, `Data` for record actions and voice clones.
+Audit categories: `Model` for model actions, `Data` for record actions and voice clones, `Inference` for the
+model check.
 
 ### Models
 
@@ -394,8 +447,8 @@ audio and the reference clips a durable text-to-speech job reads back, and clean
 - Edition and capability flags: no endpoint exposes `EditionCapabilities`.
 - A worker process of a gateway fleet loads its models without hooks; the hooks run in the gateway and in a
   local server.
-- A batch's lines act as `izwi-background`: only their usage commits name the caller who created the
-  batch.
+- A batch's lines act as `izwi-background` for typed actions (a model load, a voice clone): only their model
+  checks and usage commits name the caller who created the batch.
 - A realtime relay on the gateway commits its duration (and, for the translator, the audio it was sent),
   not the audio or text its worker produced.
 
@@ -403,6 +456,6 @@ audio and the reference clips a durable text-to-speech job reads back, and clean
 
 `izwi_hooks::recording::RecordingHooks` (feature `test-support`) is a bundle that records every call to the
 policy, audit, observability, model artifact, data governance and quota hooks, and can be told to deny an
-action, a model operation, a data action or a quota (`deny_quota`), to fail quota checks (`fail_quota`) and
-to make commits slow (`delay_quota_commits`). The server's own tests use it; an implementation's contract
+action, a model operation, a data action or a quota (`deny_quota`), to fail an action's policy check
+(`fail_action`) or quota checks (`fail_quota`), and to make commits slow (`delay_quota_commits`). The server's own tests use it; an implementation's contract
 tests can too.
