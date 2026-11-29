@@ -22,7 +22,7 @@ use crate::api::openai::tool_calls::{
 use crate::api::openai::tool_response::{
     reject_deferred_tool_results, ToolResponseDialect, ToolResponses, ToolResult,
 };
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceCheck, RequestContext};
 use crate::app::chat::{
     chat_top_k, generate_chat, resolve_chat_request_config, start_chat_stream,
     validate_chat_request_ranges, ChatExecutionRequest, ChatStreamEvent, ChatStreamObserver,
@@ -160,6 +160,16 @@ pub async fn create_response(
     tool_policy.apply(&mut execution_request);
     validate_chat_request_ranges(&execution_request)?;
 
+    crate::usage::govern_inference(
+        &state,
+        &ctx,
+        InferenceCheck::tokens(
+            izwi_hooks::usage_keys::route_class::RESPONSES,
+            model_variant.dir_name(),
+            Some(execution_request.resolved_max_new_tokens() as u64),
+        ),
+    )
+    .await?;
     let usage = ChatUsage::new(
         ctx.usage(),
         izwi_hooks::usage_keys::route_class::RESPONSES,

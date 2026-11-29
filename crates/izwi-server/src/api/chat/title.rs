@@ -20,7 +20,7 @@ use izwi_core::{
 };
 
 use super::handlers::{get_thread_or_not_found, map_store_error};
-use crate::api::request_context::{InferenceUsage, RequestContext, UsageReporter};
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext, UsageReporter};
 use crate::app::chat::parse_chat_model;
 use crate::chat_store::{ChatThreadMessage, ChatThreadSummary, DEFAULT_THREAD_TITLE};
 use crate::error::{ApiError, ApiJson};
@@ -80,6 +80,23 @@ pub async fn generate_thread_title(
     };
     let answer = reply.map(|reply| stored_answer(&reply.content));
 
+    // A title is auxiliary work: when the quota hook refuses it (or cannot
+    // be asked), the thread gets the opening-words title instead.
+    let variant = match variant {
+        Some(variant) => crate::usage::govern_inference(
+            &state,
+            &ctx,
+            InferenceCheck::tokens(
+                izwi_hooks::usage_keys::route_class::AUXILIARY,
+                variant.dir_name(),
+                Some(TITLE_MAX_TOKENS as u64),
+            ),
+        )
+        .await
+        .ok()
+        .map(|()| variant),
+        None => None,
+    };
     let generated = match variant {
         Some(variant) => {
             generate_title(

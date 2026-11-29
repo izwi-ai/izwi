@@ -16,7 +16,7 @@ use crate::api::audio_payload::{
     decode_base64_audio_payload, inspect_audio_payload_canonical_with_diagnostics,
     read_multipart_audio_base64_payload, read_multipart_audio_file_payload, AudioPayload,
 };
-use crate::api::request_context::{InferenceUsage, RequestContext};
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext};
 use crate::api::speech_text_upload::multipart_upload_api_error;
 use crate::error::{core_api_error, ApiError};
 use crate::state::AppState;
@@ -116,6 +116,16 @@ pub async fn align(
         )));
     }
 
+    crate::usage::govern_inference(
+        &state,
+        &ctx,
+        InferenceCheck::audio(
+            izwi_hooks::usage_keys::route_class::ALIGN,
+            aligner_model(req.model.as_deref()).dir_name(),
+            None,
+        ),
+    )
+    .await?;
     let _permit = state.admit_request(WorkloadClass::Interactive).await?;
     let started = Instant::now();
     // Audio longer than the aligner's window is aligned in sub-windows,

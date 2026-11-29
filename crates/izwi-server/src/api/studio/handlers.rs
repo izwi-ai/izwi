@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceCheck, RequestContext};
 use crate::error::{ApiError, ApiJson};
 use crate::speech_history_store::{SpeechRouteKind, StoredSpeechAudio};
 use crate::state::AppState;
@@ -510,6 +510,7 @@ pub async fn create_studio_project_render_job(
     ApiJson(req): ApiJson<CreateStudioProjectRenderJobRequest>,
 ) -> Result<Json<StudioProjectRenderJobRecord>, ApiError> {
     let segment_ids = req.segment_ids.filter(|ids| !ids.is_empty());
+    govern_render(&state, &ctx, &project_id, segment_ids.as_deref()).await?;
     let job = state
         .studio_store
         .enqueue_render_by(
@@ -523,6 +524,53 @@ pub async fn create_studio_project_render_job(
         .ok_or_else(|| ApiError::not_found("Studio project not found"))?;
     state.studio_render_wake.notify_one();
     Ok(Json(job))
+}
+
+/// Ask the quota hook about rendering `segment_ids` of a project (every
+/// paragraph that needs it when `None`) before they are queued. A project
+/// out of reach is left for the queue to answer `404`.
+async fn govern_render(
+    state: &AppState,
+    ctx: &RequestContext,
+    project_id: &str,
+    segment_ids: Option<&[String]>,
+) -> Result<(), ApiError> {
+    let Some(project) = state
+        .studio_store
+        .get_project(project_id.to_string(), &RecordScope::reachable(ctx))
+        .await
+        .map_err(map_store_error)?
+    else {
+        return Ok(());
+    };
+    let text = project
+        .segments
+        .iter()
+        .filter(|segment| match segment_ids {
+            Some(ids) => ids.contains(&segment.id),
+            None => segment.render_state.needs_render(),
+        })
+        .map(|segment| segment.text.as_str())
+        .collect::<String>();
+    let model = project
+        .model_id
+        .as_deref()
+        .map(|model| {
+            izwi_core::parse_tts_model_variant(model)
+                .map(|variant| variant.dir_name().to_string())
+                .unwrap_or_else(|_| model.to_string())
+        })
+        .unwrap_or_default();
+    crate::usage::govern_inference(
+        state,
+        ctx,
+        InferenceCheck::speech(
+            izwi_hooks::usage_keys::route_class::STUDIO_RENDER,
+            model,
+            &text,
+        ),
+    )
+    .await
 }
 
 /// The server runs render jobs; a client can only cancel one.
@@ -983,6 +1031,13 @@ pub async fn render_studio_project_segment(
     Path((project_id, segment_id)): Path<(String, String)>,
 ) -> Result<Json<StudioProjectRecord>, ApiError> {
     let scope = RecordScope::reachable(&ctx);
+    govern_render(
+        &state,
+        &ctx,
+        &project_id,
+        Some(std::slice::from_ref(&segment_id)),
+    )
+    .await?;
     state
         .studio_store
         .enqueue_render_by(

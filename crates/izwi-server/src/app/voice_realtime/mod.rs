@@ -42,7 +42,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::api::openai::tool_calls::{parse_answer, ToolCallFormat, ToolCallParser};
-use crate::api::request_context::WebSocketSession;
+use crate::api::request_context::{InferenceCheck, UsageReporter, WebSocketSession};
 use crate::app::agent_runtime::{
     cancel_follows, cancel_with, drive_turn, finish_name, ChatAgentBackend, ConversationSummary,
     ThreadMemory, TurnTrace,
@@ -891,6 +891,12 @@ struct ConnectionState {
     /// stream runs is named here, and the audio it carried is committed to
     /// the quota hook when it closes.
     meter: Option<WebSocketSession>,
+    /// The caller the quota hook is asked about when an input stream
+    /// names its models.
+    usage: Option<UsageReporter>,
+    /// The quota hook's refusal of the last input stream: the socket
+    /// answers it in-band and closes.
+    refusal: Option<crate::error::ApiError>,
     system_prompt: String,
     voice_profile_id: Option<String>,
     voice_session_id: Option<String>,
@@ -942,6 +948,8 @@ impl ConnectionState {
         Self {
             scope,
             meter: None,
+            usage: None,
+            refusal: None,
             system_prompt: DEFAULT_VOICE_AGENT_SYSTEM_PROMPT.to_string(),
             voice_profile_id: None,
             voice_session_id: None,
@@ -1239,10 +1247,11 @@ fn encode_assistant_audio_binary_frame(
 pub async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
-    correlation_id: String,
+    usage: UsageReporter,
     scope: TenantScope,
     audit: WebSocketSession,
 ) {
+    let correlation_id = usage.correlation_id().to_string();
     let Some(_session_permit) = state.try_acquire_realtime_session() else {
         let _ = socket
             .send(Message::Text(
@@ -1271,6 +1280,7 @@ pub async fn handle_socket(
 
     let mut conn = ConnectionState::new(scope);
     conn.meter = Some(audit.clone());
+    conn.usage = Some(usage);
     send_json(
         &out_tx,
         json!({
@@ -1328,6 +1338,23 @@ pub async fn handle_socket(
                         .await
                 {
                     send_error(&out_tx, None, None, err);
+                }
+                if let Some(error) = conn.refusal.take() {
+                    let code = crate::usage::refusal_code(&error);
+                    send_json(
+                        &out_tx,
+                        json!({
+                            "type": "error",
+                            "code": code,
+                            "message": error.message,
+                            "fatal": true,
+                        }),
+                    );
+                    let _ = out_tx.send(Message::Close(Some(CloseFrame {
+                        code: 1008,
+                        reason: code.into(),
+                    })));
+                    break SocketEnd::Failed(code);
                 }
             }
             Message::Binary(data) => {
@@ -1599,6 +1626,30 @@ async fn handle_text_message(
                 }
             };
 
+            let warm_models = turn_config_models(&turn_config)?;
+            let answering = warm_models
+                .iter()
+                .find(|(stage, _, _)| matches!(*stage, "text" | "s2s"))
+                .map(|(_, _, variant)| variant.dir_name());
+            // The stream names its models only now: the quota hook is asked
+            // here, and a refusal closes the socket in-band.
+            if let (Some(model), Some(usage)) = (answering, conn.usage.clone()) {
+                if let Err(error) = crate::usage::govern_inference_for(
+                    state,
+                    &usage,
+                    InferenceCheck::tokens(
+                        izwi_hooks::usage_keys::route_class::VOICE_AGENT,
+                        model,
+                        None,
+                    ),
+                )
+                .await
+                {
+                    conn.refusal = Some(error);
+                    return Ok(());
+                }
+            }
+
             if conn.voice_session_id.is_none() {
                 let profile_id = conn.voice_profile_id.clone().ok_or_else(|| {
                     "Voice profile not initialized. Send `session_start` first.".to_string()
@@ -1621,19 +1672,10 @@ async fn handle_text_message(
                 state.runtime.record_voice_session_started();
             }
 
-            let warm_models = turn_config_models(&turn_config)?;
             // The session is metered as the model that answers: the chat
             // model, or the unified model.
-            if let Some(meter) = &conn.meter {
-                if let Some((_, _, variant)) = warm_models
-                    .iter()
-                    .find(|(stage, _, _)| matches!(*stage, "text" | "s2s"))
-                {
-                    meter.meter(
-                        izwi_hooks::usage_keys::route_class::VOICE_AGENT,
-                        variant.dir_name(),
-                    );
-                }
+            if let (Some(meter), Some(model)) = (&conn.meter, answering) {
+                meter.meter(izwi_hooks::usage_keys::route_class::VOICE_AGENT, model);
             }
             conn.model_leases = SessionModelLeases::default();
             conn.turn_config = Some(turn_config);

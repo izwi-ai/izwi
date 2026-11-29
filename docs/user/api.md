@@ -83,6 +83,7 @@ JSON errors use OpenAI's envelope:
 | `413` | `invalid_request_error` | `payload_too_large` | The body or an input exceeded a size limit. |
 | `415` | `invalid_request_error` | `unsupported_media_type` | The endpoint expected JSON or multipart content but received another content type (writes with `text/plain` or form-encoded bodies are always rejected). |
 | `429` | `rate_limit_error` | `rate_limit_exceeded` | A rate, quota or admission limit was reached, or the server stayed at capacity for the whole admission queue timeout (`IZWI_ADMISSION_QUEUE_TIMEOUT_SECS`). These responses carry a `Retry-After` header. |
+| `429` | `rate_limit_error` | `insufficient_quota` | Enterprise builds only: the caller's quota does not allow the request (the message is the quota service's reason). It carries no `Retry-After`: waiting a few seconds does not help. A WebSocket that names its model after it opens answers this in-band as an `error` event with this code, then closes. |
 | `429` | `rate_limit_error` | `resource_unavailable` | A `flex` (batch-class) request found no free capacity within the admission queue timeout. The message starts with `Resource Unavailable`, as OpenAI's flex answer does. Retry later, or send the request at the default tier. |
 | `499` | `server_error` | `cancelled` | The request was cancelled. |
 | `500` | `server_error` | `server_error` | Runtime, model, storage or server failure. |

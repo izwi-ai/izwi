@@ -34,7 +34,7 @@ use serde_json::{Map, Value};
 
 use super::speech::{prepare_speech, run_prepared_speech, SpeechRequest};
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
-use crate::api::request_context::{InferenceUsage, RequestContext, UsageCell};
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext, UsageCell};
 use crate::api::saved_voices::VoiceScope;
 use crate::error::{ApiError, ApiJson};
 use crate::speech_outcomes::SpeechMode;
@@ -170,6 +170,7 @@ pub async fn speech_batch(
         merged.push(fields);
     }
 
+    crate::usage::govern_inference(&state, &ctx, batch_check(&merged)).await?;
     let tenant_key = ctx.tenant_key();
     let voices = VoiceScope::of(&ctx);
     let budget = tuning.batch_max_output_bytes;
@@ -263,6 +264,31 @@ fn batch_service_tier(
         }
     };
     ServiceTier::parse(field.as_deref(), headers.get(SERVICE_TIER_HEADER)).map(ServiceTier::or_flex)
+}
+
+/// What a batch asks the quota hook for: its first item's model and every
+/// item's characters.
+fn batch_check(items: &[Map<String, Value>]) -> InferenceCheck {
+    let model = items
+        .first()
+        .and_then(|item| item.get("model"))
+        .and_then(Value::as_str)
+        .map(|model| {
+            let model = crate::api::openai::model_aliases::resolve_model_alias(model);
+            izwi_core::parse_tts_model_variant(model)
+                .map(|variant| variant.dir_name().to_string())
+                .unwrap_or_else(|_| model.to_string())
+        })
+        .unwrap_or_default();
+    let text = items
+        .iter()
+        .filter_map(|item| item.get("input").and_then(Value::as_str))
+        .collect::<String>();
+    InferenceCheck::speech(
+        izwi_hooks::usage_keys::route_class::SPEECH_BATCH,
+        model,
+        &text,
+    )
 }
 
 /// Run one item, and say what it used.

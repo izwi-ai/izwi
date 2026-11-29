@@ -37,7 +37,7 @@ use super::session_config::{
 };
 use super::transcribe::Transcription;
 use super::voices::{resolve_custom_voice, resolve_named_voice};
-use crate::api::request_context::{UsageReporter, WebSocketSession};
+use crate::api::request_context::{InferenceCheck, UsageReporter, WebSocketSession};
 use crate::api::saved_voices::VoiceScope;
 use crate::app::mcp::McpServerConfig;
 use crate::app::realtime_transport::{
@@ -219,6 +219,27 @@ impl SessionSpec {
             kind,
             bound_session,
         })
+    }
+}
+
+impl SessionSpec {
+    /// What the session asks the quota hook for when it opens: the model
+    /// that replies, or, for a transcription session, the one that
+    /// transcribes.
+    pub(crate) fn inference_check(&self) -> InferenceCheck {
+        if self.kind == SessionKind::Transcription {
+            let model = transcription_model(&self.profile, None).unwrap_or_default();
+            return InferenceCheck::audio(
+                izwi_hooks::usage_keys::route_class::REALTIME_TRANSCRIPTION,
+                izwi_core::resolve_asr_model_variant(Some(&model)).dir_name(),
+                None,
+            );
+        }
+        InferenceCheck::tokens(
+            izwi_hooks::usage_keys::route_class::REALTIME,
+            self.profile.reply_model().dir_name(),
+            None,
+        )
     }
 }
 

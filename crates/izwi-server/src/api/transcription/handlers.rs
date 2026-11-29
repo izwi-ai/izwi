@@ -24,7 +24,7 @@ use crate::api::idempotency::{
     begin_durable_idempotency, extract_idempotency_key, release_durable_idempotency,
     replay_record_id, reservation_lost, DurableIdempotencyStart, DURABLE_IDEMPOTENCY_RETENTION_MS,
 };
-use crate::api::request_context::{InferenceUsage, RequestContext, UsageReporter};
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext, UsageReporter};
 use crate::api::transcript_alignment::align_transcript;
 use crate::batch_runtime::{
     store::{
@@ -463,6 +463,7 @@ pub async fn retry_record(
         .ok_or_else(|| ApiError::not_found("The job's audio is no longer stored"))?;
     let mut parsed = retry_create_request(&source, audio.audio_bytes);
     prepare_create_request(&mut parsed)?;
+    crate::usage::govern_inference(&state, &ctx, stt_check(&parsed)).await?;
     let owner = stored_owner(&source.tenant_scope)?;
     let placeholder = create_pending_record(&state, &mut parsed, &owner).await?;
     if let Err(err) = enqueue_batch_transcription_job(
@@ -593,6 +594,7 @@ async fn create_record_for_mode(
     let mut parsed = parse_create_request(req).await?;
     parsed.record_mode = record_mode;
     prepare_create_request(&mut parsed)?;
+    crate::usage::govern_inference(&state, &ctx, stt_check(&parsed)).await?;
     let owner = tenancy::owner(&ctx);
     let reservation = match idempotency_key {
         Some(_) if parsed.stream => {
@@ -1335,6 +1337,15 @@ async fn process_transcription_record(
         }
     }
     result
+}
+
+/// What a speech-to-text job asks the quota hook for, when it is queued.
+fn stt_check(parsed: &ParsedTranscriptionCreateRequest) -> InferenceCheck {
+    InferenceCheck::audio(
+        izwi_hooks::usage_keys::route_class::STT_JOB,
+        izwi_core::resolve_asr_model_variant(parsed.model_id.as_deref()).dir_name(),
+        parsed.duration_secs,
+    )
 }
 
 /// Transcribe a record and complete it. What the transcription used is

@@ -25,7 +25,9 @@ use crate::api::audio_payload::{
     read_multipart_audio_base64_payload, read_multipart_audio_file_payload, AudioPayload,
 };
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
-use crate::api::request_context::{InferenceUsage, RequestContext, UsageCell};
+use crate::api::request_context::{
+    InferenceCheck, InferenceUsage, RequestContext, UsageCell, UsageReporter,
+};
 use crate::api::speech_text_upload::multipart_upload_api_error;
 use crate::api::transcript_alignment::align_transcript;
 use crate::error::{core_api_error, ApiError};
@@ -300,13 +302,17 @@ pub(crate) struct TranscriptionCaller {
     pub(crate) correlation_id: String,
     pub(crate) usage: UsageCell,
     pub(crate) route_class: &'static str,
+    /// The caller the quota hook is asked about before the model runs;
+    /// none for a batch line, whose batch was asked when it was created.
+    pub(crate) quota: Option<UsageReporter>,
 }
 
 impl TranscriptionCaller {
     /// The caller of an HTTP request, reporting to the request's cell.
-    fn of(ctx: RequestContext, route_class: &'static str) -> Self {
+    fn of(state: &AppState, ctx: RequestContext, route_class: &'static str) -> Self {
         Self {
             usage: ctx.usage(),
+            quota: Some(ctx.usage_reporter(&state.enterprise_hooks)),
             correlation_id: ctx.correlation_id,
             route_class,
         }
@@ -329,7 +335,11 @@ pub async fn transcriptions(
     req: Request,
 ) -> Result<Response<Body>, ApiError> {
     let req = parse_transcription_request(req).await?;
-    let caller = TranscriptionCaller::of(ctx, izwi_hooks::usage_keys::route_class::TRANSCRIPTION);
+    let caller = TranscriptionCaller::of(
+        &state,
+        ctx,
+        izwi_hooks::usage_keys::route_class::TRANSCRIPTION,
+    );
     run_transcription(state, caller, req).await
 }
 
@@ -344,7 +354,11 @@ pub async fn translations(
     req: Request,
 ) -> Result<Response<Body>, ApiError> {
     let req = parse_transcription_request(req).await?;
-    let caller = TranscriptionCaller::of(ctx, izwi_hooks::usage_keys::route_class::TRANSLATION);
+    let caller = TranscriptionCaller::of(
+        &state,
+        ctx,
+        izwi_hooks::usage_keys::route_class::TRANSLATION,
+    );
     run_translation(state, caller, req).await
 }
 
@@ -461,6 +475,18 @@ async fn transcribe(
         .unwrap_or("json")
         .to_ascii_lowercase();
     validate_transcription_response_format(&response_format)?;
+    if let Some(quota) = &caller.quota {
+        crate::usage::govern_inference_for(
+            &state,
+            quota,
+            InferenceCheck::audio(
+                caller.route_class,
+                resolve_asr_model_variant(req.model.as_deref()).dir_name(),
+                None,
+            ),
+        )
+        .await?;
+    }
 
     if req.stream {
         return transcriptions_stream(state, req, task, audio, caller).await;

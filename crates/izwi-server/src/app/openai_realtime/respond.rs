@@ -1226,13 +1226,9 @@ pub(crate) async fn run_response(
 /// audio; a modular response's input audio is what its transcriptions
 /// heard, and they commit it.
 fn response_usage(profile: &RealtimeProfile, usage: &Usage, status: &str) -> InferenceUsage {
-    let model = match &profile.mode {
-        ProfileMode::Modular { text, .. } => *text,
-        ProfileMode::Unified { s2s, .. } => *s2s,
-    };
     let mut committed = InferenceUsage::tokens(
         izwi_hooks::usage_keys::route_class::REALTIME,
-        model.dir_name(),
+        profile.reply_model().dir_name(),
         usage.input_text_tokens,
         usage.output_text_tokens,
     )

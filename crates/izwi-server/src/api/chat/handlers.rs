@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceCheck, RequestContext};
 use crate::app::chat::{
     generate_chat, parse_chat_model, resolve_chat_request_config, start_chat_stream_with_keepalive,
     validate_chat_request_ranges, ChatExecutionRequest, ChatStreamCompletion, ChatStreamEvent,
@@ -586,6 +586,20 @@ async fn run_thread_turn(
     // Only a thread in reach is locked: another tenant's request neither
     // waits on its turns nor holds them up.
     get_thread_or_not_found(&state, &thread_id, &scope).await?;
+    // Asked before the turn lock, so a slow quota hook holds no turn up.
+    crate::usage::govern_inference(
+        &state,
+        &ctx,
+        InferenceCheck::tokens(
+            izwi_hooks::usage_keys::route_class::CHAT_THREAD,
+            model_variant.dir_name(),
+            Some(izwi_core::resolve_chat_max_tokens(
+                options.max_completion_tokens,
+                options.max_tokens,
+            ) as u64),
+        ),
+    )
+    .await?;
     // Hold one turn lock across history read, generation, and terminal
     // persistence. Concurrent sends to the same thread therefore observe the
     // preceding assistant response instead of branching from stale history.

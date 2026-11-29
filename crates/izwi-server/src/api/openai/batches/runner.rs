@@ -138,6 +138,7 @@ async fn transcription_line(
             correlation_id: job.request_id.clone(),
             usage: usage.clone(),
             route_class: izwi_hooks::usage_keys::route_class::BATCH_LINE,
+            quota: None,
         },
         request,
         audio,

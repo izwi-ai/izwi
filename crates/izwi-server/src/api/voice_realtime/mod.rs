@@ -23,14 +23,12 @@ async fn ws_upgrade(
     // records in that caller's scope: the socket never authenticates again.
     let actor = crate::enterprise_actions::Actor::of(&ctx);
     let owner = crate::tenancy::owner(&ctx);
-    let correlation_id = ctx.correlation_id;
+    // The quota hook is asked about the caller when an input stream names
+    // its models, and the session's audio is committed for it at the end.
+    let usage = ctx.usage_reporter(&state.enterprise_hooks);
     ws.on_upgrade(move |socket| {
         actor.scope(voice_realtime::handle_socket(
-            socket,
-            state,
-            correlation_id,
-            owner,
-            audit,
+            socket, state, usage, owner, audit,
         ))
     })
 }

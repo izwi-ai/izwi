@@ -113,6 +113,11 @@ async fn ws_upgrade(
         Ok(spec) => spec,
         Err(err) => return ApiError::bad_request(err).into_response(),
     };
+    // The model is known before the upgrade, so a refusal is a plain
+    // HTTP answer.
+    if let Err(error) = crate::usage::govern_inference(&state, &ctx, spec.inference_check()).await {
+        return error.into_response();
+    }
     let profile_header = spec.profile.summary();
     let ws = offer_realtime_protocol(
         ws.max_message_size(MAX_MESSAGE_BYTES)

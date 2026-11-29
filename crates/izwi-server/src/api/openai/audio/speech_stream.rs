@@ -46,7 +46,7 @@ use super::speech::{
     build_generation_request, codec_api_error, validate_speech, SpeechRequest, ValidatedSpeech,
 };
 use crate::api::request_context::{
-    InferenceUsage, RequestContext, UsageOutcome, UsageReporter, WebSocketSession,
+    InferenceCheck, InferenceUsage, RequestContext, UsageOutcome, UsageReporter, WebSocketSession,
 };
 use crate::api::saved_voices::VoiceScope;
 use crate::app::voice_realtime::{acquire_stage_permit, AbortOnDropTask};
@@ -954,6 +954,32 @@ impl Session {
             }
         };
         let config = parse_stream_config(&self.state, &self.voices, fields, self.dialect).await?;
+        // The model is named only now: the quota hook is asked here, and a
+        // refusal ends the session in-band.
+        if let Err(error) = crate::usage::govern_inference_for(
+            &self.state,
+            &self.usage,
+            InferenceCheck::tokens(
+                izwi_hooks::usage_keys::route_class::SPEECH_STREAM,
+                config.speech.variant.dir_name(),
+                None,
+            ),
+        )
+        .await
+        {
+            let code = crate::usage::refusal_code(&error);
+            self.audit.fail(code);
+            let _ = self
+                .send_json(error_event(
+                    error.message.clone(),
+                    error.class().openai_type(),
+                    code,
+                    true,
+                ))
+                .await;
+            self.close().await;
+            return Ok(());
+        }
         // Warm the model once, so the first segment does not pay for it.
         self.leases
             .hold(&self.state.runtime, config.speech.variant)

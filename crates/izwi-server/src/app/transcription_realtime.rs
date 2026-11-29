@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::api::request_context::WebSocketSession;
+use crate::api::request_context::{InferenceCheck, UsageReporter, WebSocketSession};
 use crate::app::native_asr_stream;
 use crate::app::realtime_protocol::{
     RealtimeAudioGapAction, RealtimeClose, RealtimeCloseCode, RealtimeCloseReason,
@@ -390,9 +390,10 @@ impl RealtimeInferenceDiagnostics {
 pub async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
-    correlation_id: String,
+    usage: UsageReporter,
     audit: WebSocketSession,
 ) {
+    let correlation_id = usage.correlation_id().to_string();
     let Some(_session_permit) = state.try_acquire_realtime_session() else {
         let _ = socket
             .send(Message::Text(
@@ -451,6 +452,21 @@ pub async fn handle_socket(
 
         match message {
             Message::Text(text) => {
+                // A session names its model only when it starts: the quota
+                // hook is asked here, and a refusal ends the socket in-band.
+                if let Err(error) = govern_session_start(&state, &usage, text.as_str()).await {
+                    let code = crate::usage::refusal_code(&error);
+                    send_json(
+                        &out_tx,
+                        json!({
+                            "type": "error",
+                            "code": code,
+                            "message": error.message,
+                            "fatal": true,
+                        }),
+                    );
+                    break SocketEnd::Failed(code);
+                }
                 if handle_text_message(&out_tx, &worker_tx, &audit, text.as_str()) {
                     break SocketEnd::Completed("session_stopped");
                 }
@@ -509,6 +525,31 @@ pub async fn handle_socket(
     out_tx.close();
     let _ = writer.await;
     report_session_end(&audit, &out_tx.mailbox, end);
+}
+
+/// Ask the quota hook about the model a `session_start` names; any other
+/// message passes.
+async fn govern_session_start(
+    state: &AppState,
+    usage: &UsageReporter,
+    text: &str,
+) -> Result<(), crate::error::ApiError> {
+    let Ok(ClientEvent::SessionStart { model_id, .. }) = serde_json::from_str(text) else {
+        return Ok(());
+    };
+    crate::usage::govern_inference_for(
+        state,
+        usage,
+        InferenceCheck::audio(
+            izwi_hooks::usage_keys::route_class::REALTIME_TRANSCRIPTION,
+            izwi_core::resolve_asr_model_variant(
+                model_id.as_deref().filter(|value| !value.trim().is_empty()),
+            )
+            .dir_name(),
+            None,
+        ),
+    )
+    .await
 }
 
 fn handle_text_message(

@@ -1,4 +1,7 @@
-//! Who inference is for, as the quota hook is told it.
+//! Whether inference may run, and who it is for, as the quota hook is
+//! told it.
+//!
+//! [`govern_inference`] asks the hook before an inference is admitted.
 //!
 //! Work that runs after its request has answered (a durable job, a batch's
 //! lines, a Studio render) keeps a [`PrincipalSnapshot`] of the caller that
@@ -8,7 +11,81 @@
 use izwi_hooks::Principal;
 use serde::{Deserialize, Serialize};
 
-use crate::api::request_context::background_principal;
+use crate::api::request_context::usage::MAX_QUOTA_EVALUATE_TIME;
+use crate::api::request_context::{
+    background_principal, evaluate_quota, InferenceCheck, QuotaRefusal, RequestContext,
+    UsageReporter,
+};
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// The error code of a socket that refuses an inference in-band because
+/// the quota hook said no.
+pub(crate) const INSUFFICIENT_QUOTA: &str = "insufficient_quota";
+/// The error code of a socket that refuses an inference in-band because
+/// the quota hook failed or did not answer in time.
+pub(crate) const QUOTA_UNAVAILABLE: &str = "quota_unavailable";
+
+/// Whether the caller may run this inference, asked of the enterprise
+/// hooks after the request's body is parsed and its model resolved, and
+/// before it is admitted (durable work: before it is queued).
+///
+/// - The quota hook (`QuotaLimiter::evaluate`, at most 2 s) refusing it is
+///   `429` with OpenAI's code `insufficient_quota` and the hook's reason.
+///   The response carries no `Retry-After`: a quota does not reset in
+///   seconds.
+/// - The hook failing or not answering in time is `503`.
+pub(crate) async fn govern_inference(
+    state: &AppState,
+    ctx: &RequestContext,
+    check: InferenceCheck,
+) -> Result<(), ApiError> {
+    govern_inference_as(state, &ctx.principal, &ctx.correlation_id, check).await
+}
+
+/// [`govern_inference`] for the caller a socket or task kept (`usage`).
+pub(crate) async fn govern_inference_for(
+    state: &AppState,
+    usage: &UsageReporter,
+    check: InferenceCheck,
+) -> Result<(), ApiError> {
+    govern_inference_as(state, usage.principal(), usage.correlation_id(), check).await
+}
+
+async fn govern_inference_as(
+    state: &AppState,
+    principal: &Principal,
+    correlation_id: &str,
+    check: InferenceCheck,
+) -> Result<(), ApiError> {
+    let request = check.quota_request(principal, correlation_id);
+    match evaluate_quota(
+        state.enterprise_hooks.quotas.as_ref(),
+        &request,
+        MAX_QUOTA_EVALUATE_TIME,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(QuotaRefusal::Denied(reason)) => {
+            Err(ApiError::insufficient_quota(reason.unwrap_or_else(|| {
+                "This request exceeds your quota".to_string()
+            })))
+        }
+        Err(QuotaRefusal::Unavailable) => Err(ApiError::service_unavailable(
+            "The quota service is unavailable; retry shortly",
+        )),
+    }
+}
+
+/// The code a socket names when it refuses an inference in-band.
+pub(crate) fn refusal_code(error: &ApiError) -> &'static str {
+    if error.is_insufficient_quota() {
+        INSUFFICIENT_QUOTA
+    } else {
+        QUOTA_UNAVAILABLE
+    }
+}
 
 /// The identity of the principal that created deferred work: its id,
 /// tenant and roles, and nothing else (no display name, no attributes, so

@@ -321,13 +321,32 @@ impl Outbound {
 
 /// Refuse a call: an `error` frame, then a policy close.
 async fn refuse(socket: &mut WebSocket, stream_sid: Option<&str>, message: &str) {
+    refuse_as(
+        socket,
+        stream_sid,
+        "invalid_request_error",
+        "invalid_call",
+        message,
+    )
+    .await
+}
+
+/// Refuse the call with an `error` frame of `error_type` and `code`, then
+/// close the socket naming the code.
+async fn refuse_as(
+    socket: &mut WebSocket,
+    stream_sid: Option<&str>,
+    error_type: &str,
+    code: &'static str,
+    message: &str,
+) {
     let frame = json!({"event": "error", "streamSid": stream_sid,
-        "error": {"type": "invalid_request_error", "code": "invalid_call", "message": message}});
+        "error": {"type": error_type, "code": code, "message": message}});
     let _ = socket.send(Message::Text(frame.to_string().into())).await;
     let _ = socket
         .send(Message::Close(Some(CloseFrame {
             code: 1008,
-            reason: "invalid_call".into(),
+            reason: code.into(),
         })))
         .await;
 }
@@ -363,6 +382,22 @@ pub(crate) async fn handle_socket(
             return refuse(&mut socket, Some(&start.stream_sid), &message).await;
         }
     };
+    // The call names its model only now, so the quota hook is asked here
+    // and a refusal is answered in-band.
+    if let Err(error) =
+        crate::usage::govern_inference_for(&state, &usage, spec.inference_check()).await
+    {
+        let code = crate::usage::refusal_code(&error);
+        audit.fail(code);
+        return refuse_as(
+            &mut socket,
+            Some(&start.stream_sid),
+            error.class().openai_type(),
+            code,
+            &error.message,
+        )
+        .await;
+    }
     debug!(
         stream_sid = %start.stream_sid,
         call_sid = start.call_sid.as_deref().unwrap_or_default(),

@@ -164,12 +164,17 @@ pub fn create_router(state: AppState, serve_config: &ServeRuntimeConfig) -> Rout
             HeaderValue::from_static("DENY"),
         ))
         // A `429` (admission queue timeout, speech quota) says when to
-        // come back, as a `503` does.
+        // come back, as a `503` does; a quota hook's refusal does not, since
+        // a quota does not reset in seconds.
         .layer(SetResponseHeaderLayer::if_not_present(
             header::RETRY_AFTER,
             |response: &Response| {
-                (response.status() == StatusCode::TOO_MANY_REQUESTS)
-                    .then(|| HeaderValue::from_static(TOO_MANY_REQUESTS_RETRY_AFTER_SECS))
+                (response.status() == StatusCode::TOO_MANY_REQUESTS
+                    && response
+                        .extensions()
+                        .get::<crate::error::QuotaExhausted>()
+                        .is_none())
+                .then(|| HeaderValue::from_static(TOO_MANY_REQUESTS_RETRY_AFTER_SECS))
             },
         ));
     // CORS is the outermost layer so browser preflights are answered before

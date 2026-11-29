@@ -22,7 +22,7 @@ use crate::api::idempotency::{
     replay_record_id, reservation_lost, DurableIdempotencyStart, DURABLE_IDEMPOTENCY_RETENTION_MS,
 };
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
-use crate::api::request_context::{InferenceUsage, RequestContext, UsageReporter};
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext, UsageReporter};
 use crate::api::saved_voices::resolve_saved_voice_reference;
 use crate::api::tts_long_form::{
     expand_generation_requests_for_long_form, generate_long_form_tts, SegmentVoiceAnchor,
@@ -997,6 +997,16 @@ async fn create_record(
     .into_iter()
     .map(|take| take.codes_sha256)
     .collect::<Vec<_>>();
+    crate::usage::govern_inference(
+        &state,
+        &ctx,
+        InferenceCheck::speech(
+            izwi_hooks::usage_keys::route_class::TTS_JOB,
+            variant.dir_name(),
+            &input_text,
+        ),
+    )
+    .await?;
     if route_kind == SpeechRouteKind::TextToSpeech
         && idempotency_key.is_some()
         && req.stream.unwrap_or(false)

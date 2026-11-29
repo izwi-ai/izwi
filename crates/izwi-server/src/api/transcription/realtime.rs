@@ -21,13 +21,12 @@ async fn ws_upgrade(
     let audit = ctx.websocket_session();
     // The socket's task acts as the caller that opened it.
     let actor = crate::enterprise_actions::Actor::of(&ctx);
-    let correlation_id = ctx.correlation_id;
+    // The quota hook is asked about the caller when a session starts, and
+    // the session's audio is committed for it at the end.
+    let usage = ctx.usage_reporter(&state.enterprise_hooks);
     ws.on_upgrade(move |socket| {
         actor.scope(transcription_realtime::handle_socket(
-            socket,
-            state,
-            correlation_id,
-            audit,
+            socket, state, usage, audit,
         ))
     })
 }

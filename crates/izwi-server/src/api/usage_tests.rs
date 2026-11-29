@@ -99,6 +99,28 @@ async fn speech_commits_once_when_its_body_ends_for_its_caller() {
     assert!(usage.output_units > 0);
     assert!(!usage.metadata["correlation_id"].is_empty());
 
+    // It was asked about first, with what it was about to use.
+    let asked = recorder.quota_requests();
+    assert_eq!(asked.len(), 1, "{asked:#?}");
+    assert_eq!(asked[0].resource.kind, ResourceKind::InferenceRequest);
+    assert_eq!(
+        asked[0].resource.model_id.as_deref(),
+        Some("FishAudio-Drama-3")
+    );
+    assert_eq!(asked[0].metadata["route_class"], "speech");
+    assert_eq!(
+        asked[0].metadata["characters"],
+        INPUT.chars().count().to_string()
+    );
+    assert_eq!(asked[0].estimated_units, Some(INPUT.chars().count() as u64));
+    assert_eq!(
+        asked[0]
+            .principal
+            .as_ref()
+            .map(|principal| principal.id.as_str()),
+        Some("a-user")
+    );
+
     let observed = recorder
         .observation_where(|event| event.name == "http_request")
         .await;
@@ -224,4 +246,91 @@ async fn a_relayed_speech_is_committed_here_for_the_principal_the_gateway_signed
         Some("true")
     );
     assert_eq!(usages[0].resource.tenant_id.as_deref(), Some("globex"));
+}
+
+/// A server for requests the quota hook answers before any model runs.
+fn refusing_server(tag: &str, recorder: &RecordingHooks) -> TestServer {
+    let root = std::env::temp_dir().join(format!("izwi-usage-{tag}-{}", uuid::Uuid::new_v4()));
+    let models_dir = root.join("models");
+    std::fs::create_dir_all(&models_dir).expect("models dir");
+    TestServer::recorded(root, models_dir, recorder)
+}
+
+#[tokio::test]
+async fn a_quota_refusal_is_429_insufficient_quota_without_retry_after() {
+    let recorder = RecordingHooks::new();
+    recorder.deny_quota("Monthly speech budget used up");
+    let server = refusing_server("quota-denied", &recorder);
+    for (path, body, route_class) in [
+        (SPEECH, body(1), "speech"),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "Qwen3.5-4B",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 16,
+            }),
+            "chat",
+        ),
+    ] {
+        recorder.clear();
+        let response = server.post_json(path, "a", body).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert!(
+            response.headers().get("retry-after").is_none(),
+            "a quota does not reset in five seconds: {path}"
+        );
+        let answer: Value = serde_json::from_slice(&bytes(response).await).unwrap();
+        assert_eq!(answer["error"]["code"], "insufficient_quota", "{path}");
+        assert_eq!(answer["error"]["message"], "Monthly speech budget used up");
+        let asked = recorder.quota_requests();
+        assert_eq!(asked.len(), 1, "{path}");
+        assert_eq!(asked[0].metadata["route_class"], route_class);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(recorder.quota_usages().is_empty(), "nothing ran: {path}");
+    }
+}
+
+#[tokio::test]
+async fn a_quota_hook_that_fails_answers_503() {
+    let recorder = RecordingHooks::new();
+    recorder.fail_quota();
+    let server = refusing_server("quota-failed", &recorder);
+    let response = server.post_json(SPEECH, "a", body(1)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _ = bytes(response).await;
+    assert!(recorder.quota_usages().is_empty());
+}
+
+#[tokio::test]
+async fn a_queued_job_is_asked_about_when_it_is_queued() {
+    let recorder = RecordingHooks::new();
+    recorder.deny_quota("No more batch work this month");
+    let server = refusing_server("quota-batch", &recorder);
+    let file = server
+        .upload_ok(
+            "a",
+            "batch",
+            "input.jsonl",
+            br#"{"custom_id":"x","method":"POST","url":"/v1/audio/speech","body":{}}"#,
+        )
+        .await;
+    let response = server
+        .post_json(
+            "/v1/batches",
+            "a",
+            json!({
+                "input_file_id": file,
+                "endpoint": "/v1/audio/speech",
+                "completion_window": "24h",
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let answer: Value = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(answer["error"]["code"], "insufficient_quota");
+    let asked = recorder.quota_requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].metadata["route_class"], "batch_line");
+    assert_eq!(asked[0].resource.model_id, None);
 }

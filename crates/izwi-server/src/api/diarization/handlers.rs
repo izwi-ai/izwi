@@ -15,7 +15,7 @@ use crate::api::audio_payload::{
     read_multipart_audio_base64_payload, read_multipart_audio_file_payload,
 };
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
-use crate::api::request_context::{InferenceUsage, RequestContext, UsageReporter};
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext, UsageReporter};
 use crate::diarization_store::{
     CompleteDiarizationRecord, DiarizationProcessingStatus, DiarizationRecord,
     DiarizationRecordListCursor, DiarizationRecordSummary, DiarizationSegmentRecord,
@@ -264,6 +264,12 @@ pub async fn rerun_record(
         .ok_or_else(|| ApiError::internal("Diarization record has an invalid tenant scope"))?;
 
     let mut rerun_request = build_rerun_create_request(&source_record, source_audio, req);
+    crate::usage::govern_inference(
+        &state,
+        &ctx,
+        diarization_check(&rerun_request, source_record.duration_secs),
+    )
+    .await?;
     let placeholder = create_pending_record(&state, &mut rerun_request, &owner).await?;
     spawn_diarization_processing_task(
         state.clone(),
@@ -334,6 +340,11 @@ pub async fn create_record(
         ));
     }
 
+    let audio_seconds = parsed
+        .decoded_samples
+        .as_ref()
+        .map(|samples| samples.len() as f64 / 16_000.0);
+    crate::usage::govern_inference(&state, &ctx, diarization_check(&parsed, audio_seconds)).await?;
     let placeholder = create_pending_record(&state, &mut parsed, &tenancy::owner(&ctx)).await?;
     spawn_diarization_processing_task(
         state.clone(),
@@ -550,6 +561,18 @@ struct GeneratedDiarizationArtifacts {
     segments: Vec<DiarizationSegmentRecord>,
     words: Vec<DiarizationWordRecord>,
     utterances: Vec<DiarizationUtteranceRecord>,
+}
+
+/// What a diarization asks the quota hook for.
+fn diarization_check(
+    parsed: &ParsedDiarizationCreateRequest,
+    audio_seconds: Option<f64>,
+) -> InferenceCheck {
+    InferenceCheck::audio(
+        izwi_hooks::usage_keys::route_class::DIARIZATION,
+        resolve_diarization_model_variant(parsed.model_id.as_deref()).dir_name(),
+        audio_seconds,
+    )
 }
 
 /// Diarize a pending record in the background. What it used is committed

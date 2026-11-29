@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use tracing::info;
 
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
-use crate::api::request_context::{InferenceUsage, RequestContext, UsageCell};
+use crate::api::request_context::{InferenceCheck, InferenceUsage, RequestContext, UsageCell};
 use crate::api::saved_voices::{resolve_saved_voice_reference, VoiceScope};
 use crate::api::tts_policy::resolve_tts_output_frames;
 use crate::error::{core_api_error, ApiError, ApiJson};
@@ -434,13 +434,23 @@ pub async fn speech(
         &state,
         &VoiceScope::of(&ctx),
         ctx.tenant_key(),
-        ctx.correlation_id,
+        ctx.correlation_id.clone(),
         req,
         None,
         service_tier,
     )
     .await?
     .report_usage(usage, izwi_hooks::usage_keys::route_class::SPEECH);
+    crate::usage::govern_inference(
+        &state,
+        &ctx,
+        InferenceCheck::speech(
+            izwi_hooks::usage_keys::route_class::SPEECH,
+            prepared.job.variant.dir_name(),
+            &prepared.job.req.input,
+        ),
+    )
+    .await?;
     run_prepared_speech(state, prepared).await
 }
 
