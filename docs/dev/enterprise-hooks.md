@@ -31,7 +31,7 @@ metadata keys and enum variants it does not know.
 | `ObservabilitySink` | yes | Request end (`http_request`) and WebSocket session end (`websocket_session`). |
 | `ModelArtifactPolicy` | yes | Model download, load, unload and delete. |
 | `DataGovernanceProvider` | yes | Reading, exporting and deleting stored records. |
-| `QuotaLimiter` | gateway only | Chat completions on the gateway (`evaluate`, then `commit` with token counts). |
+| `QuotaLimiter` | yes | Before every inference request runs (`evaluate`), and once when it has run (`commit`, with what it used). See [Usage and quotas](#usage-and-quotas). |
 | `DatabaseProvider`, `MediaStorageResolver` | yes | Once, at startup. |
 | `SecretProvider`, `AgentToolPolicy`, `AdminWorkflowHooks`, `DesktopPolicyProvider`, `EditionCapabilities` | no | Nothing calls them yet. An implementation may provide them; they have no effect. |
 
@@ -93,6 +93,10 @@ The request-end events also carry:
 | `latency_ms` | From the request's arrival to the end of its response body; for a WebSocket, to its `101`. |
 | `error_type` | Only on a failure: `invalid_request`, `unauthenticated`, `permission_denied`, `not_found`, `conflict`, `payload_too_large`, `rate_limited`, `timeout`, `unavailable`, `client_error`, `server_error`, `stream_failed`, `response_body_failed` or `client_disconnected`. |
 | `remote_addr` | The peer address, when known. |
+
+The `http_request` observability event of a request that ran inference also carries what it used, the
+figures of its usage commit: the [usage keys](#usage-and-quotas) other than `correlation_id`, plus
+`input_units` and `output_units`. The audit record does not.
 
 The audit outcome is `Failure` exactly when `error_type` is present.
 
@@ -160,6 +164,93 @@ Roles:
   trusted key configured it has no admin rights.
 - The other `/v1/admin` routes (models, storage) have no role gate on the server; gate them with the policy
   hook (`route_group` `model_admin`).
+
+## Usage and quotas
+
+`QuotaLimiter` hears about every inference the server runs, and about the inference the gateway runs on
+its workers (chat completions and the realtime relays). Each inference is asked about once before it
+runs and committed once after.
+
+### Before: `evaluate`
+
+The server calls `QuotaLimiter::evaluate` after a request's body is parsed and its model resolved, and
+before it is admitted. Durable work is asked about when it is queued, not when it runs: speech-to-text and
+text-to-speech records, diarizations, Studio renders and `/v1/batches` (one call per batch, which names no
+model, since its lines are read later; the lines are not asked about again).
+
+- The request is a `QuotaRequest` with action `Inference`, the resource
+  `ResourceDescriptor::inference(model_id, tenant_id)` (kind `InferenceRequest`; `tenant_id` is the
+  principal's own) and the metadata keys below: `correlation_id`, `model`, `route_class`, `units_kind`, and
+  `characters` for speech or `audio_input_seconds` when the server knows it.
+- `estimated_units` is the output token budget for chat, the characters to speak for speech, whole seconds
+  of audio for speech-to-text when known, and absent otherwise.
+- A refusal (`allowed: false`) answers `429` with OpenAI's error code `insufficient_quota` and the hook's
+  `reason` as the message. The response carries no `Retry-After`. Nothing runs and nothing is committed.
+- A hook error, or no answer within 2 s, answers `503`.
+- A WebSocket whose model is known when it opens (`/v1/realtime`) is asked before its `101`. One that names
+  its model later is asked then and refuses in-band, with an error event whose code is `insufficient_quota`
+  (or `quota_unavailable`), then closes: the speech stream at `session.config`, the media stream at its
+  call's `start`, the voice socket at `input_stream_start` and the speech-to-text socket at
+  `session_start`.
+- A chat thread title is auxiliary: a refusal gives the thread its opening-words title instead of an
+  error.
+
+The gateway asks before every chat completion, after its own rate limits, with the same metadata keys; its
+resource is still the route `/v1/chat/completions`.
+
+### After: `commit`
+
+Each inference commits in exactly one place, for the principal that asked for it:
+
+| Route | Commits | When |
+|---|---|---|
+| `/v1/chat/completions`, `/v1/responses`, chat thread messages | the request | when the response body ends: tokens, or `cancelled` when the client leaves a stream (with the text deltas it was sent as output units) |
+| `/v1/audio/speech` | the request | when the response body ends |
+| `/v1/audio/speech/batch` | the request, once, the sum of its items | when the response body ends |
+| `/v1/audio/transcriptions`, `/translations`, `/align` | the request | when the response body ends |
+| `/v1/audio/speech/stream` | each utterance | `session.done`, also for a cancelled utterance that produced audio |
+| `/v1/realtime`, `/v1/realtime/media-stream` | each response and each transcription | `response.done`; a transcription's completion |
+| `/v1/voice/realtime/ws`, `/v1/speech-to-text/realtime/ws` | the session, with the audio it carried | when the socket closes |
+| speech-to-text and text-to-speech records, diarizations | the record | when the record completes |
+| Studio renders | each segment | when it is rendered |
+| `/v1/batches` | each line | when the line has run |
+| summaries, chat titles | the generation (`route_class` `auxiliary`) | when it is written |
+| gateway chat | the request | at its end, or `failed`/`cancelled` with what it produced |
+| gateway realtime relays to workers | the session, with its `duration_ms`; the translator also its input audio | when the relay ends |
+| gateway relays to izwi-servers (`/v1/audio/*`, `/v1/realtime`) | nothing: the server commits | – |
+
+Work that runs after its request answered (a durable job, a batch's lines, a Studio render) commits for
+the principal that created it: the server keeps `{id, tenant_id, roles}` with the work. Work stored before
+it did so commits for `izwi-background`. A request relayed by a signed gateway is committed by the server,
+for the principal the gateway signed (with `izwi.gateway_admitted`); in a fleet, run the same hooks on every
+izwi-server upstream.
+
+A commit is a `QuotaUsage` with action `Inference`, the resource
+`ResourceDescriptor::inference(model_id, tenant_id)`, the evaluated `estimated_units` when known, and
+`input_units`/`output_units`: prompt and generated tokens for chat and realtime replies, `0` and the
+generated audio tokens for speech, and `0`/`0` (`units_kind` `none`) for speech-to-text, whose use is in
+its audio seconds. Characters count Unicode scalar values of the text spoken.
+
+Commits never delay or fail a response. Each runs on its own task, gives up after 2 s, and at most 1024 run
+at once; past that a commit is dropped and counted in `izwi_quota_commit_dropped_total` (no labels), on the
+server's and the gateway's Prometheus exposition. With the no-op hooks a commit goes nowhere.
+
+### Metadata keys
+
+`izwi_hooks::usage_keys` names them. Values are strings: integers in decimal, seconds with three decimals.
+A key that does not apply is absent.
+
+| Key | `evaluate` | `commit` | Value |
+|---|---|---|---|
+| `correlation_id` | yes | yes | The request's correlation id, or a batch line's `batch_req_…` id. |
+| `model` | when known | yes | The canonical model id, the same as `resource.model_id`. For a session or response: the model that replies (the chat or unified model); for a gateway relay, its public model alias. |
+| `route_class` | yes | yes | `chat`, `responses`, `chat_thread`, `speech`, `speech_batch`, `speech_stream`, `transcription`, `translation`, `align`, `diarization`, `stt_job`, `tts_job`, `studio_render`, `realtime`, `realtime_transcription`, `voice_agent`, `batch_line` or `auxiliary` (`usage_keys::route_class`). |
+| `units_kind` | yes | yes | `tokens` or `none`. |
+| `characters` | speech | speech | Characters spoken (or to speak). |
+| `audio_input_seconds` | when known | when used | Audio the model heard. |
+| `audio_output_seconds` | – | when produced | Audio the model produced. |
+| `outcome` | – | yes | `completed`, `failed` or `cancelled`. |
+| `duration_ms` | – | sessions | How long a relayed realtime session ran. |
 
 ## WebSocket sessions
 
@@ -300,14 +391,18 @@ audio and the reference clips a durable text-to-speech job reads back, and clean
 ## What the hooks do not see yet
 
 - Tool calls (built-in, MCP, Realtime approvals): `AgentToolPolicy` is not called.
-- Usage on the local server and audio usage anywhere: `QuotaLimiter` runs for gateway chat completions only.
 - Edition and capability flags: no endpoint exposes `EditionCapabilities`.
 - A worker process of a gateway fleet loads its models without hooks; the hooks run in the gateway and in a
   local server.
-- A batch keeps its tenant, not the caller who submitted it, so its lines act as `izwi-background`.
+- A batch's lines act as `izwi-background`: only their usage commits name the caller who created the
+  batch.
+- A realtime relay on the gateway commits its duration (and, for the translator, the audio it was sent),
+  not the audio or text its worker produced.
 
 ## Testing an implementation
 
 `izwi_hooks::recording::RecordingHooks` (feature `test-support`) is a bundle that records every call to the
-policy, audit, observability, model artifact and data governance hooks, and can be told to deny an action, a
-model operation or a data action. The server's own tests use it; an implementation's contract tests can too.
+policy, audit, observability, model artifact, data governance and quota hooks, and can be told to deny an
+action, a model operation, a data action or a quota (`deny_quota`), to fail quota checks (`fail_quota`) and
+to make commits slow (`delay_quota_commits`). The server's own tests use it; an implementation's contract
+tests can too.
