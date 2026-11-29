@@ -9,7 +9,12 @@
 use izwi_hooks::TenantScope;
 use sea_orm::Value;
 
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+
 use crate::api::request_context::RequestContext;
+use crate::error::ApiError;
+use crate::state::AppState;
 
 /// The records a store call may touch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +90,102 @@ impl RecordScope {
 /// The scope a new record of the caller's is stored under.
 pub fn owner(ctx: &RequestContext) -> TenantScope {
     ctx.tenant_scope()
+}
+
+/// The `tenant_scope` query parameter of a first-party list: a scope, or
+/// `*` for every tenant's records. Admins only.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct TenantScopeFilter {
+    #[serde(default)]
+    pub tenant_scope: Option<String>,
+}
+
+/// Which records a list shows, and whether its items say whose they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListScope {
+    pub scope: RecordScope,
+    /// An admin passed the filter: each item carries its `tenant_scope`.
+    pub annotate: bool,
+}
+
+/// A list shows the caller's own records. An admin may name another
+/// scope, or `*` for every tenant's, and then each item carries its
+/// `tenant_scope`; anyone else naming a scope but its own gets `403`.
+pub fn list_scope(ctx: &RequestContext, requested: Option<&str>) -> Result<ListScope, ApiError> {
+    let own = ListScope {
+        scope: RecordScope::own(ctx),
+        annotate: false,
+    };
+    let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(own);
+    };
+    if !ctx.is_admin() {
+        return if requested == ctx.tenant_scope().as_str() {
+            Ok(own)
+        } else {
+            Err(ApiError::forbidden(
+                "Only an admin can list another tenant's records.",
+            ))
+        };
+    }
+    let scope = if requested == "*" {
+        RecordScope::All
+    } else {
+        RecordScope::Tenant(TenantScope::parse(requested).ok_or_else(|| {
+            ApiError::invalid_param(
+                "tenant_scope",
+                "A tenant scope is `*`, `anonymous` or a 64-character lowercase hex digest.",
+            )
+        })?)
+    };
+    Ok(ListScope {
+        scope,
+        annotate: true,
+    })
+}
+
+/// A list response: `body` as it is, or, when the list names whose its
+/// items are, with each item of its `field` array (the body itself for
+/// `""`) carrying the `tenant_scope` its row in one of `tables` has.
+pub async fn list_response<T: serde::Serialize>(
+    state: &AppState,
+    listing: &ListScope,
+    tables: &[&str],
+    field: &str,
+    body: T,
+) -> Result<Response, ApiError> {
+    if !listing.annotate {
+        return Ok(Json(body).into_response());
+    }
+    let mut value = serde_json::to_value(body)
+        .map_err(|err| ApiError::internal(format!("Failed to encode the list: {err}")))?;
+    let items = if field.is_empty() {
+        Some(&mut value)
+    } else {
+        value.get_mut(field)
+    };
+    if let Some(serde_json::Value::Array(items)) = items {
+        let ids = items
+            .iter()
+            .filter_map(|item| Some(item.get("id")?.as_str()?.to_string()))
+            .collect::<Vec<_>>();
+        let scopes = state
+            .batch_runtime_store
+            .tenant_scopes_of(tables, &ids)
+            .await
+            .map_err(|err| crate::error::store_api_error(err, "Failed to read record scopes"))?;
+        for item in items.iter_mut() {
+            let scope = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| scopes.get(id))
+                .cloned();
+            if let (Some(scope), Some(item)) = (scope, item.as_object_mut()) {
+                item.insert("tenant_scope".to_string(), scope.into());
+            }
+        }
+    }
+    Ok(Json(value).into_response())
 }
 
 #[cfg(test)]

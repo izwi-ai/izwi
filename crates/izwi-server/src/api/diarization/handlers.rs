@@ -145,24 +145,33 @@ pub async fn list_records(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Query(query): Query<CursorPaginationQuery>,
-) -> Result<Json<DiarizationRecordListResponse>, ApiError> {
+    Query(listing): Query<crate::tenancy::TenantScopeFilter>,
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(&ctx, listing.tenant_scope.as_deref())?;
     let limit = query.resolved_limit(HISTORY_LIST_LIMIT, 500);
     let cursor = query.decode_cursor::<DiarizationRecordListCursor>()?;
     let (records, next_cursor) = state
         .diarization_store
-        .list_records_page(limit, cursor, &RecordScope::own(&ctx))
+        .list_records_page(limit, cursor, &listing.scope)
         .await
         .map_err(map_store_error)?;
 
     let has_more = next_cursor.is_some();
-    Ok(Json(DiarizationRecordListResponse {
-        records,
-        pagination: CursorPagination {
-            next_cursor: next_cursor.map(|value| encode_cursor(&value)),
-            has_more,
-            limit,
+    crate::tenancy::list_response(
+        &state,
+        &listing,
+        &["diarization_records"],
+        "records",
+        DiarizationRecordListResponse {
+            records,
+            pagination: CursorPagination {
+                next_cursor: next_cursor.map(|value| encode_cursor(&value)),
+                has_more,
+                limit,
+            },
         },
-    }))
+    )
+    .await
 }
 
 pub async fn get_record(

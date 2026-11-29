@@ -118,6 +118,9 @@ pub struct SpeechHistoryRecordListResponse {
 pub struct SpeechHistoryListParams {
     #[serde(default)]
     pub limit: Option<usize>,
+    /// An admin's `tenant_scope` filter (`*` for every tenant).
+    #[serde(default)]
+    pub tenant_scope: Option<String>,
     #[serde(default)]
     pub cursor: Option<String>,
     /// Case-insensitive search over the input text and speaker name.
@@ -538,7 +541,7 @@ pub async fn list_text_to_speech_records(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Query(params): Query<SpeechHistoryListParams>,
-) -> Result<Json<SpeechHistoryRecordListResponse>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
     list_records(state, &ctx, SpeechRouteKind::TextToSpeech, params).await
 }
 
@@ -546,7 +549,7 @@ pub async fn list_voice_design_records(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Query(params): Query<SpeechHistoryListParams>,
-) -> Result<Json<SpeechHistoryRecordListResponse>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
     list_records(state, &ctx, SpeechRouteKind::VoiceDesign, params).await
 }
 
@@ -554,7 +557,7 @@ pub async fn list_voice_cloning_records(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Query(params): Query<SpeechHistoryListParams>,
-) -> Result<Json<SpeechHistoryRecordListResponse>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
     list_records(state, &ctx, SpeechRouteKind::VoiceCloning, params).await
 }
 
@@ -727,7 +730,8 @@ async fn list_records(
     ctx: &RequestContext,
     route_kind: SpeechRouteKind,
     params: SpeechHistoryListParams,
-) -> Result<Json<SpeechHistoryRecordListResponse>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(ctx, params.tenant_scope.as_deref())?;
     let filter = params.filter()?;
     let query = CursorPaginationQuery {
         limit: params.limit,
@@ -737,18 +741,25 @@ async fn list_records(
     let cursor = query.decode_cursor::<SpeechHistoryRecordListCursor>()?;
     let page = state
         .speech_history_store
-        .list_records_filtered(route_kind, limit, cursor, &filter, &RecordScope::own(ctx))
+        .list_records_filtered(route_kind, limit, cursor, &filter, &listing.scope)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(SpeechHistoryRecordListResponse {
-        records: page.records,
-        pagination: CursorPagination {
-            has_more: page.next_cursor.is_some(),
-            next_cursor: page.next_cursor.map(|value| encode_cursor(&value)),
-            limit,
+    crate::tenancy::list_response(
+        &state,
+        &listing,
+        &["speech_history_records"],
+        "records",
+        SpeechHistoryRecordListResponse {
+            records: page.records,
+            pagination: CursorPagination {
+                has_more: page.next_cursor.is_some(),
+                next_cursor: page.next_cursor.map(|value| encode_cursor(&value)),
+                limit,
+            },
+            total: page.total,
         },
-        total: page.total,
-    }))
+    )
+    .await
 }
 
 async fn get_record(

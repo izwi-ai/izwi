@@ -212,23 +212,32 @@ pub async fn list_studio_projects(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Query(query): Query<CursorPaginationQuery>,
-) -> Result<Json<StudioProjectListResponse>, ApiError> {
+    Query(listing): Query<crate::tenancy::TenantScopeFilter>,
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(&ctx, listing.tenant_scope.as_deref())?;
     let limit = query.resolved_limit(PROJECT_LIST_LIMIT, 500);
     let cursor = query.decode_cursor::<StudioProjectListCursor>()?;
     let (projects, next_cursor) = state
         .studio_store
-        .list_projects_page(limit, cursor, &RecordScope::own(&ctx))
+        .list_projects_page(limit, cursor, &listing.scope)
         .await
         .map_err(map_store_error)?;
     let has_more = next_cursor.is_some();
-    Ok(Json(StudioProjectListResponse {
-        projects,
-        pagination: CursorPagination {
-            next_cursor: next_cursor.map(|value| encode_cursor(&value)),
-            has_more,
-            limit,
+    crate::tenancy::list_response(
+        &state,
+        &listing,
+        &["studio_projects"],
+        "projects",
+        StudioProjectListResponse {
+            projects,
+            pagination: CursorPagination {
+                next_cursor: next_cursor.map(|value| encode_cursor(&value)),
+                has_more,
+                limit,
+            },
         },
-    }))
+    )
+    .await
 }
 
 pub async fn list_studio_project_folders(

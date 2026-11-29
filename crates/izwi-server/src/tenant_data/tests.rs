@@ -883,3 +883,104 @@ async fn with_no_op_hooks_nothing_expires() {
         StatusCode::OK
     );
 }
+
+/// An admin lists another tenant's records with `tenant_scope=<scope>`, or
+/// every tenant's with `*`, and then each item names its scope; without
+/// the filter an admin lists its own and items carry no scope. A tenant
+/// naming any scope but its own gets 403.
+#[tokio::test]
+async fn admins_filter_first_party_lists_by_tenant() {
+    let server = TestServer::new("tenant-list-filter");
+    let a = TenantScope::for_tenant("a");
+    let b = TenantScope::for_tenant("b");
+    seed(&server, a.as_str(), "a").await;
+    seed(&server, b.as_str(), "b").await;
+    for (path, field, a_id) in [
+        ("/v1/chat/threads", "threads", "thread-a"),
+        ("/v1/diarizations", "records", "diarization-a"),
+        ("/v1/speech-to-text/jobs", "records", "transcription-a"),
+        ("/v1/text-to-speech", "records", "speech-a"),
+        ("/v1/voices", "voices", "voice-a"),
+        ("/v1/voice/sessions", "", "session-a"),
+        ("/v1/studio/projects", "projects", "project-a"),
+    ] {
+        let items = |body: &Value| -> Vec<Value> {
+            let list = if field.is_empty() { body } else { &body[field] };
+            list.as_array()
+                .unwrap_or_else(|| panic!("{path}: {body}"))
+                .clone()
+        };
+        let own = read_json(server.call(Method::GET, path, "anonymous").await).await;
+        assert!(
+            items(&own)
+                .iter()
+                .all(|item| item.get("tenant_scope").is_none() && item["id"] != a_id),
+            "{path}: {own}"
+        );
+        let of_a = server
+            .call(
+                Method::GET,
+                &format!("{path}?tenant_scope={}", a.as_str()),
+                "anonymous",
+            )
+            .await;
+        assert_eq!(of_a.status(), StatusCode::OK, "{path}");
+        let of_a = items(&read_json(of_a).await);
+        assert!(!of_a.is_empty(), "{path}");
+        assert!(
+            of_a.iter().all(|item| item["tenant_scope"] == a.as_str()),
+            "{path}: {of_a:?}"
+        );
+        assert!(
+            of_a.iter().any(|item| item["id"] == a_id),
+            "{path}: {of_a:?}"
+        );
+        let every = items(
+            &read_json(
+                server
+                    .call(Method::GET, &format!("{path}?tenant_scope=*"), "anonymous")
+                    .await,
+            )
+            .await,
+        );
+        for scope in [&a, &b] {
+            assert!(
+                every
+                    .iter()
+                    .any(|item| item["tenant_scope"] == scope.as_str()),
+                "{path}: {every:?}"
+            );
+        }
+        for (query, status) in [
+            (
+                format!("tenant_scope={}", a.as_str()),
+                StatusCode::FORBIDDEN,
+            ),
+            ("tenant_scope=*".to_string(), StatusCode::FORBIDDEN),
+            (format!("tenant_scope={}", b.as_str()), StatusCode::OK),
+        ] {
+            let response = server
+                .call(Method::GET, &format!("{path}?{query}"), "b")
+                .await;
+            assert_eq!(response.status(), status, "{path}?{query}");
+            if status == StatusCode::OK {
+                let body = read_json(response).await;
+                assert!(items(&body)
+                    .iter()
+                    .all(|item| item.get("tenant_scope").is_none()));
+            }
+        }
+        assert_eq!(
+            server
+                .call(
+                    Method::GET,
+                    &format!("{path}?tenant_scope=acme"),
+                    "anonymous"
+                )
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+}

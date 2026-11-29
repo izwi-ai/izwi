@@ -110,8 +110,10 @@ pub async fn list_jobs(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Query(query): Query<UnifiedJobListQuery>,
-) -> Result<Json<UnifiedJobListResponse>, ApiError> {
-    let scope = RecordScope::own(&ctx);
+    Query(listing): Query<crate::tenancy::TenantScopeFilter>,
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(&ctx, listing.tenant_scope.as_deref())?;
+    let scope = listing.scope.clone();
     let pagination = CursorPaginationQuery {
         limit: query.limit,
         cursor: query.cursor.clone(),
@@ -238,7 +240,14 @@ pub async fn list_jobs(
         }
     };
 
-    Ok(Json(response))
+    crate::tenancy::list_response(
+        &state,
+        &listing,
+        &["transcription_records", "diarization_records"],
+        "records",
+        response,
+    )
+    .await
 }
 
 async fn transcription_page_response(

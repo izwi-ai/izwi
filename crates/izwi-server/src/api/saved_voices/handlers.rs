@@ -96,7 +96,9 @@ pub async fn list_saved_voices(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Query(query): Query<SavedVoiceListQuery>,
-) -> Result<Json<SavedVoiceListResponse>, ApiError> {
+    Query(listing): Query<crate::tenancy::TenantScopeFilter>,
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(&ctx, listing.tenant_scope.as_deref())?;
     let page = CursorPaginationQuery {
         limit: query.limit,
         cursor: query.cursor,
@@ -105,19 +107,26 @@ pub async fn list_saved_voices(
     let cursor = page.decode_cursor::<SavedVoiceListCursor>()?;
     let (voices, next_cursor) = state
         .saved_voice_store
-        .list_voices_page(limit, cursor, query.q.as_deref(), &RecordScope::own(&ctx))
+        .list_voices_page(limit, cursor, query.q.as_deref(), &listing.scope)
         .await
         .map_err(map_store_error)?;
 
     let has_more = next_cursor.is_some();
-    Ok(Json(SavedVoiceListResponse {
-        voices,
-        pagination: CursorPagination {
-            next_cursor: next_cursor.map(|value| encode_cursor(&value)),
-            has_more,
-            limit,
+    crate::tenancy::list_response(
+        &state,
+        &listing,
+        &["saved_voices"],
+        "voices",
+        SavedVoiceListResponse {
+            voices,
+            pagination: CursorPagination {
+                next_cursor: next_cursor.map(|value| encode_cursor(&value)),
+                has_more,
+                limit,
+            },
         },
-    }))
+    )
+    .await
 }
 
 pub async fn get_saved_voice(

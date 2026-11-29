@@ -238,7 +238,9 @@ pub async fn list_threads(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Query(params): Query<ChatThreadListParams>,
-) -> Result<Json<ChatThreadListResponse>, ApiError> {
+    Query(listing): Query<crate::tenancy::TenantScopeFilter>,
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(&ctx, listing.tenant_scope.as_deref())?;
     let paging = CursorPaginationQuery {
         limit: params.limit,
         cursor: params.cursor,
@@ -252,7 +254,7 @@ pub async fn list_threads(
                 limit,
                 after: paging.decode_cursor::<ChatThreadListCursor>()?,
             },
-            &RecordScope::own(&ctx),
+            &listing.scope,
         )
         .await
         .map_err(map_store_error)?;
@@ -262,11 +264,18 @@ pub async fn list_threads(
         next_cursor: page.next_cursor.as_ref().map(encode_cursor),
         limit,
     });
-    Ok(Json(ChatThreadListResponse {
-        threads: page.threads,
-        pagination,
-        total_count: page.total_count,
-    }))
+    crate::tenancy::list_response(
+        &state,
+        &listing,
+        &["chat_threads"],
+        "threads",
+        ChatThreadListResponse {
+            threads: page.threads,
+            pagination,
+            total_count: page.total_count,
+        },
+    )
+    .await
 }
 
 pub async fn create_thread(

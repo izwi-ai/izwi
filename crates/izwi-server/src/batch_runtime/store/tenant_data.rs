@@ -1337,6 +1337,35 @@ impl BatchRuntimeStore {
         .collect()
     }
 
+    /// The scope of each row of `ids` found in one of `tables` (record
+    /// tables).
+    pub async fn tenant_scopes_of(
+        &self,
+        tables: &[&str],
+        ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let mut scopes = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(scopes);
+        }
+        let db = self.db.connection().await?;
+        for table in tables {
+            anyhow::ensure!(
+                crate::db::migrator::RECORD_TENANT_SCOPE_TABLES.contains(table),
+                "{table} is not a record table"
+            );
+            let (sql, values) = render(
+                &format!("SELECT id, tenant_scope FROM {table} WHERE id IN ({{ids}})"),
+                &[],
+                ids,
+            );
+            for row in db.query_all_raw(raw::statement(db, sql, values)?).await? {
+                scopes.insert(row.try_get("", "id")?, row.try_get("", "tenant_scope")?);
+            }
+        }
+        Ok(scopes)
+    }
+
     /// Give `id` of `table` (a record table) an expiry.
     pub async fn set_record_expiry(
         &self,

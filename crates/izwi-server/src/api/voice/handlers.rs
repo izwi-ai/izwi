@@ -144,16 +144,15 @@ pub async fn list_voice_sessions(
     State(state): State<AppState>,
     Extension(ctx): Extension<RequestContext>,
     Query(query): Query<ListVoiceSessionsQuery>,
-) -> Result<Json<Vec<VoiceSessionSummary>>, ApiError> {
+    Query(listing): Query<crate::tenancy::TenantScopeFilter>,
+) -> Result<axum::response::Response, ApiError> {
+    let listing = crate::tenancy::list_scope(&ctx, listing.tenant_scope.as_deref())?;
     let sessions = state
         .voice_store
-        .list_sessions(
-            query.limit.unwrap_or(25).clamp(1, 100),
-            &RecordScope::own(&ctx),
-        )
+        .list_sessions(query.limit.unwrap_or(25).clamp(1, 100), &listing.scope)
         .await
         .map_err(map_store_error)?;
-    Ok(Json(sessions))
+    crate::tenancy::list_response(&state, &listing, &["voice_sessions"], "", sessions).await
 }
 
 /// A session on the caller's profile; a `profile_id` that names any other
