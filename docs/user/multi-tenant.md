@@ -60,7 +60,8 @@ An admin:
 - adds to another tenant's record on that tenant's behalf: a message it sends to a tenant's thread, a rerun of a tenant's transcription or a paragraph it adds to a tenant's project belongs to that tenant;
 - reaches every object under the local media root through `/v1/media`;
 - may create shared voices and change the analytics preference;
-- may call `POST /v1/admin/tenant-scopes/repair` (below).
+- lists another tenant's records with `tenant_scope=<scope>`, or every tenant's with `tenant_scope=*`, on the first-party lists (each item then names its scope);
+- may call `POST /v1/admin/tenant-scopes/repair` (below), and purge, export or reassign a tenant's records (below).
 
 Give the `admin` role only to operator credentials.
 
@@ -72,7 +73,7 @@ Records stored before this release had no tenant of their own, so they are in th
 - files, batch outputs and other stored artifacts, which name their tenant in their metadata;
 - the speech records, input text and input media a tenant's durable job wrote.
 
-**Older transcriptions stay `anonymous`.** Speech-to-text jobs did not name their tenant before this release, so neither the upgrade nor the repair route can place an older transcription of a tenant's; it stays with the local user (an admin still reaches it by id). Chat threads, voice sessions, Studio projects, saved voices and every other older record stay there too. Moving records from one scope to another, and deleting a tenant's records, are admin operations: see the [admin routes](/api#operator-apis). This release has no route that moves or purges records yet.
+**Older transcriptions stay `anonymous`.** Speech-to-text jobs did not name their tenant before this release, so neither the upgrade nor the repair route can place an older transcription of a tenant's; it stays with the local user (an admin still reaches it by id). Chat threads, voice sessions, Studio projects, saved voices and every other older record stay there too. To give them to the tenant they belong to, an admin moves them (see [Moving, exporting and deleting a tenant's records](#moving-exporting-and-deleting-a-tenants-records)).
 
 ### Upgrade every node together
 
@@ -100,3 +101,27 @@ The repair gives the rows still in `anonymous` the tenant they name, as the upgr
 ### Records made through a gateway before signed identities
 
 Before a gateway signed each caller's identity, a server that trusted the `X-Izwi-Gateway-Tenant` header filed a relayed tenant's files and batches (with their output and error files) under a scope nested inside the principal the gateway's upstream API key authenticated as, not under the tenant's own scope. Those files and batches stay under that legacy scope until an operator moves them. `izwi_hooks::TenantScope::legacy_gateway_scope(inner_namespace, &scope)` computes it from that principal's namespace (`tenant:<id>`, or `principal:<id>` for a key with no tenant) and the tenant's scope. Voices and consents made through the gateway then had no scope at all, so they are in `anonymous`, like every other older record.
+
+## Moving, exporting and deleting a tenant's records
+
+An admin acts on all of one tenant's records at once, family by family (`chat`, `voices`, `studio`, `media`, `jobs`, ...; the [API reference](/api#tenant-data) lists them):
+
+- **Move** records from one scope to another. After an upgrade, move a tenant's older records out of `anonymous`:
+
+  ```bash
+  curl -X POST http://localhost:8080/v1/admin/tenants/anonymous/reassign \
+    -H "Authorization: Bearer <an admin's credential>" \
+    -H "Content-Type: application/json" \
+    -d '{"to_tenant_scope": "<tenant scope>", "families": ["chat", "voices", "studio"]}'
+  ```
+
+  Add `"dry_run": true` to count first. A voice whose name the tenant already uses stays where it was and is counted as a conflict.
+- **Export** them to a `tar.gz` with every record as JSON and the media they name, kept for `IZWI_TENANT_EXPORT_RETENTION_HOURS` (default a week).
+- **Purge** them: media first, then the records, then a final pass. While a purge runs, the tenant's writes answer `409`, so revoke its access first. `"dry_run": true` only counts.
+
+Each request answers `202` with an operation; follow it with `GET /v1/admin/tenant-operations/{id}`. If the enterprise data governance hook refuses a family (a legal hold), that family is left alone and the operation ends `completed_with_skips` with the reason. The [enterprise hooks contract](https://github.com/izwi-ai/izwi/blob/main/docs/dev/enterprise-hooks.md#tenant-data) describes what the hooks are asked.
+
+## Records that expire
+
+When the enterprise data governance hook answers a new record's `Write` check with retention days, the record expires that many days later and is deleted, with its media, within a minute or so of that time. With no hook (or the no-op hook) nothing expires, as before.
+

@@ -27,10 +27,10 @@ metadata keys and enum variants it does not know.
 |---|---|---|
 | `AuthProvider` | yes | Every request to the local server. On the gateway, every request whose credential no gateway key matches. |
 | `PolicyEngine` | yes | Every request (`HttpRequest` on the local server, `Inference` on the gateway), the model of every inference (`InferenceModel`, see [Model check](#model-check)), and every typed action below. |
-| `AuditSink` | yes | Request end, denied requests, WebSocket session end, typed actions, job cancel and retry. |
+| `AuditSink` | yes | Request end, denied requests (a policy hook that refuses with `HookError::Denied` too), WebSocket session end, typed actions, job cancel and retry (the job's owner as `tenant_id`), tenant operations (`AdminOperation`). |
 | `ObservabilitySink` | yes | Request end (`http_request`) and WebSocket session end (`websocket_session`). |
 | `ModelArtifactPolicy` | yes | Model download, load, unload and delete. |
-| `DataGovernanceProvider` | yes | Reading, exporting and deleting stored records. |
+| `DataGovernanceProvider` | yes | Reading, exporting and deleting stored records; creating one (`Write`, whose retention days set its expiry); each family a tenant purge, export or reassignment touches; each pass of the retention sweep. See [Stored records](#stored-records) and [Tenant data](#tenant-data). |
 | `QuotaLimiter` | yes | Before every inference request runs (`evaluate`), and once when it has run (`commit`, with what it used). See [Usage and quotas](#usage-and-quotas). |
 | `DatabaseProvider`, `MediaStorageResolver` | yes | Once, at startup. |
 | `SecretProvider`, `AgentToolPolicy`, `AdminWorkflowHooks`, `DesktopPolicyProvider`, `EditionCapabilities` | no | Nothing calls them yet. An implementation may provide them; they have no effect. |
@@ -157,7 +157,9 @@ Roles:
   download, update, delete, cancel, rerun and retry. Its lists, counts and searches stay in its own scope, and
   what it adds to another tenant's record (a message, a rerun, a paragraph) belongs to that record's tenant.
   It also reaches every `/v1/media` object, and only it may create shared voices (`"shared": true`), change
-  the install's analytics preference and call `POST /v1/admin/tenant-scopes/repair` (anyone else gets `403`).
+  the install's analytics preference, list another scope's records (`tenant_scope=<scope>` or `*` on the
+  first-party lists, see [Tenant data](#tenant-data)), and call `POST /v1/admin/tenant-scopes/repair` and the
+  `/v1/admin/tenants/*` and `/v1/admin/tenant-operations/*` routes (anyone else gets `403`).
   A gateway's signed identity carries its roles, so a principal the gateway gives `admin` is an admin
   on the server too. Give the role only to operator credentials.
 - **The local anonymous principal** (the no-op hook's caller) is an admin only on a server that trusts no
@@ -335,8 +337,9 @@ Beyond "this HTTP request", the server asks about specific actions through one h
 
 1. `PolicyEngine::authorize` with the action, the resource and `request: None`.
 2. For a model action, `ModelArtifactPolicy::evaluate`; for a record action, `DataGovernanceProvider::evaluate`.
-3. A refusal from either is audited (`Denied`, with `reason`) and answers `403`. A hook error answers `403`
-   (`Denied`), `400` (`Invalid`) or `503`, and the action does not happen.
+3. A refusal from either is audited (`Denied`, with `reason`) and answers `403`; a hook that refuses with
+   `HookError::Denied` instead of a decision is a refusal too. Any other hook error answers `400` (`Invalid`)
+   or `503`, and the action does not happen.
 4. When the action ends, one `AuditEvent` with outcome `Success` or `Failure` (with `reason`). An action whose
    caller stopped waiting is a `Failure` with reason `abandoned`.
 
@@ -433,13 +436,63 @@ handler runs, and are audited with how they ended (`Success` for a 2xx or 3xx an
 
 On those routes `DELETE` (and `POST .../bulk-delete`) is a delete; a `GET` ending in `/audio`, `/content`,
 `/export` or `/events`, or of a media file, is an export; any other `GET` is a read, a listing included (its
-resource has no `id`). Creating and updating records is not governed yet, and
-`DataGovernanceDecision::retain_for_days` is not read.
+resource has no `id`). Updating records is not governed yet.
+
+**Creating a record** asks `DataGovernanceAction::Write` once, before the record is stored, for the caller of
+the request: a transcription, diarization or speech record (also the placeholder a durable job's request
+creates), a saved voice (`/v1/voices`, `/v1/audio/voices`), a voice consent, a chat thread
+(`POST /v1/chat/threads`), a voice session (`POST /v1/voice/sessions`), a Studio project or a `/v1/media`
+upload. Records a socket or a background task creates on its own (a voice socket's session, a chat
+thread a voice session keeps its memory in, a voice observation) are not checked and do not expire. The resource has no `id`, its kind follows the record (`DataRecord` for transcriptions,
+diarizations, chat, voice sessions and Studio; `MediaObject` for speech and media; `VoiceProfile` for voices
+and consents) and its attributes are `record_kind` and `tenant_scope` (the scope the record is stored under);
+`tenant_id` is the caller's.
+
+- A decision with `allowed: false`, or `HookError::Denied`, refuses the create with `403` and audits a
+  `DataWrite` `Denied`.
+- `retain_for_days: Some(n)` stores the record with `expires_at` `n` days later; the retention sweep deletes
+  it then (below). `None` keeps it until something deletes it, as before. The days are fixed when the record
+  is created, so a later policy change does not reach older records.
+- Any other error, or no answer within 1 s, keeps the record without an expiry, logs a warning and counts it
+  in `izwi_record_retention_hook_failures_total` (no labels).
+- Return days on `Write` only for the `record_kind`s you want aged. Never return them for voices, consents or
+  Studio unless they should be deleted after that many days.
+
+**The retention sweep** runs every 30 s in the local role. For each family whose records can expire
+(speech history, transcriptions, diarizations, voices, consents, chat, voice, Studio, media) that has expired
+rows, it asks `DataGovernanceAction::Delete` once per pass for the background principal, with the family's
+resource (attributes `record_kind`, `family`, `tenant_scope` `*`, `operation` `retention`); a denial (a legal
+hold) keeps the rows until a later pass is allowed. It deletes up to 500 parent rows per family per pass,
+media first. The no-op hook never returns days, so nothing expires.
 
 Every object the server writes through the media storage provider names the tenant scope that owns it in
 `MediaWriteRequest.metadata["tenant_id"]`. Reads and deletes name it the same way wherever the server knows the
 owner (`/v1/media`, `/v1/files`, saved voices and consents, transcription and diarization audio, speech history
 audio and the reference clips a durable text-to-speech job reads back, and cleanups of objects it just wrote).
+
+## Tenant data
+
+An admin purges, exports or reassigns one tenant's stored data with `POST /v1/admin/tenants/{tenant_scope}/purge`,
+`/export` or `/reassign` (the [API reference](../user/api.md#tenant-data) has the shapes). The route has the role
+gate (`admin`) and still passes the policy middleware as an `HttpRequest`; map `/v1/admin/tenants/*` and
+`/v1/admin/tenant-operations/*` to your admin scope. `{tenant_scope}` is the stored form:
+`TenantScope::for_tenant(id)`. A body's optional `tenant_id` is passed to the hooks as the resource's
+`tenant_id`, and must name the path's scope (`400` otherwise).
+
+A worker in the local role runs one operation at a time, family by family. Before it touches a family it asks
+the data governance hook once:
+
+| Operation | Action | Resource |
+|---|---|---|
+| purge (dry run too) | `Delete` | |
+| export | `Export` | kind per family (`MediaObject` for `media`, `files` and `speech_history`, `VoiceProfile` for `voices` and `consents`, else `DataRecord`); attributes `record_kind`, `family`, `tenant_scope`, `operation`; metadata `operation_id` |
+| reassign | `Write` | |
+
+A denial (or a hook error, or no answer within 2 s) skips the family, keeps its rows, records the reason in the
+operation's counts, and ends the operation `completed_with_skips`. The principal is the admin that queued the
+operation. The worker audits an `AdminOperation` (category `Admin`, resource kind `AdminWorkflow` with the
+operation id) when it starts or resumes an operation (metadata `phase` `started` or `resumed`) and when it ends
+(`finished`, with `status`, the per-family `counts` as JSON, and `reason` for a failure).
 
 ## What the hooks do not see yet
 
@@ -456,6 +509,8 @@ audio and the reference clips a durable text-to-speech job reads back, and clean
 
 `izwi_hooks::recording::RecordingHooks` (feature `test-support`) is a bundle that records every call to the
 policy, audit, observability, model artifact, data governance and quota hooks, and can be told to deny an
-action, a model operation, a data action or a quota (`deny_quota`), to fail an action's policy check
-(`fail_action`) or quota checks (`fail_quota`), and to make commits slow (`delay_quota_commits`). The server's own tests use it; an implementation's contract
+action, a model operation, a data action or a quota (`deny_quota`), to refuse an action with an error
+(`refuse_action`), to answer a data action with a decision of its own for one `record_kind`, retention days
+included (`decide_data`), to fail an action's policy check (`fail_action`) or quota checks (`fail_quota`), and
+to make commits slow (`delay_quota_commits`). The server's own tests use it; an implementation's contract
 tests can too.

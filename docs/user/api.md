@@ -36,7 +36,7 @@ When `izwi serve` is running:
 | `/v1/jobs/*` | Preview | Durable batch runtime job trace, artifact, cancel, and retry APIs. |
 | `/v1/media*` | Preview | Local media lifecycle APIs with runtime asset registration for uploads. |
 | `/v1/metrics/batch-runtime` | Preview | Durable batch runtime queue, job, stage, and worker telemetry. |
-| `/v1/admin/*` | Preview | Local model-management APIs and the tenant scope repair. Bind carefully on shared hosts. |
+| `/v1/admin/*` | Preview | Local model-management APIs, the tenant scope repair, and purging, exporting and reassigning a tenant's data. Bind carefully on shared hosts. |
 | WebSocket realtime routes | Preview | Browser-facing low-latency protocols that may evolve. |
 | `/v1/realtime`, `/v1/realtime/client_secrets` | Preview | OpenAI Realtime API (GA) over WebSocket, served by local models. |
 | `/v1/realtime/media-stream` | Preview | A phone call as a telephony media stream, run as a `/v1/realtime` session. |
@@ -1458,6 +1458,16 @@ response.completed or response.failed
 
 These routes are preview APIs used by the web UI and desktop app. They are local, SQLite-backed stores unless otherwise noted.
 
+On a server for several tenants, these lists show the caller's own records.
+An admin may add `tenant_scope=<scope>` (another tenant's records) or
+`tenant_scope=*` (every tenant's) to `GET /v1/chat/threads`,
+`/v1/speech-to-text/jobs`, `/v1/diarizations`, `/v1/text-to-speech`,
+`/v1/voice-designs`, `/v1/voice-clones`, `/v1/voices`, `/v1/voice/sessions` and
+`/v1/studio/projects`; each item then carries its `tenant_scope`. Without the
+parameter the response is unchanged. Anyone else naming a scope but their own
+gets `403`, and a value that is not `*`, `anonymous` or a 64-character
+lowercase hex digest is `400`.
+
 Non-streaming first-party speech-to-text and text-to-speech create routes are
 backed by durable runtime jobs. Route-specific records remain the compatibility
 contract for web and desktop clients; the generic `/v1/jobs/*` APIs expose
@@ -2328,6 +2338,96 @@ rows each table moved:
 
 Only an admin may call it (a principal with the `admin` role, or the local
 user of a server that trusts no gateway key); anyone else gets `403`.
+
+### Tenant Data
+
+An admin purges, exports or moves one tenant's stored records. Each route
+queues an operation and answers `202` with it; a worker runs it family by
+family, 500 records at a time, and saves its progress after every batch, so a
+restart resumes where it stopped. Only an admin may call these routes; anyone
+else gets `403`.
+
+| Method | Route | Purpose |
+|---|---|---|
+| `POST` | `/v1/admin/tenants/{tenant_scope}/purge` | Delete the tenant's records. Body (optional): `{ "dry_run": false, "families": [...], "tenant_id": "acme" }`. |
+| `POST` | `/v1/admin/tenants/{tenant_scope}/export` | Write the tenant's records and media to an archive. Body (optional): `{ "families": [...], "tenant_id": "acme" }`. |
+| `POST` | `/v1/admin/tenants/{tenant_scope}/reassign` | Move the tenant's records to another scope. Body: `{ "to_tenant_scope": "<scope>", "families": [...], "dry_run": false }`. |
+| `GET` | `/v1/admin/tenant-operations/{id}` | The operation and each family's progress. |
+| `GET` | `/v1/admin/tenant-operations/{id}/archive` | A finished export's archive (`application/gzip`); `409` while it runs. |
+| `POST` | `/v1/admin/tenant-operations/{id}/cancel` | A queued operation ends at once; a running one stops after its current batch. |
+
+`{tenant_scope}` is the stored scope ([how a tenant's records are
+named](/multi-tenant#how-a-tenants-records-are-named)): `anonymous`, or the
+64-character hex digest of the tenant. The optional `tenant_id` is handed to
+the enterprise hooks and must name that scope, or the request is `400`.
+`families` defaults to every family:
+
+| Family | Records |
+|---|---|
+| `voices`, `consents` | Saved voices (shared ones included) and consent recordings, with their audio. |
+| `transcriptions`, `diarizations` | Speech-to-text jobs and diarizations, with their audio. |
+| `speech_history` | Text-to-speech, voice design and voice clone records, with their audio. |
+| `chat` | Chat threads and their messages. |
+| `voice` | The voice profile, sessions with their turns, observations, and the chat threads that hold a session's memory. |
+| `onboarding` | First-run state. |
+| `studio` | Studio projects with every segment, setting, pronunciation, snapshot and render job, their audio, and folders. |
+| `media` | Every media object the tenant still has: uploads, job input and output, derived audio. |
+| `text_assets` | Input text of durable jobs. |
+| `files`, `batches`, `jobs` | `/v1/files` with their bytes, `/v1/batches` with their lines, durable jobs with their stages and artifacts. |
+| `idempotency`, `quota_usage` | Durable idempotency keys, and the tenant's rows of the server's record counters. |
+| `responses` | `/v1/responses`, kept in memory on the node that runs the operation. |
+
+```json
+{
+  "id": "tenantop_8f0c…",
+  "object": "tenant_operation",
+  "kind": "purge",
+  "tenant_scope": "1b4f…",
+  "families": ["chat", "voices"],
+  "dry_run": false,
+  "status": "completed_with_skips",
+  "counts": {
+    "chat": { "rows": 0, "media": 0, "skipped": "legal hold", "done": true },
+    "voices": { "rows": 3, "media": 3, "done": true }
+  },
+  "archive_available": false,
+  "cancel_requested": false,
+  "created_at": 1795919512070,
+  "updated_at": 1795919512169,
+  "finished_at": 1795919512169
+}
+```
+
+`status` is `queued`, `running`, `completed`, `completed_with_skips`, `failed`
+(with `error`) or `cancelled`. Each family's `rows` and `media` count the
+records and media objects deleted, exported or moved (for a dry run, what
+would be), `conflicts` the records a reassignment left in place, and `skipped`
+why a family was left alone: the data governance hook refused it (a legal
+hold), or work still running when the purge ended.
+
+- **Purge.** It first cancels the tenant's queued and running durable jobs,
+  Studio renders and batches. It deletes media before the records that name
+  it, so no object outlives its record, and makes a final pass for records
+  written while it ran. While a purge is queued or running, every write from
+  that tenant (any request but `GET`, `HEAD` and `OPTIONS`) answers `409`
+  "Tenant data is being purged."; revoke the tenant's access first anyway.
+  `dry_run` only counts.
+- **Export.** A `tar.gz` with `manifest.json` (scope, families, counts, time,
+  Izwi version), one `<family>.jsonl` per family (a record per line, in the
+  shape its `GET` route returns, or as stored where no route returns it), and
+  the media the records name under `media/<key>`. The archive and its
+  operation are deleted `IZWI_TENANT_EXPORT_RETENTION_HOURS` (default 168)
+  after it finishes (`expires_at`).
+- **Reassign.** Moves records stored before tenants (in `anonymous`) to the
+  tenant they belong to, with their children and the artifacts that go with
+  them. A voice whose name the target already uses, or an idempotency key it
+  already has, stays and counts as a conflict. Voice sessions and
+  observations move onto the target's own voice profile; first-run state does
+  not move.
+
+Records also expire on their own when the data governance hook gives them
+retention days as they are created; with no hook (or the no-op hook), nothing
+expires.
 
 ## Realtime WebSocket APIs
 
