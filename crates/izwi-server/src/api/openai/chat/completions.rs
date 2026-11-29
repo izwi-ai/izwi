@@ -12,7 +12,7 @@ pub use izwi_gateway::api::openai::chat::completions::*;
 use crate::api::openai::chat::dto::ChatCompletionRequest;
 use crate::api::openai::compat::compatibility_profile;
 use crate::api::request_context::RequestContext;
-use crate::app::chat::LocalChat;
+use crate::app::chat::{ChatUsage, LocalChat};
 use crate::error::{ApiError, ApiJson};
 use crate::state::AppState;
 
@@ -24,8 +24,13 @@ pub async fn completions(
     let profile = compatibility_profile();
     validate_chat_request_compatibility(&req, profile)?;
     let (execution_request, format) = prepare_execution_request(&req, &ctx, profile)?;
+    let usage = ChatUsage::new(
+        ctx.usage(),
+        izwi_hooks::usage_keys::route_class::CHAT,
+        &execution_request,
+    );
     complete_chat(
-        LocalChat(state),
+        LocalChat(state, Some(usage)),
         req,
         execution_request,
         format,

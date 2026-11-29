@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use tracing::info;
 
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceUsage, RequestContext, UsageCell};
 use crate::api::saved_voices::{resolve_saved_voice_reference, VoiceScope};
 use crate::api::tts_policy::resolve_tts_output_frames;
 use crate::error::{core_api_error, ApiError, ApiJson};
@@ -429,6 +429,7 @@ pub async fn speech(
         req.service_tier.as_deref(),
         headers.get(SERVICE_TIER_HEADER),
     )?;
+    let usage = ctx.usage();
     let prepared = prepare_speech(
         &state,
         &VoiceScope::of(&ctx),
@@ -438,7 +439,8 @@ pub async fn speech(
         None,
         service_tier,
     )
-    .await?;
+    .await?
+    .report_usage(usage, izwi_hooks::usage_keys::route_class::SPEECH);
     run_prepared_speech(state, prepared).await
 }
 
@@ -461,6 +463,46 @@ impl PreparedSpeech {
     pub(crate) fn is_streamed(&self) -> bool {
         self.delivery != SpeechDelivery::Buffered
     }
+
+    /// Report what the request uses to `cell`, as `route_class`, when it
+    /// completes. Each caller that owns a commit names its own cell: the
+    /// route's request cell, or a cell a batch reads back.
+    pub(crate) fn report_usage(mut self, cell: UsageCell, route_class: &'static str) -> Self {
+        self.job.usage = Some(SpeechUsageTarget {
+            cell,
+            route_class,
+            model: self.job.variant.dir_name(),
+            characters: self.job.req.input.chars().count() as u64,
+        });
+        self
+    }
+}
+
+/// Where a speech request reports what it used once it completes: its
+/// characters, the audio it produced and its output tokens.
+#[derive(Clone)]
+struct SpeechUsageTarget {
+    cell: UsageCell,
+    route_class: &'static str,
+    model: &'static str,
+    characters: u64,
+}
+
+/// Report a completed speech request's usage to its target, if it has one.
+fn report_speech_usage(target: &Option<SpeechUsageTarget>, completion: &SpeechCompletion) {
+    let Some(target) = target else {
+        return;
+    };
+    let tokens = completion
+        .usage
+        .as_ref()
+        .map_or(0, |usage| usage.output_tokens as u64);
+    let mut usage = InferenceUsage::tokens(target.route_class, target.model, 0, tokens);
+    usage.characters = Some(target.characters);
+    if let Some(seconds) = completion.audio_duration_secs {
+        usage = usage.with_audio_output(f64::from(seconds));
+    }
+    target.cell.record(usage);
 }
 
 /// A speech request that passed every check that needs no model work.
@@ -508,6 +550,7 @@ pub(crate) async fn prepare_speech(
             tenant_key,
             speech_id,
             service_tier,
+            usage: None,
         },
         delivery,
         guard,
@@ -616,6 +659,7 @@ struct SpeechJob {
     tenant_key: Option<[u8; 32]>,
     speech_id: String,
     service_tier: ServiceTier,
+    usage: Option<SpeechUsageTarget>,
 }
 
 /// Records `error` as the request's outcome, and returns it.
@@ -646,6 +690,7 @@ async fn buffered_speech(
         tenant_key,
         speech_id,
         service_tier,
+        usage,
     } = job;
     let permit = state
         .admit_request(service_tier.workload_class(WorkloadClass::Interactive))
@@ -751,20 +796,19 @@ async fn buffered_speech(
     if let Some(diagnostics) = result.diagnostics.as_ref() {
         builder = builder.header("X-Izwi-Tts-Diagnostics", diagnostics.to_string());
     }
-    state.speech_outcomes.complete(
-        &speech_id,
-        SpeechCompletion {
-            sample_rate: Some(output_rate),
-            audio_duration_secs: Some(duration_secs),
-            finish_reason: Some(finish_reason(result.stop_reason)),
-            usage: Some(SpeechUsage::new(0, tokens_generated)),
-            timing: Some(serde_json::json!({
-                "generation_time_ms": generation_time_ms,
-                "wall_time_ms": wall_ms,
-                "rtf": rtf,
-            })),
-        },
-    );
+    let completion = SpeechCompletion {
+        sample_rate: Some(output_rate),
+        audio_duration_secs: Some(duration_secs),
+        finish_reason: Some(finish_reason(result.stop_reason)),
+        usage: Some(SpeechUsage::new(0, tokens_generated)),
+        timing: Some(serde_json::json!({
+            "generation_time_ms": generation_time_ms,
+            "wall_time_ms": wall_ms,
+            "rtf": rtf,
+        })),
+    };
+    report_speech_usage(&usage, &completion);
+    state.speech_outcomes.complete(&speech_id, completion);
     drop(guard);
     Ok(builder.body(Body::from(audio_bytes)).unwrap())
 }
@@ -804,6 +848,7 @@ async fn fish_file_speech(
         tenant_key,
         speech_id,
         service_tier,
+        usage,
     } = job;
     let mut request = build_generation_request(&req, correlation_id, true, variant);
     request.runtime_context.tenant_key = tenant_key;
@@ -1010,16 +1055,15 @@ async fn fish_file_speech(
     if let Some(fallback) = output.format.fallback.as_deref() {
         builder = builder.header("X-Response-Format-Fallback", fallback);
     }
-    state.speech_outcomes.complete(
-        &speech_id,
-        SpeechCompletion {
-            sample_rate: Some(output_rate),
-            audio_duration_secs: Some(duration as f32),
-            finish_reason: Some(finish_reason(stop)),
-            usage: Some(SpeechUsage::new(0, tokens)),
-            timing: Some(serde_json::json!({ "generation_time_ms": elapsed * 1000.0 })),
-        },
-    );
+    let completion = SpeechCompletion {
+        sample_rate: Some(output_rate),
+        audio_duration_secs: Some(duration as f32),
+        finish_reason: Some(finish_reason(stop)),
+        usage: Some(SpeechUsage::new(0, tokens)),
+        timing: Some(serde_json::json!({ "generation_time_ms": elapsed * 1000.0 })),
+    };
+    report_speech_usage(&usage, &completion);
+    state.speech_outcomes.complete(&speech_id, completion);
     drop(guard);
     builder
         .body(body)
@@ -1711,6 +1755,7 @@ async fn stream_speech_sse(
     pump.spawn(permit, tx);
 
     let outcome_state = state.clone();
+    let usage = job.usage.clone();
     let stream = async_stream::stream! {
         let _guard = guard;
         loop {
@@ -1722,6 +1767,7 @@ async fn stream_speech_sse(
                     }
                     match ended {
                         Some(Ok(completion)) => {
+                            report_speech_usage(&usage, &completion);
                             outcome_state.speech_outcomes.complete(&speech_id, completion);
                             break;
                         }
@@ -1789,6 +1835,7 @@ async fn stream_speech_audio(
 
     let outcome_state = state.clone();
     let body_speech_id = speech_id.clone();
+    let usage = job.usage.clone();
     let body = async_stream::stream! {
         let _guard = guard;
         while let Some(event) = rx.recv().await {
@@ -1797,9 +1844,11 @@ async fn stream_speech_audio(
                     yield Ok::<_, std::io::Error>(bytes::Bytes::from(bytes));
                 }
                 PumpEvent::Done(summary) => {
+                    let completion = summary.completion();
+                    report_speech_usage(&usage, &completion);
                     outcome_state
                         .speech_outcomes
-                        .complete(&body_speech_id, summary.completion());
+                        .complete(&body_speech_id, completion);
                     break;
                 }
                 PumpEvent::Failed { error } => {

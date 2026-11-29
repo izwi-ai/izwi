@@ -45,7 +45,9 @@ use tracing::debug;
 use super::speech::{
     build_generation_request, codec_api_error, validate_speech, SpeechRequest, ValidatedSpeech,
 };
-use crate::api::request_context::{RequestContext, WebSocketSession};
+use crate::api::request_context::{
+    InferenceUsage, RequestContext, UsageOutcome, UsageReporter, WebSocketSession,
+};
 use crate::api::saved_voices::VoiceScope;
 use crate::app::voice_realtime::{acquire_stage_permit, AbortOnDropTask};
 use crate::app::voice_reply::{SegmentJoiner, SpeechSegmenter};
@@ -124,7 +126,8 @@ pub async fn speech_stream(
     // The socket's task acts as the caller that opened it.
     let actor = crate::enterprise_actions::Actor::of(&ctx);
     let audit = ctx.websocket_session();
-    let correlation_id = ctx.correlation_id;
+    // Each utterance commits what it used for the caller.
+    let usage = ctx.usage_reporter(&state.enterprise_hooks);
     // The socket counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
     ws.max_message_size(MAX_MESSAGE_BYTES)
@@ -132,8 +135,7 @@ pub async fn speech_stream(
         .on_upgrade(move |socket| async move {
             let _slot = slot;
             let _speech_connection = speech_connection;
-            let mut session =
-                Session::new(state, socket, dialect, tenant_key, voices, correlation_id);
+            let mut session = Session::new(state, socket, dialect, tenant_key, voices, usage);
             session.audit = audit.clone();
             actor.scope(session.run()).await;
             // A session that neither completed nor failed lost its client.
@@ -186,6 +188,9 @@ struct Session {
     /// The saved voices the caller that opened the socket may speak.
     voices: VoiceScope,
     correlation_id: String,
+    /// Commits what each utterance used for the caller that opened the
+    /// socket.
+    usage: UsageReporter,
     session_id: String,
     config: Option<StreamConfig>,
     leases: SessionModelLeases,
@@ -231,7 +236,7 @@ impl Session {
         dialect: Dialect,
         tenant_key: Option<[u8; 32]>,
         voices: VoiceScope,
-        correlation_id: String,
+        usage: UsageReporter,
     ) -> Self {
         Self {
             audit: WebSocketSession::detached(),
@@ -240,7 +245,8 @@ impl Session {
             dialect,
             tenant_key,
             voices,
-            correlation_id,
+            correlation_id: usage.correlation_id().to_string(),
+            usage,
             session_id: format!("sstream_{}", uuid::Uuid::new_v4().simple()),
             config: None,
             leases: SessionModelLeases::default(),
@@ -854,6 +860,7 @@ impl Session {
             "speech_id": self.utterance_speech_id,
             "cancelled": cancelled,
         });
+        self.commit_utterance_usage(cancelled);
         if let Some(id) = self.utterance_speech_id.take() {
             if cancelled {
                 self.state.speech_outcomes.cancel(&id);
@@ -883,6 +890,36 @@ impl Session {
         self.utterance_samples = 0;
         self.utterance_tokens = 0;
         self.finishing = false;
+    }
+
+    /// Commit what this utterance used: the text handed to synthesis, the
+    /// audio produced and its tokens. A cancelled utterance commits what it
+    /// produced before the cancel; one that produced nothing commits
+    /// nothing.
+    fn commit_utterance_usage(&self, cancelled: bool) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if self.utterance_samples == 0 && self.utterance_tokens == 0 {
+            return;
+        }
+        let mut usage = InferenceUsage::tokens(
+            izwi_hooks::usage_keys::route_class::SPEECH_STREAM,
+            config.speech.variant.dir_name(),
+            0,
+            self.utterance_tokens as u64,
+        )
+        .with_outcome(if cancelled {
+            UsageOutcome::Cancelled
+        } else {
+            UsageOutcome::Completed
+        });
+        usage.characters = Some(self.utterance_segment_chars as u64);
+        if self.utterance_rate > 0 {
+            usage = usage
+                .with_audio_output(self.utterance_samples as f64 / f64::from(self.utterance_rate));
+        }
+        self.usage.commit(&usage);
     }
 
     /// `input.cancel`: drops buffered text and the segments in flight.

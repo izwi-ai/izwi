@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::debug;
 
-use crate::api::request_context::WebSocketSession;
+use crate::api::request_context::{UsageReporter, WebSocketSession};
 use crate::api::saved_voices::VoiceScope;
 use crate::app::openai_realtime::{run_session, SessionKind, SessionSpec};
 use crate::state::AppState;
@@ -337,7 +337,7 @@ async fn refuse(socket: &mut WebSocket, stream_sid: Option<&str>, message: &str)
 pub(crate) async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
-    correlation_id: String,
+    usage: UsageReporter,
     query: CallParams,
     bound_session: Option<Value>,
     voices: VoiceScope,
@@ -390,7 +390,7 @@ pub(crate) async fn handle_socket(
         frames,
         own_events.map(|event: String| Ok(Message::Text(event.into()))),
     );
-    run_session(sink, events, state, correlation_id, spec, voices, audit).await;
+    run_session(sink, events, state, usage, spec, voices, audit).await;
 }
 
 #[cfg(test)]

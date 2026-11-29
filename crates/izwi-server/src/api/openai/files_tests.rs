@@ -128,6 +128,48 @@ impl TestServer {
         )
     }
 
+    /// A server whose hooks are `recorder`'s, authenticating callers by
+    /// `x-test-tenant`.
+    pub(crate) fn recorded(
+        root: std::path::PathBuf,
+        models_dir: std::path::PathBuf,
+        recorder: &izwi_hooks::recording::RecordingHooks,
+    ) -> Self {
+        let mut hooks = recorder.hooks();
+        hooks.auth = Arc::new(HeaderTenantAuth);
+        Self::with_hooks(
+            root,
+            models_dir,
+            hooks,
+            TenantVia::Header("x-test-tenant"),
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// [`Self::behind_gateway`] (trusting the gateway) whose hooks are
+    /// `recorder`'s.
+    pub(crate) fn recorded_behind_gateway(
+        root: std::path::PathBuf,
+        models_dir: std::path::PathBuf,
+        recorder: &izwi_hooks::recording::RecordingHooks,
+    ) -> Self {
+        let hooks = crate::local_security::with_api_key(
+            recorder.hooks(),
+            Some(crate::local_security::LocalApiKey::new(GATEWAY_UPSTREAM_KEY).expect("key")),
+        );
+        let key = izwi_gateway::gateway_identity::GatewayIdentityKey::new(GATEWAY_IDENTITY_KEY)
+            .expect("key");
+        Self::with_hooks(
+            root,
+            models_dir,
+            hooks,
+            TenantVia::SignedGateway(key.clone()),
+            Some(GATEWAY_UPSTREAM_KEY),
+            vec![key],
+        )
+    }
+
     /// A server that authenticates direct callers by `x-test-tenant` and
     /// trusts the gateway, so one tenant can reach it both ways.
     pub(crate) fn direct_and_behind_gateway(tag: &str) -> Self {

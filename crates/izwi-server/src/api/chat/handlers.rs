@@ -17,6 +17,7 @@ use crate::api::request_context::RequestContext;
 use crate::app::chat::{
     generate_chat, parse_chat_model, resolve_chat_request_config, start_chat_stream_with_keepalive,
     validate_chat_request_ranges, ChatExecutionRequest, ChatStreamCompletion, ChatStreamEvent,
+    ChatStreamObserver, ChatStreamUsage, ChatUsage,
 };
 use crate::app::chat_content::{
     flatten_thread_content, validate_media_inputs_for_variant, variant_accepts_media,
@@ -580,6 +581,7 @@ async fn run_thread_turn(
     let model_variant = parse_chat_model(&options.model)?;
     let model_id = model_variant.dir_name().to_string();
     let scope = RecordScope::reachable(&ctx);
+    let usage_cell = ctx.usage();
 
     // Only a thread in reach is locked: another tenant's request neither
     // waits on its turns nor holds them up.
@@ -642,6 +644,11 @@ async fn run_thread_turn(
         correlation_id: Some(ctx.correlation_id),
     };
     validate_chat_request_ranges(&execution_request)?;
+    let usage = ChatUsage::new(
+        usage_cell,
+        izwi_hooks::usage_keys::route_class::CHAT_THREAD,
+        &execution_request,
+    );
 
     let commit = TurnCommit {
         chat_store: state.chat_store.clone(),
@@ -664,11 +671,12 @@ async fn run_thread_turn(
             execution_request,
             turn_guard,
             started,
+            usage.stream(),
         )
         .await;
     }
 
-    let generation = generate_chat(&state, execution_request).await?;
+    let generation = generate_chat(&state, execution_request, Some(&usage)).await?;
     validate_thread_response(&generation.text, false).map_err(ApiError::internal)?;
 
     let (user_message, assistant_message) = commit
@@ -853,6 +861,7 @@ async fn create_streaming_thread_message(
     execution_request: ChatExecutionRequest,
     turn_guard: OwnedMutexGuard<()>,
     started: Instant,
+    mut usage: ChatStreamUsage,
 ) -> Result<Response, ApiError> {
     let thread_id_for_task = thread_id.clone();
     let model_id_for_task = commit.model_id.clone();
@@ -883,6 +892,9 @@ async fn create_streaming_thread_message(
                     false,
                 ),
                 ChatStreamEvent::Delta { text, .. } => {
+                    if !text.is_empty() {
+                        usage.record_delta();
+                    }
                     saw_nonempty_delta |= !text.trim().is_empty();
                     turn.text.push_str(&text);
                     turn.clock.observe(&turn.text);
@@ -896,6 +908,7 @@ async fn create_streaming_thread_message(
                     )
                 }
                 ChatStreamEvent::Completed(generation) => {
+                    usage.record_completion(&generation);
                     let payload = if let Err(error) =
                         validate_thread_response(&generation.text, saw_nonempty_delta)
                     {
@@ -926,10 +939,10 @@ async fn create_streaming_thread_message(
                     };
                     (payload, true)
                 }
-                ChatStreamEvent::Failed(error) => (
-                    thread_stream_error_payload(error.message),
-                    true,
-                ),
+                ChatStreamEvent::Failed(error) => {
+                    usage.record_failure();
+                    (thread_stream_error_payload(error.message), true)
+                }
             };
             if terminal {
                 saw_terminal = true;
@@ -942,6 +955,9 @@ async fn create_streaming_thread_message(
         }
         // A stream that ends without a terminal event failed; it is not a stop.
         turn.finish();
+        if !saw_terminal {
+            usage.record_failure();
+        }
         if let Some(payload) = thread_stream_interruption_payload(saw_terminal) {
             yield Ok::<_, Infallible>(format!("data: {payload}\n\n"));
         }

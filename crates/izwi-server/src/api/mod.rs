@@ -33,6 +33,8 @@ pub(crate) mod transcript_alignment;
 pub mod transcription;
 pub(crate) mod tts_long_form;
 pub(crate) mod tts_policy;
+#[cfg(test)]
+mod usage_tests;
 pub mod voice;
 pub mod voice_realtime;
 mod web_ui;

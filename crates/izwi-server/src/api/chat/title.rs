@@ -20,7 +20,7 @@ use izwi_core::{
 };
 
 use super::handlers::{get_thread_or_not_found, map_store_error};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceUsage, RequestContext, UsageReporter};
 use crate::app::chat::parse_chat_model;
 use crate::chat_store::{ChatThreadMessage, ChatThreadSummary, DEFAULT_THREAD_TITLE};
 use crate::error::{ApiError, ApiJson};
@@ -87,7 +87,7 @@ pub async fn generate_thread_title(
                 variant,
                 &user.content,
                 answer.as_deref().unwrap_or(""),
-                &ctx.correlation_id,
+                &ctx.usage_reporter(&state.enterprise_hooks),
             )
             .await
         }
@@ -128,12 +128,14 @@ fn stored_answer(content: &str) -> String {
         .to_string()
 }
 
+/// The generated title, if the model wrote one. What the generation used is
+/// committed to the quota hook as auxiliary work of the caller.
 async fn generate_title(
     state: &AppState,
     variant: ModelVariant,
     user: &str,
     answer: &str,
-    correlation_id: &str,
+    usage: &UsageReporter,
 ) -> Option<String> {
     let variant = title_model(state, variant).await?;
     let permit = state
@@ -150,12 +152,20 @@ async fn generate_title(
                 top_p: 0.9,
                 ..Default::default()
             },
-            Some(correlation_id),
+            Some(usage.correlation_id()),
             permit.runtime_context(),
         )
         .await;
     match result {
-        Ok(generation) => normalize_generated_title(&generation.text),
+        Ok(generation) => {
+            usage.commit(&InferenceUsage::tokens(
+                izwi_hooks::usage_keys::route_class::AUXILIARY,
+                variant.dir_name(),
+                generation.prompt_tokens as u64,
+                generation.tokens_generated as u64,
+            ));
+            normalize_generated_title(&generation.text)
+        }
         Err(err) => {
             warn!(model = %variant, error = %err, "chat title generation failed");
             None

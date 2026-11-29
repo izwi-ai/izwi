@@ -24,7 +24,9 @@ use crate::api::idempotency::{
     begin_durable_idempotency, extract_idempotency_key, release_durable_idempotency,
     replay_record_id, reservation_lost, DurableIdempotencyStart, DURABLE_IDEMPOTENCY_RETENTION_MS,
 };
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{
+    background_principal, InferenceUsage, RequestContext, UsageReporter,
+};
 use crate::api::transcript_alignment::align_transcript;
 use crate::batch_runtime::{
     store::{
@@ -60,7 +62,7 @@ use izwi_core::{
     parse_chat_model_variant, parse_model_variant, AsrProgress, AsrProgressPhase, AsrTaskOptions,
     AsrTranscriptStyle, RuntimeRequestContext, RuntimeService, WindowedAlignment, WorkloadClass,
 };
-use izwi_hooks::TenantScope;
+use izwi_hooks::{Principal, TenantScope};
 
 use super::AUDIO_UPLOAD_LIMIT_BYTES;
 use crate::api::speech_text_upload::{multipart_upload_error, resolve_source_audio_mime_type};
@@ -541,7 +543,13 @@ pub async fn regenerate_summary(
         .map_err(map_store_error)?
         .ok_or_else(|| ApiError::not_found("Transcription record not found"))?;
 
-    maybe_spawn_summary_generation(state.clone(), &record, Some(ctx.correlation_id));
+    let usage = ctx.usage_reporter(&state.enterprise_hooks);
+    maybe_spawn_summary_generation(
+        state.clone(),
+        &record,
+        Some(ctx.correlation_id),
+        Some(usage),
+    );
 
     Ok(Json(record))
 }
@@ -630,7 +638,14 @@ async fn create_record_for_mode(
     };
 
     if parsed.stream {
-        return create_record_stream(state, parsed, placeholder, ctx.correlation_id).await;
+        return create_record_stream(
+            state,
+            parsed,
+            placeholder,
+            ctx.correlation_id,
+            ctx.principal,
+        )
+        .await;
     }
 
     if let Err(err) = enqueue_batch_transcription_job(
@@ -664,6 +679,7 @@ async fn create_record_stream(
     parsed: ParsedTranscriptionCreateRequest,
     placeholder: TranscriptionRecord,
     correlation_id: String,
+    principal: Principal,
 ) -> Result<Response, ApiError> {
     const TRANSCRIPTION_EVENT_CAPACITY: usize = 64;
     let (event_tx, mut event_rx) = mpsc::channel::<String>(TRANSCRIPTION_EVENT_CAPACITY);
@@ -680,6 +696,7 @@ async fn create_record_stream(
         placeholder.id.clone(),
         parsed,
         Some(correlation_id),
+        principal,
         WorkloadClass::Streaming,
         Some(event_tx),
     );
@@ -999,6 +1016,7 @@ async fn execute_batch_asr_stage(
         record_id.clone(),
         parsed,
         claimed.job.correlation_id.clone(),
+        background_principal(),
         WorkloadClass::Batch,
         None,
         Some(canonical_audio),
@@ -1211,6 +1229,7 @@ fn spawn_transcription_processing_task(
     record_id: String,
     parsed: ParsedTranscriptionCreateRequest,
     correlation_id: Option<String>,
+    principal: Principal,
     workload_class: WorkloadClass,
     event_tx: Option<mpsc::Sender<String>>,
 ) {
@@ -1222,6 +1241,7 @@ fn spawn_transcription_processing_task(
             task_record_id,
             parsed,
             correlation_id,
+            principal,
             workload_class,
             event_tx.clone(),
             None,
@@ -1254,6 +1274,7 @@ async fn process_transcription_record(
     record_id: String,
     parsed: ParsedTranscriptionCreateRequest,
     correlation_id: Option<String>,
+    principal: Principal,
     workload_class: WorkloadClass,
     event_tx: Option<mpsc::Sender<String>>,
     audio_override: Option<Vec<u8>>,
@@ -1273,6 +1294,7 @@ async fn process_transcription_record(
         record_id.clone(),
         parsed,
         correlation_id,
+        principal,
         workload_class,
         event_tx,
         audio_override,
@@ -1303,11 +1325,15 @@ async fn process_transcription_record(
     result
 }
 
+/// Transcribe a record and complete it. What the transcription used is
+/// committed to the quota hook for `principal`, the caller that created the
+/// work, once the record is complete.
 async fn process_transcription_record_inner(
     state: AppState,
     record_id: String,
     parsed: ParsedTranscriptionCreateRequest,
     correlation_id: Option<String>,
+    principal: Principal,
     workload_class: WorkloadClass,
     event_tx: Option<mpsc::Sender<String>>,
     audio_override: Option<Vec<u8>>,
@@ -1577,7 +1603,19 @@ async fn process_transcription_record_inner(
     }
     .map_err(map_store_error)?
     .ok_or_else(|| ApiError::internal("ASR attempt lost its route projection"))?;
-    maybe_spawn_summary_generation(state, &record, correlation_id);
+    let usage = UsageReporter::new(
+        &state.enterprise_hooks,
+        principal,
+        correlation_id.clone().unwrap_or_else(|| record.id.clone()),
+    );
+    usage.commit(
+        &InferenceUsage::untokenized(
+            izwi_hooks::usage_keys::route_class::STT_JOB,
+            izwi_core::resolve_asr_model_variant(record.model_id.as_deref()).dir_name(),
+        )
+        .with_audio_input(record.duration_secs.unwrap_or_default()),
+    );
+    maybe_spawn_summary_generation(state, &record, correlation_id, Some(usage));
     Ok((record, output_artifact))
 }
 
@@ -2307,10 +2345,12 @@ fn initial_summary_state(
     }
 }
 
+/// Summarize `record` when it asked for a summary, for `usage`'s principal.
 fn maybe_spawn_summary_generation(
     state: AppState,
     record: &TranscriptionRecord,
     correlation_id: Option<String>,
+    usage: Option<UsageReporter>,
 ) {
     if record.summary_status != TranscriptionSummaryStatus::Pending {
         return;
@@ -2321,6 +2361,7 @@ fn maybe_spawn_summary_generation(
         record.id.clone(),
         record.transcription.clone(),
         correlation_id,
+        usage,
     );
 }
 
@@ -2329,6 +2370,7 @@ fn spawn_summary_generation_task(
     record_id: String,
     transcription: String,
     correlation_id: Option<String>,
+    usage: Option<UsageReporter>,
 ) {
     let transcription_store = state.transcription_store.clone();
     let job = match parse_chat_model_variant(Some(DEFAULT_SUMMARY_MODEL)) {
@@ -2338,6 +2380,7 @@ fn spawn_summary_generation_task(
             transcript: transcription,
             correlation_id,
             timeout_secs: state.request_timeout_secs,
+            usage,
         },
         Err(err) => {
             tracing::error!("transcription summary model is invalid: {err}");

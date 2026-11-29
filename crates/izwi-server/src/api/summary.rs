@@ -15,6 +15,7 @@ use izwi_core::{
     WorkloadClass,
 };
 
+use crate::api::request_context::{InferenceUsage, UsageReporter};
 use crate::state::AppState;
 
 /// The model that summarizes when a record names none.
@@ -41,6 +42,9 @@ pub(crate) struct SummaryJob {
     pub transcript: String,
     pub correlation_id: Option<String>,
     pub timeout_secs: u64,
+    /// Who the summary is for: what it used is committed to the quota hook
+    /// as their auxiliary work.
+    pub usage: Option<UsageReporter>,
 }
 
 /// Generate a summary in the background and hand the outcome to `persist`.
@@ -89,6 +93,14 @@ async fn generate_summary(
     .await
     .map_err(|_| format!("Summary generation timed out after {timeout_secs} seconds."))?
     .map_err(|err| format!("Summary generation failed: {err}"))?;
+    if let Some(usage) = &job.usage {
+        usage.commit(&InferenceUsage::tokens(
+            izwi_hooks::usage_keys::route_class::AUXILIARY,
+            job.variant.dir_name(),
+            generation.prompt_tokens as u64,
+            generation.tokens_generated as u64,
+        ));
+    }
     clean_summary(&generation.text)
         .ok_or_else(|| "Summary generation returned empty text.".to_string())
 }

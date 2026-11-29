@@ -37,7 +37,7 @@ use super::session_config::{
 };
 use super::transcribe::Transcription;
 use super::voices::{resolve_custom_voice, resolve_named_voice};
-use crate::api::request_context::WebSocketSession;
+use crate::api::request_context::{UsageReporter, WebSocketSession};
 use crate::api::saved_voices::VoiceScope;
 use crate::app::mcp::McpServerConfig;
 use crate::app::realtime_transport::{
@@ -94,6 +94,9 @@ struct Speech {
 struct Session {
     state: AppState,
     correlation_id: String,
+    /// Commits what each response and transcription used for the caller
+    /// that opened the socket.
+    usage: UsageReporter,
     kind: SessionKind,
     out: Outbound,
     profile: RealtimeProfile,
@@ -224,13 +227,13 @@ impl SessionSpec {
 pub(crate) async fn handle_socket(
     socket: WebSocket,
     state: AppState,
-    correlation_id: String,
+    usage: UsageReporter,
     spec: SessionSpec,
     voices: VoiceScope,
     audit: WebSocketSession,
 ) {
     let (ws_tx, ws_rx) = socket.split();
-    run_session(ws_tx, ws_rx, state, correlation_id, spec, voices, audit).await;
+    run_session(ws_tx, ws_rx, state, usage, spec, voices, audit).await;
 }
 
 /// Run one session to its end over a socket's two halves. They carry
@@ -240,7 +243,7 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     mut ws_tx: Tx,
     mut ws_rx: Rx,
     state: AppState,
-    correlation_id: String,
+    usage: UsageReporter,
     spec: SessionSpec,
     voices: VoiceScope,
     audit: WebSocketSession,
@@ -295,7 +298,8 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     let history_owner = voices.own.clone();
     let mut session = Session {
         state: state.clone(),
-        correlation_id,
+        correlation_id: usage.correlation_id().to_string(),
+        usage,
         kind,
         out,
         input: input_for(&config),
@@ -956,6 +960,7 @@ impl Session {
         Transcription {
             state: self.state.clone(),
             correlation_id: self.correlation_id.clone(),
+            usage: self.usage.clone(),
             out: self.out.clone(),
             items: self.items.clone(),
             model_leases: self.model_leases.clone(),
@@ -1408,6 +1413,7 @@ impl Session {
         let context = ResponseContext {
             state: self.state.clone(),
             correlation_id: self.correlation_id.clone(),
+            usage: self.usage.clone(),
             out: self.out.clone(),
             items: self.items.clone(),
             profile: self.profile.clone(),

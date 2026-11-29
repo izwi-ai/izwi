@@ -34,7 +34,7 @@ use serde_json::{Map, Value};
 
 use super::speech::{prepare_speech, run_prepared_speech, SpeechRequest};
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceUsage, RequestContext, UsageCell};
 use crate::api::saved_voices::VoiceScope;
 use crate::error::{ApiError, ApiJson};
 use crate::speech_outcomes::SpeechMode;
@@ -189,10 +189,25 @@ pub async fn speech_batch(
             )
         })
         .collect();
-    let results = futures::stream::iter(jobs)
+    let ran = futures::stream::iter(jobs)
         .buffered(tuning.batch_concurrency)
         .collect::<Vec<_>>()
         .await;
+    // The batch is one commit: the sum of what its items used.
+    let mut usage: Option<InferenceUsage> = None;
+    let mut results = Vec::with_capacity(ran.len());
+    for (result, item_usage) in ran {
+        if let Some(item_usage) = item_usage {
+            match usage.as_mut() {
+                Some(total) => total.absorb(&item_usage),
+                None => usage = Some(item_usage),
+            }
+        }
+        results.push(result);
+    }
+    if let Some(usage) = usage {
+        ctx.usage().record(usage);
+    }
 
     // Keep results within the output budget, in order.
     let mut spent = 0usize;
@@ -250,6 +265,7 @@ fn batch_service_tier(
     ServiceTier::parse(field.as_deref(), headers.get(SERVICE_TIER_HEADER)).map(ServiceTier::or_flex)
 }
 
+/// Run one item, and say what it used.
 async fn run_item(
     state: AppState,
     voices: VoiceScope,
@@ -258,6 +274,31 @@ async fn run_item(
     index: usize,
     fields: Map<String, Value>,
     service_tier: ServiceTier,
+) -> (SpeechBatchResult, Option<InferenceUsage>) {
+    let usage = UsageCell::detached();
+    let result = run_item_with_usage(
+        state,
+        voices,
+        tenant_key,
+        correlation_id,
+        index,
+        fields,
+        service_tier,
+        usage.clone(),
+    )
+    .await;
+    (result, usage.take())
+}
+
+async fn run_item_with_usage(
+    state: AppState,
+    voices: VoiceScope,
+    tenant_key: Option<[u8; 32]>,
+    correlation_id: String,
+    index: usize,
+    fields: Map<String, Value>,
+    service_tier: ServiceTier,
+    usage: UsageCell,
 ) -> SpeechBatchResult {
     let req: SpeechRequest = match serde_json::from_value(Value::Object(fields)) {
         Ok(req) => req,
@@ -280,7 +321,9 @@ async fn run_item(
     )
     .await
     {
-        Ok(prepared) => prepared,
+        Ok(prepared) => {
+            prepared.report_usage(usage, izwi_hooks::usage_keys::route_class::SPEECH_BATCH)
+        }
         Err(error) => return SpeechBatchResult::failure(index, None, &error),
     };
     debug_assert!(!prepared.is_streamed());

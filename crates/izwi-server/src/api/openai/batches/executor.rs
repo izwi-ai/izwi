@@ -57,6 +57,9 @@ const FILE_ID_LINE_BYTES: usize = 4096;
 #[derive(Debug)]
 pub(crate) struct LineJob {
     pub(crate) tenant: ArtifactTenant,
+    /// The principal that created the batch, when the batch remembers it:
+    /// what the line uses is committed to the quota hook for them.
+    pub(crate) principal: Option<izwi_hooks::Principal>,
     pub(crate) endpoint: BatchEndpoint,
     pub(crate) custom_id: String,
     /// The line's `batch_req_…` id, also its correlation id in the engine.
@@ -563,6 +566,7 @@ impl BatchExecutor {
         drop(line);
         let job = Arc::new(LineJob {
             tenant: tenant.clone(),
+            principal: None,
             endpoint,
             custom_id: request.custom_id,
             request_id,

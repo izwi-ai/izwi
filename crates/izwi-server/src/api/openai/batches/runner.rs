@@ -17,22 +17,36 @@ use crate::api::openai::audio::resolve_audio_upload_limit_bytes;
 use crate::api::openai::audio::speech::{prepare_speech, run_prepared_speech, SpeechRequest};
 use crate::api::openai::audio::transcriptions::{self, BatchAudio};
 use crate::api::openai::service_tier::ServiceTier;
+use crate::api::request_context::{background_principal, commit_usage, UsageCell};
 use crate::api::saved_voices::VoiceScope;
 use crate::error::{store_api_error, ApiError};
 use crate::file_store::{FilePurpose, FileSpool};
 use crate::speech_outcomes::SpeechMode;
 use crate::state::AppState;
 
-/// The server's line runner.
+/// The server's line runner. What a line used is committed to the quota
+/// hook, once, for the principal that created the batch; a line the server
+/// had no capacity for used nothing and runs again.
 pub(crate) fn audio_line_runner(state: AppState) -> LineRunner {
     Arc::new(move |job| {
         let state = state.clone();
         Box::pin(async move {
+            let usage = UsageCell::detached();
             let result = match job.endpoint {
-                BatchEndpoint::Speech => speech_line(&state, &job).await,
-                BatchEndpoint::Transcriptions => transcription_line(&state, &job, false).await,
-                BatchEndpoint::Translations => transcription_line(&state, &job, true).await,
+                BatchEndpoint::Speech => speech_line(&state, &job, &usage).await,
+                BatchEndpoint::Transcriptions => {
+                    transcription_line(&state, &job, false, &usage).await
+                }
+                BatchEndpoint::Translations => transcription_line(&state, &job, true, &usage).await,
             };
+            if let Some(usage) = usage.take() {
+                commit_usage(
+                    &state.enterprise_hooks.quotas,
+                    job.principal.clone().unwrap_or_else(background_principal),
+                    &job.request_id,
+                    &usage,
+                );
+            }
             match result {
                 Ok(body) => LineOutcome {
                     status_code: 200,
@@ -54,7 +68,11 @@ fn batch_tier() -> ServiceTier {
 
 /// A `/v1/audio/speech` line. The audio becomes a `batch_output` file named
 /// after the line, and the response body points at it.
-async fn speech_line(state: &AppState, job: &LineJob) -> Result<Value, ApiError> {
+async fn speech_line(
+    state: &AppState,
+    job: &LineJob,
+    usage: &UsageCell,
+) -> Result<Value, ApiError> {
     let request = SpeechRequest::deserialize(&job.body)
         .map_err(|err| ApiError::bad_request(format!("Invalid request body: {err}")))?;
     // The line speaks the voices of the tenant that made the batch.
@@ -69,7 +87,11 @@ async fn speech_line(state: &AppState, job: &LineJob) -> Result<Value, ApiError>
         Some(SpeechMode::BatchItem),
         batch_tier(),
     )
-    .await?;
+    .await?
+    .report_usage(
+        usage.clone(),
+        izwi_hooks::usage_keys::route_class::BATCH_LINE,
+    );
     let output = prepared.output().clone();
     let response = run_prepared_speech(state.clone(), prepared).await?;
     let audio = to_bytes(response.into_body(), usize::MAX)
@@ -103,6 +125,7 @@ async fn transcription_line(
     state: &AppState,
     job: &LineJob,
     translate: bool,
+    usage: &UsageCell,
 ) -> Result<Value, ApiError> {
     let request = transcriptions::parse_batch_body(&job.body)?;
     let audio = match request.audio()? {
@@ -111,7 +134,11 @@ async fn transcription_line(
     };
     let response = transcriptions::run_batch_line(
         state.clone(),
-        job.request_id.clone(),
+        transcriptions::TranscriptionCaller {
+            correlation_id: job.request_id.clone(),
+            usage: usage.clone(),
+            route_class: izwi_hooks::usage_keys::route_class::BATCH_LINE,
+        },
         request,
         audio,
         translate,

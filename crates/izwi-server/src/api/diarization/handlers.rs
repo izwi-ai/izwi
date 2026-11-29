@@ -15,7 +15,7 @@ use crate::api::audio_payload::{
     read_multipart_audio_base64_payload, read_multipart_audio_file_payload,
 };
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{InferenceUsage, RequestContext, UsageReporter};
 use crate::diarization_store::{
     CompleteDiarizationRecord, DiarizationProcessingStatus, DiarizationRecord,
     DiarizationRecordListCursor, DiarizationRecordSummary, DiarizationSegmentRecord,
@@ -270,7 +270,7 @@ pub async fn rerun_record(
         state.request_timeout_secs,
         placeholder.id.clone(),
         rerun_request,
-        Some(ctx.correlation_id),
+        ctx.usage_reporter(&state.enterprise_hooks),
     );
 
     Ok((StatusCode::ACCEPTED, Json(placeholder)).into_response())
@@ -340,7 +340,7 @@ pub async fn create_record(
         state.request_timeout_secs,
         placeholder.id.clone(),
         parsed,
-        Some(ctx.correlation_id),
+        ctx.usage_reporter(&state.enterprise_hooks),
     );
 
     Ok((StatusCode::ACCEPTED, Json(placeholder)).into_response())
@@ -379,7 +379,7 @@ pub async fn regenerate_summary(
         state.clone(),
         state.request_timeout_secs,
         &record,
-        Some(ctx.correlation_id),
+        ctx.usage_reporter(&state.enterprise_hooks),
     );
 
     Ok(Json(record))
@@ -552,13 +552,17 @@ struct GeneratedDiarizationArtifacts {
     utterances: Vec<DiarizationUtteranceRecord>,
 }
 
+/// Diarize a pending record in the background. What it used is committed
+/// to the quota hook for `usage`'s principal, the caller that asked for it,
+/// once the record is complete.
 fn spawn_diarization_processing_task(
     state: AppState,
     request_timeout_secs: u64,
     record_id: String,
     parsed: ParsedDiarizationCreateRequest,
-    correlation_id: Option<String>,
+    usage: UsageReporter,
 ) {
+    let correlation_id = Some(usage.correlation_id().to_string());
     // The job outlives its request's span: carry the ids into its own logs.
     let span = diarization_job_span(&record_id, correlation_id.as_deref());
     let task = async move {
@@ -663,11 +667,19 @@ fn spawn_diarization_processing_task(
                     .await
                 {
                     Ok(Some(record)) => {
+                        usage.commit(
+                            &InferenceUsage::untokenized(
+                                izwi_hooks::usage_keys::route_class::DIARIZATION,
+                                resolve_diarization_model_variant(record.model_id.as_deref())
+                                    .dir_name(),
+                            )
+                            .with_audio_input(record.duration_secs.unwrap_or_default()),
+                        );
                         maybe_spawn_summary_generation(
                             state.clone(),
                             request_timeout_secs,
                             &record,
-                            correlation_id,
+                            usage,
                         );
                     }
                     Ok(None) => {}
@@ -924,11 +936,12 @@ fn initial_summary_state(
     }
 }
 
+/// Summarize `record` when it asked for a summary, for `usage`'s principal.
 fn maybe_spawn_summary_generation(
     state: AppState,
     summary_timeout_secs: u64,
     record: &DiarizationRecord,
-    correlation_id: Option<String>,
+    usage: UsageReporter,
 ) {
     if record.summary_status != DiarizationSummaryStatus::Pending {
         return;
@@ -943,7 +956,7 @@ fn maybe_spawn_summary_generation(
             .summary_model_id
             .clone()
             .unwrap_or_else(|| summary_model_id(record.llm_model_id.as_deref())),
-        correlation_id,
+        usage,
     );
 }
 
@@ -978,7 +991,7 @@ fn spawn_summary_generation_task(
     record_id: String,
     transcript: String,
     model_id: String,
-    correlation_id: Option<String>,
+    usage: UsageReporter,
 ) {
     let diarization_store = state.diarization_store.clone();
     let variant = match resolve_diarization_llm_variant(Some(&model_id)) {
@@ -1002,8 +1015,9 @@ fn spawn_summary_generation_task(
         kind: SummaryKind::DiarizedTranscript,
         variant,
         transcript,
-        correlation_id,
+        correlation_id: Some(usage.correlation_id().to_string()),
         timeout_secs: summary_timeout_secs,
+        usage: Some(usage),
     };
     spawn_summary_generation(state, job, move |result| async move {
         let summary_update = match result {
@@ -1687,7 +1701,11 @@ mod tests {
                     30,
                     record.id.clone(),
                     parsed,
-                    None,
+                    UsageReporter::new(
+                        &state.enterprise_hooks,
+                        izwi_hooks::Principal::local_anonymous(),
+                        "diarization-test",
+                    ),
                 );
                 for _ in 0..500 {
                     let current = state

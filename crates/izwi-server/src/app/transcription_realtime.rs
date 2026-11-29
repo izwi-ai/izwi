@@ -451,7 +451,7 @@ pub async fn handle_socket(
 
         match message {
             Message::Text(text) => {
-                if handle_text_message(&out_tx, &worker_tx, text.as_str()) {
+                if handle_text_message(&out_tx, &worker_tx, &audit, text.as_str()) {
                     break SocketEnd::Completed("session_stopped");
                 }
             }
@@ -514,6 +514,7 @@ pub async fn handle_socket(
 fn handle_text_message(
     out_tx: &OutboundTx,
     worker_tx: &mpsc::Sender<WorkerCommand>,
+    audit: &WebSocketSession,
     text: &str,
 ) -> bool {
     let event: ClientEvent = match serde_json::from_str(text) {
@@ -549,6 +550,15 @@ fn handle_text_message(
                     return false;
                 }
             };
+            // The session is metered as a whole, as the model it runs: the
+            // audio it was sent is committed to the quota hook when it ends.
+            audit.meter(
+                izwi_hooks::usage_keys::route_class::REALTIME_TRANSCRIPTION,
+                izwi_core::resolve_asr_model_variant(
+                    model_id.as_deref().filter(|value| !value.trim().is_empty()),
+                )
+                .dir_name(),
+            );
             if !send_worker_command(
                 worker_tx,
                 WorkerCommand::SessionStart {

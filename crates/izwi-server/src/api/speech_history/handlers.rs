@@ -22,7 +22,9 @@ use crate::api::idempotency::{
     replay_record_id, reservation_lost, DurableIdempotencyStart, DURABLE_IDEMPOTENCY_RETENTION_MS,
 };
 use crate::api::pagination::{encode_cursor, CursorPagination, CursorPaginationQuery};
-use crate::api::request_context::RequestContext;
+use crate::api::request_context::{
+    background_principal, InferenceUsage, RequestContext, UsageReporter,
+};
 use crate::api::saved_voices::resolve_saved_voice_reference;
 use crate::api::tts_long_form::{
     expand_generation_requests_for_long_form, generate_long_form_tts, SegmentVoiceAnchor,
@@ -1148,6 +1150,11 @@ async fn create_record(
         None,
     )
     .await?;
+    commit_speech_record_usage(
+        &ctx.usage_reporter(&state.enterprise_hooks),
+        izwi_hooks::usage_keys::route_class::TTS_JOB,
+        &record,
+    );
 
     let mut response = Json(record).into_response();
     if let Some(stop_reason) = stop_reason {
@@ -1868,7 +1875,12 @@ async fn execute_batch_tts_stage(
             .await;
     }
 
-    let (_record, output_artifact, _) = match synthesize_record_internal(
+    let usage = UsageReporter::new(
+        &state.enterprise_hooks,
+        background_principal(),
+        ctx.correlation_id.clone(),
+    );
+    let (record, output_artifact, _) = match synthesize_record_internal(
         state,
         &ctx,
         request.request,
@@ -1936,10 +1948,45 @@ async fn execute_batch_tts_stage(
         }
     };
 
+    commit_speech_record_usage(
+        &usage,
+        izwi_hooks::usage_keys::route_class::TTS_JOB,
+        &record,
+    );
     let output_artifact = output_artifact
         .ok_or_else(|| anyhow::anyhow!("TTS stage did not publish its primary audio"))?;
 
     StageExecutionOutcome::try_new(vec![output_artifact.id])
+}
+
+/// Commit what a completed speech history record used to the quota hook,
+/// for `usage`'s principal: the characters it spoke, the audio it produced
+/// and its output tokens.
+pub(crate) fn commit_speech_record_usage(
+    usage: &UsageReporter,
+    route_class: &'static str,
+    record: &SpeechHistoryRecord,
+) {
+    let model = record
+        .model_id
+        .as_deref()
+        .map(|model| {
+            parse_tts_model_variant(model)
+                .map(|variant| variant.dir_name().to_string())
+                .unwrap_or_else(|_| model.to_string())
+        })
+        .unwrap_or_default();
+    let mut committed = InferenceUsage::tokens(
+        route_class,
+        model,
+        0,
+        record.tokens_generated.unwrap_or(0) as u64,
+    )
+    .with_characters_of(&record.input_text);
+    if let Some(seconds) = record.audio_duration_secs {
+        committed = committed.with_audio_output(seconds);
+    }
+    usage.commit(&committed);
 }
 
 fn runtime_projection_attempt(
@@ -2425,6 +2472,7 @@ async fn stream_record_creation(
 ) -> Result<Response, ApiError> {
     let stream_entry_started = std::time::Instant::now();
     let tenant_key = ctx.tenant_key();
+    let usage = ctx.usage_reporter(&state.enterprise_hooks);
     let mut generation_request = build_generation_request(
         req.clone(),
         ctx.correlation_id,
@@ -2896,6 +2944,11 @@ async fn stream_record_creation(
 
                     match record_result {
                         Ok(Some(record)) => {
+                            commit_speech_record_usage(
+                                &usage,
+                                izwi_hooks::usage_keys::route_class::TTS_JOB,
+                                &record,
+                            );
                             let _ = send_stream_event(
                                 &event_tx,
                                 SpeechStreamEvent {

@@ -887,6 +887,10 @@ struct VoiceTurnModelIds {
 struct ConnectionState {
     /// The tenant whose records the socket keeps: the caller that opened it.
     scope: TenantScope,
+    /// The socket's session, metered as a whole: the model its input
+    /// stream runs is named here, and the audio it carried is committed to
+    /// the quota hook when it closes.
+    meter: Option<WebSocketSession>,
     system_prompt: String,
     voice_profile_id: Option<String>,
     voice_session_id: Option<String>,
@@ -937,6 +941,7 @@ impl ConnectionState {
     fn new(scope: TenantScope) -> Self {
         Self {
             scope,
+            meter: None,
             system_prompt: DEFAULT_VOICE_AGENT_SYSTEM_PROMPT.to_string(),
             voice_profile_id: None,
             voice_session_id: None,
@@ -1265,6 +1270,7 @@ pub async fn handle_socket(
     let writer = spawn_writer(ws_tx, out_tx.mailbox.clone(), 1013);
 
     let mut conn = ConnectionState::new(scope);
+    conn.meter = Some(audit.clone());
     send_json(
         &out_tx,
         json!({
@@ -1616,6 +1622,19 @@ async fn handle_text_message(
             }
 
             let warm_models = turn_config_models(&turn_config)?;
+            // The session is metered as the model that answers: the chat
+            // model, or the unified model.
+            if let Some(meter) = &conn.meter {
+                if let Some((_, _, variant)) = warm_models
+                    .iter()
+                    .find(|(stage, _, _)| matches!(*stage, "text" | "s2s"))
+                {
+                    meter.meter(
+                        izwi_hooks::usage_keys::route_class::VOICE_AGENT,
+                        variant.dir_name(),
+                    );
+                }
+            }
             conn.model_leases = SessionModelLeases::default();
             conn.turn_config = Some(turn_config);
             conn.streaming_input = Some(StreamingInputState::new(StreamingInputConfig {

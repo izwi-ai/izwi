@@ -12,6 +12,7 @@ use tokio::sync::watch;
 
 use super::items::ItemStore;
 use super::respond::{lock_items, Outbound};
+use crate::api::request_context::{InferenceUsage, UsageReporter};
 use crate::app::voice_realtime::{model_load_error, with_stage_permit};
 use crate::state::AppState;
 use izwi_core::SessionModelLeases;
@@ -20,6 +21,8 @@ use izwi_core::SessionModelLeases;
 pub(crate) struct Transcription {
     pub(crate) state: AppState,
     pub(crate) correlation_id: String,
+    /// Commits what the transcription used for the session's caller.
+    pub(crate) usage: UsageReporter,
     pub(crate) out: Outbound,
     pub(crate) items: Arc<Mutex<ItemStore>>,
     pub(crate) model_leases: SessionModelLeases,
@@ -109,6 +112,13 @@ impl Transcription {
     /// client asked for transcription events, and whoever waits for it
     /// (the reply) goes on.
     pub(crate) fn complete(self, text: &str, duration_secs: f32) {
+        self.usage.commit(
+            &InferenceUsage::untokenized(
+                izwi_hooks::usage_keys::route_class::REALTIME_TRANSCRIPTION,
+                izwi_core::resolve_asr_model_variant(Some(&self.model_id)).dir_name(),
+            )
+            .with_audio_input(f64::from(duration_secs)),
+        );
         let text = text.trim();
         if let Some(item) = lock_items(&self.items).get_mut(&self.item_id) {
             item.set_transcript(text);

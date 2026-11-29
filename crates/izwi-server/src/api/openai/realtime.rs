@@ -124,20 +124,14 @@ async fn ws_upgrade(
     // saved voices.
     let actor = crate::enterprise_actions::Actor::of(&ctx);
     let voices = VoiceScope::of(&ctx);
-    let correlation_id = ctx.correlation_id;
+    // Each response and transcription commits what it used for the caller.
+    let usage = ctx.usage_reporter(&state.enterprise_hooks);
     // The session counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
     let mut response = ws.on_upgrade(move |socket| async move {
         let _speech_connection = speech_connection;
         actor
-            .scope(handle_socket(
-                socket,
-                state,
-                correlation_id,
-                spec,
-                voices,
-                audit,
-            ))
+            .scope(handle_socket(socket, state, usage, spec, voices, audit))
             .await
     });
     if let Ok(value) = axum::http::HeaderValue::from_str(&profile_header) {
@@ -182,20 +176,14 @@ async fn media_stream_upgrade(
     let audit = ctx.websocket_session();
     let actor = crate::enterprise_actions::Actor::of(&ctx);
     let voices = VoiceScope::of(&ctx);
-    let correlation_id = ctx.correlation_id;
+    let usage = ctx.usage_reporter(&state.enterprise_hooks);
     // The call counts against the speech quota for as long as it is open.
     let speech_connection = ctx.speech_connection;
     ws.on_upgrade(move |socket| async move {
         let _speech_connection = speech_connection;
         actor
             .scope(media_stream::handle_socket(
-                socket,
-                state,
-                correlation_id,
-                params,
-                bound,
-                voices,
-                audit,
+                socket, state, usage, params, bound, voices, audit,
             ))
             .await
     })

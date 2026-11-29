@@ -2,7 +2,7 @@
 
 use axum::{
     body::Body,
-    extract::{Multipart, Request, State},
+    extract::{Extension, Multipart, Request, State},
     http::{header, StatusCode},
     response::Response,
     Json, RequestExt,
@@ -16,10 +16,11 @@ use crate::api::audio_payload::{
     decode_base64_audio_payload, inspect_audio_payload_canonical_with_diagnostics,
     read_multipart_audio_base64_payload, read_multipart_audio_file_payload, AudioPayload,
 };
+use crate::api::request_context::{InferenceUsage, RequestContext};
 use crate::api::speech_text_upload::multipart_upload_api_error;
 use crate::error::{core_api_error, ApiError};
 use crate::state::AppState;
-use izwi_core::{AlignmentSource, WindowedAlignment, WorkloadClass};
+use izwi_core::{AlignmentSource, ModelVariant, WindowedAlignment, WorkloadClass};
 
 #[derive(Debug, Default)]
 struct AlignmentRequest {
@@ -89,6 +90,7 @@ pub struct VerboseAlignmentResponse {
 
 pub async fn align(
     State(state): State<AppState>,
+    Extension(ctx): Extension<RequestContext>,
     req: Request,
 ) -> Result<Response<Body>, ApiError> {
     let mut req = parse_alignment_request(req).await?;
@@ -136,6 +138,13 @@ pub async fn align(
         warnings,
         windows,
     } = alignment_outcome(alignment).map_err(core_api_error)?;
+    ctx.usage().record(
+        InferenceUsage::untokenized(
+            izwi_hooks::usage_keys::route_class::ALIGN,
+            aligner_model(req.model.as_deref()).dir_name(),
+        )
+        .with_audio_input(duration as f64),
+    );
 
     match response_format.as_str() {
         "json" => json_response(&AlignmentResponse {
@@ -161,6 +170,13 @@ pub async fn align(
             .unwrap()),
         _ => unreachable!("response format validated above"),
     }
+}
+
+/// The aligner a request ran: the one it named, else the default.
+fn aligner_model(model: Option<&str>) -> ModelVariant {
+    model
+        .and_then(|model| izwi_core::parse_model_variant(model).ok())
+        .unwrap_or(ModelVariant::Qwen3ForcedAligner06B)
 }
 
 fn json_response<T: Serialize>(body: &T) -> Result<Response<Body>, ApiError> {

@@ -7,8 +7,10 @@ use izwi_core::{parse_tts_model_variant, ModelStatus};
 use tracing::{info, warn};
 
 use super::handlers::{release_studio_audio, validate_project_voice_state};
-use crate::api::request_context::RequestContext;
-use crate::api::speech_history::{synthesize_record, CreateSpeechHistoryRecordRequest};
+use crate::api::request_context::{background_principal, RequestContext, UsageReporter};
+use crate::api::speech_history::{
+    commit_speech_record_usage, synthesize_record, CreateSpeechHistoryRecordRequest,
+};
 use crate::speech_history_store::SpeechRouteKind;
 use crate::state::AppState;
 use crate::studio_project_store::{segment_render_input, ReleasedStudioAudio, StudioRenderClaim};
@@ -183,6 +185,15 @@ async fn render_segment(state: &AppState, claim: &StudioRenderClaim) -> Result<(
     let record = synthesize_record(state, &ctx, &scope, request, SpeechRouteKind::Studio)
         .await
         .map_err(|err| RenderFailure::Paragraph(err.message))?;
+    commit_speech_record_usage(
+        &UsageReporter::new(
+            &state.enterprise_hooks,
+            background_principal(),
+            ctx.correlation_id.clone(),
+        ),
+        izwi_hooks::usage_keys::route_class::STUDIO_RENDER,
+        &record,
+    );
 
     match state
         .studio_store
