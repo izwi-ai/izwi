@@ -982,6 +982,7 @@ impl Session {
             state: self.state.clone(),
             correlation_id: self.correlation_id.clone(),
             usage: self.usage.clone(),
+            tenant_key: self.voices.own.key(),
             out: self.out.clone(),
             items: self.items.clone(),
             model_leases: self.model_leases.clone(),

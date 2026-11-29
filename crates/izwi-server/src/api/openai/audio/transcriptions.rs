@@ -300,6 +300,9 @@ impl TimestampGranularityRequest {
 /// the model has heard the audio.
 pub(crate) struct TranscriptionCaller {
     pub(crate) correlation_id: String,
+    /// The tenant the engine schedules the work for, so one tenant's
+    /// transcriptions queue fairly against another's.
+    pub(crate) tenant_key: Option<[u8; 32]>,
     pub(crate) usage: UsageCell,
     pub(crate) route_class: &'static str,
     /// The caller the quota hook is asked about before the model runs;
@@ -311,6 +314,7 @@ impl TranscriptionCaller {
     /// The caller of an HTTP request, reporting to the request's cell.
     fn of(state: &AppState, ctx: RequestContext, route_class: &'static str) -> Self {
         Self {
+            tenant_key: ctx.tenant_key(),
             usage: ctx.usage(),
             quota: Some(ctx.usage_reporter(&state.enterprise_hooks)),
             correlation_id: ctx.correlation_id,
@@ -503,6 +507,8 @@ async fn transcribe(
     let permit = state
         .admit_request(service_tier.workload_class(WorkloadClass::Interactive))
         .await?;
+    let mut runtime_context = permit.runtime_context();
+    runtime_context.tenant_key = caller.tenant_key;
     let started = Instant::now();
     // A model that emits word timestamps itself (Granite Speech Plus) runs
     // its timestamp task and returns `timestamp_words`; any other model's
@@ -517,7 +523,7 @@ async fn transcribe(
             task,
             req.max_tokens,
             Some(&correlation_id),
-            permit.runtime_context(),
+            runtime_context,
             timestamp_request.any(),
         )
         .await
@@ -842,6 +848,8 @@ async fn transcriptions_stream(
     let (event_tx, mut event_rx) = mpsc::channel::<String>(TRANSCRIPTION_STREAM_CAPACITY);
     let engine = state.runtime.clone();
 
+    let mut runtime_context = permit.runtime_context();
+    runtime_context.tenant_key = caller.tenant_key;
     tokio::spawn(async move {
         let delta_tx = event_tx.clone();
         let pending = Arc::new(PendingTranscriptText::default());
@@ -854,7 +862,7 @@ async fn transcriptions_stream(
             task,
             max_tokens,
             Some(correlation_id.as_str()),
-            permit.runtime_context(),
+            runtime_context,
             move |delta| delta_pending.push(&delta_tx, delta),
         );
         // Reported before the terminal event goes out, so it is in the

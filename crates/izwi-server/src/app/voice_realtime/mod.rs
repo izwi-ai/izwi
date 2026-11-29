@@ -1946,6 +1946,7 @@ async fn handle_binary_message(
                 task: spawn_early_transcript(
                     state,
                     correlation_id,
+                    conn.scope.key(),
                     &conn.model_leases,
                     config,
                     early.wav_bytes,
@@ -2009,6 +2010,7 @@ struct EarlyTranscript {
 fn spawn_early_transcript(
     state: &AppState,
     correlation_id: &str,
+    tenant_key: Option<[u8; 32]>,
     model_leases: &SessionModelLeases,
     config: &ModularVoiceTurnConfig,
     wav_bytes: Vec<u8>,
@@ -2018,7 +2020,8 @@ fn spawn_early_transcript(
     let correlation_id = correlation_id.to_string();
     let (asr_model_id, asr_language) = (config.asr_model_id.clone(), config.asr_language.clone());
     AbortOnDropTask::new(tokio::spawn(async move {
-        let transcript = with_stage_permit(&state, async |runtime_context| {
+        let transcript = with_stage_permit(&state, async |mut runtime_context| {
+            runtime_context.tenant_key = tenant_key;
             model_leases
                 .hold(
                     &state.runtime,
@@ -2083,6 +2086,8 @@ fn spawn_turn_task(
             early_transcript,
             paused_reply,
         } = context;
+        // The turn's caller's tenant, which the engine schedules its ASR for.
+        let asr_tenant_key = scope.key();
         let records = RecordScope::Tenant(scope.clone());
         let timeout_secs = state.request_timeout_secs.max(1);
         let timeout = Duration::from_secs(timeout_secs);
@@ -2152,7 +2157,8 @@ fn spawn_turn_task(
                             transcript
                         }
                         None => {
-                            with_stage_permit(&state, async |runtime_context| {
+                            with_stage_permit(&state, async |mut runtime_context| {
+                                runtime_context.tenant_key = asr_tenant_key;
                                 model_leases
                                     .hold(
                                         &state.runtime,

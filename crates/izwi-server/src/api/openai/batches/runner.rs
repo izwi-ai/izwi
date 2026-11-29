@@ -136,6 +136,7 @@ async fn transcription_line(
         state.clone(),
         transcriptions::TranscriptionCaller {
             correlation_id: job.request_id.clone(),
+            tenant_key: job.tenant.scheduling_key(),
             usage: usage.clone(),
             route_class: izwi_hooks::usage_keys::route_class::BATCH_LINE,
             quota: None,

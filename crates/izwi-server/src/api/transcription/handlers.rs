@@ -653,6 +653,7 @@ async fn create_record_for_mode(
             placeholder,
             ctx.correlation_id,
             ctx.principal,
+            owner.key(),
         )
         .await;
     }
@@ -690,6 +691,7 @@ async fn create_record_stream(
     placeholder: TranscriptionRecord,
     correlation_id: String,
     principal: Principal,
+    tenant_key: Option<[u8; 32]>,
 ) -> Result<Response, ApiError> {
     const TRANSCRIPTION_EVENT_CAPACITY: usize = 64;
     let (event_tx, mut event_rx) = mpsc::channel::<String>(TRANSCRIPTION_EVENT_CAPACITY);
@@ -707,6 +709,7 @@ async fn create_record_stream(
         parsed,
         Some(correlation_id),
         principal,
+        tenant_key,
         WorkloadClass::Streaming,
         Some(event_tx),
     );
@@ -1031,6 +1034,7 @@ async fn execute_batch_asr_stage(
         parsed,
         claimed.job.correlation_id.clone(),
         principal,
+        owner.key(),
         WorkloadClass::Batch,
         None,
         Some(canonical_audio),
@@ -1244,6 +1248,7 @@ fn spawn_transcription_processing_task(
     parsed: ParsedTranscriptionCreateRequest,
     correlation_id: Option<String>,
     principal: Principal,
+    tenant_key: Option<[u8; 32]>,
     workload_class: WorkloadClass,
     event_tx: Option<mpsc::Sender<String>>,
 ) {
@@ -1256,6 +1261,7 @@ fn spawn_transcription_processing_task(
             parsed,
             correlation_id,
             principal,
+            tenant_key,
             workload_class,
             event_tx.clone(),
             None,
@@ -1289,6 +1295,7 @@ async fn process_transcription_record(
     parsed: ParsedTranscriptionCreateRequest,
     correlation_id: Option<String>,
     principal: Principal,
+    tenant_key: Option<[u8; 32]>,
     workload_class: WorkloadClass,
     event_tx: Option<mpsc::Sender<String>>,
     audio_override: Option<Vec<u8>>,
@@ -1309,6 +1316,7 @@ async fn process_transcription_record(
         parsed,
         correlation_id,
         principal,
+        tenant_key,
         workload_class,
         event_tx,
         audio_override,
@@ -1357,6 +1365,7 @@ async fn process_transcription_record_inner(
     parsed: ParsedTranscriptionCreateRequest,
     correlation_id: Option<String>,
     principal: Principal,
+    tenant_key: Option<[u8; 32]>,
     workload_class: WorkloadClass,
     event_tx: Option<mpsc::Sender<String>>,
     audio_override: Option<Vec<u8>>,
@@ -1387,7 +1396,10 @@ async fn process_transcription_record_inner(
         .acquire_owned_workload_permit(workload_class)
         .await
         .map_err(|_| ApiError::internal("Server is shutting down"))?;
-    let runtime_context = permit.runtime_context();
+    // The record owner's tenant: one tenant's jobs queue fairly against
+    // another's in the engine.
+    let mut runtime_context = permit.runtime_context();
+    runtime_context.tenant_key = tenant_key;
 
     match projection_attempt {
         Some(projection_attempt) => transcription_store

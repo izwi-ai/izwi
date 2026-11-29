@@ -263,6 +263,8 @@ struct RealtimeInferenceDiagnostics {
 }
 
 struct RealtimeSessionState {
+    /// The caller's tenant, which the engine schedules inference for.
+    tenant_key: Option<[u8; 32]>,
     started: bool,
     model_id: Option<String>,
     language: Option<String>,
@@ -292,6 +294,7 @@ struct RealtimeSessionState {
 impl Default for RealtimeSessionState {
     fn default() -> Self {
         Self {
+            tenant_key: None,
             started: false,
             model_id: None,
             language: None,
@@ -425,6 +428,7 @@ pub async fn handle_socket(
     let worker = tokio::spawn(run_worker(
         state.clone(),
         correlation_id.clone(),
+        izwi_hooks::TenantScope::for_principal(usage.principal()).key(),
         out_tx.clone(),
         worker_rx,
     ));
@@ -638,10 +642,14 @@ fn handle_text_message(
 async fn run_worker(
     state: AppState,
     correlation_id: String,
+    tenant_key: Option<[u8; 32]>,
     out_tx: OutboundTx,
     mut worker_rx: mpsc::Receiver<WorkerCommand>,
 ) {
-    let mut session = RealtimeSessionState::default();
+    let mut session = RealtimeSessionState {
+        tenant_key,
+        ..RealtimeSessionState::default()
+    };
     let mut ticker = tokio::time::interval(Duration::from_millis(120));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // A command taken off the queue while coalescing audio, handled next.
@@ -1572,6 +1580,7 @@ fn maybe_schedule_inference(
 
     let model_id = session.model_id.clone();
     let language = session.language.clone();
+    let tenant_key = session.tenant_key;
     let correlation_id = correlation_id.to_string();
     let state = state.clone();
 
@@ -1580,6 +1589,7 @@ fn maybe_schedule_inference(
         let result = run_inference(
             state,
             correlation_id,
+            tenant_key,
             inference_samples,
             sample_rate,
             model_id,
@@ -1677,6 +1687,7 @@ fn handle_inference_result(
 async fn run_inference(
     state: AppState,
     correlation_id: String,
+    tenant_key: Option<[u8; 32]>,
     samples_i16: Vec<i16>,
     sample_rate: u32,
     model_id: Option<String>,
@@ -1686,6 +1697,8 @@ async fn run_inference(
 
     let permit = state.acquire_workload_permit(WorkloadClass::Realtime).await;
     let queue_wait_ms = permit.wait_ms();
+    let mut runtime_context = permit.runtime_context();
+    runtime_context.tenant_key = tenant_key;
     let output = state
         .runtime
         .asr_transcribe_bytes_with_runtime_context(
@@ -1695,7 +1708,7 @@ async fn run_inference(
             None,
             None,
             Some(correlation_id.as_str()),
-            permit.runtime_context(),
+            runtime_context,
         )
         .await
         .map_err(|err| err.to_string())?;

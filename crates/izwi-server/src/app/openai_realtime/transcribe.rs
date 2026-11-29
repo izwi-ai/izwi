@@ -23,6 +23,8 @@ pub(crate) struct Transcription {
     pub(crate) correlation_id: String,
     /// Commits what the transcription used for the session's caller.
     pub(crate) usage: UsageReporter,
+    /// The session caller's tenant, which the engine schedules it for.
+    pub(crate) tenant_key: Option<[u8; 32]>,
     pub(crate) out: Outbound,
     pub(crate) items: Arc<Mutex<ItemStore>>,
     pub(crate) model_leases: SessionModelLeases,
@@ -57,7 +59,9 @@ impl Transcription {
         let delta_out = self.out.clone();
         let delta_item = self.item_id.clone();
         let emit_deltas = self.emit && self.emit_deltas;
-        let result = with_stage_permit(&self.state, async |runtime_context| {
+        let tenant_key = self.tenant_key;
+        let result = with_stage_permit(&self.state, async |mut runtime_context| {
+            runtime_context.tenant_key = tenant_key;
             self.model_leases
                 .hold(&self.state.runtime, variant)
                 .await
