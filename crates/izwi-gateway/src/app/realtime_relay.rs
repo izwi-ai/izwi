@@ -12,7 +12,9 @@
 //! error event before the socket closes. Reconnection is always a new
 //! session; nothing is resumed.
 
-use crate::api::request_context::{principal_namespace, RequestContext};
+use crate::api::request_context::{
+    principal_namespace, InferenceUsage, RequestContext, UsageReporter,
+};
 use crate::gateway::GatewayState;
 use crate::worker_registry::{BackendPolicy, WorkerRegistry, WorkerSelectionRequest};
 use axum::{
@@ -75,6 +77,66 @@ pub struct RealtimeRelayConfig {
     pub max_sessions: usize,
     /// End-to-end session budget minted into every worker admit.
     pub session_budget: Duration,
+}
+
+/// What a relayed session used, committed to the quota hook for its caller
+/// when the relay ends, however it ends: how long the worker ran it, and
+/// the audio the client sent when the gateway counts it. The gateway
+/// commits only sessions it runs on its workers; a session it relays to an
+/// izwi-server is committed by that server.
+pub(crate) struct RelayUsage {
+    reporter: UsageReporter,
+    route_class: &'static str,
+    model: String,
+    started: Instant,
+    audio_in_seconds: Option<f64>,
+}
+
+impl RelayUsage {
+    /// Start metering once a worker has accepted the session.
+    pub(crate) fn start(
+        state: &GatewayState,
+        context: &RequestContext,
+        route_class: &'static str,
+        model: &str,
+    ) -> Self {
+        Self {
+            reporter: context.usage_reporter(&state.enterprise_hooks),
+            route_class,
+            model: model.to_string(),
+            started: Instant::now(),
+            audio_in_seconds: None,
+        }
+    }
+
+    /// Audio the client sent and the worker was given: `samples` mono
+    /// samples at `sample_rate`.
+    pub(crate) fn audio_in(&mut self, samples: usize, sample_rate: u32) {
+        if sample_rate == 0 {
+            return;
+        }
+        let seconds = samples as f64 / f64::from(sample_rate);
+        self.audio_in_seconds = Some(self.audio_in_seconds.unwrap_or(0.0) + seconds);
+    }
+}
+
+impl Drop for RelayUsage {
+    fn drop(&mut self) {
+        let mut usage = InferenceUsage::untokenized(self.route_class, self.model.clone())
+            .with_duration(self.started.elapsed());
+        if let Some(seconds) = self.audio_in_seconds {
+            usage = usage.with_audio_input(seconds);
+        }
+        self.reporter.commit(&usage);
+    }
+}
+
+/// The route class of a relayed session of `task`.
+fn relay_route_class(task: TaskKind) -> &'static str {
+    match task {
+        TaskKind::TextToSpeech => izwi_hooks::usage_keys::route_class::SPEECH_STREAM,
+        _ => izwi_hooks::usage_keys::route_class::REALTIME_TRANSCRIPTION,
+    }
 }
 
 /// The resolved worker pool for one relayed session, keyed by the admit's
@@ -490,6 +552,14 @@ async fn run_relay_session(
         .await;
         return;
     }
+    // The worker runs the session from here; when the relay ends its
+    // duration is committed for the caller.
+    let _usage = RelayUsage::start(
+        &state,
+        &context,
+        relay_route_class(stage.task),
+        relay.config().public_model.as_str(),
+    );
     relay.sessions().remove(&requested.session_id);
     let _ = relay.sessions().insert(
         requested.session_id.clone(),

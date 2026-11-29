@@ -12,9 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use izwi_hooks::{
-    EnterpriseAction, EnterpriseHooks, HookMetadata, QuotaRequest, ResourceDescriptor,
-};
+use izwi_hooks::{usage_keys, EnterpriseHooks, ResourceDescriptor};
 use izwi_model_catalog::ChatGeneration;
 use izwi_prometheus::{buckets, CounterFamily, HistogramFamily};
 use serde::Serialize;
@@ -31,7 +29,8 @@ use tracing::{field, info, info_span, warn, Span};
 use crate::api::openai::compat::OpenAiCompatibilityProfile;
 use crate::api::request_context::RequestContext;
 use crate::api::request_context::{
-    attach_gateway_request_context, attach_gateway_request_id, RequestTrace,
+    attach_gateway_request_context, attach_gateway_request_id, commit_usage, InferenceCheck,
+    InferenceUsage, RequestTrace, UsageOutcome,
 };
 use crate::app::chat::{ChatBackend, ChatExecutionRequest, ChatStreamEvent, ChatStreamObserver};
 use crate::app::remote_chat_dispatch::RemoteChatDispatcher;
@@ -352,13 +351,15 @@ impl GatewayState {
                 "Gateway quota service unavailable",
             ));
         }
-        let quota_request = QuotaRequest {
-            principal: Some(context.principal.clone()),
-            action: EnterpriseAction::Inference,
-            resource: ResourceDescriptor::http_route(CHAT_COMPLETIONS_RESOURCE),
-            estimated_units: Some(u64::from(estimated_units)),
-            metadata: HookMetadata::new(),
-        };
+        // The hook is told the model and route class with the usage keys;
+        // the resource stays the route the gateway admitted.
+        let mut quota_request = InferenceCheck::tokens(
+            usage_keys::route_class::CHAT,
+            request.variant.dir_name(),
+            Some(u64::from(estimated_units)),
+        )
+        .quota_request(&context.principal, &context.correlation_id);
+        quota_request.resource = ResourceDescriptor::http_route(CHAT_COMPLETIONS_RESOURCE);
         let evaluation = self.enterprise_hooks.quotas.evaluate(&quota_request);
         let decision = tokio::time::timeout(hook_budget, evaluation)
             .await
@@ -386,6 +387,8 @@ impl GatewayState {
             model: request.variant.dir_name(),
             estimated_units: u64::from(estimated_units),
             tokens,
+            deltas: 0,
+            committed: false,
         })
     }
 
@@ -441,7 +444,11 @@ impl GatewayState {
 }
 
 /// Settles one chat request's usage: the token reservation against what the
-/// worker reported, and the enterprise quota hook's usage commit.
+/// worker reported, and the enterprise quota hook's usage commit. It commits
+/// exactly once: the worker's token counts when the answer completes,
+/// `failed` when it fails, and `cancelled` when it is dropped first (the
+/// client went away), the latter two with the text deltas streamed so far
+/// as their output units.
 pub struct ChatUsageMeter {
     quotas: Arc<dyn izwi_hooks::QuotaLimiter>,
     principal: izwi_hooks::Principal,
@@ -449,6 +456,9 @@ pub struct ChatUsageMeter {
     model: &'static str,
     estimated_units: u64,
     tokens: Option<TokenReservation>,
+    /// Text deltas sent to the client so far.
+    deltas: u64,
+    committed: bool,
 }
 
 impl ChatUsageMeter {
@@ -459,32 +469,48 @@ impl ChatUsageMeter {
         }
     }
 
-    fn complete(self, generation: &ChatGeneration) {
+    /// A text delta reached the client.
+    fn delta(&mut self) {
+        self.deltas += 1;
+    }
+
+    fn complete(mut self, generation: &ChatGeneration) {
         let input_units = generation.prompt_tokens as u64;
         let output_units = generation.tokens_generated as u64;
-        if let Some(tokens) = self.tokens {
+        if let Some(tokens) = self.tokens.take() {
             tokens.settle(input_units.saturating_add(output_units));
         }
-        let usage = izwi_hooks::QuotaUsage {
-            principal: Some(self.principal),
-            action: EnterpriseAction::Inference,
-            resource: ResourceDescriptor::http_route(CHAT_COMPLETIONS_RESOURCE),
-            estimated_units: Some(self.estimated_units),
+        self.commit(input_units, output_units, UsageOutcome::Completed);
+    }
+
+    fn fail(mut self) {
+        self.commit(0, self.deltas, UsageOutcome::Failed);
+    }
+
+    fn commit(&mut self, input_units: u64, output_units: u64, outcome: UsageOutcome) {
+        if std::mem::replace(&mut self.committed, true) {
+            return;
+        }
+        let usage = InferenceUsage::tokens(
+            usage_keys::route_class::CHAT,
+            self.model,
             input_units,
             output_units,
-            metadata: HookMetadata::from([
-                ("correlation_id".to_string(), self.correlation_id),
-                ("model".to_string(), self.model.to_string()),
-            ]),
-        };
-        let quotas = self.quotas;
-        tokio::spawn(async move {
-            match tokio::time::timeout(MAX_GATEWAY_QUOTA_HOOK_TIME, quotas.commit(&usage)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => warn!("Enterprise gateway quota usage commit failed"),
-                Err(_) => warn!("Enterprise gateway quota usage commit timed out"),
-            }
-        });
+        )
+        .with_estimate(Some(self.estimated_units))
+        .with_outcome(outcome);
+        commit_usage(
+            &self.quotas,
+            self.principal.clone(),
+            &self.correlation_id,
+            &usage,
+        );
+    }
+}
+
+impl Drop for ChatUsageMeter {
+    fn drop(&mut self) {
+        self.commit(0, self.deltas, UsageOutcome::Cancelled);
     }
 }
 
@@ -532,6 +558,9 @@ pub struct GatewayChatStream {
 impl ChatStreamObserver for GatewayChatStream {
     fn record_delta(&mut self) {
         self.metrics.record_delta();
+        if let Some(usage) = self.usage.as_mut() {
+            usage.delta();
+        }
     }
 
     fn record_completion(&mut self, generation: &ChatGeneration) {
@@ -543,6 +572,9 @@ impl ChatStreamObserver for GatewayChatStream {
 
     fn record_failure(&mut self) {
         self.metrics.record_failure();
+        if let Some(usage) = self.usage.take() {
+            usage.fail();
+        }
     }
 }
 
@@ -572,9 +604,11 @@ impl ChatBackend for GatewayChat<'_> {
                 chat.record_tokens(model, generation);
                 self.usage.complete(generation);
             }
-            Err(_) => chat
-                .duration
-                .observe_duration(&[model, "false", "error"], elapsed),
+            Err(_) => {
+                chat.duration
+                    .observe_duration(&[model, "false", "error"], elapsed);
+                self.usage.fail();
+            }
         }
         generation
     }
@@ -604,6 +638,7 @@ impl ChatBackend for GatewayChat<'_> {
                     &[model, "true", "error"],
                     self.context.received_at().elapsed(),
                 );
+                self.usage.fail();
                 return Err(error);
             }
         };

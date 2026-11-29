@@ -41,7 +41,7 @@ use crate::app::realtime_protocol::{
 };
 use crate::app::realtime_relay::{
     attested_caller, close_client, realtime_selection_request, reject_client, GatewayRealtimeRelay,
-    RelayStage, SessionGuard, SessionRegistration, SessionRegistryError, WorkerSide,
+    RelayStage, RelayUsage, SessionGuard, SessionRegistration, SessionRegistryError, WorkerSide,
     REGISTRATION_TTL,
 };
 use crate::app::realtime_wire::{
@@ -313,6 +313,9 @@ pub async fn run_translate_session(
     // any path.
     let mut _session_guard: Option<SessionGuard> = None;
     let mut tenant_lease: Option<BoundTenantWorkLease> = None;
+    // From the worker's admission to the session's end: committed to the
+    // quota hook when it drops, with the audio the worker was given.
+    let mut usage: Option<RelayUsage> = None;
 
     // Phase one: negotiation and deferred admission. The worker is dialed by
     // the first accepted audio frame; everything before that is served
@@ -425,7 +428,15 @@ pub async fn run_translate_session(
                     )
                     .await
                     {
-                        Ok(dialed) => worker = Some(dialed),
+                        Ok(dialed) => {
+                            worker = Some(dialed);
+                            usage = Some(RelayUsage::start(
+                                &state,
+                                &context,
+                                izwi_hooks::usage_keys::route_class::REALTIME_TRANSCRIPTION,
+                                relay.config().public_model.as_str(),
+                            ));
+                        }
                         Err(rejection) => {
                             match rejection {
                                 WorkerRejection::Reject(status, message) => {
@@ -453,6 +464,9 @@ pub async fn run_translate_session(
                     .is_err()
                 {
                     break;
+                }
+                if let Some(usage) = usage.as_mut() {
+                    usage.audio_in(payload.len() / 2, sample_rate);
                 }
                 // Admission is complete: the pump continues in phase two.
                 break;
@@ -522,6 +536,9 @@ pub async fn run_translate_session(
                             .is_err()
                         {
                             break;
+                        }
+                        if let Some(usage) = usage.as_mut() {
+                            usage.audio_in(payload.len() / 2, sample_rate);
                         }
                     }
                     TranslateAction::Stop => {

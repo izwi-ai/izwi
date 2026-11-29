@@ -1042,7 +1042,9 @@ async fn realtime_relay_forwards_a_cancel_while_the_client_is_not_reading() {
 
     let model = ModelVariant::Qwen354BGguf;
     let alias = ModelAlias::new(model.dir_name()).expect("static model alias");
-    let (state, _chat_worker) = registry_gateway_state(model).await;
+    let (mut state, _chat_worker) = registry_gateway_state(model).await;
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    state.enterprise_hooks = recorder.hooks();
     // A long synthesis that outruns any socket buffer, and a worker that
     // queues frames rather than dropping a slow gateway, so only a cancel
     // can end the session early.
@@ -1153,6 +1155,19 @@ async fn realtime_relay_forwards_a_cancel_while_the_client_is_not_reading() {
         "the cancel must reach the worker while the client is not reading"
     );
     drop(ws);
+    // The session ran on a gateway worker, so the gateway commits it, once,
+    // when the relay ends.
+    let usage = recorder.quota_usage_where(|_| true).await;
+    assert_eq!(usage.metadata["route_class"], "speech_stream");
+    assert_eq!(usage.metadata["model"], model.dir_name());
+    let duration: u64 = usage.metadata["duration_ms"].parse().unwrap();
+    assert!(duration >= 3_000, "duration_ms {duration}");
+    assert_eq!(
+        usage.principal.as_ref().unwrap().tenant_id.as_deref(),
+        Some("test-tenant")
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(recorder.quota_usages().len(), 1);
     server.abort();
 }
 
@@ -2712,7 +2727,98 @@ async fn completed_chat_commits_its_usage_to_the_quota_hook() {
             usage.metadata.get("model").map(String::as_str),
             Some(ModelVariant::Qwen354BGguf.dir_name())
         );
+        assert_eq!(usage.metadata["route_class"], "chat");
+        assert_eq!(usage.metadata["outcome"], "completed");
+        assert_eq!(usage.metadata["units_kind"], "tokens");
+        assert!(!usage.metadata["correlation_id"].is_empty());
+        assert_eq!(
+            usage.resource.kind,
+            izwi_hooks::ResourceKind::InferenceRequest
+        );
+        assert_eq!(
+            usage.resource.model_id.as_deref(),
+            Some(ModelVariant::Qwen354BGguf.dir_name())
+        );
+        assert_eq!(usage.resource.tenant_id.as_deref(), Some("test-tenant"));
     }
+}
+
+/// A gateway on one worker running `script`, with the recording hooks.
+async fn recorded_gateway(
+    script: WorkerScript,
+) -> (Router, izwi_hooks::recording::RecordingHooks, TestWorker) {
+    let model = ModelVariant::Qwen354BGguf;
+    let worker_config = TestWorkerConfig {
+        public_model: ModelAlias::new(model.dir_name()).expect("static model alias"),
+        script,
+        cancellation_delay: Duration::from_millis(20),
+        ..TestWorkerConfig::default()
+    };
+    let credentials = worker_config.credentials.clone();
+    let worker = TestWorker::spawn(worker_config)
+        .await
+        .expect("test worker should bind");
+    let dispatcher = single_worker_dispatcher(model, &worker.endpoint(), credentials).await;
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    let state = GatewayState::new(dispatcher, recorder.hooks(), test_perimeter(), 2, 4);
+    state.lifecycle.mark_ready();
+    (
+        create_gateway_router(state, &GatewayServeConfig::default()),
+        recorder,
+        worker,
+    )
+}
+
+#[tokio::test]
+async fn a_chat_stream_the_client_leaves_commits_cancelled_usage_once() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::Hang).await;
+    let response = send(
+        app,
+        chat_request(json!({
+            "model": ModelVariant::Qwen354BGguf.dir_name(),
+            "messages": [{"role": "user", "content": "leaving early"}],
+            "max_tokens": 8,
+            "stream": true
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+
+    let usage = recorder.quota_usage_where(|_| true).await;
+    assert_eq!(usage.metadata["outcome"], "cancelled");
+    assert_eq!(usage.metadata["route_class"], "chat");
+    assert_eq!(usage.estimated_units, Some(8));
+    assert_eq!(
+        usage.principal.as_ref().unwrap().tenant_id.as_deref(),
+        Some("test-tenant")
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(recorder.quota_usages().len(), 1, "one commit per request");
+
+    // The quota hook was asked first, naming the model and route class.
+    let asked = recorder.quota_requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].metadata["route_class"], "chat");
+    assert_eq!(
+        asked[0].metadata["model"],
+        ModelVariant::Qwen354BGguf.dir_name()
+    );
+    assert_eq!(asked[0].metadata["units_kind"], "tokens");
+    assert_eq!(asked[0].estimated_units, Some(8));
+}
+
+#[tokio::test]
+async fn a_chat_the_worker_loses_commits_failed_usage_once() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::LoseAfterAccept).await;
+    let response = send(app, valid_chat_request(32)).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
+    let usage = recorder.quota_usage_where(|_| true).await;
+    assert_eq!(usage.metadata["outcome"], "failed");
+    assert_eq!((usage.input_units, usage.output_units), (0, 0));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(recorder.quota_usages().len(), 1, "one commit per request");
 }
 
 #[tokio::test]
