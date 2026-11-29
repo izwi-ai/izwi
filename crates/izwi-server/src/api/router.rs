@@ -135,6 +135,11 @@ pub fn create_router(state: AppState, serve_config: &ServeRuntimeConfig) -> Rout
 
     let app = apply_ui_fallback(app, serve_config)
         .layer(trace_layer)
+        // A tenant whose data is being purged writes nothing.
+        .layer(middleware::from_fn_with_state(
+            middleware_state.clone(),
+            crate::tenant_data::fence::write_fence,
+        ))
         // Inside the request context: handlers act as the request's caller,
         // and record routes pass data governance.
         .layer(middleware::from_fn_with_state(

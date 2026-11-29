@@ -29,6 +29,9 @@ db-postgres = [
 [dependencies]
 izwi-env = { path = "../izwi-env" }
 tempfile = "3.10"
+# Tenant export archives (tenant_data/export.rs); izwi-core already links both.
+flate2 = "1"
+tar = "0.4"
 # Free and total disk space (std has no statvfs).
 fs4 = { version = "1.1", default-features = false }
 tokio = { workspace = true }

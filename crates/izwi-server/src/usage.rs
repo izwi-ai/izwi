@@ -177,7 +177,7 @@ pub(crate) fn speech_voice(
 /// tenant and roles, and nothing else (no display name, no attributes, so
 /// no credential detail is ever stored).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PrincipalSnapshot {
+pub struct PrincipalSnapshot {
     pub(crate) id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tenant_id: Option<String>,

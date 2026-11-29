@@ -493,6 +493,11 @@ pub(crate) static SERVER_ENV: &[EnvVar] = &[
         "86400",
         "How long media tombstones outlive their objects.",
     ),
+    var(
+        "IZWI_TENANT_EXPORT_RETENTION_HOURS",
+        "168",
+        "How long a tenant export's archive, and its operation, are kept after it finishes.",
+    ),
 ];
 
 /// Request-path, maintenance and security settings, captured once at
@@ -532,6 +537,8 @@ pub(crate) struct ServerTuning {
     pub(crate) tts_max_journal_bytes: u64,
     pub(crate) tts_max_job_seconds: u64,
     pub(crate) tts_replay_retention: Duration,
+    /// How long a tenant export's archive is kept after it finishes.
+    pub(crate) tenant_export_retention: Duration,
     pub(crate) tts_pcm_publish_interval: Duration,
     pub(crate) tts_pcm_publish_max_chunks: usize,
     pub(crate) tts_max_active_jobs: usize,
@@ -718,6 +725,9 @@ impl ServerTuning {
             fish_drama3_long_form_enabled: env
                 .flag_or("IZWI_FISH_DRAMA3_LONG_FORM_ENABLED", true)?,
             tts_segment_timeout: Duration::from_secs(secs("IZWI_TTS_SEGMENT_TIMEOUT_SECS", 1800)?),
+            tenant_export_retention: Duration::from_secs(
+                secs("IZWI_TENANT_EXPORT_RETENTION_HOURS", 168)?.saturating_mul(3_600),
+            ),
             tts_stream_max_pcm_bytes: optional_at_least(env, "IZWI_TTS_STREAM_MAX_PCM_BYTES", 2)?,
             audio_stream_event_queue_capacity: at_least(
                 env,

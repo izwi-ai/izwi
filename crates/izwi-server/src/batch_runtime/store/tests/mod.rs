@@ -10,6 +10,7 @@ mod queue;
 mod reconcile;
 mod retention;
 mod speech;
+mod tenant_data;
 mod workers;
 
 /// A store on a fresh test database (SQLite, or PostgreSQL when

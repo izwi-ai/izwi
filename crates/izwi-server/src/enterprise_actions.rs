@@ -303,7 +303,7 @@ fn hook_failure(hook: &str, error: HookError) -> ApiError {
 }
 
 /// Record on a task of its own: an audit sink never delays the action.
-fn record_audit(hooks: &EnterpriseHooks, event: AuditEvent) {
+pub(crate) fn record_audit(hooks: &EnterpriseHooks, event: AuditEvent) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         warn!("No runtime to record an enterprise action audit on");
         return;

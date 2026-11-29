@@ -520,6 +520,13 @@ pub struct AppState {
     /// Turns `true` when shutdown ends the live chat streams with a
     /// terminal "shutting down" event.
     pub(crate) stream_shutdown: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The media provider the stores write to: the tenant data worker
+    /// deletes, reads and archives a tenant's objects with it.
+    pub(crate) media_storage: Arc<dyn MediaStorageProvider>,
+    /// Wakes the tenant data worker when an admin queues an operation.
+    pub(crate) tenant_data_wake: Arc<tokio::sync::Notify>,
+    /// The tenants a purge refuses writes from while it runs.
+    pub(crate) tenant_write_fence: Arc<crate::tenant_data::fence::TenantWriteFence>,
 }
 
 impl AppState {
@@ -572,11 +579,14 @@ impl AppState {
             artifact_store.clone(),
         ));
         let media_ingest = Arc::new(MediaIngestService::new(
-            media_storage,
+            media_storage.clone(),
             batch_runtime_store.clone(),
         ));
         let batch_worker_health = BatchWorkerHealth::new("local-batch-worker");
 
+        let tenant_write_fence = Arc::new(crate::tenant_data::fence::TenantWriteFence::new(
+            batch_runtime_store.clone(),
+        ));
         let runtime = Arc::new(runtime);
         crate::enterprise_actions::install_model_load_gate(&runtime, &enterprise_hooks);
         Ok(Self {
@@ -615,6 +625,9 @@ impl AppState {
             media_ingest,
             batch_worker_health,
             stream_shutdown: Arc::new(tokio::sync::watch::Sender::new(false)),
+            tenant_write_fence,
+            media_storage,
+            tenant_data_wake: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -697,11 +710,14 @@ impl AppState {
             .with_node_identity(node),
         );
         let media_ingest = Arc::new(MediaIngestService::new(
-            media_storage,
+            media_storage.clone(),
             batch_runtime_store.clone(),
         ));
         let batch_worker_health = BatchWorkerHealth::new("local-batch-worker");
 
+        let tenant_write_fence = Arc::new(crate::tenant_data::fence::TenantWriteFence::new(
+            batch_runtime_store.clone(),
+        ));
         let runtime = Arc::new(runtime);
         crate::enterprise_actions::install_model_load_gate(&runtime, &enterprise_hooks);
         Ok(Self {
@@ -740,6 +756,9 @@ impl AppState {
             media_ingest,
             batch_worker_health,
             stream_shutdown: Arc::new(tokio::sync::watch::Sender::new(false)),
+            tenant_write_fence,
+            media_storage,
+            tenant_data_wake: Arc::new(tokio::sync::Notify::new()),
         })
     }
 

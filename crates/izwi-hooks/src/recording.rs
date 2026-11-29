@@ -26,9 +26,11 @@ struct Recorded {
     model_requests: Vec<ModelArtifactRequest>,
     data_requests: Vec<DataGovernanceRequest>,
     denied_actions: Vec<EnterpriseAction>,
+    refused_actions: Vec<EnterpriseAction>,
     failed_actions: Vec<EnterpriseAction>,
     model_decisions: Vec<(ModelArtifactOperation, ModelArtifactDecision)>,
     denied_data: Vec<DataGovernanceAction>,
+    data_decisions: Vec<(DataGovernanceAction, Option<String>, DataGovernanceDecision)>,
     quota_requests: Vec<QuotaRequest>,
     quota_usages: Vec<QuotaUsage>,
     quota_rule: QuotaRule,
@@ -77,6 +79,12 @@ impl RecordingHooks {
         self.lock().denied_actions.push(action);
     }
 
+    /// The policy hook refuses `action` with an error
+    /// (`HookError::Denied`) rather than a decision, from now on.
+    pub fn refuse_action(&self, action: EnterpriseAction) {
+        self.lock().refused_actions.push(action);
+    }
+
     /// The policy hook fails (`HookError::Failed`) for `action` from now
     /// on.
     pub fn fail_action(&self, action: EnterpriseAction) {
@@ -111,6 +119,21 @@ impl RecordingHooks {
         self.lock().denied_data.push(action);
     }
 
+    /// The data governance hook answers `action` with `decision` from now
+    /// on: for resources whose `record_kind` attribute is `record_kind`,
+    /// or for every resource when it is `None`. The latest matching rule
+    /// wins over [`Self::deny_data`].
+    pub fn decide_data(
+        &self,
+        action: DataGovernanceAction,
+        record_kind: Option<&str>,
+        decision: DataGovernanceDecision,
+    ) {
+        self.lock()
+            .data_decisions
+            .push((action, record_kind.map(str::to_string), decision));
+    }
+
     /// The quota hook refuses every `evaluate` from now on, with `reason`.
     pub fn deny_quota(&self, reason: impl Into<String>) {
         self.lock().quota_rule = QuotaRule::Deny(reason.into());
@@ -131,7 +154,9 @@ impl RecordingHooks {
     pub fn allow_all(&self) {
         let mut recorded = self.lock();
         recorded.denied_actions.clear();
+        recorded.refused_actions.clear();
         recorded.failed_actions.clear();
+        recorded.data_decisions.clear();
         recorded.model_decisions.clear();
         recorded.denied_data.clear();
         recorded.quota_rule = QuotaRule::Allow;
@@ -247,6 +272,11 @@ impl PolicyEngine for RecordingHooks {
     async fn authorize(&self, request: &AuthorizationRequest) -> HookResult<AuthorizationDecision> {
         let mut recorded = self.lock();
         recorded.authorizations.push(request.clone());
+        if recorded.refused_actions.contains(&request.action) {
+            return Err(HookError::Denied(
+                "refused by the recording hooks".to_string(),
+            ));
+        }
         if recorded.failed_actions.contains(&request.action) {
             return Err(HookError::Failed(
                 "failed by the recording hooks".to_string(),
@@ -328,6 +358,19 @@ impl DataGovernanceProvider for RecordingHooks {
     ) -> HookResult<DataGovernanceDecision> {
         let mut recorded = self.lock();
         recorded.data_requests.push(request.clone());
+        let record_kind = request.resource.attributes.get("record_kind");
+        if let Some((_, _, decision)) =
+            recorded
+                .data_decisions
+                .iter()
+                .rev()
+                .find(|(action, kind, _)| {
+                    *action == request.action
+                        && kind.as_ref().is_none_or(|kind| Some(kind) == record_kind)
+                })
+        {
+            return Ok(decision.clone());
+        }
         Ok(if recorded.denied_data.contains(&request.action) {
             DataGovernanceDecision {
                 allowed: false,

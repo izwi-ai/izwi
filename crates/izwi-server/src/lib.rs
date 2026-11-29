@@ -51,6 +51,7 @@ mod studio_project_store;
 #[cfg(test)]
 mod test_support;
 pub mod tenancy;
+mod tenant_data;
 mod text_preview;
 mod transcription_store;
 mod usage;

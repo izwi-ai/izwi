@@ -97,6 +97,7 @@ The local role (`izwi-server`, the default `--role local`) reads these variables
 | `IZWI_ARTIFACT_EPHEMERAL_RETENTION_SECONDS` | `3600` | How long ephemeral artifacts, and unreferenced input media at least, are kept. |
 | `IZWI_WORKER_HEARTBEAT_RETENTION_SECONDS` | `86400` | How long heartbeat rows of stopped workers are kept. |
 | `IZWI_MEDIA_TOMBSTONE_RETENTION_SECONDS` | `86400` | How long media tombstones outlive their objects. |
+| `IZWI_TENANT_EXPORT_RETENTION_HOURS` | `168` | How long a tenant export's archive, and its operation, are kept after it finishes. |
 
 ## Flags with an environment variable
 

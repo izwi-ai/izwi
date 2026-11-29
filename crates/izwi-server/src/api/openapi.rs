@@ -471,6 +471,81 @@ fn add_scalar_navigation_paths(doc: &mut Value) {
             ("500", "Server error"),
         ]),
     );
+    for (action, summary, description) in [
+        (
+            "purge",
+            "Delete tenant data",
+            "Queue a purge of the tenant's records, family by family: its running work is cancelled, media goes before the records that name it, and a final pass catches late writes. While it runs the tenant's writes answer `409`. Body (optional): `{dry_run, families, tenant_id}`. Answers `202` with the operation. Admin only (`403` otherwise).",
+        ),
+        (
+            "export",
+            "Create tenant export",
+            "Queue an export of the tenant's records and media to a `tar.gz` archive (`manifest.json`, `<family>.jsonl`, `media/<key>`), kept for `IZWI_TENANT_EXPORT_RETENTION_HOURS`. Body (optional): `{families, tenant_id}`. Answers `202` with the operation. Admin only (`403` otherwise).",
+        ),
+        (
+            "reassign",
+            "Start tenant reassignment",
+            "Queue a move of the tenant's records to `to_tenant_scope` (records stored before tenants, in `anonymous`, to their tenant); records that would collide with the target's stay and count as conflicts. Body: `{to_tenant_scope, families, dry_run}`. Answers `202` with the operation. Admin only (`403` otherwise).",
+        ),
+    ] {
+        add_operation_with_params(
+            paths,
+            &format!("/v1/admin/tenants/{{tenant_scope}}/{action}"),
+            "post",
+            "Admin",
+            summary,
+            description,
+            &[("tenant_scope", "The tenant's stored scope: `anonymous` or a 64-character hex digest")],
+            response_with_statuses(&[
+                ("202", "The queued operation"),
+                ("400", "Not a scope, an unknown family, or a tenant id that names another scope"),
+                ("403", "The caller is not an admin"),
+            ]),
+        );
+    }
+    add_operation_with_params(
+        paths,
+        "/v1/admin/tenant-operations/{id}",
+        "get",
+        "Admin",
+        "Get tenant operation",
+        "A purge, export or reassignment and each family's progress: rows and media deleted, exported or moved, conflicts, and why a family was skipped. Admin only (`403` otherwise).",
+        &[("id", "Tenant operation identifier")],
+        response_with_statuses(&[
+            ("200", "The operation"),
+            ("403", "The caller is not an admin"),
+            ("404", "No such operation"),
+        ]),
+    );
+    add_operation_with_params(
+        paths,
+        "/v1/admin/tenant-operations/{id}/archive",
+        "get",
+        "Admin",
+        "Download tenant export",
+        "A finished export's archive (`application/gzip`). Admin only (`403` otherwise).",
+        &[("id", "Tenant operation identifier")],
+        response_with_statuses(&[
+            ("200", "The archive"),
+            ("403", "The caller is not an admin"),
+            ("404", "No such operation, or it has no archive"),
+            ("409", "The export is not finished yet"),
+        ]),
+    );
+    add_operation_with_params(
+        paths,
+        "/v1/admin/tenant-operations/{id}/cancel",
+        "post",
+        "Admin",
+        "Cancel tenant operation",
+        "A queued operation ends at once; a running one stops after its current batch. Admin only (`403` otherwise).",
+        &[("id", "Tenant operation identifier")],
+        response_with_statuses(&[
+            ("200", "The operation"),
+            ("403", "The caller is not an admin"),
+            ("404", "No such operation"),
+        ]),
+    );
 
     add_collection(
         paths,
