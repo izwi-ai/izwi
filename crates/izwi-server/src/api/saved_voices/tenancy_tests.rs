@@ -233,7 +233,7 @@ async fn saved_voices_are_kept_per_tenant() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let (_, listed) = status_and_json(server.call(Method::GET, "/v1/voices", "a").await).await;
-    assert_eq!(listed_ids(&listed, "voices"), [id.clone()]);
+    assert_eq!(listed_ids(&listed, "voices"), std::slice::from_ref(&id));
 
     // The admin reaches a's voice by id but lists only its own.
     for path in ["/v1/voices/{id}", "/v1/voices/{id}/audio"] {
@@ -555,11 +555,14 @@ async fn shared_voices_reach_every_tenant() {
 
     // Listed to another tenant, marked shared; the admin's own voice is not.
     let (_, listed) = status_and_json(server.call(Method::GET, "/v1/voices", "b").await).await;
-    assert_eq!(listed_ids(&listed, "voices"), [host_id.clone()]);
+    assert_eq!(
+        listed_ids(&listed, "voices"),
+        std::slice::from_ref(&host_id)
+    );
     assert_eq!(listed["voices"][0]["shared"], true);
     let (_, listed) =
         status_and_json(server.call(Method::GET, "/v1/audio/voices", "b").await).await;
-    assert_eq!(listed_ids(&listed, "data"), [host_id.clone()]);
+    assert_eq!(listed_ids(&listed, "data"), std::slice::from_ref(&host_id));
     assert_eq!(listed["data"][0]["shared"], true);
     for path in [
         format!("/v1/voices/{host_id}"),
@@ -688,14 +691,14 @@ async fn synthesis_resolves_only_the_callers_voices() {
 
     // By name, a's voice is no voice of b's: b gets what any unknown name
     // gets.
-    let error = validate_speech(&server.state, &b, speech_request(json!("Narrator")))
-        .await
-        .err()
-        .expect("b has no Narrator");
-    let unknown = validate_speech(&server.state, &b, speech_request(json!("Nobody")))
-        .await
-        .err()
-        .expect("nobody is unknown");
+    let Err(error) = validate_speech(&server.state, &b, speech_request(json!("Narrator"))).await
+    else {
+        panic!("b has no Narrator");
+    };
+    let Err(unknown) = validate_speech(&server.state, &b, speech_request(json!("Nobody"))).await
+    else {
+        panic!("nobody is unknown");
+    };
     assert_eq!(
         (error.status, &error.message),
         (unknown.status, &unknown.message)
@@ -793,8 +796,7 @@ async fn realtime_sessions_speak_only_the_callers_voices() {
 
     let refused = resolve_custom_voice(state, &b.reach, &profile, &voice.id)
         .await
-        .err()
-        .expect("b cannot speak a's voice");
+        .expect_err("b cannot speak a's voice");
     assert_eq!(refused, "Saved voice not found");
     let spoken = resolve_custom_voice(state, &a.reach, &profile, &voice.id)
         .await
@@ -839,21 +841,27 @@ async fn an_existing_installs_voices_stay_visible_to_the_local_user() {
 
     let (_, listed) =
         status_and_json(server.call(Method::GET, "/v1/voices", "anonymous").await).await;
-    assert_eq!(listed_ids(&listed, "voices"), [voice.id.clone()]);
+    assert_eq!(
+        listed_ids(&listed, "voices"),
+        std::slice::from_ref(&voice.id)
+    );
     let (_, listed) = status_and_json(
         server
             .call(Method::GET, "/v1/audio/voices", "anonymous")
             .await,
     )
     .await;
-    assert_eq!(listed_ids(&listed, "data"), [voice.id.clone()]);
+    assert_eq!(listed_ids(&listed, "data"), std::slice::from_ref(&voice.id));
     let (_, listed) = status_and_json(
         server
             .call(Method::GET, "/v1/audio/voice_consents", "anonymous")
             .await,
     )
     .await;
-    assert_eq!(listed_ids(&listed, "data"), [consent.id.clone()]);
+    assert_eq!(
+        listed_ids(&listed, "data"),
+        std::slice::from_ref(&consent.id)
+    );
     for path in [
         format!("/v1/voices/{}", voice.id),
         format!("/v1/voices/{}/audio", voice.id),

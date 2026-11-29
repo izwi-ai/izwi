@@ -261,7 +261,7 @@ async fn apply_migration<C: ConnectionTrait>(
         }
         (Schema::App, 21) => {
             for table in RECORD_TENANT_SCOPE_TABLES {
-                ensure_column(db, &record_tenant_scope_column(*table)).await?;
+                ensure_column(db, &record_tenant_scope_column(table)).await?;
             }
             ensure_column(db, &SAVED_VOICE_SHARED_COLUMN).await?;
             // Rows that already name their tenant keep it.
@@ -2366,7 +2366,7 @@ pub(crate) fn postgres_schema_sql() -> String {
     // Migration 20 only re-keys rows; an empty schema has none.
     // Migration 21.
     for table in RECORD_TENANT_SCOPE_TABLES {
-        push(&add_column(&record_tenant_scope_column(*table)));
+        push(&add_column(&record_tenant_scope_column(table)));
     }
     push(&add_column(&SAVED_VOICE_SHARED_COLUMN));
     for statement in RECORD_TENANT_SCOPE_INDEXES {

@@ -487,8 +487,6 @@ fn usable_by(scope: &RecordScope, values: &mut Vec<Value>) -> String {
     }
 }
 
-/// The media metadata naming the tenant a recording belongs to.
-
 /// A consent recording (`/v1/audio/voice_consents`): someone saying, in their
 /// own voice, that a copy of it may be made. `status` is `recorded` until a
 /// transcript check marks it `verified` or `rejected`.

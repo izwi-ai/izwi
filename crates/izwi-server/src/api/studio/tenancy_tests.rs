@@ -552,11 +552,11 @@ async fn studio_projects_stay_with_their_tenant() {
     }
     assert_eq!(
         listed(&server, "a", "/v1/studio/projects", "projects").await,
-        [project_id.clone()]
+        std::slice::from_ref(&project_id)
     );
     assert_eq!(
         listed(&server, "a", "/v1/studio/folders", "folders").await,
-        [folder_id.clone()]
+        std::slice::from_ref(&folder_id)
     );
     let response = request(&server, Method::GET, &segment_audio, "a", None).await;
     assert_eq!(response.status(), StatusCode::OK);

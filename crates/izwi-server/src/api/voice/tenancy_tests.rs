@@ -291,7 +291,10 @@ async fn voice_records_stay_with_their_tenant() {
         .expect("voice thread");
 
     assert_eq!(listed_sessions(&server, "b").await, Vec::<String>::new());
-    assert_eq!(listed_sessions(&server, "a").await, [id.clone()]);
+    assert_eq!(
+        listed_sessions(&server, "a").await,
+        std::slice::from_ref(&id)
+    );
 
     let prompt = json!({"system_prompt": "Mine now"});
     let ended = json!({"ended": true});

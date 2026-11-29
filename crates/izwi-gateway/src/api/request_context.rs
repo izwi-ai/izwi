@@ -387,7 +387,7 @@ pub async fn attach_gateway_request_context(
                     .await
                 {
                     Ok(principal) => principal,
-                    Err(response) => return response,
+                    Err(response) => return *response,
                 }
             }
         },
@@ -567,7 +567,7 @@ async fn authenticate_with_auth_hook(
     headers: &axum::http::HeaderMap,
     envelope: &RequestEnvelope,
     correlation_id: &str,
-) -> Result<Principal, Response> {
+) -> Result<Principal, Box<Response>> {
     use crate::gateway_auth_hook::AuthHookRejection;
 
     state
@@ -579,22 +579,26 @@ async fn authenticate_with_auth_hook(
             state.perimeter.principal(),
         )
         .await
-        .map_err(|rejection| match rejection {
-            AuthHookRejection::Unauthenticated => gateway_rejection_response(
-                StatusCode::UNAUTHORIZED,
-                correlation_id,
-                "Valid gateway API key required",
-            ),
-            AuthHookRejection::ReservedTenant => gateway_rejection_response(
-                StatusCode::FORBIDDEN,
-                correlation_id,
-                "Gateway principal names a reserved tenant",
-            ),
-            AuthHookRejection::Unavailable | AuthHookRejection::Busy => gateway_rejection_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                correlation_id,
-                "Gateway authentication service unavailable",
-            ),
+        .map_err(|rejection| {
+            Box::new(match rejection {
+                AuthHookRejection::Unauthenticated => gateway_rejection_response(
+                    StatusCode::UNAUTHORIZED,
+                    correlation_id,
+                    "Valid gateway API key required",
+                ),
+                AuthHookRejection::ReservedTenant => gateway_rejection_response(
+                    StatusCode::FORBIDDEN,
+                    correlation_id,
+                    "Gateway principal names a reserved tenant",
+                ),
+                AuthHookRejection::Unavailable | AuthHookRejection::Busy => {
+                    gateway_rejection_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        correlation_id,
+                        "Gateway authentication service unavailable",
+                    )
+                }
+            })
         })
 }
 
@@ -1257,7 +1261,6 @@ async fn record_request_outcome(audit: &PendingRequestAudit, end: &RequestEnd) {
 
     // The observability event also carries what the request's inference
     // used: the figures of its usage commit.
-    let mut metadata = metadata;
     if let Some(usage) = &end.usage {
         usage.write_metadata(&mut metadata);
         metadata.insert("input_units".to_string(), usage.input_units.to_string());

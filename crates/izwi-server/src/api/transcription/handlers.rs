@@ -741,7 +741,7 @@ async fn create_pending_record(
     owner: &TenantScope,
 ) -> Result<TranscriptionRecord, ApiError> {
     let expiry = crate::tenant_data::retention::expiry_on_create(
-        &state,
+        state,
         owner,
         &crate::tenant_data::retention::TRANSCRIPTION,
     )
@@ -793,7 +793,7 @@ async fn create_pending_record(
         .await
         .map_err(map_store_error)?;
     crate::tenant_data::retention::apply(
-        &state,
+        state,
         &crate::tenant_data::retention::TRANSCRIPTION,
         &record.id,
         expiry,

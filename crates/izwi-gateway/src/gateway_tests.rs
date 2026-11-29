@@ -4481,17 +4481,14 @@ async fn tenant_limits_follow_the_hook_after_the_ttl_and_survive_its_failure() {
         let app = app.clone();
         async move { request_limit(&send_raw(app, chat_request_with_bearer(bearer, 4)).await) }
     };
-    let eventually = |bearer: &'static str, expected: &'static str| {
-        let limit_of = limit_of.clone();
-        async move {
-            for _ in 0..100 {
-                if limit_of(bearer).await.as_deref() == Some(expected) {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+    let eventually = |bearer: &'static str, expected: &'static str| async move {
+        for _ in 0..100 {
+            if limit_of(bearer).await.as_deref() == Some(expected) {
+                return true;
             }
-            false
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        false
     };
 
     assert_eq!(limit_of("izwi_acme").await.as_deref(), Some("6"));

@@ -421,7 +421,7 @@ async fn create_pending_record(
     )?;
 
     let expiry = crate::tenant_data::retention::expiry_on_create(
-        &state,
+        state,
         owner,
         &crate::tenant_data::retention::DIARIZATION,
     )
@@ -472,7 +472,7 @@ async fn create_pending_record(
         .await
         .map_err(map_store_error)?;
     crate::tenant_data::retention::apply(
-        &state,
+        state,
         &crate::tenant_data::retention::DIARIZATION,
         &record.id,
         expiry,

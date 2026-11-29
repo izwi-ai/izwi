@@ -1442,7 +1442,7 @@ async fn create_pending_record(
     owner: &TenantScope,
 ) -> Result<SpeechHistoryRecord, ApiError> {
     let expiry = crate::tenant_data::retention::expiry_on_create(
-        &state,
+        state,
         owner,
         &crate::tenant_data::retention::SPEECH,
     )
@@ -1477,7 +1477,7 @@ async fn create_pending_record(
         .await
         .map_err(map_store_error)?;
     crate::tenant_data::retention::apply(
-        &state,
+        state,
         &crate::tenant_data::retention::SPEECH,
         &record.id,
         expiry,
@@ -2482,7 +2482,7 @@ async fn synthesize_record_internal(
     }
 
     let expiry = crate::tenant_data::retention::expiry_on_create(
-        &state,
+        state,
         &owner,
         &crate::tenant_data::retention::SPEECH,
     )
@@ -2517,7 +2517,7 @@ async fn synthesize_record_internal(
         .await
         .map_err(map_store_error)?;
     crate::tenant_data::retention::apply(
-        &state,
+        state,
         &crate::tenant_data::retention::SPEECH,
         &record.id,
         expiry,
