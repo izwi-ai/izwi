@@ -334,3 +334,75 @@ async fn a_queued_job_is_asked_about_when_it_is_queued() {
     assert_eq!(asked[0].metadata["route_class"], "batch_line");
     assert_eq!(asked[0].resource.model_id, None);
 }
+
+/// The server's Prometheus exposition keeps its label names to a fixed
+/// vocabulary: no tenant, principal or request ever becomes a label, so
+/// metrics cannot leak who called or grow without bound.
+#[tokio::test]
+async fn prometheus_label_names_stay_on_their_allow_list() {
+    // Every label name the engine and server expositions use: fixed
+    // vocabularies of models, stages, devices and outcomes. A new label
+    // must be added here deliberately, and must never name a caller.
+    const ALLOWED_LABELS: &[&str] = &[
+        "le",
+        "model",
+        "task",
+        "phase",
+        "device",
+        "class",
+        "backend",
+        "workload_class",
+        "outcome",
+        "stage",
+        "stream",
+        "route",
+        "status",
+        "decode",
+        "prefill",
+        "state",
+        "queue_class",
+        "worker_id",
+        "reason",
+        "accounting",
+        "domain",
+        "kind",
+        "mode",
+        "origin",
+        "pool",
+        "width",
+        "storage_format",
+        // izwi_voice_metric_contract_info describes the voice metrics.
+        "name",
+        "prometheus_name",
+        "metric_type",
+        "description",
+    ];
+    let recorder = RecordingHooks::new();
+    let server = refusing_server("prometheus-labels", &recorder);
+    // A tenant's traffic first, so a label that named it would show.
+    let _ = bytes(server.post_json(SPEECH, "acme-metrics", body(1)).await).await;
+    let response = server
+        .call(
+            axum::http::Method::GET,
+            "/v1/metrics/prometheus",
+            "acme-metrics",
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(bytes(response).await).expect("UTF-8");
+    assert!(text.contains("izwi_quota_commit_dropped_total "));
+    let samples = izwi_prometheus::parse_exposition(&text).expect("a valid exposition");
+    assert!(!samples.is_empty());
+    for sample in &samples {
+        for label in sample.labels.keys() {
+            assert!(
+                ALLOWED_LABELS.contains(&label.as_str()),
+                "label `{label}` of {} is not on the allow-list",
+                sample.name
+            );
+        }
+    }
+    for private in ["acme-metrics", "acme-metrics-user"] {
+        assert!(!text.contains(private), "{private} reached the exposition");
+    }
+}

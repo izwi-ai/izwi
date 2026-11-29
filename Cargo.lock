@@ -3820,6 +3820,7 @@ dependencies = [
  "izwi-env",
  "izwi-gateway",
  "izwi-hooks",
+ "izwi-prometheus",
  "izwi-serving-client",
  "izwi-serving-protocol",
  "izwi-serving-worker",
