@@ -1856,7 +1856,8 @@ async fn gateway_metrics_require_their_own_key_and_have_fixed_redacted_cardinali
     assert!(body.contains("izwi_gateway_active_tenant_work 0"));
     assert!(body.contains("izwi_gateway_auth_rejections_total 2"));
     assert!(body.contains("izwi_quota_commit_dropped_total "));
-    assert_eq!(body.matches("# TYPE ").count(), 24);
+    assert!(body.contains("izwi_gateway_tenant_limits_fallbacks_total 0"));
+    assert_eq!(body.matches("# TYPE ").count(), 25);
     // Labels are the gateway's own fixed vocabulary, never caller text.
     let samples = izwi_prometheus::parse_exposition(&body).expect("valid exposition");
     for sample in &samples {
@@ -2964,7 +2965,10 @@ async fn local_tenant_rate_limit_runs_only_after_validated_chat_input() {
     .await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
-        state.rate_quota.check(tenant_key).unwrap(),
+        state
+            .rate_quota
+            .check(tenant_key, state.rate_quota.default_limits())
+            .unwrap(),
         GatewayRateDecision::Allowed,
         "invalid input must not spend a rate token"
     );
@@ -4359,5 +4363,264 @@ async fn relayed_sockets_take_one_tenant_lease() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(released, "{path}: the lease is released with the session");
+    }
+}
+
+/// Hooks whose auth hook knows two keys of tenant `acme` and one of
+/// `globex`, with `recorder` as every other hook (the quota hook names the
+/// tenants' limits).
+fn tenant_limit_hooks(recorder: &izwi_hooks::recording::RecordingHooks) -> EnterpriseHooks {
+    let mut hooks = recorder.hooks();
+    hooks.auth = TokenAuth::new(&[
+        (
+            "izwi_acme",
+            hook_principal("key-acme", "acme", &["inference"]),
+        ),
+        (
+            "izwi_acme_2",
+            hook_principal("key-acme-2", "acme", &["inference"]),
+        ),
+        (
+            "izwi_globex",
+            hook_principal("key-globex", "globex", &["inference"]),
+        ),
+    ]);
+    hooks
+}
+
+fn request_limit(response: &Response) -> Option<String> {
+    response
+        .headers()
+        .get("x-ratelimit-limit-requests")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// The quota hook gives one tenant its own request rate: that tenant is
+/// limited by it, another keeps the gateway's default, the hook is asked
+/// once per tenant, and a partitioned fleet divides the override.
+#[tokio::test]
+async fn the_quota_hook_gives_a_tenant_its_own_request_rate() {
+    use crate::gateway_tenant_limits::GatewayTenantLimitsConfig;
+    use izwi_hooks::{TenantLimits, TenantScope};
+
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    recorder.set_tenant_limits(
+        TenantScope::for_tenant("acme"),
+        TenantLimits {
+            requests_per_minute: Some(6),
+            burst_requests: Some(1),
+            ..Default::default()
+        },
+    );
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), tenant_limit_hooks(&recorder))
+            .with_rate_quota_config(GatewayRateQuotaConfig::new(600, 64, 16).unwrap());
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+
+    let first = send_raw(app.clone(), chat_request_with_bearer("izwi_acme", 4)).await;
+    assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(request_limit(&first).as_deref(), Some("6"));
+    // Another key of the tenant shares its one-request burst.
+    let second = send_raw(app.clone(), chat_request_with_bearer("izwi_acme_2", 4)).await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(request_limit(&second).as_deref(), Some("6"));
+    for _ in 0..2 {
+        let other = send_raw(app.clone(), chat_request_with_bearer("izwi_globex", 4)).await;
+        assert_ne!(other.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(request_limit(&other).as_deref(), Some("600"));
+    }
+    let asked: Vec<TenantScope> = recorder
+        .tenant_limits_requests()
+        .into_iter()
+        .map(|request| request.tenant_scope)
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            TenantScope::for_tenant("acme"),
+            TenantScope::for_tenant("globex")
+        ],
+        "the hook is asked once per tenant, not per request"
+    );
+
+    // A gateway that is one of two in a partitioned fleet takes half.
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), tenant_limit_hooks(&recorder))
+            .with_tenant_limits_config(
+                GatewayTenantLimitsConfig::default()
+                    .with_partition(crate::FleetPartition::new(1, 2).ok()),
+            );
+    let app = create_gateway_router(state, &GatewayServeConfig::default());
+    let partitioned = send_raw(app, chat_request_with_bearer("izwi_acme", 4)).await;
+    assert_eq!(request_limit(&partitioned).as_deref(), Some("3"));
+}
+
+/// A new answer from the quota hook lands once the cached one is older than
+/// the TTL; when the hook then fails, the gateway keeps the last answer for
+/// a tenant it has seen and uses its defaults for one it has not, and counts
+/// both.
+#[tokio::test]
+async fn tenant_limits_follow_the_hook_after_the_ttl_and_survive_its_failure() {
+    use crate::gateway_tenant_limits::GatewayTenantLimitsConfig;
+    use izwi_hooks::{TenantLimits, TenantScope};
+
+    let rpm = |requests_per_minute| TenantLimits {
+        requests_per_minute: Some(requests_per_minute),
+        ..Default::default()
+    };
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    recorder.set_tenant_limits(TenantScope::for_tenant("acme"), rpm(6));
+    let state =
+        unreachable_gateway_state_with_hooks(test_perimeter(), tenant_limit_hooks(&recorder))
+            .with_tenant_limits_config(
+                GatewayTenantLimitsConfig::default().with_ttl(Duration::from_millis(100)),
+            );
+    let app = create_gateway_router(state.clone(), &GatewayServeConfig::default());
+    let limit_of = |bearer: &'static str| {
+        let app = app.clone();
+        async move { request_limit(&send_raw(app, chat_request_with_bearer(bearer, 4)).await) }
+    };
+    let eventually = |bearer: &'static str, expected: &'static str| {
+        let limit_of = limit_of.clone();
+        async move {
+            for _ in 0..100 {
+                if limit_of(bearer).await.as_deref() == Some(expected) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        }
+    };
+
+    assert_eq!(limit_of("izwi_acme").await.as_deref(), Some("6"));
+    recorder.set_tenant_limits(TenantScope::for_tenant("acme"), rpm(12));
+    assert_eq!(
+        limit_of("izwi_acme").await.as_deref(),
+        Some("6"),
+        "the cached answer holds within the TTL"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(eventually("izwi_acme", "12").await, "the change lands");
+
+    recorder.fail_tenant_limits();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(limit_of("izwi_acme").await.as_deref(), Some("12"));
+    for _ in 0..100 {
+        if state.tenant_limits.fallbacks() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        state.tenant_limits.fallbacks() > 0,
+        "the failure is counted"
+    );
+    assert_eq!(
+        limit_of("izwi_acme").await.as_deref(),
+        Some("12"),
+        "the last answer is kept"
+    );
+    let counted = state.tenant_limits.fallbacks();
+    assert_eq!(
+        limit_of("izwi_globex").await.as_deref(),
+        Some("600"),
+        "a tenant with no answer gets the defaults"
+    );
+    assert!(state.tenant_limits.fallbacks() > counted);
+}
+
+/// The quota hook gives one tenant more concurrent work than the default:
+/// with relayed audio holding its lease until the body ends, a tenant at
+/// the default of one is refused a second stream, while the other runs two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_quota_hook_gives_a_tenant_its_own_concurrency() {
+    use crate::app::audio_proxy::AudioUpstreams;
+    use izwi_hooks::{TenantLimits, TenantScope};
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let speech = {
+        let gate = gate.clone();
+        move || {
+            let gate = gate.clone();
+            async move {
+                let body = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"first"));
+                    if let Ok(permit) = gate.acquire().await {
+                        permit.forget();
+                    }
+                    yield Ok(bytes::Bytes::from_static(b"second"));
+                };
+                ([("content-type", "audio/mpeg")], Body::from_stream(body)).into_response()
+            }
+        }
+    };
+    let upstream_app = Router::new().route("/v1/audio/speech", axum::routing::post(speech));
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+
+    let recorder = izwi_hooks::recording::RecordingHooks::new();
+    recorder.set_tenant_limits(
+        TenantScope::for_tenant("globex"),
+        TenantLimits {
+            max_concurrent: Some(2),
+            ..Default::default()
+        },
+    );
+    let (mut state, _worker) = registry_gateway_state(ModelVariant::Qwen354BGguf).await;
+    state.enterprise_hooks = tenant_limit_hooks(&recorder);
+    let state = state
+        .with_tenant_concurrency_config(
+            GatewayTenantConcurrencyConfig::new(1, 4).expect("test tenant limit"),
+        )
+        .with_audio_upstreams(
+            AudioUpstreams::new(
+                vec![format!("http://127.0.0.1:{upstream_port}")],
+                None,
+                false,
+                4,
+            )
+            .unwrap(),
+        );
+    let app = create_gateway_router(state.clone(), &GatewayServeConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::new();
+    let speak = |bearer: &'static str| {
+        client
+            .post(format!("http://127.0.0.1:{port}/v1/audio/speech"))
+            .bearer_auth(bearer)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"Kokoro-82M","input":"hi"}"#)
+            .send()
+    };
+
+    let mut acme = speak("izwi_acme").await.unwrap();
+    assert_eq!(acme.status(), 200);
+    assert_eq!(acme.chunk().await.unwrap().unwrap().as_ref(), b"first");
+    assert_eq!(
+        speak("izwi_acme_2").await.unwrap().status(),
+        429,
+        "acme is held to the default of one"
+    );
+    let mut globex = Vec::new();
+    for _ in 0..2 {
+        let mut response = speak("izwi_globex").await.unwrap();
+        assert_eq!(response.status(), 200, "globex may run two");
+        assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"first");
+        globex.push(response);
+    }
+    assert_eq!(speak("izwi_globex").await.unwrap().status(), 429);
+    assert_eq!(state.tenant_concurrency.active_owned_work(), 3);
+
+    gate.add_permits(8);
+    assert_eq!(acme.chunk().await.unwrap().unwrap().as_ref(), b"second");
+    for mut response in globex {
+        assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"second");
     }
 }

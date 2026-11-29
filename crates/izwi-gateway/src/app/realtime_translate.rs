@@ -1144,8 +1144,9 @@ async fn dial_asr_worker(
         ));
     };
 
+    let limits = state.tenant_limits(context).await;
     let unbound = state
-        .begin_tenant_work(context)
+        .begin_tenant_work(context, &limits)
         .map_err(|error| WorkerRejection::Reject(error.status, error.message))?;
 
     let mut selected = match relay

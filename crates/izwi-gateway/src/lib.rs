@@ -40,6 +40,7 @@ pub mod gateway_rate_quota;
 pub mod gateway_security;
 pub mod gateway_shared_approvals;
 pub mod gateway_tenant_concurrency;
+pub mod gateway_tenant_limits;
 pub mod gateway_worker_tls;
 pub mod http_serve;
 pub mod ids;
@@ -66,6 +67,7 @@ pub use gateway_security::{GatewayPerimeterConfig, GatewayPerimeterConfigError};
 pub use gateway_tenant_concurrency::{
     GatewayTenantConcurrencyConfig, GatewayTenantConcurrencyConfigError,
 };
+pub use gateway_tenant_limits::GatewayTenantLimitsConfig;
 pub use roles::gateway::run_gateway;
 
 /// The `healthcheck` subcommand of `izwi-gateway` and `izwi-server`: GET

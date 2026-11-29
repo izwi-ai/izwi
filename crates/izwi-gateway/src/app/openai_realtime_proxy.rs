@@ -456,7 +456,8 @@ async fn relay_session(
             "The gateway's realtime session capacity is exhausted; retry shortly.",
         );
     };
-    let tenant_lease = match state.begin_tenant_work(&context) {
+    let limits = state.tenant_limits(&context).await;
+    let tenant_lease = match state.begin_tenant_work(&context, &limits) {
         Ok(lease) => lease,
         Err(error) => return error.into_response(),
     };

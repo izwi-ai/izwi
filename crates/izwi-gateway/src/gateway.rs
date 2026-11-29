@@ -45,6 +45,7 @@ use crate::gateway_tenant_concurrency::{
     GatewayTenantConcurrency, GatewayTenantConcurrencyConfig, TenantWorkAdmissionError,
     UnboundTenantWorkLease,
 };
+use crate::gateway_tenant_limits::{EffectiveLimits, GatewayTenantLimits};
 use crate::lifecycle::ServerLifecycle;
 use crate::logging::{service_name, SERVICE_VERSION};
 
@@ -68,6 +69,9 @@ pub struct GatewayState {
     request_admission: Arc<Semaphore>,
     rate_quota: GatewayRateQuota,
     tenant_concurrency: GatewayTenantConcurrency,
+    /// Each tenant's override of the rate and concurrency defaults, from the
+    /// quota hook.
+    tenant_limits: GatewayTenantLimits,
     max_output_tokens: u32,
     /// Deadline for reading a request body, so a slow upload cannot hold a
     /// global admission permit for long.
@@ -119,6 +123,7 @@ impl GatewayState {
             request_admission: Arc::new(Semaphore::new(max_in_flight)),
             rate_quota: GatewayRateQuota::new(GatewayRateQuotaConfig::default()),
             tenant_concurrency: GatewayTenantConcurrency::new(tenant_concurrency_config),
+            tenant_limits: GatewayTenantLimits::default(),
             max_output_tokens,
             body_read_timeout: DEFAULT_GATEWAY_BODY_READ_TIMEOUT,
             metrics: GatewayMetrics::default(),
@@ -233,6 +238,49 @@ impl GatewayState {
         self
     }
 
+    /// Cache the quota hook's per-tenant limits as `config` says.
+    pub fn with_tenant_limits_config(
+        mut self,
+        config: crate::gateway_tenant_limits::GatewayTenantLimitsConfig,
+    ) -> Self {
+        self.tenant_limits = GatewayTenantLimits::new(config);
+        self
+    }
+
+    /// The limits a tenant without an override is held to.
+    fn default_limits(&self) -> EffectiveLimits {
+        EffectiveLimits {
+            rate: self.rate_quota.default_limits(),
+            max_concurrent: self.tenant_concurrency.default_max_active_per_tenant(),
+        }
+    }
+
+    /// The limits `context`'s request is held to: the gateway's defaults,
+    /// or its tenant's override from the quota hook (cached per tenant; see
+    /// `gateway_tenant_limits`). Resolve them once per request.
+    pub async fn tenant_limits(&self, context: &RequestContext) -> EffectiveLimits {
+        match context.tenant_key() {
+            Some(tenant_key) => self.tenant_limits_for(&context.principal, tenant_key).await,
+            None => self.default_limits(),
+        }
+    }
+
+    async fn tenant_limits_for(
+        &self,
+        principal: &izwi_hooks::Principal,
+        tenant_key: [u8; 32],
+    ) -> EffectiveLimits {
+        let defaults = self.default_limits();
+        match self
+            .tenant_limits
+            .resolve(&self.enterprise_hooks.quotas, principal, tenant_key)
+            .await
+        {
+            Some(limits) => limits.apply(defaults, self.tenant_concurrency.max_owned_work()),
+            None => defaults,
+        }
+    }
+
     /// Install the scoped per-principal key directory (DS0.5). The default is
     /// an empty directory: authentication then behaves exactly as before the
     /// scoped-key feature existed.
@@ -312,6 +360,7 @@ impl GatewayState {
         &self,
         context: &crate::api::request_context::RequestContext,
         request: &ChatExecutionRequest,
+        limits: &EffectiveLimits,
     ) -> Result<ChatUsageMeter, ApiError> {
         let requested_tokens = request
             .max_completion_tokens
@@ -325,7 +374,7 @@ impl GatewayState {
         let tenant_key = context.tenant_key().ok_or_else(|| {
             ApiError::service_unavailable("Gateway tenant identity is unavailable")
         })?;
-        match self.rate_quota.check(tenant_key) {
+        match self.rate_quota.check(tenant_key, limits.rate) {
             Ok(GatewayRateDecision::Allowed) => {}
             Ok(GatewayRateDecision::Limited) => {
                 self.metrics
@@ -350,7 +399,10 @@ impl GatewayState {
             .map(|message| message.content.len() as u64)
             .sum::<u64>();
         let token_estimate = u64::from(estimated_units).saturating_add(prompt_bytes.div_ceil(4));
-        let tokens = match self.rate_quota.reserve_tokens(tenant_key, token_estimate) {
+        let tokens = match self
+            .rate_quota
+            .reserve_tokens(tenant_key, token_estimate, limits.rate)
+        {
             Ok((TokenDecision::Allowed, reservation)) => reservation,
             Ok((TokenDecision::Limited { .. }, _)) => {
                 self.metrics
@@ -418,14 +470,20 @@ impl GatewayState {
         })
     }
 
+    /// A lease for one piece of the tenant's concurrent work, within
+    /// `limits` (from [`Self::tenant_limits`]).
     pub fn begin_tenant_work(
         &self,
         context: &crate::api::request_context::RequestContext,
+        limits: &EffectiveLimits,
     ) -> Result<UnboundTenantWorkLease, ApiError> {
         let tenant_key = context.tenant_key().ok_or_else(|| {
             ApiError::service_unavailable("Gateway tenant identity is unavailable")
         })?;
-        match self.tenant_concurrency.try_reserve(tenant_key) {
+        match self
+            .tenant_concurrency
+            .try_reserve(tenant_key, limits.max_concurrent)
+        {
             Ok(lease) => Ok(lease),
             Err(TenantWorkAdmissionError::TenantLimit) => {
                 self.metrics
@@ -540,14 +598,24 @@ impl Drop for ChatUsageMeter {
     }
 }
 
-/// The tenant concurrent-work lease taken before global admission, handed
-/// to the chat handler through the request extensions.
+/// The tenant concurrent-work lease taken before global admission, and the
+/// limits it was taken within, handed to the handler through the request
+/// extensions.
 #[derive(Clone)]
-pub struct PreAdmittedTenantWork(Arc<std::sync::Mutex<Option<UnboundTenantWorkLease>>>);
+pub struct PreAdmittedTenantWork {
+    lease: Arc<std::sync::Mutex<Option<UnboundTenantWorkLease>>>,
+    limits: EffectiveLimits,
+}
 
 impl PreAdmittedTenantWork {
+    /// The limits the request's tenant is held to, resolved once when it
+    /// was admitted.
+    pub fn limits(&self) -> EffectiveLimits {
+        self.limits
+    }
+
     pub fn take(&self) -> Result<UnboundTenantWorkLease, ApiError> {
-        self.0
+        self.lease
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
@@ -1289,14 +1357,16 @@ async fn gateway_metrics(State(state): State<GatewayState>, headers: HeaderMap) 
         );
         return response;
     }
+    let mut body = state
+        .metrics
+        .render_prometheus(state.tenant_concurrency.active_owned_work());
+    state.tenant_limits.render_prometheus(&mut body);
     (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        state
-            .metrics
-            .render_prometheus(state.tenant_concurrency.active_owned_work()),
+        body,
     )
         .into_response()
 }
@@ -1364,14 +1434,16 @@ async fn tenant_pre_admission(
         return ApiError::service_unavailable("Gateway tenant identity is unavailable")
             .into_response();
     };
-    let response = match state.rate_quota.peek(tenant_key) {
-        Ok(GatewayRateDecision::Allowed) => match state.begin_tenant_work(&context) {
+    let limits = state
+        .tenant_limits_for(&context.principal, tenant_key)
+        .await;
+    let response = match state.rate_quota.peek(tenant_key, limits.rate) {
+        Ok(GatewayRateDecision::Allowed) => match state.begin_tenant_work(&context, &limits) {
             Ok(lease) => {
-                request
-                    .extensions_mut()
-                    .insert(PreAdmittedTenantWork(Arc::new(std::sync::Mutex::new(
-                        Some(lease),
-                    ))));
+                request.extensions_mut().insert(PreAdmittedTenantWork {
+                    lease: Arc::new(std::sync::Mutex::new(Some(lease))),
+                    limits,
+                });
                 next.run(request).await
             }
             Err(error) => error.into_response(),
@@ -1388,7 +1460,7 @@ async fn tenant_pre_admission(
             ApiError::service_unavailable("Gateway tenant rate limiter unavailable").into_response()
         }
     };
-    with_rate_limit_headers(state.rate_quota.snapshot(tenant_key), response)
+    with_rate_limit_headers(state.rate_quota.snapshot(tenant_key, limits.rate), response)
 }
 
 /// OpenAI's `x-ratelimit-*` headers for the tenant's request (and, when

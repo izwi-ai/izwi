@@ -110,6 +110,12 @@ pub async fn run_gateway(
     }
     let rate_quota = GatewayRateQuotaConfig::from_env()?;
     let tenant_concurrency = GatewayTenantConcurrencyConfig::from_env(args.gateway_max_in_flight)?;
+    // A tenant's override from the quota hook is a fleet total too, divided
+    // the same way when it is looked up.
+    let tenant_limits = crate::GatewayTenantLimitsConfig::from_env()
+        .map_err(anyhow::Error::msg)?
+        .with_partition(fleet_partition)
+        .with_capacity(rate_quota.max_tracked_tenants());
     let (rate_quota, tenant_concurrency) =
         apply_fleet_partition(rate_quota, tenant_concurrency, fleet_partition);
     perimeter.validate_public_ingress(&config.serve)?;
@@ -138,6 +144,7 @@ pub async fn run_gateway(
     let state = state
         .with_rate_quota_config(rate_quota)
         .with_tenant_concurrency_config(tenant_concurrency)
+        .with_tenant_limits_config(tenant_limits)
         .with_principal_keys(principal_keys)
         .with_auth_hook(
             crate::gateway_auth_hook::GatewayAuthHook::from_env().map_err(anyhow::Error::msg)?,

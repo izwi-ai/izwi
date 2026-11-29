@@ -475,7 +475,8 @@ async fn run_relay_session(
     // Tenant concurrency: one lease covers the whole stage session, so a
     // second stage of the same principal queues behind this one's slot
     // instead of deadlocking against it.
-    let tenant_work = match state.begin_tenant_work(&context) {
+    let limits = state.tenant_limits(&context).await;
+    let tenant_work = match state.begin_tenant_work(&context, &limits) {
         Ok(lease) => lease,
         Err(error) => {
             reject_client(&mut client_sink, error.status, &error.message).await;

@@ -156,9 +156,23 @@ impl GatewayTenantConcurrency {
         }
     }
 
+    /// The per-tenant limit of a tenant without an override.
+    pub fn default_max_active_per_tenant(&self) -> usize {
+        self.inner.config.max_active_per_tenant
+    }
+
+    /// The most work this gateway owns at once, across tenants.
+    pub fn max_owned_work(&self) -> usize {
+        self.inner.config.max_owned_work
+    }
+
+    /// Takes a lease for one piece of the tenant's work, unless the gateway
+    /// owns its maximum or the tenant already has `max_active_per_tenant`
+    /// (its default, or the quota hook's override).
     pub fn try_reserve(
         &self,
         tenant_key: [u8; 32],
+        max_active_per_tenant: usize,
     ) -> Result<UnboundTenantWorkLease, TenantWorkAdmissionError> {
         let mut state = self
             .inner
@@ -168,9 +182,7 @@ impl GatewayTenantConcurrency {
         if state.records.len() >= self.inner.config.max_owned_work {
             return Err(TenantWorkAdmissionError::OwnershipCapacity);
         }
-        if state.tenant_counts.get(&tenant_key).copied().unwrap_or(0)
-            >= self.inner.config.max_active_per_tenant
-        {
+        if state.tenant_counts.get(&tenant_key).copied().unwrap_or(0) >= max_active_per_tenant {
             return Err(TenantWorkAdmissionError::TenantLimit);
         }
         let lease_id = next_lease_id(&mut state);
@@ -427,14 +439,22 @@ mod tests {
     #[test]
     fn admission_is_atomic_per_tenant_and_globally_bounded() {
         let ownership = GatewayTenantConcurrency::new(config(1, 2));
-        let first = ownership.try_reserve([1; 32]).unwrap();
+        let first = ownership
+            .try_reserve([1; 32], ownership.default_max_active_per_tenant())
+            .unwrap();
         assert_eq!(
-            ownership.try_reserve([1; 32]).unwrap_err(),
+            ownership
+                .try_reserve([1; 32], ownership.default_max_active_per_tenant())
+                .unwrap_err(),
             TenantWorkAdmissionError::TenantLimit
         );
-        let second = ownership.try_reserve([2; 32]).unwrap();
+        let second = ownership
+            .try_reserve([2; 32], ownership.default_max_active_per_tenant())
+            .unwrap();
         assert_eq!(
-            ownership.try_reserve([3; 32]).unwrap_err(),
+            ownership
+                .try_reserve([3; 32], ownership.default_max_active_per_tenant())
+                .unwrap_err(),
             TenantWorkAdmissionError::OwnershipCapacity
         );
         assert_eq!(ownership.active_owned_work(), 2);
@@ -453,7 +473,9 @@ mod tests {
         assert!(GatewayTenantConcurrencyConfig::new(1, 0).is_err());
         assert!(GatewayTenantConcurrencyConfig::new(1, MAX_TENANT_CONCURRENT_WORK + 1).is_err());
         let ownership = GatewayTenantConcurrency::new(config(1, 1));
-        let lease = ownership.try_reserve([0xabu8; 32]).unwrap();
+        let lease = ownership
+            .try_reserve([0xabu8; 32], ownership.default_max_active_per_tenant())
+            .unwrap();
         let debug = format!("{ownership:?} {lease:?}");
         assert!(!debug.contains("abababab"));
     }
@@ -526,7 +548,9 @@ mod tests {
         };
 
         let ownership = GatewayTenantConcurrency::new(config(1, 1));
-        let lease = ownership.try_reserve([1; 32]).unwrap();
+        let lease = ownership
+            .try_reserve([1; 32], ownership.default_max_active_per_tenant())
+            .unwrap();
         let bound = lease.bind(client, identity);
         assert_eq!(ownership.active_owned_work(), 1);
 
@@ -574,7 +598,9 @@ mod tests {
         };
 
         let ownership = GatewayTenantConcurrency::new(config(1, 1));
-        let lease = ownership.try_reserve([2; 32]).unwrap();
+        let lease = ownership
+            .try_reserve([2; 32], ownership.default_max_active_per_tenant())
+            .unwrap();
         let bound = lease.bind(client, identity);
         assert_eq!(ownership.active_owned_work(), 1);
 

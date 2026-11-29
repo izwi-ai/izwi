@@ -154,6 +154,11 @@ pub static GATEWAY_ENV: &[EnvVar] = &[
         "8 (at most the gateway's max in flight)",
         "Concurrent requests per tenant.",
     ),
+    var(
+        "IZWI_GATEWAY_TENANT_LIMITS_TTL_SECS",
+        "30",
+        "How long a tenant's limits from the enterprise quota hook (`tenant_limits`) are kept before it is asked again (1 to 3600).",
+    ),
     // Signed caller identity to izwi-server upstreams (gateway_identity.rs)
     var(
         "IZWI_GATEWAY_IDENTITY_KEY_REF",
