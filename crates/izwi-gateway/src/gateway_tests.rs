@@ -3,7 +3,7 @@ use axum::{body::Body, http::Request};
 use futures::StreamExt;
 use izwi_hooks::{
     AuthorizationDecision, AuthorizationRequest, EnterpriseAction, HookError, HookResult,
-    PolicyEngine, QuotaDecision, QuotaLimiter, QuotaRequest,
+    PolicyEngine, QuotaDecision, QuotaLimiter, QuotaRequest, ResourceDescriptor,
 };
 use izwi_model_catalog::ModelVariant;
 use izwi_serving_client::{WorkerClient, WorkerClientConfig};
@@ -2575,7 +2575,10 @@ async fn gateway_quota_hook_receives_server_identity_and_effective_output_units(
     assert_eq!(principal.tenant_id.as_deref(), Some("test-tenant"));
     assert_eq!(
         captured.resource,
-        ResourceDescriptor::http_route(CHAT_COMPLETIONS_RESOURCE)
+        ResourceDescriptor::inference(
+            ModelVariant::Qwen354BGguf.dir_name(),
+            Some("test-tenant".to_string())
+        )
     );
     assert_eq!(captured.estimated_units, Some(16));
     let body = axum::body::to_bytes(response.into_body(), 4096)
@@ -2806,6 +2809,88 @@ async fn a_chat_stream_the_client_leaves_commits_cancelled_usage_once() {
     );
     assert_eq!(asked[0].metadata["units_kind"], "tokens");
     assert_eq!(asked[0].estimated_units, Some(8));
+}
+
+/// Every chat completion is put to the policy hook twice: once as the
+/// request (`Inference` on the route, its admission) and once as the model
+/// it asks for (`InferenceModel`), never as a second admission.
+#[tokio::test]
+async fn a_chat_completion_passes_one_model_check_besides_its_admission() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::Complete).await;
+    let response = send(app, valid_chat_request(8)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
+
+    let admissions = recorder.authorizations_of(&EnterpriseAction::Inference);
+    assert_eq!(admissions.len(), 1, "one admission");
+    assert_eq!(
+        admissions[0].resource.kind,
+        izwi_hooks::ResourceKind::HttpRoute
+    );
+    let checks = recorder.authorizations_of(&EnterpriseAction::InferenceModel);
+    assert_eq!(checks.len(), 1, "one model check");
+    let check = &checks[0];
+    assert_eq!(check.principal.id, "test-gateway-principal");
+    assert_eq!(
+        check.resource,
+        ResourceDescriptor::inference(
+            ModelVariant::Qwen354BGguf.dir_name(),
+            Some("test-tenant".to_string())
+        )
+    );
+    assert_eq!(check.request, None);
+    assert_eq!(check.metadata["route_class"], "chat");
+    assert_eq!(check.metadata["route"], "/v1/chat/completions");
+    assert!(!check.metadata.contains_key("voice_kind"));
+    // The quota hook names the model too.
+    let asked = recorder.quota_requests();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].resource, check.resource);
+}
+
+#[tokio::test]
+async fn a_chat_model_the_policy_refuses_is_403_with_its_reason_and_audited() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::Hang).await;
+    recorder.deny_action(EnterpriseAction::InferenceModel);
+    let response = send(app, valid_chat_request(8)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("bounded body");
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["type"], "permission_denied_error");
+    assert_eq!(body["error"]["message"], "denied by the recording hooks");
+
+    let denied = recorder
+        .audit_where(|event| {
+            event.action == EnterpriseAction::InferenceModel
+                && event.outcome == izwi_hooks::AuditOutcome::Denied
+        })
+        .await;
+    assert_eq!(denied.category, izwi_hooks::AuditCategory::Inference);
+    assert_eq!(denied.metadata["reason"], "denied by the recording hooks");
+    assert_eq!(
+        denied.resource.and_then(|resource| resource.model_id),
+        Some(ModelVariant::Qwen354BGguf.dir_name().to_string())
+    );
+    // Nothing was charged: no quota question, no usage.
+    assert!(recorder.quota_requests().is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(recorder.quota_usages().is_empty());
+}
+
+#[tokio::test]
+async fn a_model_check_the_policy_cannot_answer_is_503() {
+    let (app, recorder, _worker) = recorded_gateway(WorkerScript::Hang).await;
+    recorder.fail_action(EnterpriseAction::InferenceModel);
+    let response = send(app, valid_chat_request(8)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("bounded body");
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "policy_unavailable");
+    assert!(recorder.quota_requests().is_empty());
 }
 
 #[tokio::test]

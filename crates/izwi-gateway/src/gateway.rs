@@ -12,7 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use izwi_hooks::{usage_keys, EnterpriseHooks, ResourceDescriptor};
+use izwi_hooks::{usage_keys, EnterpriseHooks};
 use izwi_model_catalog::ChatGeneration;
 use izwi_prometheus::{buckets, CounterFamily, HistogramFamily};
 use serde::Serialize;
@@ -29,8 +29,8 @@ use tracing::{field, info, info_span, warn, Span};
 use crate::api::openai::compat::OpenAiCompatibilityProfile;
 use crate::api::request_context::RequestContext;
 use crate::api::request_context::{
-    attach_gateway_request_context, attach_gateway_request_id, commit_usage, InferenceCheck,
-    InferenceUsage, RequestTrace, UsageOutcome,
+    attach_gateway_request_context, attach_gateway_request_id, authorize_model, commit_usage,
+    InferenceCheck, InferenceUsage, RequestTrace, UsageOutcome,
 };
 use crate::app::chat::{ChatBackend, ChatExecutionRequest, ChatStreamEvent, ChatStreamObserver};
 use crate::app::remote_chat_dispatch::RemoteChatDispatcher;
@@ -278,6 +278,32 @@ impl GatewayState {
         self
     }
 
+    /// The model check: whether the caller may run the chat model it asked
+    /// for (`InferenceModel`, at most 2 s). It runs after the request is
+    /// parsed and before any rate limit or quota is charged. A refusal is
+    /// `403` with the policy's reason; a policy that fails or does not
+    /// answer is `503`. The request's admission (`Inference` on the route)
+    /// already happened in the request middleware; this is not a second
+    /// one.
+    pub async fn authorize_chat_model(
+        &self,
+        context: &crate::api::request_context::RequestContext,
+        request: &ChatExecutionRequest,
+    ) -> Result<(), ApiError> {
+        authorize_model(
+            &self.enterprise_hooks,
+            &context.principal,
+            &context.correlation_id,
+            &InferenceCheck::tokens(
+                usage_keys::route_class::CHAT,
+                request.variant.dir_name(),
+                None,
+            ),
+            Some(context.route().unwrap_or(CHAT_COMPLETIONS_RESOURCE)),
+        )
+        .await
+    }
+
     /// The tenant's request rate, then its token rate, then the enterprise
     /// quota hook: local limits are checked first so a request they refuse
     /// is never charged by the hook. Returns the meter that settles the
@@ -351,15 +377,15 @@ impl GatewayState {
                 "Gateway quota service unavailable",
             ));
         }
-        // The hook is told the model and route class with the usage keys;
-        // the resource stays the route the gateway admitted.
-        let mut quota_request = InferenceCheck::tokens(
+        // The resource names the model and the caller's tenant
+        // (`ResourceDescriptor::inference`); the metadata carries the model
+        // and route class with the usage keys.
+        let quota_request = InferenceCheck::tokens(
             usage_keys::route_class::CHAT,
             request.variant.dir_name(),
             Some(u64::from(estimated_units)),
         )
         .quota_request(&context.principal, &context.correlation_id);
-        quota_request.resource = ResourceDescriptor::http_route(CHAT_COMPLETIONS_RESOURCE);
         let evaluation = self.enterprise_hooks.quotas.evaluate(&quota_request);
         let decision = tokio::time::timeout(hook_budget, evaluation)
             .await

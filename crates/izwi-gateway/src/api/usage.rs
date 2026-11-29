@@ -14,6 +14,10 @@
 //! at once; past that a commit is dropped and counted in
 //! `izwi_quota_commit_dropped_total`. A commit never delays or fails a
 //! response.
+//!
+//! Before the quota question, the policy hook is asked whether the caller
+//! may run the model at all: the model check, `InferenceModel`
+//! ([`InferenceCheck::model_check`], [`authorize_model`]).
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,18 +26,26 @@ use std::time::Duration;
 
 use izwi_hooks::usage_keys::{self, outcome, units_kind};
 use izwi_hooks::{
-    EnterpriseAction, EnterpriseHooks, HookMetadata, Principal, QuotaLimiter, QuotaRequest,
-    QuotaUsage, ResourceDescriptor, ResourceKind,
+    model_check, AuditCategory, AuditEvent, AuditOutcome, AuthorizationRequest, EnterpriseAction,
+    EnterpriseHooks, HookError, HookMetadata, Principal, QuotaLimiter, QuotaRequest, QuotaUsage,
+    ResourceDescriptor, ResourceKind,
 };
 use tokio::sync::Semaphore;
 use tracing::warn;
 
 use super::{RequestCells, RequestContext};
+use crate::error::ApiError;
 
 /// How long a usage commit may take before it is abandoned.
 pub const MAX_QUOTA_COMMIT_TIME: Duration = Duration::from_secs(2);
 /// How long the quota hook may take to answer `evaluate`.
 pub const MAX_QUOTA_EVALUATE_TIME: Duration = Duration::from_secs(2);
+/// How long the policy hook may take to answer the model check.
+pub const MAX_MODEL_CHECK_TIME: Duration = Duration::from_secs(2);
+/// The OpenAI error code of a model check the policy hook could not
+/// answer (it failed, or took longer than [`MAX_MODEL_CHECK_TIME`]): a
+/// `503`.
+pub const POLICY_UNAVAILABLE_CODE: &str = "policy_unavailable";
 /// Usage commits running at once; more are dropped and counted.
 pub const MAX_PENDING_QUOTA_COMMITS: usize = 1024;
 /// The Prometheus counter of dropped commits. It has no labels.
@@ -299,6 +311,8 @@ pub struct UsageReporter {
     quotas: Arc<dyn QuotaLimiter>,
     principal: Principal,
     correlation_id: String,
+    /// The route template of the request the work came from, when one did.
+    route: Option<String>,
 }
 
 impl std::fmt::Debug for UsageReporter {
@@ -320,11 +334,17 @@ impl UsageReporter {
             quotas: Arc::clone(&hooks.quotas),
             principal,
             correlation_id: correlation_id.into(),
+            route: None,
         }
     }
 
     pub fn principal(&self) -> &Principal {
         &self.principal
+    }
+
+    /// The route template of the request the work came from.
+    pub fn route(&self) -> Option<&str> {
+        self.route.as_deref()
     }
 
     pub fn correlation_id(&self) -> &str {
@@ -354,7 +374,10 @@ impl RequestContext {
     /// A reporter that commits for this request's caller and correlation
     /// id, for work that outlives the response (a socket, a spawned task).
     pub fn usage_reporter(&self, hooks: &EnterpriseHooks) -> UsageReporter {
-        UsageReporter::new(hooks, self.principal.clone(), self.correlation_id.clone())
+        let mut reporter =
+            UsageReporter::new(hooks, self.principal.clone(), self.correlation_id.clone());
+        reporter.route = self.route().map(str::to_string);
+        reporter
     }
 }
 
@@ -407,6 +430,12 @@ pub struct InferenceCheck {
     pub tokens: bool,
     pub characters: Option<u64>,
     pub audio_input_seconds: Option<f64>,
+    /// Speech: how the request names the voice it speaks with, one of
+    /// `izwi_hooks::model_check::voice_kind`. The model check carries it;
+    /// the quota request does not.
+    pub voice_kind: Option<&'static str>,
+    /// Speech: the voice's id (a saved voice's id, a speaker's name).
+    pub voice_id: Option<String>,
 }
 
 impl InferenceCheck {
@@ -423,6 +452,8 @@ impl InferenceCheck {
             tokens: true,
             characters: None,
             audio_input_seconds: None,
+            voice_kind: None,
+            voice_id: None,
         }
     }
 
@@ -436,6 +467,8 @@ impl InferenceCheck {
             tokens: true,
             characters: Some(characters),
             audio_input_seconds: None,
+            voice_kind: None,
+            voice_id: None,
         }
     }
 
@@ -453,6 +486,8 @@ impl InferenceCheck {
             tokens: false,
             characters: None,
             audio_input_seconds: audio_seconds,
+            voice_kind: None,
+            voice_id: None,
         }
     }
 
@@ -465,7 +500,48 @@ impl InferenceCheck {
             tokens: false,
             characters: None,
             audio_input_seconds: None,
+            voice_kind: None,
+            voice_id: None,
         }
+    }
+
+    /// Speech spoken with a voice of `kind`
+    /// (`izwi_hooks::model_check::voice_kind`) and, when it has one, `id`.
+    pub fn with_voice(mut self, kind: &'static str, id: Option<String>) -> Self {
+        self.voice_kind = Some(kind);
+        self.voice_id = id.filter(|id| !id.trim().is_empty());
+        self
+    }
+
+    /// The model check (`InferenceModel`) of this inference for
+    /// `principal`: the resource `ResourceDescriptor::inference(model,
+    /// tenant)` and the `izwi_hooks::model_check` metadata, with `route`
+    /// when the inference came in on one. `None` when no single model is
+    /// known yet (a `/v1/batches` batch, whose lines are checked as they
+    /// run).
+    pub fn model_check(&self, principal: &Principal, route: Option<&str>) -> Option<ModelCheck> {
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())?;
+        let mut metadata = HookMetadata::from([(
+            model_check::ROUTE_CLASS.to_string(),
+            self.route_class.to_string(),
+        )]);
+        if let Some(route) = route {
+            metadata.insert(model_check::ROUTE.to_string(), route.to_string());
+        }
+        if let Some(kind) = self.voice_kind {
+            metadata.insert(model_check::VOICE_KIND.to_string(), kind.to_string());
+        }
+        if let Some(id) = &self.voice_id {
+            metadata.insert(model_check::VOICE_ID.to_string(), id.clone());
+        }
+        Some(ModelCheck {
+            resource: ResourceDescriptor::inference(model, principal.tenant_id.clone()),
+            metadata,
+        })
     }
 
     /// The `evaluate` request for `principal`.
@@ -519,6 +595,97 @@ impl InferenceCheck {
             metadata,
         }
     }
+}
+
+/// What the policy hook is asked about an inference's model, with action
+/// `InferenceModel`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelCheck {
+    pub resource: ResourceDescriptor,
+    pub metadata: HookMetadata,
+}
+
+/// Ask the policy hook whether `principal` may run `check`'s model
+/// (`InferenceModel`, at most [`MAX_MODEL_CHECK_TIME`]), as the gateway
+/// does before it admits a chat completion. A refusal is audited
+/// (`Inference`, `Denied`, with its `reason`) and is `403` with the hook's
+/// reason; a hook that fails or does not answer in time is `503`
+/// ([`POLICY_UNAVAILABLE_CODE`]). A check that names no model passes.
+///
+/// The server asks the same question through its typed-action helper.
+pub async fn authorize_model(
+    hooks: &EnterpriseHooks,
+    principal: &Principal,
+    correlation_id: &str,
+    check: &InferenceCheck,
+    route: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(ModelCheck { resource, metadata }) = check.model_check(principal, route) else {
+        return Ok(());
+    };
+    let request = AuthorizationRequest {
+        principal: principal.clone(),
+        action: EnterpriseAction::InferenceModel,
+        resource,
+        request: None,
+        metadata,
+    };
+    let reason =
+        match tokio::time::timeout(MAX_MODEL_CHECK_TIME, hooks.policy.authorize(&request)).await {
+            Ok(Ok(decision)) if decision.allowed => return Ok(()),
+            Ok(Ok(decision)) => decision.reason,
+            Ok(Err(HookError::Denied(reason))) => Some(reason),
+            Ok(Err(err)) => {
+                warn!(error = %err, "Enterprise model check failed");
+                return Err(policy_unavailable());
+            }
+            Err(_) => {
+                warn!("Enterprise model check timed out");
+                return Err(policy_unavailable());
+            }
+        };
+    let reason = reason.unwrap_or_else(|| "This model is not allowed for this caller".to_string());
+    let mut metadata = request.metadata;
+    metadata.insert("reason".to_string(), reason.clone());
+    record_detached_audit(
+        hooks,
+        AuditEvent {
+            category: AuditCategory::Inference,
+            action: EnterpriseAction::InferenceModel,
+            outcome: AuditOutcome::Denied,
+            principal: Some(request.principal),
+            resource: Some(request.resource),
+            correlation_id: Some(correlation_id.to_string()),
+            metadata,
+        },
+    );
+    Err(ApiError::forbidden(reason))
+}
+
+/// The `503` of a model check the policy hook could not answer.
+pub fn policy_unavailable() -> ApiError {
+    let mut error =
+        ApiError::service_unavailable("The authorization service is unavailable; retry shortly");
+    error.detail = Some(crate::error::ApiErrorDetail {
+        param: None,
+        code: Some(POLICY_UNAVAILABLE_CODE),
+    });
+    error
+}
+
+/// Record `event` on a task of its own: an audit sink never delays a
+/// response.
+fn record_detached_audit(hooks: &EnterpriseHooks, event: AuditEvent) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        warn!("No runtime to record an audit event on");
+        return;
+    };
+    let audit = Arc::clone(&hooks.audit);
+    runtime.spawn(async move {
+        if let Err(err) = audit.record(event).await {
+            warn!(error = %err, "Enterprise audit hook failed for a model check");
+        }
+    });
 }
 
 /// Why the quota hook did not let an inference run.
@@ -620,6 +787,76 @@ mod tests {
             .quota_request(&Principal::local_anonymous(), "req-4");
         assert_eq!(request.resource.model_id, None);
         assert!(!request.metadata.contains_key("model"));
+    }
+
+    #[test]
+    fn the_model_check_names_the_model_tenant_route_and_voice() {
+        let mut principal = Principal::local_anonymous();
+        principal.tenant_id = Some("acme".into());
+        let check = InferenceCheck::speech("speech", "Kokoro-82M", "hello")
+            .with_voice(model_check::voice_kind::SAVED, Some("voice-1".into()))
+            .model_check(&principal, Some("/v1/audio/speech"))
+            .expect("a model check");
+        assert_eq!(
+            check.resource,
+            ResourceDescriptor::inference("Kokoro-82M", Some("acme".into()))
+        );
+        let expected = HookMetadata::from(
+            [
+                ("route_class", "speech"),
+                ("route", "/v1/audio/speech"),
+                ("voice_kind", "saved"),
+                ("voice_id", "voice-1"),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        assert_eq!(check.metadata, expected);
+        // The voice is the model check's alone.
+        let quota = InferenceCheck::speech("speech", "Kokoro-82M", "hello")
+            .with_voice(model_check::voice_kind::SAVED, Some("voice-1".into()))
+            .quota_request(&principal, "req-5");
+        assert!(!quota.metadata.contains_key("voice_kind"));
+
+        let chat = InferenceCheck::tokens("chat", "Qwen3.5-4B", Some(8))
+            .model_check(&principal, None)
+            .expect("a model check");
+        assert_eq!(
+            chat.metadata,
+            HookMetadata::from([("route_class".to_string(), "chat".to_string())])
+        );
+        // A voice with no id carries its kind alone.
+        let designed = InferenceCheck::speech("speech", "Kokoro-82M", "hello")
+            .with_voice(model_check::voice_kind::DESIGNED, Some(" ".into()))
+            .model_check(&principal, None)
+            .expect("a model check");
+        assert!(!designed.metadata.contains_key("voice_id"));
+    }
+
+    #[test]
+    fn work_that_names_no_model_has_no_model_check() {
+        let principal = Principal::local_anonymous();
+        assert_eq!(
+            InferenceCheck::unspecified("batch_line").model_check(&principal, None),
+            None
+        );
+        assert_eq!(
+            InferenceCheck::speech("studio_render", "", "text").model_check(&principal, None),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_no_op_policy_allows_every_model() {
+        let hooks = EnterpriseHooks::noop();
+        authorize_model(
+            &hooks,
+            &Principal::local_anonymous(),
+            "req-6",
+            &InferenceCheck::tokens("chat", "Qwen3.5-4B", None),
+            None,
+        )
+        .await
+        .expect("allowed");
     }
 
     #[test]

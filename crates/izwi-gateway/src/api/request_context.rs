@@ -9,8 +9,9 @@ mod websocket_session;
 
 pub use route_group::RouteGroup;
 pub use usage::{
-    commit_quota_usage, commit_usage, evaluate_quota, InferenceCheck, InferenceUsage, QuotaRefusal,
-    UsageCell, UsageOutcome, UsageReporter,
+    authorize_model, commit_quota_usage, commit_usage, evaluate_quota, policy_unavailable,
+    InferenceCheck, InferenceUsage, ModelCheck, QuotaRefusal, UsageCell, UsageOutcome,
+    UsageReporter,
 };
 pub use websocket_session::WebSocketSession;
 
@@ -91,6 +92,9 @@ pub struct RequestContext {
     /// the `admin` role, or the local anonymous principal of a server that
     /// trusts no gateway (a single-user install owns everything).
     admin: bool,
+    /// The route template the request matched (`/v1/audio/speech`), for the
+    /// hooks; `None` for work no request is behind.
+    route: Option<String>,
 }
 
 /// A slot of the speech quota held by an open speech WebSocket.
@@ -117,6 +121,7 @@ impl RequestContext {
             session: None,
             scope_override: None,
             admin: false,
+            route: None,
         }
     }
 
@@ -134,6 +139,17 @@ impl RequestContext {
     pub fn with_admin(mut self, admin: bool) -> Self {
         self.admin = admin;
         self
+    }
+
+    /// The route template the request matched.
+    pub fn with_route(mut self, route: Option<String>) -> Self {
+        self.route = route;
+        self
+    }
+
+    /// The route template the request matched (`/v1/audio/speech`).
+    pub fn route(&self) -> Option<&str> {
+        self.route.as_deref()
     }
 
     /// When the request arrived, before authentication: hook time counts
@@ -439,7 +455,8 @@ pub async fn attach_gateway_request_context(
     let mut context = RequestContext::new(correlation_id.clone(), principal.clone())
         .with_trace(trace)
         .with_received_at(received_at)
-        .with_admin(principal.has_role("admin"));
+        .with_admin(principal.has_role("admin"))
+        .with_route(route.template.clone());
     let session = open_websocket_session(&req);
     context.session = session.clone();
     let stream_outcome = context.stream_outcome.clone();
@@ -804,7 +821,8 @@ pub async fn attach_enterprise_request_context_with_hooks(
     let mut context = RequestContext::new(correlation_id.clone(), principal.clone())
         .with_trace(trace)
         .with_received_at(received_at)
-        .with_admin(admin);
+        .with_admin(admin)
+        .with_route(route.template.clone());
     // A WebSocket outlives its upgrade response: its handler holds the
     // permit, where any other response's body does.
     let speech_permit = if speech_connection {
