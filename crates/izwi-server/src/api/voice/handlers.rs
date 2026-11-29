@@ -180,6 +180,12 @@ pub async fn create_voice_session(
         .system_prompt
         .unwrap_or_else(|| profile.system_prompt.clone());
 
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &owner,
+        &crate::tenant_data::retention::VOICE_SESSION,
+    )
+    .await?;
     let session = state
         .voice_store
         .create_session(
@@ -192,6 +198,13 @@ pub async fn create_voice_session(
         )
         .await
         .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        &state,
+        &crate::tenant_data::retention::VOICE_SESSION,
+        &session.id,
+        expiry,
+    )
+    .await;
     let detail = state
         .voice_store
         .get_session(session.id, &RecordScope::Tenant(owner))

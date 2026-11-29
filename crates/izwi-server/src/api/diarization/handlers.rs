@@ -411,7 +411,13 @@ async fn create_pending_record(
         parsed.max_speakers,
     )?;
 
-    state
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        owner,
+        &crate::tenant_data::retention::DIARIZATION,
+    )
+    .await?;
+    let record = state
         .diarization_store
         .create_record(
             NewDiarizationRecord {
@@ -455,7 +461,15 @@ async fn create_pending_record(
             owner,
         )
         .await
-        .map_err(map_store_error)
+        .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        &state,
+        &crate::tenant_data::retention::DIARIZATION,
+        &record.id,
+        expiry,
+    )
+    .await;
+    Ok(record)
 }
 
 fn reject_granite_diarization_model(model_id: Option<&str>) -> Result<(), ApiError> {

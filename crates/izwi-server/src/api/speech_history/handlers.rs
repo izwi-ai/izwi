@@ -1430,7 +1430,13 @@ async fn create_pending_record(
     req: &CreateSpeechHistoryRecordRequest,
     owner: &TenantScope,
 ) -> Result<SpeechHistoryRecord, ApiError> {
-    state
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        owner,
+        &crate::tenant_data::retention::SPEECH,
+    )
+    .await?;
+    let record = state
         .speech_history_store
         .create_record(
             NewSpeechHistoryRecord {
@@ -1458,7 +1464,15 @@ async fn create_pending_record(
             owner,
         )
         .await
-        .map_err(map_store_error)
+        .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        &state,
+        &crate::tenant_data::retention::SPEECH,
+        &record.id,
+        expiry,
+    )
+    .await;
+    Ok(record)
 }
 
 /// What a new record of `model_id` keeps of `req` for take editing.
@@ -2456,7 +2470,13 @@ async fn synthesize_record_internal(
         return Ok((record, output_artifact, stop_reason));
     }
 
-    state
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &owner,
+        &crate::tenant_data::retention::SPEECH,
+    )
+    .await?;
+    let record = state
         .speech_history_store
         .create_record(
             NewSpeechHistoryRecord {
@@ -2484,8 +2504,15 @@ async fn synthesize_record_internal(
             &owner,
         )
         .await
-        .map_err(map_store_error)
-        .map(|record| (record, None, stop_reason))
+        .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        &state,
+        &crate::tenant_data::retention::SPEECH,
+        &record.id,
+        expiry,
+    )
+    .await;
+    Ok((record, None, stop_reason))
 }
 
 async fn stream_record_creation(

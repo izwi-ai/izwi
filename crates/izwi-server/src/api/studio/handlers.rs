@@ -642,6 +642,12 @@ pub async fn create_studio_project(
     let project_speaker = voice_mode_speaker(voice_mode, req.speaker.clone());
     let project_saved_voice_id = voice_mode_saved_voice_id(voice_mode, req.saved_voice_id.clone());
 
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &owner,
+        &crate::tenant_data::retention::STUDIO_PROJECT,
+    )
+    .await?;
     let project = state
         .studio_store
         .create_project(
@@ -675,6 +681,13 @@ pub async fn create_studio_project(
         )
         .await
         .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        &state,
+        &crate::tenant_data::retention::STUDIO_PROJECT,
+        &project.id,
+        expiry,
+    )
+    .await;
 
     Ok(Json(project))
 }

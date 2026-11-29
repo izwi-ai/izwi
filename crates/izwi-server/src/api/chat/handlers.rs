@@ -274,6 +274,12 @@ pub async fn create_thread(
     Extension(ctx): Extension<RequestContext>,
     ApiJson(req): ApiJson<CreateChatThreadRequest>,
 ) -> Result<Json<ChatThreadSummary>, ApiError> {
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &tenancy::owner(&ctx),
+        &crate::tenant_data::retention::CHAT_THREAD,
+    )
+    .await?;
     let thread = state
         .chat_store
         .create_thread_with_system_prompt(
@@ -284,6 +290,13 @@ pub async fn create_thread(
         )
         .await
         .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        &state,
+        &crate::tenant_data::retention::CHAT_THREAD,
+        &thread.id,
+        expiry,
+    )
+    .await;
 
     Ok(Json(thread))
 }

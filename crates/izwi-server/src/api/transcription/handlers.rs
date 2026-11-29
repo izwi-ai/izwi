@@ -740,7 +740,13 @@ async fn create_pending_record(
     parsed: &mut ParsedTranscriptionCreateRequest,
     owner: &TenantScope,
 ) -> Result<TranscriptionRecord, ApiError> {
-    state
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        owner,
+        &crate::tenant_data::retention::TRANSCRIPTION,
+    )
+    .await?;
+    let record = state
         .transcription_store
         .create_record(
             NewTranscriptionRecord {
@@ -785,7 +791,15 @@ async fn create_pending_record(
             owner,
         )
         .await
-        .map_err(map_store_error)
+        .map_err(map_store_error)?;
+    crate::tenant_data::retention::apply(
+        &state,
+        &crate::tenant_data::retention::TRANSCRIPTION,
+        &record.id,
+        expiry,
+    )
+    .await;
+    Ok(record)
 }
 
 /// The keyed request's canonical digest: every field that changes the job,

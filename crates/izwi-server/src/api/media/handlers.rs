@@ -149,6 +149,12 @@ pub async fn create_media(
     let namespace = sanitize_media_namespace(req.namespace.as_deref());
     let record_id = uuid::Uuid::new_v4().to_string();
     let filename = req.filename.as_deref().and_then(normalize_filename);
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &tenancy::owner(&ctx),
+        &crate::tenant_data::retention::MEDIA,
+    )
+    .await?;
     let ingested = state
         .media_ingest
         .ingest(
@@ -179,6 +185,15 @@ pub async fn create_media(
             )
         })
         .unwrap_or((None, None, None));
+    for id in media_asset_id.iter().chain(&canonical_media_asset_id) {
+        crate::tenant_data::retention::apply(
+            &state,
+            &crate::tenant_data::retention::MEDIA,
+            id,
+            expiry,
+        )
+        .await;
+    }
 
     Ok(Json(UploadMediaResponse {
         url: media_url(&path),

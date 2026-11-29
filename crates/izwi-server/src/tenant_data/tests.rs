@@ -789,3 +789,97 @@ async fn a_reassignment_moves_older_records_to_their_tenant() {
         1
     );
 }
+
+async fn thread_expiry(server: &TestServer, thread: &Value) -> i64 {
+    count(
+        server,
+        "SELECT COALESCE(expires_at, 0) FROM chat_threads WHERE id = ?1",
+        vec![thread["id"].as_str().unwrap().into()],
+    )
+    .await
+}
+
+/// Retention days the hook returns for `Write` give a new record an
+/// expiry, and the sweep deletes it once the clock passes it; a record the
+/// hook gives no days never expires. A `Write` denial refuses the create.
+#[tokio::test]
+async fn write_retention_days_expire_a_record_and_the_sweep_deletes_it() {
+    let recorder = RecordingHooks::new();
+    let server = recorded_server("tenant-retention", &recorder);
+    let kept = read_json(server.post_json("/v1/chat/threads", "a", json!({})).await).await;
+    recorder.decide_data(
+        DataGovernanceAction::Write,
+        Some("chat_thread"),
+        DataGovernanceDecision {
+            allowed: true,
+            retain_for_days: Some(1),
+            reason: None,
+        },
+    );
+    let expiring = read_json(server.post_json("/v1/chat/threads", "a", json!({})).await).await;
+    let write = recorder
+        .data_requests()
+        .into_iter()
+        .rfind(|request| request.action == DataGovernanceAction::Write)
+        .expect("a Write check");
+    assert_eq!(write.resource.attributes["record_kind"], "chat_thread");
+    assert_eq!(
+        write.resource.attributes["tenant_scope"],
+        TenantScope::for_tenant("a").as_str()
+    );
+    assert_eq!(thread_expiry(&server, &kept).await, 0, "no days, no expiry");
+    let expires_at = thread_expiry(&server, &expiring).await;
+    let now = server.state.batch_runtime_store.now_millis();
+    assert!(
+        expires_at > now + 86_000_000 && expires_at <= now + 86_400_000,
+        "{expires_at}"
+    );
+
+    super::retention::sweep(&server.state, expires_at - 1, 500)
+        .await
+        .unwrap();
+    assert!(thread_expiry(&server, &expiring).await > 0, "not yet");
+    super::retention::sweep(&server.state, expires_at, 500)
+        .await
+        .unwrap();
+    for (thread, status) in [(&expiring, StatusCode::NOT_FOUND), (&kept, StatusCode::OK)] {
+        let path = format!("/v1/chat/threads/{}", thread["id"].as_str().unwrap());
+        assert_eq!(server.call(Method::GET, &path, "a").await.status(), status);
+    }
+
+    recorder.decide_data(
+        DataGovernanceAction::Write,
+        Some("chat_thread"),
+        DataGovernanceDecision {
+            allowed: false,
+            retain_for_days: None,
+            reason: Some("no new chats".to_string()),
+        },
+    );
+    let refused = server.post_json("/v1/chat/threads", "a", json!({})).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(read_json(refused).await["error"]["message"], "no new chats");
+}
+
+/// With the no-op hooks a new record has no expiry, and the sweep deletes
+/// nothing however late it runs.
+#[tokio::test]
+async fn with_no_op_hooks_nothing_expires() {
+    let server = TestServer::new("tenant-retention-noop");
+    let thread = read_json(
+        server
+            .post_json("/v1/chat/threads", "anonymous", json!({}))
+            .await,
+    )
+    .await;
+    assert_eq!(thread_expiry(&server, &thread).await, 0);
+    let deleted = super::retention::sweep(&server.state, i64::MAX / 2, 500)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 0);
+    let path = format!("/v1/chat/threads/{}", thread["id"].as_str().unwrap());
+    assert_eq!(
+        server.call(Method::GET, &path, "anonymous").await.status(),
+        StatusCode::OK
+    );
+}

@@ -239,6 +239,12 @@ pub async fn create_saved_voice(
         )
     };
 
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &tenancy::owner(&ctx),
+        &crate::tenant_data::retention::SAVED_VOICE,
+    )
+    .await?;
     let created = state
         .saved_voice_store
         .create_voice(
@@ -258,6 +264,15 @@ pub async fn create_saved_voice(
             &tenancy::owner(&ctx),
         )
         .await;
+    if let Ok(created) = &created {
+        crate::tenant_data::retention::apply(
+            &state,
+            &crate::tenant_data::retention::SAVED_VOICE,
+            &created.id,
+            expiry,
+        )
+        .await;
+    }
     if let Some(mut authorized) = authorized {
         if let Ok(voice) = &created {
             authorized.set_resource_id(voice.id.clone());

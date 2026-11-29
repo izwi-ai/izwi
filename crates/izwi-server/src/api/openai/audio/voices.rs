@@ -205,6 +205,12 @@ pub async fn create_voice_consent(
         recording.ok_or_else(|| ApiError::invalid_param("recording", "`recording` is required"))?;
     inspect_audio_payload_with_diagnostics("audio.voice_consents", &recording)?;
     let owner = tenancy::owner(&ctx);
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &owner,
+        &crate::tenant_data::retention::VOICE_CONSENT,
+    )
+    .await?;
     let consent = state
         .saved_voice_store
         .create_consent(
@@ -222,6 +228,13 @@ pub async fn create_voice_consent(
         )
         .await
         .map_err(store_error)?;
+    crate::tenant_data::retention::apply(
+        &state,
+        &crate::tenant_data::retention::VOICE_CONSENT,
+        &consent.id,
+        expiry,
+    )
+    .await;
     let consent = if consent_mode() == VoiceConsentMode::Verified {
         verify_consent(
             &state,
@@ -636,6 +649,12 @@ pub async fn create_voice(
         HookMetadata::from([("voice_name".to_string(), name.clone())]),
     )
     .await?;
+    let expiry = crate::tenant_data::retention::expiry_on_create(
+        &state,
+        &owner,
+        &crate::tenant_data::retention::SAVED_VOICE,
+    )
+    .await?;
     let created = state
         .saved_voice_store
         .create_voice(
@@ -658,6 +677,15 @@ pub async fn create_voice(
             &owner,
         )
         .await;
+    if let Ok(created) = &created {
+        crate::tenant_data::retention::apply(
+            &state,
+            &crate::tenant_data::retention::SAVED_VOICE,
+            &created.id,
+            expiry,
+        )
+        .await;
+    }
     if let Ok(voice) = &created {
         authorized.set_resource_id(voice.id.clone());
     }
