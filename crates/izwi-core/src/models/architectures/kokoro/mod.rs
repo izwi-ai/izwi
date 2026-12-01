@@ -2081,6 +2081,45 @@ mod tests {
         assert_eq!(first, synth(), "a seed repeats a long chunk exactly");
     }
 
+    /// Timing probe (run with `--ignored --nocapture`): the median wall time
+    /// of a short and a long chunk on `IZWI_KOKORO_PROBE_BACKEND` (default
+    /// cpu), for measuring a kernel change without a server build.
+    #[test]
+    #[ignore = "timing probe; needs IZWI_KOKORO_MODEL_DIR"]
+    fn kokoro_local_timing_probe() {
+        let model_dir = std::env::var_os("IZWI_KOKORO_MODEL_DIR").expect("IZWI_KOKORO_MODEL_DIR");
+        let backend = std::env::var("IZWI_KOKORO_PROBE_BACKEND").unwrap_or_else(|_| "cpu".into());
+        #[cfg(feature = "metal")]
+        let _lease = (backend == "metal")
+            .then(|| crate::backends::metal_test_device_or_skip("kokoro_local_timing_probe"));
+        let device = DeviceSelector::detect_with_preference(Some(&backend)).expect("device");
+        let model = KokoroTtsModel::load(Path::new(&model_dir), device).expect("load Kokoro");
+        let long = [PARITY_TEXT; 4].join(" ");
+        for (name, text) in [
+            ("short", "The quick brown fox jumps over the lazy dog."),
+            ("long", &long),
+        ] {
+            let mut walls = Vec::new();
+            let mut audio_s = 0.0;
+            for _ in 0..6 {
+                let t0 = Instant::now();
+                let out = model
+                    .generate_with_seed_for_test(text, Some("af_heart"), None, 1.0, 7)
+                    .expect("synthesis");
+                walls.push(t0.elapsed().as_secs_f64() * 1e3);
+                audio_s = out.samples.len() as f64 / 24_000.0;
+            }
+            walls.remove(0); // warm-up
+            walls.sort_by(f64::total_cmp);
+            let median = walls[walls.len() / 2];
+            eprintln!(
+                "kokoro probe {backend} {name}: audio {audio_s:.2} s, median {median:.0} ms, min {:.0} ms, {:.1}x real time",
+                walls[0],
+                audio_s * 1e3 / median
+            );
+        }
+    }
+
     /// KOK-3 live: punctuation reaches the model as tokens, so pauses and
     /// sentence ends change the (deterministic) durations.
     #[test]

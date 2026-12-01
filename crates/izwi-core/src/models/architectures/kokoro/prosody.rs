@@ -18,6 +18,8 @@ use candle_nn::{
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
+use crate::kernels::conv1d_direct::DirectConv1d;
+use crate::kernels::conv_tiling::conv1d_bounded;
 use crate::kernels::depthwise_conv;
 #[cfg(feature = "metal")]
 use crate::kernels::metal_encoder::IzwiMetalCommandEncoderExt;
@@ -1052,8 +1054,8 @@ fn snake1d_expr(x: &Tensor, alpha: &Tensor) -> Result<Tensor> {
 pub(crate) struct AdainResBlk1d {
     norm1: AdaIN1d,
     norm2: AdaIN1d,
-    conv1: Conv1d,
-    conv2: Conv1d,
+    conv1: KokoroConv1d,
+    conv2: KokoroConv1d,
     conv1x1: Option<Conv1d>,
     pool: Option<ConvTranspose1d>,
     upsample: bool,
@@ -1089,6 +1091,7 @@ impl AdainResBlk1d {
                 cudnn_fwd_algo: None,
             },
         )?;
+        let (conv1, conv2) = (KokoroConv1d::new(conv1)?, KokoroConv1d::new(conv2)?);
         let conv1x1 = if learned_sc {
             Some(load_weight_norm_conv1d(
                 vb.pp("conv1x1"),
@@ -1441,6 +1444,56 @@ fn load_weight_norm(vb: &VarBuilder) -> Result<Tensor> {
         .contiguous()?
         .to_device(vb.device())
         .map_err(Error::from)
+}
+
+fn kokoro_cpu_direct_conv_enabled() -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_KOKORO_CPU_DIRECT_CONV", true));
+    ENABLED.get()
+}
+
+/// A Kokoro conv1d. On the CPU a stride-1 conv runs as shifted matrix
+/// products with no im2col (`kernels::conv1d_direct`); everywhere else it is
+/// Candle's conv1d, with its im2col bounded when the caller asks.
+#[derive(Debug, Clone)]
+pub(crate) struct KokoroConv1d {
+    conv: Conv1d,
+    direct: Option<DirectConv1d>,
+}
+
+impl KokoroConv1d {
+    pub(crate) fn new(conv: Conv1d) -> Result<Self> {
+        let direct = if kokoro_cpu_direct_conv_enabled() {
+            DirectConv1d::from_conv(&conv).map_err(Error::from)?
+        } else {
+            None
+        };
+        Ok(Self { conv, direct })
+    }
+
+    fn direct_for(&self, x: &Tensor) -> Option<&DirectConv1d> {
+        self.direct.as_ref().filter(|direct| direct.accepts(x))
+    }
+
+    pub(crate) fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        match self.direct_for(x) {
+            Some(direct) => direct.forward(x),
+            None => self.conv.forward(x),
+        }
+    }
+
+    /// As [`Self::forward`], with Candle's im2col held to `max_im2col_bytes`
+    /// (`kernels::conv_tiling`); the direct form builds none.
+    pub(crate) fn forward_bounded(
+        &self,
+        x: &Tensor,
+        max_im2col_bytes: u64,
+    ) -> candle_core::Result<Tensor> {
+        match self.direct_for(x) {
+            Some(direct) => direct.forward(x),
+            None => conv1d_bounded(x, &self.conv, max_im2col_bytes),
+        }
+    }
 }
 
 pub(crate) fn load_weight_norm_conv1d(vb: VarBuilder, cfg: Conv1dConfig) -> Result<Conv1d> {

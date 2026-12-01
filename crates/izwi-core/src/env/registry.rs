@@ -1157,6 +1157,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Keeps the Parakeet and Nemotron ASR .nemo archives after a load from their extracted checkpoints; by default they are deleted (2.4-2.5 GB each).",
     ),
     CoreEnvVar::new(
+        "IZWI_KOKORO_CPU_DIRECT_CONV",
+        Flag,
+        "true",
+        Once,
+        "Runs Kokoro's stride-1 convolutions on CPU as shifted matrix products with no im2col; false keeps Candle's im2col convolution.",
+    ),
+    CoreEnvVar::new(
         "IZWI_KOKORO_CPU_PREDECODER",
         Flag,
         "true",

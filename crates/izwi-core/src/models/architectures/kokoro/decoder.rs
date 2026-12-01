@@ -28,14 +28,13 @@ use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
 use crate::error::{Error, Result};
-use crate::kernels::conv_tiling::conv1d_bounded;
 #[cfg(feature = "metal")]
 use crate::kernels::metal_encoder::IzwiMetalCommandEncoderExt;
 
 use super::config::{KokoroConfig, KokoroIstftNetConfig};
 use super::prosody::{
     load_plain_conv1d, load_weight_norm_conv1d, load_weight_norm_conv1d_no_bias,
-    load_weight_norm_conv_transpose1d, AdaIN1d, AdainResBlk1d,
+    load_weight_norm_conv_transpose1d, AdaIN1d, AdainResBlk1d, KokoroConv1d,
 };
 use super::{
     KOKORO_ACTIVATION_DTYPE_BYTES, KOKORO_DECODER_TIME_EXPANSION,
@@ -396,7 +395,7 @@ struct KokoroIstftGenerator {
     resblocks: Vec<AdaInResBlock1>,
     noise_convs: Vec<Conv1d>,
     noise_res: Vec<AdaInResBlock1>,
-    conv_post: Conv1d,
+    conv_post: KokoroConv1d,
     source_linear_w: [f32; 9],
     source_linear_b: f32,
     stft: KokoroStft,
@@ -500,7 +499,7 @@ impl KokoroIstftGenerator {
             }
         }
 
-        let conv_post = load_weight_norm_conv1d(
+        let conv_post = KokoroConv1d::new(load_weight_norm_conv1d(
             vb.pp("conv_post"),
             Conv1dConfig {
                 padding: 3,
@@ -509,7 +508,7 @@ impl KokoroIstftGenerator {
                 groups: 1,
                 cudnn_fwd_algo: None,
             },
-        )?;
+        )?)?;
 
         let source_linear_w_t = vb
             .pp("m_source.l_linear")
@@ -648,7 +647,10 @@ impl KokoroIstftGenerator {
 
         let t2 = Instant::now();
         x = ops::leaky_relu(&x, 0.01).map_err(Error::from)?;
-        x = conv1d_bounded(&x, &self.conv_post, KOKORO_IM2COL_TILE_BYTES).map_err(Error::from)?;
+        x = self
+            .conv_post
+            .forward_bounded(&x, KOKORO_IM2COL_TILE_BYTES)
+            .map_err(Error::from)?;
         if profile {
             sync_kokoro_profile_tensor(&x);
         }
@@ -1185,8 +1187,8 @@ fn kokoro_conv_transpose1d_stride_pipeline(device: &MetalDevice) -> CandleResult
 
 #[derive(Debug)]
 struct AdaInResBlock1 {
-    convs1: Vec<Conv1d>,
-    convs2: Vec<Conv1d>,
+    convs1: Vec<KokoroConv1d>,
+    convs2: Vec<KokoroConv1d>,
     adain1: Vec<AdaIN1d>,
     adain2: Vec<AdaIN1d>,
     alpha1: Vec<Tensor>,
@@ -1215,7 +1217,7 @@ impl AdaInResBlock1 {
         let mut alpha2 = Vec::with_capacity(3);
         for j in 0..3 {
             let d1 = dilations[j];
-            convs1.push(load_weight_norm_conv1d_no_bias(
+            convs1.push(KokoroConv1d::new(load_weight_norm_conv1d_no_bias(
                 vb.pp(format!("convs1.{j}")),
                 Conv1dConfig {
                     padding: get_padding(kernel_size, d1),
@@ -1224,8 +1226,8 @@ impl AdaInResBlock1 {
                     groups: 1,
                     cudnn_fwd_algo: None,
                 },
-            )?);
-            convs2.push(load_weight_norm_conv1d(
+            )?)?);
+            convs2.push(KokoroConv1d::new(load_weight_norm_conv1d(
                 vb.pp(format!("convs2.{j}")),
                 Conv1dConfig {
                     padding: get_padding(kernel_size, 1),
@@ -1234,7 +1236,7 @@ impl AdaInResBlock1 {
                     groups: 1,
                     cudnn_fwd_algo: None,
                 },
-            )?);
+            )?)?);
             adain1.push(AdaIN1d::load(
                 style_dim,
                 channels,
@@ -1284,7 +1286,8 @@ impl AdaInResBlock1 {
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.adain1_snake"), t.elapsed());
             }
             let t_conv1 = if profile { Some(Instant::now()) } else { None };
-            xt = conv1d_bounded(&xt, &self.convs1[j], KOKORO_IM2COL_TILE_BYTES)
+            xt = self.convs1[j]
+                .forward_bounded(&xt, KOKORO_IM2COL_TILE_BYTES)
                 .map_err(Error::from)?;
             if let (Some(prefix), Some(t)) = (profile_prefix, t_conv1) {
                 sync_kokoro_profile_tensor(&xt);
@@ -1297,7 +1300,8 @@ impl AdaInResBlock1 {
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.adain2_snake"), t.elapsed());
             }
             let t_conv2 = if profile { Some(Instant::now()) } else { None };
-            xt = conv1d_bounded(&xt, &self.convs2[j], KOKORO_IM2COL_TILE_BYTES)
+            xt = self.convs2[j]
+                .forward_bounded(&xt, KOKORO_IM2COL_TILE_BYTES)
                 .map_err(Error::from)?;
             if let (Some(prefix), Some(t)) = (profile_prefix, t_conv2) {
                 sync_kokoro_profile_tensor(&xt);
