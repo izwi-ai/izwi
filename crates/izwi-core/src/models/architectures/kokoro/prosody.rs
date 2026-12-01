@@ -763,7 +763,7 @@ fn row_mean_biased_var(values: &[f32]) -> (f32, f32) {
 
 /// `values[i] = sin(values[i])`: Accelerate's vector sine where it is
 /// linked, the scalar sine elsewhere.
-fn sin_in_place(values: &mut [f32]) {
+pub(super) fn sin_in_place(values: &mut [f32]) {
     #[cfg(all(target_os = "macos", feature = "accelerate"))]
     {
         #[link(name = "Accelerate", kind = "framework")]

@@ -796,24 +796,27 @@ impl KokoroIstftGenerator {
             ));
         }
         let t1 = Instant::now();
-        let mut harmonic_rows = Vec::with_capacity(batch);
-        for (f0, rng_seed) in f0_rows.iter().zip(rng_seeds) {
-            let upsampled_f0 = repeat_nearest(f0, self.total_scale);
-            let seed = rng_seed.unwrap_or_else(rand::random::<u64>);
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            harmonic_rows.push(synth_harmonic_source_kokoro(
-                &upsampled_f0,
-                self.harmonic_num,
-                self.total_scale,
-                self.sine_amp,
-                self.noise_std,
-                self.voiced_threshold,
-                &self.source_linear_w,
-                self.source_linear_b,
-                KokoroConfig::TARGET_SAMPLE_RATE as f32,
-                &mut rng,
-            ));
-        }
+        let harmonic_rows = f0_rows
+            .par_iter()
+            .zip(rng_seeds.par_iter())
+            .map(|(f0, rng_seed)| {
+                let upsampled_f0 = repeat_nearest(f0, self.total_scale);
+                let seed = rng_seed.unwrap_or_else(rand::random::<u64>);
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
+                synth_harmonic_source_kokoro(
+                    &upsampled_f0,
+                    self.harmonic_num,
+                    self.total_scale,
+                    self.sine_amp,
+                    self.noise_std,
+                    self.voiced_threshold,
+                    &self.source_linear_w,
+                    self.source_linear_b,
+                    KokoroConfig::TARGET_SAMPLE_RATE as f32,
+                    &mut rng,
+                )
+            })
+            .collect::<Vec<_>>();
         if profile {
             log_kokoro_profile("generator.harmonic.source", t1.elapsed());
         }
@@ -1497,20 +1500,31 @@ impl KokoroStft {
         let frames = (padded.len() - self.n_fft) / self.hop + 1;
         let mut mag = vec![0.0f32; frames * n_bins];
         let mut phase = vec![0.0f32; frames * n_bins];
-        let mut buf = vec![Complex32::new(0.0, 0.0); self.n_fft];
-
-        for frame_idx in 0..frames {
-            let start = frame_idx * self.hop;
-            for i in 0..self.n_fft {
-                buf[i] = Complex32::new(padded[start + i] * self.window[i], 0.0);
-            }
-            self.fft_fwd.process(&mut buf);
-            for k in 0..n_bins {
-                let c = buf[k];
-                mag[frame_idx * n_bins + k] = c.norm();
-                phase[frame_idx * n_bins + k] = c.arg();
-            }
-        }
+        // Frames are independent: blocks of them run on the rayon pool.
+        const FRAME_BLOCK: usize = 1_024;
+        mag.par_chunks_mut(FRAME_BLOCK * n_bins)
+            .zip(phase.par_chunks_mut(FRAME_BLOCK * n_bins))
+            .enumerate()
+            .for_each_init(
+                || vec![Complex32::new(0.0, 0.0); self.n_fft],
+                |buf, (block, (mag_block, phase_block))| {
+                    for (frame, (mag_frame, phase_frame)) in mag_block
+                        .chunks_mut(n_bins)
+                        .zip(phase_block.chunks_mut(n_bins))
+                        .enumerate()
+                    {
+                        let start = (block * FRAME_BLOCK + frame) * self.hop;
+                        for i in 0..self.n_fft {
+                            buf[i] = Complex32::new(padded[start + i] * self.window[i], 0.0);
+                        }
+                        self.fft_fwd.process(buf);
+                        for k in 0..n_bins {
+                            mag_frame[k] = buf[k].norm();
+                            phase_frame[k] = buf[k].arg();
+                        }
+                    }
+                },
+            );
         Ok((mag, phase))
     }
 
@@ -1753,6 +1767,11 @@ fn repeat_nearest(input: &[f32], factor: usize) -> Vec<f32> {
     out
 }
 
+/// Samples per block of the harmonic source: each block draws its noise
+/// from its own ChaCha stream, so blocks run on the rayon pool and a seed
+/// still fixes every sample.
+const HARMONIC_NOISE_BLOCK: usize = 4_096;
+
 fn synth_harmonic_source_kokoro(
     upsampled_f0: &[f32],
     harmonic_num: usize,
@@ -1772,42 +1791,48 @@ fn synth_harmonic_source_kokoro(
     let dim = harmonic_num + 1;
     debug_assert_eq!(dim, 9);
 
+    // Harmonic frequencies, as upstream's `f0 * [1..=9]`: a negative F0 (an
+    // unvoiced frame of the predictor) is kept, and wraps in the phase.
     let mut f0_values = vec![0.0f32; t * dim];
-    let mut uv = vec![0.0f32; t];
-    for (ti, &f0) in upsampled_f0.iter().enumerate() {
-        let voiced = f0.is_finite() && f0 > voiced_threshold;
-        uv[ti] = if voiced { 1.0 } else { 0.0 };
-        let base = if f0.is_finite() { f0.max(0.0) } else { 0.0 };
-        for h in 0..dim {
-            f0_values[ti * dim + h] = base * (h + 1) as f32;
-        }
-    }
+    f0_values
+        .par_chunks_mut(dim)
+        .zip(upsampled_f0.par_iter())
+        .for_each(|(row, &f0)| {
+            let base = if f0.is_finite() { f0 } else { 0.0 };
+            for (h, value) in row.iter_mut().enumerate() {
+                *value = base * (h + 1) as f32;
+            }
+        });
 
-    let mut sine_waves = sinegen_f02sine(&f0_values, t, dim, sample_rate, upsample_scale, rng);
-    for ti in 0..t {
-        let noise_amp = uv[ti] * noise_std + (1.0 - uv[ti]) * (sine_amp / 3.0);
-        for h in 0..dim {
-            let idx = ti * dim + h;
-            let z: f32 = StandardNormal.sample(rng);
-            let noise = noise_amp * z;
-            sine_waves[idx] = sine_waves[idx] * sine_amp * uv[ti] + noise;
-        }
-    }
-
+    let sine_waves = sinegen_f02sine(&f0_values, t, dim, sample_rate, upsample_scale, rng);
+    drop(f0_values);
+    let noise_base = rng.clone();
     let mut out = vec![0.0f32; t];
-    for ti in 0..t {
-        let mut acc = linear_b;
-        for h in 0..dim {
-            acc += linear_w[h] * sine_waves[ti * dim + h];
-        }
-        out[ti] = acc.tanh();
-    }
-
-    // Mirror SourceModuleHnNSF's unused noise branch RNG draw for behavior parity.
-    for _ in 0..t {
-        let _z: f32 = StandardNormal.sample(rng);
-        let _unused_noise = _z * (sine_amp / 3.0);
-    }
+    out.par_chunks_mut(HARMONIC_NOISE_BLOCK)
+        .enumerate()
+        .for_each(|(block, out_block)| {
+            let mut noise_rng = noise_base.clone();
+            noise_rng.set_stream(block as u64 + 1);
+            noise_rng.set_word_pos(0);
+            let start = block * HARMONIC_NOISE_BLOCK;
+            for (offset, sample) in out_block.iter_mut().enumerate() {
+                let ti = start + offset;
+                let f0 = upsampled_f0[ti];
+                let uv = if f0.is_finite() && f0 > voiced_threshold {
+                    1.0f32
+                } else {
+                    0.0
+                };
+                let noise_amp = uv * noise_std + (1.0 - uv) * (sine_amp / 3.0);
+                let mut acc = linear_b;
+                for h in 0..dim {
+                    let z: f32 = StandardNormal.sample(&mut noise_rng);
+                    let wave = sine_waves[ti * dim + h] * sine_amp * uv + noise_amp * z;
+                    acc += linear_w[h] * wave;
+                }
+                *sample = acc.tanh();
+            }
+        });
     out
 }
 
@@ -1824,10 +1849,10 @@ fn sinegen_f02sine(
     }
     let mut rad_values = vec![0.0f32; f0_values.len()];
     let inv_sr = 1.0f32 / sample_rate.max(1.0);
-    for i in 0..f0_values.len() {
-        let v = f0_values[i] * inv_sr;
-        rad_values[i] = v.rem_euclid(1.0);
-    }
+    rad_values
+        .par_iter_mut()
+        .zip(f0_values.par_iter())
+        .for_each(|(rad, f0)| *rad = (f0 * inv_sr).rem_euclid(1.0));
     for h in 0..dim {
         let init = if h == 0 { 0.0 } else { rng.random::<f32>() };
         rad_values[h] += init;
@@ -1835,6 +1860,7 @@ fn sinegen_f02sine(
 
     let down_t = (t / upsample_scale.max(1)).max(1);
     let rad_down = linear_resample_time_time_major(&rad_values, t, down_t, dim);
+    drop(rad_values);
     // `torch.cumsum(rad_values, dim=1) * 2 * torch.pi`: Torch's CPU cumsum
     // accumulates F32 in f64 and stores each prefix as F32.
     let mut phase_down = vec![0.0f32; rad_down.len()];
@@ -1850,8 +1876,11 @@ fn sinegen_f02sine(
     for v in &mut phase_down {
         *v *= scale;
     }
-    let phase = linear_resample_time_time_major(&phase_down, down_t, t, dim);
-    phase.into_iter().map(f32::sin).collect()
+    let mut phase = linear_resample_time_time_major(&phase_down, down_t, t, dim);
+    phase
+        .par_chunks_mut(HARMONIC_NOISE_BLOCK)
+        .for_each(super::prosody::sin_in_place);
+    phase
 }
 
 fn linear_resample_time_time_major(
@@ -1869,23 +1898,24 @@ fn linear_resample_time_time_major(
     let mut out = vec![0.0f32; out_t * channels];
     let scale = in_t as f32 / out_t as f32;
     let max_x = (in_t - 1) as f32;
-    for ot in 0..out_t {
-        let mut x = (ot as f32 + 0.5) * scale - 0.5;
-        if !x.is_finite() {
-            x = 0.0;
-        }
-        x = x.clamp(0.0, max_x);
-        let x0 = x.floor() as usize;
-        let x1 = (x0 + 1).min(in_t - 1);
-        let w1 = (x - x0 as f32).clamp(0.0, 1.0);
-        let w0 = 1.0 - w1;
-        let in0 = x0 * channels;
-        let in1 = x1 * channels;
-        let out_base = ot * channels;
-        for c in 0..channels {
-            out[out_base + c] = input[in0 + c] * w0 + input[in1 + c] * w1;
-        }
-    }
+    out.par_chunks_mut(channels)
+        .enumerate()
+        .for_each(|(ot, out_row)| {
+            let mut x = (ot as f32 + 0.5) * scale - 0.5;
+            if !x.is_finite() {
+                x = 0.0;
+            }
+            x = x.clamp(0.0, max_x);
+            let x0 = x.floor() as usize;
+            let x1 = (x0 + 1).min(in_t - 1);
+            let w1 = (x - x0 as f32).clamp(0.0, 1.0);
+            let w0 = 1.0 - w1;
+            let in0 = x0 * channels;
+            let in1 = x1 * channels;
+            for (c, value) in out_row.iter_mut().enumerate() {
+                *value = input[in0 + c] * w0 + input[in1 + c] * w1;
+            }
+        });
     out
 }
 
@@ -2093,6 +2123,53 @@ mod tests {
             worst = worst.max((sine - expected).abs());
             assert!(worst.is_finite() && worst < 1e-3, "sample {index}: {worst}");
         }
+    }
+
+    /// Unvoiced frames with a negative predicted F0 keep it, as upstream
+    /// does: the phase wraps (`(f0 / sr) % 1`), so harmonics of a later
+    /// voiced segment start from the phase upstream gives them, not from
+    /// the phase a zero F0 would leave.
+    #[test]
+    fn negative_f0_wraps_in_the_sine_phase_like_torch_modulo() {
+        let scale = 4usize;
+        let mut f0 = vec![-40.0f32; 8 * scale];
+        f0.extend(vec![220.0f32; 8 * scale]);
+        let clamped = f0.iter().map(|v| v.max(0.0)).collect::<Vec<_>>();
+        let sines = |values: &[f32]| {
+            let mut rng = ChaCha8Rng::seed_from_u64(3);
+            sinegen_f02sine(values, values.len(), 1, 24_000.0, scale, &mut rng)
+        };
+        let (kept, zeroed) = (sines(&f0), sines(&clamped));
+        let voiced = 8 * scale + scale..;
+        let differs = kept[voiced.clone()]
+            .iter()
+            .zip(&zeroed[voiced])
+            .any(|(a, b)| (a - b).abs() > 1e-3);
+        assert!(differs, "a negative F0 must advance the phase");
+        // The wrapped value is torch's `%`: -40/24000 % 1 = 1 - 40/24000.
+        let rad = (-40.0f32 / 24_000.0).rem_euclid(1.0);
+        assert!((rad - (1.0 - 40.0 / 24_000.0)).abs() < 1e-6);
+    }
+
+    /// The harmonic source draws each block's noise from its own stream:
+    /// a long row is repeatable, and its blocks do not repeat each other.
+    #[test]
+    fn harmonic_noise_blocks_are_seeded_and_distinct() {
+        let f0 = vec![0.0f32; 3 * HARMONIC_NOISE_BLOCK];
+        let weights = [0.1f32; 9];
+        let run = |seed| {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            synth_harmonic_source_kokoro(
+                &f0, 8, 300, 0.1, 0.003, 10.0, &weights, 0.0, 24_000.0, &mut rng,
+            )
+        };
+        let (a, b) = (run(5), run(5));
+        assert_eq!(a, b);
+        assert_ne!(a, run(6));
+        assert_ne!(
+            a[..HARMONIC_NOISE_BLOCK],
+            a[HARMONIC_NOISE_BLOCK..2 * HARMONIC_NOISE_BLOCK]
+        );
     }
 
     #[test]
