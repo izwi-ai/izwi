@@ -727,6 +727,15 @@ impl AdaIN1d {
         let gamma = chunks[0].unsqueeze(2).map_err(Error::from)?;
         let beta = chunks[1].unsqueeze(2).map_err(Error::from)?;
 
+        if let Some(out) = crate::kernels::adain1d::cuda_adain1d(
+            x,
+            &h,
+            None,
+            mask.map(RowMask::lengths),
+            self.eps,
+        )? {
+            return Ok(out);
+        }
         if let Some(mask) = mask {
             // Mean and biased variance over the valid steps of each row.
             let mean = mask
@@ -793,6 +802,18 @@ impl AdaIN1d {
         alpha: &Tensor,
         mask: Option<&RowMask>,
     ) -> Result<Tensor> {
+        if x.device().is_cuda() {
+            let h = self.fc.forward(style).map_err(Error::from)?;
+            if let Some(out) = crate::kernels::adain1d::cuda_adain1d(
+                x,
+                &h,
+                Some(alpha),
+                mask.map(RowMask::lengths),
+                self.eps,
+            )? {
+                return Ok(out);
+            }
+        }
         if mask.is_some() {
             let normalized = self.forward_masked(x, style, mask)?;
             return snake1d_expr(&normalized, alpha);

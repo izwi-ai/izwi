@@ -1188,6 +1188,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     )
     .aliases(&[("serial", false), ("sequential", false)]),
     CoreEnvVar::new(
+        "IZWI_KOKORO_CUDA_ADAIN",
+        Flag,
+        "true",
+        Once,
+        "Runs Kokoro's AdaIN and AdaIN+Snake on CUDA as one kernel launch per call, masked to each row's length in a padded batch; false composes them from tensor ops.",
+    ),
+    CoreEnvVar::new(
         "IZWI_KOKORO_CUDA_CONV_TILING",
         Flag,
         "false",

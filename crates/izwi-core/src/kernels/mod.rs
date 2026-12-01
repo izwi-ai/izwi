@@ -9,6 +9,7 @@
 //! - Fallback to Candle operations for unsupported backends and kernels
 
 pub mod buffer_pool;
+pub mod adain1d;
 pub mod conv1d_direct;
 pub mod conv_tiling;
 pub mod counter_noise;
