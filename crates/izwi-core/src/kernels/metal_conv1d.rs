@@ -1,4 +1,5 @@
-//! Stride-1 conv1d on Metal as one tiled compute kernel, with no im2col.
+//! Stride-1 conv1d (and the 2x-overlap transposed conv1d) on Metal as one
+//! tiled compute kernel each, with no im2col.
 //!
 //! Candle lowers a Metal conv1d to an im2col kernel (a `k`-times copy of
 //! the input), a GEMM, and a strided copy of the time-major result. For a
@@ -37,10 +38,6 @@ use super::metal_encoder::IzwiMetalCommandEncoderExt;
 const TILE_CHANNELS: usize = 8;
 /// `float4` vectors of output steps per thread.
 const TILE_VECTORS: usize = 1;
-
-fn tile() -> (usize, usize) {
-    (TILE_CHANNELS, TILE_VECTORS)
-}
 
 const SOURCE: &str = r#"
 #include <metal_stdlib>
@@ -189,7 +186,7 @@ impl MetalConv1d {
             return Ok(None);
         }
         let (c_out, c_in, kernel) = weight.dims3()?;
-        let c_out_pad = c_out.div_ceil(tile().0) * tile().0;
+        let c_out_pad = c_out.div_ceil(TILE_CHANNELS) * TILE_CHANNELS;
         let flat = weight.flatten_all()?.to_vec1::<f32>()?;
         let mut laid = vec![0.0f32; c_in * kernel * c_out_pad];
         for o in 0..c_out {
@@ -274,7 +271,7 @@ impl CustomOp3 for MetalConv1dOp {
             bail!("conv1d-tile-metal input of {time} steps is shorter than its kernel")
         }
         let t_out = padded - reach;
-        let (tile_channels, tile_vectors) = tile();
+        let (tile_channels, tile_vectors) = (TILE_CHANNELS, TILE_VECTORS);
         let c_out_pad = self.c_out.div_ceil(tile_channels) * tile_channels;
         let elem_count = batch * self.c_out * t_out;
         if [
@@ -338,8 +335,309 @@ impl CustomOp3 for MetalConv1dOp {
 
 fn pipeline(device: &MetalDevice) -> Result<ComputePipeline> {
     static PIPELINES: OnceLock<Mutex<HashMap<u64, ComputePipeline>>> = OnceLock::new();
+    cached_pipeline(
+        &PIPELINES,
+        device,
+        &format!("#define OC {TILE_CHANNELS}\n#define TV {TILE_VECTORS}\n{SOURCE}"),
+        "izwi_conv1d_f32",
+    )
+}
+
+const TRANSPOSE_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct ConvTransposeParams {
+    uint batch;
+    uint c_in;
+    uint c_out;
+    uint c_out_pad;  // c_out rounded up to a multiple of 8
+    uint time;       // input steps
+    uint stride;
+    uint padding;
+    uint quads;      // ceil(stride / 4)
+};
+
+// Output step m * stride + r (phase r) reads input step m through tap
+// r + padding and one neighbour: step m - 1 for r < stride - padding, step
+// m + 1 otherwise. A thread owns one input step, four phases and eight
+// output channels.
+kernel void izwi_conv_transpose1d_f32(
+    device const float* x [[buffer(0)]],        // [B, C_in, T]
+    device const float* weight [[buffer(1)]],   // [C_in, 2, quads, C_out_pad, 4]
+    device const float* bias [[buffer(2)]],     // [C_out_pad]
+    device float* y [[buffer(3)]],              // [B, C_out, T * stride]
+    constant ConvTransposeParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint tiles = p.c_out_pad / 8;
+    const uint m = gid.x;
+    const uint o0 = (gid.y % tiles) * 8;
+    const uint q = (gid.y / tiles) % p.quads;
+    const uint b = gid.y / (tiles * p.quads);
+    if (m >= p.time || b >= p.batch) {
+        return;
+    }
+
+    float4 acc[8];
+    for (uint c = 0; c < 8; ++c) {
+        acc[c] = float4(bias[o0 + c]);
+    }
+    const uint early = p.stride - p.padding;
+    const bool4 uses_previous = uint4(q * 4, q * 4 + 1, q * 4 + 2, q * 4 + 3) < uint4(early);
+    const bool has_previous = m > 0;
+    const bool has_next = m + 1 < p.time;
+    device const float* x_row = x + (ulong)b * p.c_in * p.time + m;
+    const ulong set_stride = (ulong)p.quads * p.c_out_pad * 4;
+    device const float* w_tile = weight + ((ulong)q * p.c_out_pad + o0) * 4;
+
+    for (uint i = 0; i < p.c_in; ++i) {
+        device const float* xi = x_row + (ulong)i * p.time;
+        const float centre = xi[0];
+        const float previous = has_previous ? xi[-1] : 0.0f;
+        const float next = has_next ? xi[1] : 0.0f;
+        const float4 neighbour = select(float4(next), float4(previous), uses_previous);
+        device const packed_float4* wc = (device const packed_float4*)(w_tile + (ulong)i * 2 * set_stride);
+        device const packed_float4* wn = (device const packed_float4*)(w_tile + ((ulong)i * 2 + 1) * set_stride);
+        for (uint c = 0; c < 8; ++c) {
+            acc[c] += float4(wc[c]) * centre + float4(wn[c]) * neighbour;
+        }
+    }
+
+    const uint t_out = p.time * p.stride;
+    for (uint c = 0; c < 8; ++c) {
+        const uint o = o0 + c;
+        if (o >= p.c_out) {
+            break;
+        }
+        device float* out = y + ((ulong)b * p.c_out + o) * t_out + m * p.stride + q * 4;
+        for (uint e = 0; e < 4 && q * 4 + e < p.stride; ++e) {
+            out[e] = acc[c][e];
+        }
+    }
+}
+"#;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct TransposeParams {
+    batch: u32,
+    c_in: u32,
+    c_out: u32,
+    c_out_pad: u32,
+    time: u32,
+    stride: u32,
+    padding: u32,
+    quads: u32,
+}
+
+/// A transposed conv1d with `kernel = 2 · stride` and `padding = stride / 2`
+/// (the 2x-overlap upsampler, output length `T · stride`) prepared for the
+/// Metal phase kernel.
+#[derive(Debug, Clone)]
+pub struct MetalConvTranspose1d {
+    /// `[C_in, 2, quads, C_out_pad, 4]`: for each input channel the centre
+    /// taps then the neighbour taps of every (phase quad, output channel).
+    weight: Tensor,
+    /// `[C_out_pad]`, zeros without a bias.
+    bias: Tensor,
+    op: MetalConvTranspose1dOp,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MetalConvTranspose1dOp {
+    c_in: usize,
+    c_out: usize,
+    stride: usize,
+    padding: usize,
+}
+
+impl MetalConvTranspose1d {
+    /// The phase-kernel form of `conv`, or `None` when its shape is not the
+    /// 2x-overlap upsampler, it is not F32, or its weights are not on Metal.
+    pub fn from_conv(conv: &candle_nn::ConvTranspose1d) -> Result<Option<Self>> {
+        let cfg = conv.config();
+        let weight = conv.weight();
+        let (c_in, c_out, kernel) = weight.dims3()?;
+        let stride = cfg.stride;
+        if stride < 2
+            || kernel != 2 * stride
+            || cfg.padding * 2 != stride
+            || cfg.output_padding != 0
+            || cfg.dilation != 1
+            || cfg.groups != 1
+            || weight.dtype() != DType::F32
+            || !weight.device().is_metal()
+        {
+            return Ok(None);
+        }
+        let padding = cfg.padding;
+        let early = stride - padding;
+        let quads = stride.div_ceil(4);
+        let c_out_pad = c_out.div_ceil(8) * 8;
+        let flat = weight.flatten_all()?.to_vec1::<f32>()?;
+        let mut laid = vec![0.0f32; c_in * 2 * quads * c_out_pad * 4];
+        for i in 0..c_in {
+            for o in 0..c_out {
+                for r in 0..stride {
+                    let centre = r + padding;
+                    let neighbour = if r < early {
+                        r + padding + stride
+                    } else {
+                        r + padding - stride
+                    };
+                    let at =
+                        |set: usize| (((i * 2 + set) * quads + r / 4) * c_out_pad + o) * 4 + r % 4;
+                    laid[at(0)] = flat[(i * c_out + o) * kernel + centre];
+                    laid[at(1)] = flat[(i * c_out + o) * kernel + neighbour];
+                }
+            }
+        }
+        let mut bias = vec![0.0f32; c_out_pad];
+        if let Some(b) = conv.bias() {
+            bias[..c_out].copy_from_slice(&b.flatten_all()?.to_vec1::<f32>()?);
+        }
+        let device = weight.device();
+        Ok(Some(Self {
+            weight: Tensor::from_vec(laid, (c_in * 2 * quads, c_out_pad * 4), device)?,
+            bias: Tensor::from_vec(bias, c_out_pad, device)?,
+            op: MetalConvTranspose1dOp {
+                c_in,
+                c_out,
+                stride,
+                padding,
+            },
+        }))
+    }
+
+    /// Whether `x` can take [`Self::forward`].
+    pub fn accepts(&self, x: &Tensor) -> bool {
+        x.device().is_metal() && x.dtype() == DType::F32
+    }
+
+    /// The transposed convolution of an F32 Metal tensor `[B, C_in, T]`.
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        x.contiguous()?
+            .apply_op3_no_bwd(&self.weight, &self.bias, &self.op)
+    }
+}
+
+impl CustomOp3 for MetalConvTranspose1dOp {
+    fn name(&self) -> &'static str {
+        "conv-transpose1d-phase-metal"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _s1: &CpuStorage,
+        _l1: &Layout,
+        _s2: &CpuStorage,
+        _l2: &Layout,
+        _s3: &CpuStorage,
+        _l3: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        bail!("conv-transpose1d-phase-metal requires Metal tensors")
+    }
+
+    fn metal_fwd(
+        &self,
+        x_storage: &MetalStorage,
+        x_layout: &Layout,
+        w_storage: &MetalStorage,
+        w_layout: &Layout,
+        b_storage: &MetalStorage,
+        b_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        if x_storage.dtype() != DType::F32 {
+            bail!("conv-transpose1d-phase-metal only supports F32 input")
+        }
+        if !x_layout.is_contiguous() || !w_layout.is_contiguous() || !b_layout.is_contiguous() {
+            bail!("conv-transpose1d-phase-metal requires contiguous tensors")
+        }
+        let (batch, c_in, time) = x_layout.shape().dims3()?;
+        if c_in != self.c_in || time == 0 {
+            bail!(
+                "conv-transpose1d-phase-metal expects [B, {}, T > 0], got [{batch}, {c_in}, {time}]",
+                self.c_in
+            )
+        }
+        let quads = self.stride.div_ceil(4);
+        let c_out_pad = self.c_out.div_ceil(8) * 8;
+        let t_out = time * self.stride;
+        let elem_count = batch * self.c_out * t_out;
+        if [
+            batch * c_in * time,
+            elem_count,
+            w_layout.shape().elem_count(),
+        ]
+        .iter()
+        .any(|&n| n > u32::MAX as usize)
+        {
+            bail!("conv-transpose1d-phase-metal tensor is too large")
+        }
+        let params = TransposeParams {
+            batch: batch as u32,
+            c_in: c_in as u32,
+            c_out: self.c_out as u32,
+            c_out_pad: c_out_pad as u32,
+            time: time as u32,
+            stride: self.stride as u32,
+            padding: self.padding as u32,
+            quads: quads as u32,
+        };
+
+        let device = x_storage.device().clone();
+        let output = device.new_buffer(elem_count, DType::F32, "conv-transpose1d-phase")?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("conv-transpose1d-phase");
+        let pipeline = transpose_pipeline(device.metal_device())?;
+        encoder.set_compute_pipeline_state(&pipeline);
+        let bytes = DType::F32.size_in_bytes();
+        encoder.set_input_buffer(0, Some(x_storage.buffer()), x_layout.start_offset() * bytes);
+        encoder.set_input_buffer(1, Some(w_storage.buffer()), w_layout.start_offset() * bytes);
+        encoder.set_input_buffer(2, Some(b_storage.buffer()), b_layout.start_offset() * bytes);
+        encoder.set_output_buffer(3, Some(&output), 0);
+        encoder.set_bytes(4, &params);
+        let group_width = pipeline.max_total_threads_per_threadgroup().clamp(1, 32);
+        encoder.dispatch_threads(
+            objc2_metal::MTLSize {
+                width: time,
+                height: batch * quads * (c_out_pad / 8),
+                depth: 1,
+            },
+            objc2_metal::MTLSize {
+                width: group_width,
+                height: 1,
+                depth: 1,
+            },
+        );
+        drop(encoder);
+
+        Ok((
+            MetalStorage::new(output, device, elem_count, DType::F32),
+            Shape::from((batch, self.c_out, t_out)),
+        ))
+    }
+}
+
+fn transpose_pipeline(device: &MetalDevice) -> Result<ComputePipeline> {
+    static PIPELINES: OnceLock<Mutex<HashMap<u64, ComputePipeline>>> = OnceLock::new();
+    cached_pipeline(
+        &PIPELINES,
+        device,
+        TRANSPOSE_SOURCE,
+        "izwi_conv_transpose1d_f32",
+    )
+}
+
+fn cached_pipeline(
+    cache: &OnceLock<Mutex<HashMap<u64, ComputePipeline>>>,
+    device: &MetalDevice,
+    source: &str,
+    function: &str,
+) -> Result<ComputePipeline> {
     let registry_id = device.registry_id();
-    let pipelines = PIPELINES.get_or_init(|| Mutex::new(HashMap::new()));
+    let pipelines = cache.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(pipeline) = pipelines
         .lock()
         .map_err(|err| candle_core::Error::Msg(err.to_string()))?
@@ -349,13 +647,10 @@ fn pipeline(device: &MetalDevice) -> Result<ComputePipeline> {
         return Ok(pipeline);
     }
     let library = device
-        .new_library_with_source(
-            &format!("#define OC {}\n#define TV {}\n{SOURCE}", tile().0, tile().1),
-            None,
-        )
+        .new_library_with_source(source, None)
         .map_err(candle_core::Error::wrap)?;
     let function = library
-        .get_function("izwi_conv1d_f32", None)
+        .get_function(function, None)
         .map_err(candle_core::Error::wrap)?;
     let pipeline = device
         .new_compute_pipeline_state_with_function(&function)
@@ -367,11 +662,12 @@ fn pipeline(device: &MetalDevice) -> Result<ComputePipeline> {
     Ok(pipeline)
 }
 
-/// Compiles the kernel for `device` (a no-op off Metal), so the first
+/// Compiles both kernels for `device` (a no-op off Metal), so the first
 /// request does not pay for it.
 pub fn warm(device: &candle_core::Device) -> Result<()> {
     if let candle_core::Device::Metal(metal) = device {
         pipeline(metal.metal_device())?;
+        transpose_pipeline(metal.metal_device())?;
     }
     Ok(())
 }
@@ -485,6 +781,55 @@ mod tests {
                     gflop / best
                 );
             }
+        }
+    }
+
+    /// The phase kernel on Metal equals Candle's CPU transposed conv for
+    /// the 2x-overlap upsampler shapes (Kokoro's 10/20 and 6/12 among
+    /// them), with channel counts off the tile size and one-step inputs.
+    #[test]
+    fn metal_phase_conv_transpose1d_matches_cpu() {
+        use candle_nn::{ConvTranspose1d, ConvTranspose1dConfig};
+        let Some((metal, _lease)) =
+            crate::backends::metal_test_device_or_skip("metal_phase_conv_transpose1d_matches_cpu")
+        else {
+            return;
+        };
+        let cpu = Device::Cpu;
+        for (case, (c_in, c_out, stride, time, batch, bias)) in [
+            (6usize, 8usize, 10usize, 37usize, 2usize, true),
+            (5, 3, 6, 64, 1, true),
+            (4, 12, 2, 1, 1, false),
+            (3, 5, 4, 2, 3, true),
+            (16, 9, 6, 301, 1, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seed = 1_200 + case as u64 * 10;
+            let config = ConvTranspose1dConfig {
+                padding: stride / 2,
+                output_padding: 0,
+                stride,
+                dilation: 1,
+                groups: 1,
+            };
+            let weight = xorshift_tensor(&[c_in, c_out, 2 * stride], seed, 0.2, &cpu).unwrap();
+            let bias_t = bias.then(|| xorshift_tensor(&[c_out], seed + 1, 0.5, &cpu).unwrap());
+            let x = xorshift_tensor(&[batch, c_in, time], seed + 2, 1.0, &cpu).unwrap();
+            let expected = ConvTranspose1d::new(weight.clone(), bias_t.clone(), config)
+                .forward(&x)
+                .unwrap();
+            let conv = ConvTranspose1d::new(
+                weight.to_device(&metal).unwrap(),
+                bias_t.map(|b| b.to_device(&metal).unwrap()),
+                config,
+            );
+            let phase = MetalConvTranspose1d::from_conv(&conv).unwrap().unwrap();
+            let got = phase.forward(&x.to_device(&metal).unwrap()).unwrap();
+            assert_eq!(got.dims(), expected.dims());
+            let diff = max_abs_diff(&host_f32(&got).unwrap(), &host_f32(&expected).unwrap());
+            assert!(diff < 1e-3, "case {case} stride {stride} T={time}: {diff}");
         }
     }
 

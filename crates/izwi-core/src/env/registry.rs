@@ -1214,7 +1214,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Flag,
         "true",
         Once,
-        "Runs Kokoro's stride-1 convolutions on Metal as one tiled compute kernel with no im2col; false keeps Candle's im2col convolution.",
+        "Runs Kokoro's stride-1 convolutions and generator upsample layers on Metal as tiled compute kernels with no im2col; false keeps Candle's convolution and the earlier per-sample upsample kernel.",
     ),
     CoreEnvVar::new(
         "IZWI_KOKORO_PROFILE",

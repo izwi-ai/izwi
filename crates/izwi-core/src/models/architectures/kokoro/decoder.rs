@@ -30,6 +30,8 @@ use rustfft::{Fft, FftPlanner};
 use crate::error::{Error, Result};
 use crate::kernels::conv1d_direct::DirectConvTranspose1d;
 #[cfg(feature = "metal")]
+use crate::kernels::metal_conv1d::MetalConvTranspose1d;
+#[cfg(feature = "metal")]
 use crate::kernels::metal_encoder::IzwiMetalCommandEncoderExt;
 
 use super::config::{KokoroConfig, KokoroIstftNetConfig};
@@ -957,6 +959,8 @@ impl KokoroIstftGenerator {
 struct KokoroUpsample {
     conv: ConvTranspose1d,
     direct: Option<DirectConvTranspose1d>,
+    #[cfg(feature = "metal")]
+    phase: Option<MetalConvTranspose1d>,
 }
 
 impl KokoroUpsample {
@@ -966,14 +970,29 @@ impl KokoroUpsample {
         } else {
             None
         };
-        Ok(Self { conv, direct })
+        #[cfg(feature = "metal")]
+        let phase = if super::prosody::kokoro_metal_tile_conv_enabled() {
+            MetalConvTranspose1d::from_conv(&conv).map_err(Error::from)?
+        } else {
+            None
+        };
+        Ok(Self {
+            conv,
+            direct,
+            #[cfg(feature = "metal")]
+            phase,
+        })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        match self.direct.as_ref().filter(|direct| direct.accepts(x)) {
-            Some(direct) => direct.forward(x).map_err(Error::from),
-            None => kokoro_upsample_conv_transpose1d(&self.conv, x),
+        if let Some(direct) = self.direct.as_ref().filter(|direct| direct.accepts(x)) {
+            return direct.forward(x).map_err(Error::from);
         }
+        #[cfg(feature = "metal")]
+        if let Some(phase) = self.phase.as_ref().filter(|phase| phase.accepts(x)) {
+            return phase.forward(x).map_err(Error::from);
+        }
+        kokoro_upsample_conv_transpose1d(&self.conv, x)
     }
 }
 

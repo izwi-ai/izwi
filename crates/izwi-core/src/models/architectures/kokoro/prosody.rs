@@ -1684,7 +1684,7 @@ pub(crate) struct KokoroConv1d {
 }
 
 #[cfg(feature = "metal")]
-fn kokoro_metal_tile_conv_enabled() -> bool {
+pub(crate) fn kokoro_metal_tile_conv_enabled() -> bool {
     static ENABLED: crate::env::ReadOnce<bool> =
         crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_KOKORO_METAL_TILE_CONV", true));
     ENABLED.get()
