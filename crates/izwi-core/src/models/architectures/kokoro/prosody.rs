@@ -1538,9 +1538,27 @@ fn matvec_accumulate(w: &[f32], h: &[f32], g: &mut [f32]) {
 
 /// [`matvec_accumulate`] in plain Rust: eight running sums per row, which
 /// the compiler turns into vector code (a single running sum is not, since
-/// float addition does not reorder).
+/// float addition does not reorder). On x86-64 the same loop is also
+/// compiled for AVX2 + FMA and chosen at run time: the default target has
+/// only SSE2.
 #[cfg_attr(all(target_os = "macos", feature = "accelerate"), allow(dead_code))]
 fn matvec_accumulate_portable(w: &[f32], h: &[f32], g: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn wide(w: &[f32], h: &[f32], g: &mut [f32]) {
+            matvec_accumulate_lanes(w, h, g)
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: the CPU supports the features `wide` is compiled for.
+            return unsafe { wide(w, h, g) };
+        }
+    }
+    matvec_accumulate_lanes(w, h, g)
+}
+
+#[inline(always)]
+fn matvec_accumulate_lanes(w: &[f32], h: &[f32], g: &mut [f32]) {
     let n = h.len();
     for (row, out) in w.chunks_exact(n).zip(g.iter_mut()) {
         let mut acc = [0.0f32; 8];
@@ -1685,14 +1703,15 @@ pub(crate) struct KokoroConv1d {
     cudnn_whole: Option<Conv1d>,
 }
 
-/// `IZWI_KOKORO_CUDA_CONV_TILING` (default true): bound each CUDA conv1d's
-/// working set by output-time tiles. False runs a stride-1 conv as one
-/// cuDNN call with the implicit-precomputed-GEMM algorithm: cuDNN builds no
-/// im2col, so tiles only multiply launches (each one creates descriptors,
-/// picks an algorithm and zero-fills a workspace).
+/// `IZWI_KOKORO_CUDA_CONV_TILING` (default false): bound each CUDA conv1d's
+/// working set by output-time tiles. By default a cuDNN build runs a
+/// stride-1 conv as one cuDNN call with the implicit-precomputed-GEMM
+/// algorithm: cuDNN builds no im2col, so tiles only multiplied launches
+/// (each one creates descriptors, picks an algorithm and zero-fills a
+/// workspace). H100, 23 s chunk: 712 ms tiled, 381 ms whole.
 fn kokoro_cuda_conv_tiling_enabled() -> bool {
     static ENABLED: crate::env::ReadOnce<bool> =
-        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_KOKORO_CUDA_CONV_TILING", true));
+        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_KOKORO_CUDA_CONV_TILING", false));
     ENABLED.get()
 }
 

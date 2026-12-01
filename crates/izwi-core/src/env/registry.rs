@@ -1190,9 +1190,9 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     CoreEnvVar::new(
         "IZWI_KOKORO_CUDA_CONV_TILING",
         Flag,
-        "true",
+        "false",
         Once,
-        "Bounds each Kokoro CUDA convolution's working set by output-time tiles; false runs a stride-1 convolution as one cuDNN call with the implicit-precomputed-GEMM algorithm (cuDNN builds only).",
+        "Bounds each Kokoro CUDA convolution's working set by output-time tiles. By default a cuDNN build runs a stride-1 convolution as one cuDNN call with the implicit-precomputed-GEMM algorithm (builds without cuDNN always tile).",
     ),
     CoreEnvVar::new(
         "IZWI_KOKORO_DEVICE_ISTFT",

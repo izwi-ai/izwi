@@ -999,6 +999,36 @@ struct KokoroUpsample {
     direct: Option<DirectConvTranspose1d>,
     #[cfg(feature = "metal")]
     phase: Option<MetalConvTranspose1d>,
+    /// On CUDA: the same layer with no padding, whose output is trimmed.
+    unpadded: Option<ConvTranspose1d>,
+}
+
+/// `conv` with its padding removed: Candle's transposed conv takes its
+/// matmul + col2im path only without padding (with padding it runs one
+/// thread per output sample), and padding `p` only trims `p` samples from
+/// each end of the unpadded output.
+fn unpadded_conv_transpose1d(conv: &ConvTranspose1d) -> Option<ConvTranspose1d> {
+    let cfg = *conv.config();
+    (cfg.padding > 0 && cfg.output_padding == 0 && cfg.dilation == 1 && cfg.groups == 1).then(
+        || {
+            ConvTranspose1d::new(
+                conv.weight().clone(),
+                conv.bias().cloned(),
+                ConvTranspose1dConfig { padding: 0, ..cfg },
+            )
+        },
+    )
+}
+
+/// `unpadded`'s output trimmed to what the layer with `padding` returns.
+fn trimmed_unpadded_conv_transpose1d(
+    unpadded: &ConvTranspose1d,
+    padding: usize,
+    x: &Tensor,
+) -> CandleResult<Tensor> {
+    let full = unpadded.forward(x)?;
+    let length = full.dim(2)?;
+    full.narrow(2, padding, length - 2 * padding)?.contiguous()
 }
 
 impl KokoroUpsample {
@@ -1014,11 +1044,18 @@ impl KokoroUpsample {
         } else {
             None
         };
+        let unpadded = conv
+            .weight()
+            .device()
+            .is_cuda()
+            .then(|| unpadded_conv_transpose1d(&conv))
+            .flatten();
         Ok(Self {
             conv,
             direct,
             #[cfg(feature = "metal")]
             phase,
+            unpadded,
         })
     }
 
@@ -1029,6 +1066,10 @@ impl KokoroUpsample {
         #[cfg(feature = "metal")]
         if let Some(phase) = self.phase.as_ref().filter(|phase| phase.accepts(x)) {
             return phase.forward(x).map_err(Error::from);
+        }
+        if let Some(unpadded) = self.unpadded.as_ref().filter(|_| x.device().is_cuda()) {
+            return trimmed_unpadded_conv_transpose1d(unpadded, self.conv.config().padding, x)
+                .map_err(Error::from);
         }
         kokoro_upsample_conv_transpose1d(&self.conv, x)
     }
@@ -2222,6 +2263,34 @@ mod tests {
             a[..HARMONIC_NOISE_BLOCK],
             a[HARMONIC_NOISE_BLOCK..2 * HARMONIC_NOISE_BLOCK]
         );
+    }
+
+    /// The CUDA upsample form: the layer without padding, trimmed, equals
+    /// the padded layer (checked here on the CPU, where both paths exist).
+    #[test]
+    fn unpadded_trimmed_upsample_matches_the_padded_layer() {
+        use crate::kernels::numeric_check::{host_f32, max_abs_diff, xorshift_tensor};
+        let device = candle_core::Device::Cpu;
+        for (stride, time) in [(10usize, 23usize), (6, 40), (2, 1)] {
+            let conv = ConvTranspose1d::new(
+                xorshift_tensor(&[5, 4, 2 * stride], 77, 0.3, &device).unwrap(),
+                Some(xorshift_tensor(&[4], 78, 0.3, &device).unwrap()),
+                ConvTranspose1dConfig {
+                    padding: stride / 2,
+                    output_padding: 0,
+                    stride,
+                    dilation: 1,
+                    groups: 1,
+                },
+            );
+            let x = xorshift_tensor(&[2, 5, time], 79, 1.0, &device).unwrap();
+            let unpadded = unpadded_conv_transpose1d(&conv).expect("a padded layer");
+            let trimmed = trimmed_unpadded_conv_transpose1d(&unpadded, stride / 2, &x).unwrap();
+            let expected = conv.forward(&x).unwrap();
+            assert_eq!(trimmed.dims(), expected.dims());
+            let diff = max_abs_diff(&host_f32(&trimmed).unwrap(), &host_f32(&expected).unwrap());
+            assert!(diff < 1e-4, "stride {stride}: {diff}");
+        }
     }
 
     #[test]
