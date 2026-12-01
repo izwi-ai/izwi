@@ -149,6 +149,13 @@ fn synthesize_splitting_on_frame_cap(
     go(phonemes, synth, 0)
 }
 
+/// The noise seed of the `piece`-th synthesized piece of a row split on the
+/// frame cap. Pieces are spread far from the row's own seed, so they never
+/// collide with the neighbouring chunks' seeds (`seed + position`).
+fn split_piece_seed(seed: u64, piece: u64) -> u64 {
+    seed.wrapping_add((piece + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
 /// Two non-empty halves split at the space closest to the middle, or at the
 /// middle character when the chunk has no inner space.
 fn split_phonemes_near_middle(phonemes: &str) -> Option<(String, String)> {
@@ -853,18 +860,24 @@ impl KokoroTtsModel {
     ) -> Result<KokoroSynthesisResult> {
         let speaker = self.resolve_speaker(prepared.requested_speaker.as_deref())?;
         let mut tokens_generated = 0usize;
+        let mut pieces = 0u64;
         let samples = synthesize_splitting_on_frame_cap(&prepared.phonemes, &mut |phonemes| {
             let chunk = if phonemes == prepared.phonemes {
                 prepared.clone()
             } else {
-                self.prepared_from_phonemes(
+                let mut piece = self.prepared_from_phonemes(
                     &prepared.source_text,
                     prepared.requested_speaker.clone(),
                     prepared.requested_language.clone(),
                     prepared.requested_speed,
                     &speaker,
                     phonemes.to_string(),
-                )?
+                )?;
+                // A seeded row stays seeded through the split: each piece
+                // draws its noise from the row's seed and its own order.
+                piece.rng_seed = prepared.rng_seed.map(|seed| split_piece_seed(seed, pieces));
+                pieces += 1;
+                piece
             };
             let mut results = self.generate_prepared_batch_once(std::slice::from_ref(&chunk))?;
             let result = results.pop().ok_or_else(|| {
@@ -1450,6 +1463,26 @@ mod tests {
         )));
     }
 
+    /// A seeded row keeps a seed through a frame-cap split: its pieces get
+    /// distinct, repeatable seeds away from the neighbouring chunks' seeds.
+    #[test]
+    fn split_pieces_of_a_seeded_row_get_distinct_repeatable_seeds() {
+        let seeds = (0..4)
+            .map(|piece| split_piece_seed(40, piece))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seeds,
+            (0..4)
+                .map(|piece| split_piece_seed(40, piece))
+                .collect::<Vec<_>>()
+        );
+        let mut unique = seeds.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 4);
+        assert!(seeds.iter().all(|seed| !(40..40 + 1_024).contains(seed)));
+    }
+
     /// KOK-13: a chunk whose durations overflow the frame cap is split at the
     /// space nearest its middle, recursively, and the halves' audio is
     /// concatenated in order; other errors are not retried.
@@ -1919,6 +1952,133 @@ mod tests {
         assert_eq!(result.sample_rate, KokoroConfig::TARGET_SAMPLE_RATE);
         assert!(!result.samples.is_empty());
         assert!(result.samples.iter().all(|v| v.is_finite()));
+    }
+
+    /// The local model on Metal, or `None` (no artifact, or no Metal device).
+    #[cfg(feature = "metal")]
+    fn local_metal_model(
+        test: &str,
+    ) -> Option<(
+        KokoroTtsModel,
+        std::path::PathBuf,
+        impl Sized, // the Metal test lease, held for the test
+    )> {
+        let model_dir = std::path::PathBuf::from(std::env::var_os("IZWI_KOKORO_MODEL_DIR")?);
+        let lease = crate::backends::metal_test_device_or_skip(test)?;
+        let device = DeviceSelector::detect_with_preference(Some("metal")).ok()?;
+        if device.kind != DeviceKind::Metal {
+            return None;
+        }
+        let model = KokoroTtsModel::load(&model_dir, device).expect("load local Kokoro on Metal");
+        Some((model, model_dir, lease))
+    }
+
+    /// Signal-to-noise ratio of `actual` against `expected`, in dB.
+    fn snr_db(expected: &[f32], actual: &[f32]) -> f64 {
+        assert_eq!(expected.len(), actual.len(), "sample counts differ");
+        let signal = expected.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+        let noise = expected
+            .iter()
+            .zip(actual)
+            .map(|(&e, &a)| (f64::from(e) - f64::from(a)).powi(2))
+            .sum::<f64>();
+        10.0 * (signal / noise.max(1e-30)).log10()
+    }
+
+    const PARITY_TEXT: &str =
+        "Speech models turn text into sound in several steps, and each step has its own cost.";
+
+    /// The whole model on Metal against the CPU, same seed: the same frame
+    /// count and the same waveform within float rounding (measured 37-42 dB).
+    #[cfg(feature = "metal")]
+    #[test]
+    fn kokoro_local_metal_matches_cpu_if_env_set() {
+        let Some((metal, model_dir, _lease)) =
+            local_metal_model("kokoro_local_metal_matches_cpu_if_env_set")
+        else {
+            return;
+        };
+        let cpu = KokoroTtsModel::load(
+            &model_dir,
+            DeviceSelector::detect_with_preference(Some("cpu")).expect("cpu device"),
+        )
+        .expect("load local Kokoro on CPU");
+        let synth = |model: &KokoroTtsModel| {
+            model
+                .generate_with_seed_for_test(PARITY_TEXT, Some("af_heart"), None, 1.0, 7)
+                .expect("seeded synthesis")
+                .samples
+        };
+        let (expected, actual) = (synth(&cpu), synth(&metal));
+        let snr = snr_db(&expected, &actual);
+        eprintln!(
+            "kokoro metal vs cpu: {} samples, {snr:.1} dB",
+            expected.len()
+        );
+        assert!(snr > 25.0, "Metal differs from CPU: {snr:.1} dB");
+    }
+
+    /// Two seeded rows in one native Metal batch (width 4) against their
+    /// solo runs. The CPU's native width is one, so only an accelerator
+    /// runs the rows through `B = 2` tensors.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn kokoro_local_metal_rows_batch_like_solo_if_env_set() {
+        let Some((model, _dir, _lease)) =
+            local_metal_model("kokoro_local_metal_rows_batch_like_solo_if_env_set")
+        else {
+            return;
+        };
+        assert!(model.max_native_batch_size() >= 2);
+        let seeded = |seed| {
+            let mut prepared = model
+                .prepare_request(PARITY_TEXT, Some("af_heart"), None, 1.0)
+                .expect("prepare a seeded Kokoro row");
+            prepared.rng_seed = Some(seed);
+            prepared
+        };
+        let solo = |seed| {
+            model
+                .generate_prepared_batch(&[seeded(seed)])
+                .expect("solo synthesis")
+                .pop()
+                .expect("one row")
+                .samples
+        };
+        let (first, second) = (solo(7), solo(8));
+        let batch = model
+            .generate_prepared_batch(&[seeded(7), seeded(8)])
+            .expect("batched synthesis");
+        for (row, expected) in batch.iter().zip([&first, &second]) {
+            let snr = snr_db(expected, &row.samples);
+            eprintln!("kokoro metal batched row vs solo: {snr:.1} dB");
+            assert!(snr > 40.0, "batched row differs from solo: {snr:.1} dB");
+        }
+    }
+
+    /// A long chunk (about 20 s, hundreds of duration frames) on the CPU:
+    /// finite audio of exactly the predicted length, repeated exactly by
+    /// its seed. Short fixtures never reach the long-chunk conv paths.
+    #[test]
+    fn kokoro_local_long_chunk_repeats_exactly_if_env_set() {
+        let Some(model_dir) = std::env::var_os("IZWI_KOKORO_MODEL_DIR") else {
+            return;
+        };
+        let device = DeviceSelector::detect_with_preference(Some("cpu")).expect("cpu device");
+        let model =
+            KokoroTtsModel::load(Path::new(&model_dir), device).expect("load local Kokoro model");
+        let text = [PARITY_TEXT; 4].join(" ");
+        let synth = || {
+            model
+                .generate_with_seed_for_test(&text, Some("af_heart"), None, 1.0, 11)
+                .expect("long seeded synthesis")
+                .samples
+        };
+        let first = synth();
+        assert!(first.len() > 15 * 24_000, "{} samples", first.len());
+        assert_eq!(first.len() % 600, 0, "whole duration frames");
+        assert!(first.iter().all(|v| v.is_finite()));
+        assert_eq!(first, synth(), "a seed repeats a long chunk exactly");
     }
 
     /// KOK-3 live: punctuation reaches the model as tokens, so pauses and
