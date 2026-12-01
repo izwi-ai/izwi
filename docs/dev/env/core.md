@@ -183,6 +183,7 @@ Booleans (`flag`) accept `true`, `1`, `yes`, `on` or `false`, `0`, `no`, `off`, 
 | `IZWI_KOKORO_HOST_LSTM` | flag | `true` | first use | Runs the recurrence of Kokoro's small bidirectional LSTMs on the host (the input projection stays one device matmul); false steps them as device tensor ops. |
 | `IZWI_KOKORO_METAL_HARMONIC_OVERLAP` | flag | `true` | first use | Overlaps Kokoro harmonic-source generation with decoder blocks on Metal; off/serial disables the overlap. Also: `serial` means false, `sequential` means false. |
 | `IZWI_KOKORO_METAL_TILE_CONV` | flag | `true` | first use | Runs Kokoro's stride-1 convolutions and generator upsample layers on Metal as tiled compute kernels with no im2col; false keeps Candle's convolution and the earlier per-sample upsample kernel. |
+| `IZWI_KOKORO_PADDED_BATCH` | flag | true on CUDA, false on CPU and Metal | first use | Lets Kokoro rows of different token and frame counts share one launch, padded to the longest and masked so each row equals its solo run; false batches only rows of identical shape. |
 | `IZWI_KOKORO_PROFILE` | flag | `false` | first use | Logs per-stage Kokoro TTS timings to stderr. |
 | `IZWI_KOKORO_PROFILE_SYNC` | flag | `false` | first use | Synchronizes the device before each Kokoro generator-stage profile timing so stage times are accurate. |
 | `IZWI_KV_DISABLE_OPTIMIZED_PROVIDER` | flag | `false` | model load | Demotes certified optimized KV/state providers to their certified portable provider. |

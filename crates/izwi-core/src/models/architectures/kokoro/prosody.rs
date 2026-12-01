@@ -105,6 +105,90 @@ kernel void kokoro_adain1d_snake_f32(
 }
 "#;
 
+/// The valid lengths of the rows of a padded batch at one time rate.
+///
+/// A batch whose rows all fill it carries no mask (`RowMask::new` returns
+/// `None`) and runs exactly as before. With a mask, every operator that
+/// mixes time steps keeps a row equal to its solo run: instance-norm
+/// statistics are taken over the row's valid steps only, and a row's
+/// padding is zeroed before each convolution, so the convolution reads the
+/// same zeros past the row's end as it does when the row runs alone.
+#[derive(Debug, Clone)]
+pub(crate) struct RowMask {
+    lengths: Vec<usize>,
+    time: usize,
+    /// `[B, 1, T]`: one over a row's valid steps, zero over its padding.
+    mask: Tensor,
+    /// `[B, 1, 1]`: one over each row's length.
+    inv_len: Tensor,
+}
+
+impl RowMask {
+    /// The mask of rows of `lengths` in a batch of `time` steps, or `None`
+    /// when every row is `time` long.
+    pub(crate) fn new(
+        lengths: &[usize],
+        time: usize,
+        device: &candle_core::Device,
+    ) -> Result<Option<Self>> {
+        if lengths.iter().all(|&length| length == time) {
+            return Ok(None);
+        }
+        Self::build(lengths.to_vec(), time, device).map(Some)
+    }
+
+    fn build(lengths: Vec<usize>, time: usize, device: &candle_core::Device) -> Result<Self> {
+        if lengths.iter().any(|&length| length == 0 || length > time) {
+            return Err(Error::InferenceError(format!(
+                "Kokoro batch row lengths {lengths:?} do not fit {time} steps"
+            )));
+        }
+        let mut data = vec![0.0f32; lengths.len() * time];
+        for (row, &length) in lengths.iter().enumerate() {
+            data[row * time..row * time + length].fill(1.0);
+        }
+        let inv_len = lengths
+            .iter()
+            .map(|&length| 1.0 / length as f32)
+            .collect::<Vec<_>>();
+        Ok(Self {
+            mask: Tensor::from_vec(data, (lengths.len(), 1, time), device)?,
+            inv_len: Tensor::from_vec(inv_len, (lengths.len(), 1, 1), device)?,
+            lengths,
+            time,
+        })
+    }
+
+    pub(crate) fn lengths(&self) -> &[usize] {
+        &self.lengths
+    }
+
+    /// `x` (`[B, C, T]`) with each row's padding zeroed.
+    pub(crate) fn apply(&self, x: &Tensor) -> Result<Tensor> {
+        x.broadcast_mul(&self.mask).map_err(Error::from)
+    }
+
+    /// The same rows after every step became `factor` steps, plus `extra`.
+    pub(crate) fn rescaled(&self, factor: usize, extra: usize) -> Result<Self> {
+        Self::build(
+            self.lengths
+                .iter()
+                .map(|&length| length * factor + extra)
+                .collect(),
+            self.time * factor + extra,
+            self.mask.device(),
+        )
+    }
+}
+
+/// `x` with its rows' padding zeroed, when the batch is padded.
+pub(crate) fn masked(x: Tensor, mask: Option<&RowMask>) -> Result<Tensor> {
+    match mask {
+        Some(mask) => mask.apply(&x),
+        None => Ok(x),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KokoroProsodyDebugOutput {
     pub duration_frames: Vec<u32>,
@@ -210,7 +294,7 @@ impl KokoroProsodyPredictor {
         ref_style: &Tensor, // [B, 256]
         speed: f32,
     ) -> Result<KokoroProsodyOutput> {
-        let batch = self.forward_batch(d_en, ref_style, &[speed])?;
+        let batch = self.forward_batch(d_en, ref_style, &[speed], None)?;
         let duration_frames = batch.duration_frames.into_iter().next().ok_or_else(|| {
             Error::InferenceError("Kokoro prosody returned an empty scalar batch".to_string())
         })?;
@@ -223,13 +307,25 @@ impl KokoroProsodyPredictor {
         })
     }
 
+    /// Durations, F0 and noise curves of a batch. With `token_lengths` the
+    /// batch is padded: row `i` holds `token_lengths[i]` tokens, and every
+    /// row runs through the F0/N network together, masked to its own frame
+    /// count. Without it all rows fill the batch and rows of equal frame
+    /// counts run together.
     pub(crate) fn forward_batch(
         &self,
         d_en: &Tensor,      // [B, hidden_dim, T]
         ref_style: &Tensor, // [B, 256]
         speeds: &[f32],
+        token_lengths: Option<&[usize]>,
     ) -> Result<KokoroProsodyBatchOutput> {
         let (b, c, t) = d_en.dims3().map_err(Error::from)?;
+        if token_lengths.is_some_and(|lengths| lengths.len() != b) {
+            return Err(Error::InvalidInput(format!(
+                "Kokoro prosody batch has {b} rows but {} token lengths",
+                token_lengths.map_or(0, <[usize]>::len)
+            )));
+        }
         if b == 0 || speeds.len() != b {
             return Err(Error::InvalidInput(format!(
                 "Kokoro prosody batch has {b} rows but {} speeds",
@@ -254,10 +350,10 @@ impl KokoroProsodyPredictor {
         let style = predictor_style(ref_style, self.style_dim)?;
 
         let t_dur = std::time::Instant::now();
-        let d = self.duration_encoder.forward(d_en, &style)?; // [B, T, hidden+style]
+        let d = self.duration_encoder.forward(d_en, &style, token_lengths)?; // [B, T, hidden+style]
         super::log_kokoro_profile("predecoder.duration_encoder", t_dur.elapsed());
         let t_lstm = std::time::Instant::now();
-        let x = self.duration_lstm.forward(&d)?; // [B, T, hidden]
+        let x = self.duration_lstm.forward_lengths(&d, token_lengths)?; // [B, T, hidden]
         super::log_kokoro_profile("predecoder.duration_lstm", t_lstm.elapsed());
         let duration_logits = self.duration_proj.forward(&x).map_err(Error::from)?; // [B,T,max_dur]
         let duration = ops::sigmoid(&duration_logits).map_err(Error::from)?;
@@ -279,9 +375,12 @@ impl KokoroProsodyPredictor {
         let duration_vec = duration.to_vec2::<f32>().map_err(Error::from)?;
         let mut duration_frames = Vec::with_capacity(b);
         let mut expanded_frames = Vec::with_capacity(b);
-        for (dur_row, speed) in duration_vec.into_iter().zip(speeds) {
+        for (row, (mut dur_row, speed)) in duration_vec.into_iter().zip(speeds).enumerate() {
+            // A padded row's durations cover its own tokens only.
+            let tokens = token_lengths.map_or(t, |lengths| lengths[row]);
+            dur_row.truncate(tokens);
             let max_frames_per_token = ((self.max_dur as f64) / f64::from(*speed)).ceil() as usize;
-            let max_expanded_frames = t
+            let max_expanded_frames = tokens
                 .checked_mul(max_frames_per_token)
                 .ok_or_else(|| {
                     Error::Overloaded("Kokoro duration-frame contract overflowed".to_string())
@@ -292,6 +391,27 @@ impl KokoroProsodyPredictor {
             expanded_frames.push(frames);
         }
         let d_t = d.transpose(1, 2).map_err(Error::from)?; // [B, hidden+style, T]
+        if token_lengths.is_some() {
+            // One padded pass: the alignment gives a padded token no frame,
+            // so `en` is zero past each row's frames, and the F0/N network
+            // masks every row to its own frame count.
+            let t_f0n = std::time::Instant::now();
+            let pred_aln = build_alignment_matrix_padded(&duration_frames, t, d.device())?;
+            let frames = pred_aln.dim(2).map_err(Error::from)?;
+            let en = d_t
+                .contiguous()
+                .and_then(|d_t| d_t.matmul(&pred_aln))
+                .map_err(Error::from)?;
+            let mask = RowMask::new(&expanded_frames, frames, d.device())?;
+            let (f0, n) = self.f0n_train(&en, &style, mask.as_ref())?;
+            super::log_kokoro_profile("predecoder.f0n_total", t_f0n.elapsed());
+            return Ok(KokoroProsodyBatchOutput {
+                duration_frames,
+                expanded_frames,
+                f0,
+                n,
+            });
+        }
         let mut f0_rows = vec![None; b];
         let mut n_rows = vec![None; b];
         let mut duration_buckets = BTreeMap::<usize, Vec<usize>>::new();
@@ -313,7 +433,7 @@ impl KokoroProsodyPredictor {
             let t_f0n = std::time::Instant::now();
             let en = d_rows.matmul(&pred_aln).map_err(Error::from)?;
             super::log_kokoro_profile("predecoder.alignment_expand", t_f0n.elapsed());
-            let (f0, n) = self.f0n_train(&en, &style_rows)?;
+            let (f0, n) = self.f0n_train(&en, &style_rows, None)?;
             super::log_kokoro_profile("predecoder.f0n_total", t_f0n.elapsed());
             for (bucket_row, &original_row) in rows.iter().enumerate() {
                 f0_rows[original_row] = Some(f0.narrow(0, bucket_row, 1).map_err(Error::from)?);
@@ -354,25 +474,34 @@ impl KokoroProsodyPredictor {
         })
     }
 
-    fn f0n_train(&self, x: &Tensor, style: &Tensor) -> Result<(Tensor, Tensor)> {
+    /// F0 and noise curves at twice the frame rate. With a mask (rows of
+    /// different frame counts) each row's curves are zero past its frames.
+    fn f0n_train(
+        &self,
+        x: &Tensor,
+        style: &Tensor,
+        mask: Option<&RowMask>,
+    ) -> Result<(Tensor, Tensor)> {
         let x_bt = x.transpose(1, 2).map_err(Error::from)?; // [B,T,C]
         let t_shared = std::time::Instant::now();
-        let shared = self.shared_lstm.forward(&x_bt)?; // [B,T,hidden]
+        let shared = self
+            .shared_lstm
+            .forward_lengths(&x_bt, mask.map(RowMask::lengths))?; // [B,T,hidden]
         super::log_kokoro_profile("predecoder.f0n_shared_lstm", t_shared.elapsed());
-        let mut f0 = shared.transpose(1, 2).map_err(Error::from)?; // [B,H,T]
-        for block in &self.f0_blocks {
-            f0 = block.forward(&f0, style)?;
-        }
-        let f0 = self.f0_proj.forward(&f0).map_err(Error::from)?; // [B,1,T]
-        let f0 = f0.squeeze(1).map_err(Error::from)?; // [B,T]
-
-        let mut n = shared.transpose(1, 2).map_err(Error::from)?;
-        for block in &self.n_blocks {
-            n = block.forward(&n, style)?;
-        }
-        let n = self.n_proj.forward(&n).map_err(Error::from)?;
-        let n = n.squeeze(1).map_err(Error::from)?;
-        Ok((f0, n))
+        let curve = |blocks: &[AdainResBlk1d], proj: &Conv1d| -> Result<Tensor> {
+            let mut y = shared.transpose(1, 2).map_err(Error::from)?; // [B,H,T]
+            let mut y_mask = mask.cloned();
+            for block in blocks {
+                (y, y_mask) = block.forward_masked(&y, style, y_mask.as_ref())?;
+            }
+            // [B,1,2T] -> [B,2T]; the projection's bias fills the padding.
+            let y = masked(proj.forward(&y).map_err(Error::from)?, y_mask.as_ref())?;
+            y.squeeze(1).map_err(Error::from)
+        };
+        Ok((
+            curve(&self.f0_blocks, &self.f0_proj)?,
+            curve(&self.n_blocks, &self.n_proj)?,
+        ))
     }
 }
 
@@ -472,7 +601,7 @@ impl DurationEncoder {
         })
     }
 
-    fn forward(&self, x: &Tensor, style: &Tensor) -> Result<Tensor> {
+    fn forward(&self, x: &Tensor, style: &Tensor, lengths: Option<&[usize]>) -> Result<Tensor> {
         let (b, c, t) = x.dims3().map_err(Error::from)?;
         if c != self.hidden_dim {
             return Err(Error::InferenceError(format!(
@@ -495,7 +624,7 @@ impl DurationEncoder {
             match block {
                 DurationBlock::Lstm(lstm) => {
                     let bt = cur.transpose(1, 2).map_err(Error::from)?;
-                    let out = lstm.forward(&bt)?; // [B,T,H]
+                    let out = lstm.forward_lengths(&bt, lengths)?; // [B,T,H]
                     cur = out.transpose(1, 2).map_err(Error::from)?; // [B,H,T]
                 }
                 DurationBlock::Ada(ada) => {
@@ -575,6 +704,17 @@ impl AdaIN1d {
     }
 
     pub(crate) fn forward(&self, x: &Tensor, style: &Tensor) -> Result<Tensor> {
+        self.forward_masked(x, style, None)
+    }
+
+    /// AdaIN over each row's valid steps; with a mask the output's padding
+    /// is zero.
+    pub(crate) fn forward_masked(
+        &self,
+        x: &Tensor,
+        style: &Tensor,
+        mask: Option<&RowMask>,
+    ) -> Result<Tensor> {
         let (_b, c, _t) = x.dims3().map_err(Error::from)?;
         if c != self.channels {
             return Err(Error::InferenceError(format!(
@@ -586,6 +726,30 @@ impl AdaIN1d {
         let chunks = h.chunk(2, 1).map_err(Error::from)?;
         let gamma = chunks[0].unsqueeze(2).map_err(Error::from)?;
         let beta = chunks[1].unsqueeze(2).map_err(Error::from)?;
+
+        if let Some(mask) = mask {
+            // Mean and biased variance over the valid steps of each row.
+            let mean = mask
+                .apply(x)?
+                .sum_keepdim(2)
+                .and_then(|sum| sum.broadcast_mul(&mask.inv_len))
+                .map_err(Error::from)?;
+            let centered = mask.apply(&x.broadcast_sub(&mean).map_err(Error::from)?)?;
+            let var = centered
+                .sqr()
+                .and_then(|sq| sq.sum_keepdim(2))
+                .and_then(|sum| sum.broadcast_mul(&mask.inv_len))
+                .map_err(Error::from)?;
+            let denom = (var + self.eps)
+                .and_then(|v| v.sqrt())
+                .map_err(Error::from)?;
+            let y = centered
+                .broadcast_div(&denom)
+                .and_then(|xhat| xhat.broadcast_mul(&(gamma + 1.0f64)?))
+                .and_then(|scaled| scaled.broadcast_add(&beta))
+                .map_err(Error::from)?;
+            return mask.apply(&y);
+        }
 
         if x.device().is_cpu()
             && x.dtype() == DType::F32
@@ -617,6 +781,22 @@ impl AdaIN1d {
         style: &Tensor,
         alpha: &Tensor,
     ) -> Result<Tensor> {
+        self.forward_snake_masked(x, style, alpha, None)
+    }
+
+    /// AdaIN then Snake; with a mask the statistics cover each row's valid
+    /// steps and the output's padding is zero (Snake maps zero to zero).
+    pub(crate) fn forward_snake_masked(
+        &self,
+        x: &Tensor,
+        style: &Tensor,
+        alpha: &Tensor,
+        mask: Option<&RowMask>,
+    ) -> Result<Tensor> {
+        if mask.is_some() {
+            let normalized = self.forward_masked(x, style, mask)?;
+            return snake1d_expr(&normalized, alpha);
+        }
         let (_b, c, _t) = x.dims3().map_err(Error::from)?;
         if c != self.channels {
             return Err(Error::InferenceError(format!(
@@ -1182,10 +1362,28 @@ impl AdainResBlk1d {
     }
 
     pub(crate) fn forward(&self, x: &Tensor, style: &Tensor) -> Result<Tensor> {
+        self.forward_masked(x, style, None).map(|(y, _)| y)
+    }
+
+    /// The block over a padded batch: the output and its row mask (at twice
+    /// the input's rate when the block upsamples). The input's padding may
+    /// hold anything; the output's is zero.
+    pub(crate) fn forward_masked(
+        &self,
+        x: &Tensor,
+        style: &Tensor,
+        mask: Option<&RowMask>,
+    ) -> Result<(Tensor, Option<RowMask>)> {
+        let out_mask = match mask {
+            Some(mask) if self.upsample => Some(mask.rescaled(2, 0)?),
+            Some(mask) => Some(mask.clone()),
+            None => None,
+        };
         let shortcut = self.shortcut(x)?;
-        let residual = self.residual(x, style)?;
-        ((shortcut + residual).map_err(Error::from)? * (1.0f64 / 2.0f64.sqrt()))
-            .map_err(Error::from)
+        let residual = self.residual(x, style, mask, out_mask.as_ref())?;
+        let y = ((shortcut + residual).map_err(Error::from)? * (1.0f64 / 2.0f64.sqrt()))
+            .map_err(Error::from)?;
+        Ok((masked(y, out_mask.as_ref())?, out_mask))
     }
 
     fn shortcut(&self, x: &Tensor) -> Result<Tensor> {
@@ -1205,14 +1403,21 @@ impl AdainResBlk1d {
         Ok(y)
     }
 
-    fn residual(&self, x: &Tensor, style: &Tensor) -> Result<Tensor> {
-        let mut y = self.norm1.forward(x, style)?;
+    fn residual(
+        &self,
+        x: &Tensor,
+        style: &Tensor,
+        mask: Option<&RowMask>,
+        out_mask: Option<&RowMask>,
+    ) -> Result<Tensor> {
+        let mut y = self.norm1.forward_masked(x, style, mask)?;
         y = ops::leaky_relu(&y, 0.2).map_err(Error::from)?;
         if let Some(pool) = &self.pool {
-            y = depthwise_pool_forward(pool, &y)?;
+            // The pool's bias fills the padding again: zero it for conv1.
+            y = masked(depthwise_pool_forward(pool, &y)?, out_mask)?;
         }
         y = self.conv1.forward(&y).map_err(Error::from)?;
-        y = self.norm2.forward(&y, style)?;
+        y = self.norm2.forward_masked(&y, style, out_mask)?;
         y = ops::leaky_relu(&y, 0.2).map_err(Error::from)?;
         self.conv2.forward(&y).map_err(Error::from)
     }
@@ -1347,8 +1552,15 @@ impl BiLstm1 {
     }
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        if kokoro_host_lstm_enabled() && x.dtype() == DType::F32 {
-            return self.forward_host(x).map_err(Error::from);
+        self.forward_lengths(x, None)
+    }
+
+    /// The LSTM over a padded batch: row `i` runs over its first
+    /// `lengths[i]` steps in both directions (the backward pass starts at
+    /// its own last step), and its output past them is zero.
+    pub(crate) fn forward_lengths(&self, x: &Tensor, lengths: Option<&[usize]>) -> Result<Tensor> {
+        if lengths.is_some() || (kokoro_host_lstm_enabled() && x.dtype() == DType::F32) {
+            return self.forward_host(x, lengths).map_err(Error::from);
         }
         self.forward_inner(x).map_err(Error::from)
     }
@@ -1359,8 +1571,13 @@ impl BiLstm1 {
     /// allocations (CPU) or kernel launches (Metal, CUDA) per frame, which
     /// cost far more than the arithmetic. Rows and directions are
     /// independent and run on the rayon pool.
-    fn forward_host(&self, x: &Tensor) -> CandleResult<Tensor> {
+    fn forward_host(&self, x: &Tensor, lengths: Option<&[usize]>) -> CandleResult<Tensor> {
         let (b, t, c) = x.dims3()?;
+        if let Some(lengths) = lengths {
+            if lengths.len() != b || lengths.iter().any(|&length| length == 0 || length > t) {
+                candle_core::bail!("Kokoro LSTM row lengths {lengths:?} do not fit [{b}, {t}]")
+            }
+        }
         let h = self.hidden_dim;
         let gates = 4 * h;
         // [B, T, 2, 4H] input projections for both directions in one matmul.
@@ -1369,6 +1586,7 @@ impl BiLstm1 {
             .reshape((b * t, c))?
             .matmul(&self.w_ih_t)?
             .broadcast_add(&self.bias)?
+            .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
         let mut out = vec![0.0f32; b * t * 2 * h];
@@ -1379,8 +1597,9 @@ impl BiLstm1 {
             let mut hidden = vec![0.0f32; h];
             let mut cell = vec![0.0f32; h];
             let mut g = vec![0.0f32; gates];
-            for step in 0..t {
-                let frame = if dir == 0 { step } else { t - 1 - step };
+            let steps = lengths.map_or(t, |lengths| lengths[row]);
+            for step in 0..steps {
+                let frame = if dir == 0 { step } else { steps - 1 - step };
                 let base = ((row * t + frame) * 2 + dir) * gates;
                 g.copy_from_slice(&projected[base..base + gates]);
                 if step > 0 {
@@ -1408,7 +1627,7 @@ impl BiLstm1 {
         for _ in 0..t {
             record_fused_lstm_step();
         }
-        Tensor::from_vec(out, (b, t, 2 * h), x.device())
+        Tensor::from_vec(out, (b, t, 2 * h), x.device())?.to_dtype(x.dtype())
     }
 
     fn forward_inner(&self, x: &Tensor) -> CandleResult<Tensor> {
@@ -1628,6 +1847,42 @@ pub(crate) fn build_alignment_matrix_batch(
                 if col >= max_frames {
                     break;
                 }
+                data[(batch * tokens + token) * max_frames + col] = 1.0;
+                col += 1;
+            }
+        }
+    }
+    Tensor::from_vec(data, (durations.len(), tokens, max_frames), device).map_err(Error::from)
+}
+
+/// The alignment of a padded batch: `[B, tokens, max_frames]`, where row
+/// `i` has `durations[i].len() <= tokens` tokens. A token past a row's own
+/// gets no frame, and a frame past a row's own belongs to no token.
+pub(crate) fn build_alignment_matrix_padded(
+    durations: &[Vec<u32>],
+    tokens: usize,
+    device: &candle_core::Device,
+) -> Result<Tensor> {
+    if durations.is_empty() || durations.iter().any(|row| row.len() > tokens) {
+        return Err(Error::InvalidInput(
+            "Kokoro padded alignment batch has a row wider than the batch".to_string(),
+        ));
+    }
+    let max_frames = durations
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|&value| value.max(1) as usize)
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut data = vec![0.0f32; durations.len() * tokens * max_frames];
+    for (batch, row) in durations.iter().enumerate() {
+        let mut col = 0usize;
+        for (token, &duration) in row.iter().enumerate() {
+            for _ in 0..duration.max(1) as usize {
                 data[(batch * tokens + token) * max_frames + col] = 1.0;
                 col += 1;
             }
@@ -1961,6 +2216,114 @@ mod tests {
         assert!(diff <= 1e-4, "max |diff| {diff}");
     }
 
+    /// The padded-batch primitives: a short row of a padded batch gets the
+    /// AdaIN (and AdaIN+Snake) output and the LSTM output of its solo run
+    /// over its own steps, and zeros past them.
+    #[test]
+    fn masked_adain_and_lstm_rows_match_their_solo_runs() {
+        use crate::kernels::numeric_check::{host_f32, max_abs_diff, xorshift_tensor};
+
+        let device = candle_core::Device::Cpu;
+        let (batch, channels, time, style_dim) = (3usize, 5usize, 40usize, 6usize);
+        let lengths = [40usize, 23, 9];
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert(
+            "fc.weight".to_string(),
+            xorshift_tensor(&[channels * 2, style_dim], 41, 0.4, &device).unwrap(),
+        );
+        tensors.insert(
+            "fc.bias".to_string(),
+            xorshift_tensor(&[channels * 2], 42, 0.4, &device).unwrap(),
+        );
+        let adain = AdaIN1d::load(
+            style_dim,
+            channels,
+            VarBuilder::from_tensors(tensors, DType::F32, &device),
+        )
+        .unwrap();
+        let x = xorshift_tensor(&[batch, channels, time], 43, 1.0, &device).unwrap();
+        let style = xorshift_tensor(&[batch, style_dim], 44, 1.0, &device).unwrap();
+        let alpha = (xorshift_tensor(&[1, channels, 1], 45, 0.3, &device).unwrap() + 1.0).unwrap();
+        let mask = RowMask::new(&lengths, time, &device).unwrap().unwrap();
+        assert!(RowMask::new(&[time; 3], time, &device).unwrap().is_none());
+
+        let check = |name: &str, batched: &Tensor, solo: &dyn Fn(&Tensor, &Tensor) -> Tensor| {
+            for (row, &length) in lengths.iter().enumerate() {
+                let x_row = x.narrow(0, row, 1).unwrap().narrow(2, 0, length).unwrap();
+                let expected = solo(&x_row, &style.narrow(0, row, 1).unwrap());
+                let got = batched.narrow(0, row, 1).unwrap();
+                let diff = max_abs_diff(
+                    &host_f32(&got.narrow(2, 0, length).unwrap()).unwrap(),
+                    &host_f32(&expected).unwrap(),
+                );
+                assert!(diff < 1e-4, "{name} row {row}: {diff}");
+                if length < time {
+                    let padding = host_f32(&got.narrow(2, length, time - length).unwrap()).unwrap();
+                    assert!(
+                        padding.iter().all(|&v| v == 0.0),
+                        "{name} row {row} padding"
+                    );
+                }
+            }
+        };
+        check(
+            "adain",
+            &adain.forward_masked(&x, &style, Some(&mask)).unwrap(),
+            &|x, style| adain.forward(x, style).unwrap(),
+        );
+        check(
+            "adain+snake",
+            &adain
+                .forward_snake_masked(&x, &style, &alpha, Some(&mask))
+                .unwrap(),
+            &|x, style| adain.forward_snake(x, style, &alpha).unwrap(),
+        );
+        let doubled = mask.rescaled(2, 1).unwrap();
+        assert_eq!(doubled.lengths(), &[81, 47, 19]);
+
+        let (input, hidden) = (7usize, 4usize);
+        let mut tensors = std::collections::HashMap::new();
+        for (n, suffix) in ["", "_reverse"].into_iter().enumerate() {
+            for (k, (name, shape)) in [
+                ("weight_ih_l0", vec![4 * hidden, input]),
+                ("weight_hh_l0", vec![4 * hidden, hidden]),
+                ("bias_ih_l0", vec![4 * hidden]),
+                ("bias_hh_l0", vec![4 * hidden]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                tensors.insert(
+                    format!("{name}{suffix}"),
+                    xorshift_tensor(&shape, 60 + (n * 4 + k) as u64, 0.4, &device).unwrap(),
+                );
+            }
+        }
+        let lstm = BiLstm1::load(
+            input,
+            hidden,
+            VarBuilder::from_tensors(tensors, DType::F32, &device),
+        )
+        .unwrap();
+        let seq = xorshift_tensor(&[batch, time, input], 69, 1.0, &device).unwrap();
+        let batched = lstm.forward_lengths(&seq, Some(&lengths)).unwrap();
+        for (row, &length) in lengths.iter().enumerate() {
+            let solo = lstm
+                .forward(&seq.narrow(0, row, 1).unwrap().narrow(1, 0, length).unwrap())
+                .unwrap();
+            let got = batched.narrow(0, row, 1).unwrap();
+            let diff = max_abs_diff(
+                &host_f32(&got.narrow(1, 0, length).unwrap()).unwrap(),
+                &host_f32(&solo).unwrap(),
+            );
+            assert!(diff < 1e-6, "lstm row {row}: {diff}");
+            if length < time {
+                let padding = host_f32(&got.narrow(1, length, time - length).unwrap()).unwrap();
+                assert!(padding.iter().all(|&v| v == 0.0), "lstm row {row} padding");
+            }
+        }
+    }
+
     /// The host recurrence equals the tensor-op recurrence, and the portable
     /// matrix-vector product equals the reference loop.
     #[test]
@@ -1993,7 +2356,7 @@ mod tests {
         )
         .unwrap();
         let x = xorshift_tensor(&[batch, frames, input], 799, 1.0, &device).unwrap();
-        let host = lstm.forward_host(&x).unwrap();
+        let host = lstm.forward_host(&x, None).unwrap();
         let tensor = lstm.forward_inner(&x).unwrap();
         assert_eq!(host.dims(), tensor.dims());
         let diff = max_abs_diff(&host_f32(&host).unwrap(), &host_f32(&tensor).unwrap());

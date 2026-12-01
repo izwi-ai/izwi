@@ -37,8 +37,8 @@ use crate::kernels::metal_encoder::IzwiMetalCommandEncoderExt;
 use super::config::{KokoroConfig, KokoroIstftNetConfig};
 use super::prosody::{
     kokoro_cpu_direct_conv_enabled, load_plain_conv1d, load_weight_norm_conv1d,
-    load_weight_norm_conv1d_no_bias, load_weight_norm_conv_transpose1d, AdaIN1d, AdainResBlk1d,
-    KokoroConv1d,
+    load_weight_norm_conv1d_no_bias, load_weight_norm_conv_transpose1d, masked, AdaIN1d,
+    AdainResBlk1d, KokoroConv1d, RowMask,
 };
 use super::{
     KOKORO_ACTIVATION_DTYPE_BYTES, KOKORO_DECODER_TIME_EXPANSION,
@@ -301,7 +301,7 @@ impl KokoroDecoder {
         style: &Tensor,    // [B, 128]
         rng_seed: Option<u64>,
     ) -> Result<Vec<f32>> {
-        let mut rows = self.forward_batch(asr, f0_curve, n_curve, style, &[rng_seed])?;
+        let mut rows = self.forward_batch(asr, f0_curve, n_curve, style, &[rng_seed], None)?;
         rows.pop().ok_or_else(|| {
             Error::InferenceError("Kokoro decoder returned an empty scalar batch".to_string())
         })
@@ -314,8 +314,19 @@ impl KokoroDecoder {
         n_curve: &Tensor,  // [B, 2T]
         style: &Tensor,    // [B, 128]
         rng_seeds: &[Option<u64>],
+        frames: Option<&[usize]>,
     ) -> Result<Vec<Vec<f32>>> {
-        let (batch, _, _) = asr.dims3().map_err(Error::from)?;
+        let (batch, _, asr_frames) = asr.dims3().map_err(Error::from)?;
+        // Rows of different frame counts (`frames`) share the batch, each
+        // masked to its own length at every rate.
+        let frame_mask = match frames {
+            Some(frames) => RowMask::new(frames, asr_frames, asr.device())?,
+            None => None,
+        };
+        let curve_lengths = frame_mask
+            .as_ref()
+            .map(|mask| mask.lengths().iter().map(|&f| f * 2).collect::<Vec<_>>());
+        let curve_lengths = curve_lengths.as_deref();
         if batch == 0 || rng_seeds.len() != batch {
             return Err(Error::InvalidInput(format!(
                 "Kokoro decoder batch has {batch} rows but {} RNG seeds",
@@ -331,21 +342,31 @@ impl KokoroDecoder {
                 let generator = &self.generator;
                 Some(scope.spawn(move || {
                     generator
-                        .harmonic_features_batch(f0_curve, f0_curve.device(), rng_seeds)
+                        .harmonic_features_batch(
+                            f0_curve,
+                            f0_curve.device(),
+                            rng_seeds,
+                            curve_lengths,
+                        )
                         .map_err(|e| e.to_string())
                 }))
             } else {
                 None
             };
 
-            let f0 = self
-                .f0_conv
-                .forward(&f0_curve.unsqueeze(1).map_err(Error::from)?)
-                .map_err(Error::from)?;
-            let n = self
-                .n_conv
-                .forward(&n_curve.unsqueeze(1).map_err(Error::from)?)
-                .map_err(Error::from)?;
+            // Each conv's bias fills a short row's padding: zero it again.
+            let f0 = masked(
+                self.f0_conv
+                    .forward(&f0_curve.unsqueeze(1).map_err(Error::from)?)
+                    .map_err(Error::from)?,
+                frame_mask.as_ref(),
+            )?;
+            let n = masked(
+                self.n_conv
+                    .forward(&n_curve.unsqueeze(1).map_err(Error::from)?)
+                    .map_err(Error::from)?,
+                frame_mask.as_ref(),
+            )?;
             if profile {
                 log_kokoro_profile("decoder.f0n_conv", t0.elapsed());
             }
@@ -366,8 +387,11 @@ impl KokoroDecoder {
 
             let t1 = Instant::now();
             let x = Tensor::cat(&[asr.clone(), f0.clone(), n.clone()], 1).map_err(Error::from)?;
-            let mut x = self.encode.forward(&x, style)?;
-            let asr_res = self.asr_res.forward(asr).map_err(Error::from)?;
+            let (mut x, mut x_mask) = self.encode.forward_masked(&x, style, frame_mask.as_ref())?;
+            let asr_res = masked(
+                self.asr_res.forward(asr).map_err(Error::from)?,
+                frame_mask.as_ref(),
+            )?;
 
             let mut still_concat_res = true;
             for block in &self.decode {
@@ -375,7 +399,7 @@ impl KokoroDecoder {
                     x = Tensor::cat(&[x, asr_res.clone(), f0.clone(), n.clone()], 1)
                         .map_err(Error::from)?;
                 }
-                x = block.forward(&x, style)?;
+                (x, x_mask) = block.forward_masked(&x, style, x_mask.as_ref())?;
                 let (_b, _c, t) = x.dims3().map_err(Error::from)?;
                 let (_, _, asr_t) = asr_res.dims3().map_err(Error::from)?;
                 if t > asr_t {
@@ -401,10 +425,17 @@ impl KokoroDecoder {
                 if let Some(t) = t_join {
                     log_kokoro_profile("decoder.harmonic_overlap_join", t.elapsed());
                 }
-                self.generator.forward_with_harmonic(&x, style, &har)?
-            } else {
                 self.generator
-                    .forward_batch(&x, style, f0_curve, rng_seeds)?
+                    .forward_with_harmonic(&x, style, &har, x_mask.as_ref())?
+            } else {
+                self.generator.forward_batch(
+                    &x,
+                    style,
+                    f0_curve,
+                    rng_seeds,
+                    curve_lengths,
+                    x_mask.as_ref(),
+                )?
             };
             if profile {
                 log_kokoro_profile("decoder.generator_total", t2.elapsed());
@@ -600,7 +631,7 @@ impl KokoroIstftGenerator {
         f0_curve: &Tensor,
         rng_seed: Option<u64>,
     ) -> Result<Vec<f32>> {
-        let mut rows = self.forward_batch(x, style, f0_curve, &[rng_seed])?;
+        let mut rows = self.forward_batch(x, style, f0_curve, &[rng_seed], None, None)?;
         rows.pop().ok_or_else(|| {
             Error::InferenceError("Kokoro generator returned an empty scalar batch".to_string())
         })
@@ -612,26 +643,44 @@ impl KokoroIstftGenerator {
         style: &Tensor,
         f0_curve: &Tensor,
         rng_seeds: &[Option<u64>],
+        curve_lengths: Option<&[usize]>,
+        mask: Option<&RowMask>,
     ) -> Result<Vec<Vec<f32>>> {
         let profile = kokoro_profile_enabled();
         let t0 = Instant::now();
-        let har = self.harmonic_features_batch(f0_curve, x.device(), rng_seeds)?; // [B, n_fft+2, T_har]
+        let har = self.harmonic_features_batch(f0_curve, x.device(), rng_seeds, curve_lengths)?; // [B, n_fft+2, T_har]
         if profile {
             log_kokoro_profile("generator.harmonic_features", t0.elapsed());
         }
-        let out = self.forward_with_harmonic(x, style, &har)?;
+        let out = self.forward_with_harmonic(x, style, &har, mask)?;
         if profile {
             log_kokoro_profile("generator.total", t0.elapsed());
         }
         Ok(out)
     }
 
+    /// `mask` holds each row's valid steps of `x` (twice its frame count)
+    /// when the batch is padded.
     fn forward_with_harmonic(
         &self,
         x: &Tensor,
         style: &Tensor,
         har: &Tensor,
+        mask: Option<&RowMask>,
     ) -> Result<Vec<Vec<f32>>> {
+        // Stage `i` runs at the input rate times its upsample rates; the
+        // last stage's reflection pad adds one step.
+        let mut stage_masks = Vec::with_capacity(self.num_upsamples);
+        let mut scale = 1usize;
+        for i in 0..self.num_upsamples {
+            scale *= self.cfg.upsample_rates[i];
+            let extra = usize::from(i + 1 == self.num_upsamples);
+            stage_masks.push(match mask {
+                Some(mask) => Some(mask.rescaled(scale, extra)?),
+                None => None,
+            });
+        }
+        let stage_masks = &stage_masks;
         if x.device().is_cpu() && kokoro_cpu_stage_branches_parallel_enabled() {
             // Every stage's noise branch reads only the harmonic features and
             // the style, so on the CPU all of them start now, on their own
@@ -640,12 +689,13 @@ impl KokoroIstftGenerator {
                 let mut sources = (0..self.num_upsamples)
                     .map(|i| {
                         scope.spawn(move || {
-                            self.source_branch(i, har, style).map_err(|e| e.to_string())
+                            self.source_branch(i, har, style, stage_masks[i].as_ref())
+                                .map_err(|e| e.to_string())
                         })
                     })
                     .collect::<Vec<_>>()
                     .into_iter();
-                self.forward_stages(x, style, &mut |i, x| {
+                self.forward_stages(x, style, stage_masks, &mut |i, x| {
                     let profile = kokoro_profile_enabled();
                     let t0 = if profile { Some(Instant::now()) } else { None };
                     let x_up = self.ups[i].forward(x)?;
@@ -675,8 +725,8 @@ impl KokoroIstftGenerator {
                 })
             });
         }
-        self.forward_stages(x, style, &mut |i, x| {
-            let x_source = self.source_branch(i, har, style)?;
+        self.forward_stages(x, style, stage_masks, &mut |i, x| {
+            let x_source = self.source_branch(i, har, style, stage_masks[i].as_ref())?;
             let profile = kokoro_profile_enabled();
             let t0 = if profile { Some(Instant::now()) } else { None };
             let x_up = self.ups[i].forward(x)?;
@@ -694,6 +744,7 @@ impl KokoroIstftGenerator {
         &self,
         x: &Tensor,
         style: &Tensor,
+        stage_masks: &[Option<RowMask>],
         branches: &mut dyn FnMut(usize, &Tensor) -> Result<(Tensor, Tensor)>,
     ) -> Result<Vec<Vec<f32>>> {
         let profile = kokoro_profile_enabled();
@@ -728,7 +779,7 @@ impl KokoroIstftGenerator {
 
             let base = i * self.num_kernels;
             let t_stage_resblocks = if profile { Some(Instant::now()) } else { None };
-            let xs = self.run_stage_resblocks(base, &x, style)?;
+            let xs = self.run_stage_resblocks(base, &x, style, stage_masks[i].as_ref())?;
             if let Some(t) = t_stage_resblocks {
                 sync_kokoro_profile_tensor(&xs);
                 log_kokoro_profile(&format!("generator.stage.{i}.resblocks"), t.elapsed());
@@ -781,10 +832,39 @@ impl KokoroIstftGenerator {
             log_kokoro_profile("generator.conv_post_spec_phase", t2.elapsed());
         }
         let t3 = Instant::now();
-        let audio = if kokoro_device_istft_enabled(spec.device()) {
-            self.stft.inverse_on_device(&spec, &phase)
-        } else {
-            self.stft.inverse(&spec, &phase)
+        let inverse = |spec: &Tensor, phase: &Tensor| {
+            if kokoro_device_istft_enabled(spec.device()) {
+                self.stft.inverse_on_device(spec, phase)
+            } else {
+                self.stft.inverse(spec, phase)
+            }
+        };
+        let audio = match stage_masks.last().and_then(Option::as_ref) {
+            // A padded batch: each row's inverse STFT over its own frames,
+            // so its last samples see the end of a signal, as when alone.
+            Some(mask) => mask
+                .lengths()
+                .iter()
+                .enumerate()
+                .map(|(row, &frames)| {
+                    let rows = inverse(
+                        &spec
+                            .narrow(0, row, 1)
+                            .and_then(|spec| spec.narrow(2, 0, frames))
+                            .and_then(|spec| spec.contiguous())
+                            .map_err(Error::from)?,
+                        &phase
+                            .narrow(0, row, 1)
+                            .and_then(|phase| phase.narrow(2, 0, frames))
+                            .and_then(|phase| phase.contiguous())
+                            .map_err(Error::from)?,
+                    )?;
+                    rows.into_iter().next().ok_or_else(|| {
+                        Error::InferenceError("Kokoro iSTFT returned no row".to_string())
+                    })
+                })
+                .collect::<Result<Vec<_>>>(),
+            None => inverse(&spec, &phase),
         };
         audio.inspect(|_| {
             if profile {
@@ -799,7 +879,7 @@ impl KokoroIstftGenerator {
         device: &candle_core::Device,
         rng_seed: Option<u64>,
     ) -> Result<Tensor> {
-        self.harmonic_features_batch(f0_curve, device, &[rng_seed])
+        self.harmonic_features_batch(f0_curve, device, &[rng_seed], None)
     }
 
     fn harmonic_features_batch(
@@ -807,6 +887,7 @@ impl KokoroIstftGenerator {
         f0_curve: &Tensor,
         device: &candle_core::Device,
         rng_seeds: &[Option<u64>],
+        curve_lengths: Option<&[usize]>,
     ) -> Result<Tensor> {
         let profile = kokoro_profile_enabled();
         let t0 = Instant::now();
@@ -820,7 +901,14 @@ impl KokoroIstftGenerator {
         // Candle does not currently expose an exact device STFT/phase-accumulation
         // primitive on every supported backend. Download the complete cohort once,
         // then upload one stacked harmonic tensor rather than synchronizing per row.
-        let f0_rows = f0_curve.to_vec2::<f32>().map_err(Error::from)?;
+        let mut f0_rows = f0_curve.to_vec2::<f32>().map_err(Error::from)?;
+        // A padded row's source covers its own curve; its features are
+        // zero past it, as the stage convolutions expect.
+        if let Some(lengths) = curve_lengths {
+            for (row, &length) in f0_rows.iter_mut().zip(lengths) {
+                row.truncate(length);
+            }
+        }
         if profile {
             log_kokoro_profile("generator.harmonic.f0_download", t0.elapsed());
         }
@@ -865,19 +953,21 @@ impl KokoroIstftGenerator {
         }
         let n_bins = self.cfg.gen_istft_n_fft / 2 + 1;
         let frames = spectra
-            .first()
+            .iter()
             .map(|(mag, _)| mag.len().checked_div(n_bins).unwrap_or(0))
+            .max()
             .unwrap_or(0);
         let mut har = vec![0.0f32; batch * n_bins * 2 * frames];
         for (batch_index, (mag, phase)) in spectra.iter().enumerate() {
-            if mag.len() != n_bins * frames || phase.len() != n_bins * frames {
+            let row_frames = mag.len().checked_div(n_bins).unwrap_or(0);
+            if phase.len() != mag.len() || (curve_lengths.is_none() && row_frames != frames) {
                 return Err(Error::InferenceError(
                     "Kokoro duration bucket produced mismatched harmonic widths".to_string(),
                 ));
             }
             let row_base = batch_index * n_bins * 2 * frames;
             for k in 0..n_bins {
-                for t in 0..frames {
+                for t in 0..row_frames {
                     har[row_base + k * frames + t] = mag[t * n_bins + k];
                     har[row_base + (n_bins + k) * frames + t] = phase[t * n_bins + k];
                 }
@@ -895,7 +985,13 @@ impl KokoroIstftGenerator {
 
     /// Stage `i`'s noise branch: the harmonic features through the stage's
     /// source conv and its residual block.
-    fn source_branch(&self, i: usize, har: &Tensor, style: &Tensor) -> Result<Tensor> {
+    fn source_branch(
+        &self,
+        i: usize,
+        har: &Tensor,
+        style: &Tensor,
+        mask: Option<&RowMask>,
+    ) -> Result<Tensor> {
         let profile = kokoro_profile_enabled();
         let t0 = if profile { Some(Instant::now()) } else { None };
         let mut x_source = self.noise_convs[i].forward(har).map_err(Error::from)?;
@@ -912,8 +1008,12 @@ impl KokoroIstftGenerator {
         } else {
             None
         };
-        x_source =
-            self.noise_res[i].forward_profiled(&x_source, style, source_res_prefix.as_deref())?;
+        x_source = self.noise_res[i].forward_profiled(
+            &x_source,
+            style,
+            source_res_prefix.as_deref(),
+            mask,
+        )?;
         if let Some(t) = t1 {
             sync_kokoro_profile_tensor(&x_source);
             log_kokoro_profile(
@@ -924,9 +1024,15 @@ impl KokoroIstftGenerator {
         Ok(x_source)
     }
 
-    fn run_stage_resblocks(&self, base: usize, x: &Tensor, style: &Tensor) -> Result<Tensor> {
+    fn run_stage_resblocks(
+        &self,
+        base: usize,
+        x: &Tensor,
+        style: &Tensor,
+        mask: Option<&RowMask>,
+    ) -> Result<Tensor> {
         if x.device().is_cpu() && self.num_kernels > 1 && kokoro_cpu_resblocks_parallel_enabled() {
-            return self.run_stage_resblocks_parallel_cpu(base, x, style);
+            return self.run_stage_resblocks_parallel_cpu(base, x, style, mask);
         }
         let profile = kokoro_profile_enabled();
         let mut xs = if profile {
@@ -934,9 +1040,10 @@ impl KokoroIstftGenerator {
                 x,
                 style,
                 Some(&format!("generator.resblock.{base}")),
+                mask,
             )?
         } else {
-            self.resblocks[base].forward(x, style)?
+            self.resblocks[base].forward(x, style, mask)?
         };
         for j in 1..self.num_kernels {
             let idx = base + j;
@@ -945,9 +1052,10 @@ impl KokoroIstftGenerator {
                     x,
                     style,
                     Some(&format!("generator.resblock.{idx}")),
+                    mask,
                 )?
             } else {
-                self.resblocks[idx].forward(x, style)?
+                self.resblocks[idx].forward(x, style, mask)?
             };
             xs = (xs + y).map_err(Error::from)?;
         }
@@ -959,6 +1067,7 @@ impl KokoroIstftGenerator {
         base: usize,
         x: &Tensor,
         style: &Tensor,
+        mask: Option<&RowMask>,
     ) -> Result<Tensor> {
         let mut outputs = thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.num_kernels);
@@ -966,8 +1075,9 @@ impl KokoroIstftGenerator {
                 let block = &self.resblocks[base + j];
                 let xj = x.clone();
                 let sj = style.clone();
-                handles
-                    .push(scope.spawn(move || block.forward(&xj, &sj).map_err(|e| e.to_string())));
+                handles.push(
+                    scope.spawn(move || block.forward(&xj, &sj, mask).map_err(|e| e.to_string())),
+                );
             }
             let mut outs = Vec::with_capacity(handles.len());
             for h in handles {
@@ -1367,21 +1477,26 @@ impl AdaInResBlock1 {
         })
     }
 
-    fn forward(&self, x: &Tensor, style: &Tensor) -> Result<Tensor> {
-        self.forward_profiled(x, style, None)
+    fn forward(&self, x: &Tensor, style: &Tensor, mask: Option<&RowMask>) -> Result<Tensor> {
+        self.forward_profiled(x, style, None, mask)
     }
 
+    /// With a mask (a padded batch) the input's padding may hold anything:
+    /// both AdaINs take their statistics over a row's valid steps and zero
+    /// its padding, so each conv reads zeros past the row's end, and the
+    /// output's padding is zeroed.
     fn forward_profiled(
         &self,
         x: &Tensor,
         style: &Tensor,
         profile_prefix: Option<&str>,
+        mask: Option<&RowMask>,
     ) -> Result<Tensor> {
         let profile = profile_prefix.is_some() && kokoro_profile_enabled();
         let mut x = x.clone();
         for j in 0..3 {
             let t_adain1 = if profile { Some(Instant::now()) } else { None };
-            let mut xt = self.adain1[j].forward_snake(&x, style, &self.alpha1[j])?;
+            let mut xt = self.adain1[j].forward_snake_masked(&x, style, &self.alpha1[j], mask)?;
             if let (Some(prefix), Some(t)) = (profile_prefix, t_adain1) {
                 sync_kokoro_profile_tensor(&xt);
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.adain1_snake"), t.elapsed());
@@ -1395,7 +1510,7 @@ impl AdaInResBlock1 {
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.conv1"), t.elapsed());
             }
             let t_adain2 = if profile { Some(Instant::now()) } else { None };
-            xt = self.adain2[j].forward_snake(&xt, style, &self.alpha2[j])?;
+            xt = self.adain2[j].forward_snake_masked(&xt, style, &self.alpha2[j], mask)?;
             if let (Some(prefix), Some(t)) = (profile_prefix, t_adain2) {
                 sync_kokoro_profile_tensor(&xt);
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.adain2_snake"), t.elapsed());
@@ -1415,7 +1530,7 @@ impl AdaInResBlock1 {
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.residual_add"), t.elapsed());
             }
         }
-        Ok(x)
+        masked(x, mask)
     }
 }
 

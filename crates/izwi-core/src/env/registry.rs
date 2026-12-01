@@ -1224,6 +1224,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Runs Kokoro's stride-1 convolutions and generator upsample layers on Metal as tiled compute kernels with no im2col; false keeps Candle's convolution and the earlier per-sample upsample kernel.",
     ),
     CoreEnvVar::new(
+        "IZWI_KOKORO_PADDED_BATCH",
+        Flag,
+        "true on CUDA, false on CPU and Metal",
+        Once,
+        "Lets Kokoro rows of different token and frame counts share one launch, padded to the longest and masked so each row equals its solo run; false batches only rows of identical shape.",
+    ),
+    CoreEnvVar::new(
         "IZWI_KOKORO_PROFILE",
         Flag,
         "false",

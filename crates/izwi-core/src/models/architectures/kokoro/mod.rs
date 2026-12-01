@@ -593,6 +593,58 @@ pub struct KokoroTtsModel {
     phonemizer: EspeakPhonemizer,
     voices: VoiceLibrary,
     checkpoint_tensor_counts: HashMap<String, usize>,
+    /// Rows one native launch takes.
+    native_batch_width: usize,
+    /// Whether rows of different lengths share a launch, padded and masked
+    /// (see [`kokoro_padded_batching_default`]).
+    padded_batching: bool,
+}
+
+/// `IZWI_KOKORO_PADDED_BATCH` (default: on CUDA only). With it, rows of
+/// different token and frame counts share one launch: each is padded to
+/// the longest, and masks keep it equal to its solo run (`RowMask`). On
+/// CUDA a request is bound by launches, not arithmetic, so a padded batch
+/// costs little more than one row. Metal and the CPU are bound by
+/// arithmetic already, and their fused normalization kernels take no
+/// mask, so they keep batching only rows of identical shape.
+fn kokoro_padded_batching_default(device: &candle_core::Device) -> bool {
+    static OVERRIDE: crate::env::ReadOnce<Option<bool>> =
+        crate::env::ReadOnce::new(|| crate::env::flag("IZWI_KOKORO_PADDED_BATCH"));
+    OVERRIDE.get().unwrap_or_else(|| device.is_cuda())
+}
+
+/// A padded batch keeps rows at least this fraction (in tenths) of its
+/// longest row: a much shorter row would spend most of its launch on
+/// padding.
+const KOKORO_PADDED_BATCH_MIN_TENTHS: usize = 6;
+
+/// Rows grouped for padded launches: longest first, each group taking up to
+/// `max_rows` rows no shorter than `KOKORO_PADDED_BATCH_MIN_TENTHS` tenths
+/// of its longest. Groups and the rows inside them keep request order.
+fn kokoro_padded_buckets(lengths: &[usize], max_rows: usize) -> Vec<Vec<usize>> {
+    let mut order = (0..lengths.len()).collect::<Vec<_>>();
+    order.sort_by(|&a, &b| lengths[b].cmp(&lengths[a]).then(a.cmp(&b)));
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
+    let mut longest = 0usize;
+    for row in order {
+        match buckets.last_mut() {
+            Some(bucket)
+                if bucket.len() < max_rows.max(1)
+                    && lengths[row] * 10 >= longest * KOKORO_PADDED_BATCH_MIN_TENTHS =>
+            {
+                bucket.push(row)
+            }
+            _ => {
+                longest = lengths[row];
+                buckets.push(vec![row]);
+            }
+        }
+    }
+    for bucket in &mut buckets {
+        bucket.sort_unstable();
+    }
+    buckets.sort_by_key(|bucket| bucket[0]);
+    buckets
 }
 
 impl KokoroTtsModel {
@@ -651,6 +703,8 @@ impl KokoroTtsModel {
         #[cfg(feature = "metal")]
         prosody::warm_metal_kernels(&device.device).map_err(Error::from)?;
         let checkpoint_tensor_counts = checkpoint.tensor_counts;
+        let native_batch_width = device.capabilities.recommended_batch_size.max(1);
+        let padded_batching = kokoro_padded_batching_default(&device.device);
 
         info!(
             "Loaded Kokoro scaffolding from {:?} (phonemizer={}, submodules={:?})",
@@ -673,6 +727,8 @@ impl KokoroTtsModel {
             phonemizer,
             voices,
             checkpoint_tensor_counts,
+            native_batch_width,
+            padded_batching,
         })
     }
 
@@ -904,7 +960,15 @@ impl KokoroTtsModel {
             return Ok(Vec::new());
         }
         let mut results = vec![None; prepared.len()];
-        let token_buckets = kokoro_static_token_buckets(prepared, self.max_native_batch_size());
+        let token_buckets = if self.padded_batching {
+            let widths = prepared
+                .iter()
+                .map(|row| row.token_ids.len())
+                .collect::<Vec<_>>();
+            kokoro_padded_buckets(&widths, self.max_native_batch_size())
+        } else {
+            kokoro_static_token_buckets(prepared, self.max_native_batch_size())
+        };
         for bucket in token_buckets {
             self.generate_token_bucket(prepared, &bucket, &mut results)?;
         }
@@ -922,7 +986,7 @@ impl KokoroTtsModel {
     }
 
     pub fn max_native_batch_size(&self) -> usize {
-        self.device.capabilities.recommended_batch_size.max(1)
+        self.native_batch_width
     }
 
     fn generate_token_bucket(
@@ -938,9 +1002,24 @@ impl KokoroTtsModel {
         let t1 = Instant::now();
         let predecoder = self.run_predecoder_batch(&rows)?;
         log_kokoro_profile("tts.predecoder", t1.elapsed());
-        let duration_buckets = kokoro_duration_buckets(&predecoder.prosody.expanded_frames);
+        let duration_buckets = if self.padded_batching {
+            kokoro_padded_buckets(&predecoder.prosody.expanded_frames, usize::MAX)
+        } else {
+            kokoro_duration_buckets(&predecoder.prosody.expanded_frames)
+        };
         for duration_bucket in duration_buckets {
-            let expanded_frames = predecoder.prosody.expanded_frames[duration_bucket[0]];
+            // The bucket's rows, padded to its longest (their tensors are
+            // zero past their own frames); `row_frames` masks them when
+            // they differ.
+            let row_frames = duration_bucket
+                .iter()
+                .map(|&row| predecoder.prosody.expanded_frames[row])
+                .collect::<Vec<_>>();
+            let expanded_frames = row_frames.iter().copied().max().unwrap_or(0);
+            let padded_frames = row_frames
+                .iter()
+                .any(|&frames| frames != expanded_frames)
+                .then_some(row_frames.as_slice());
             let conditioning_frames = kokoro_decoder_conditioning_frames(expanded_frames)?;
             let asr = select_trimmed_batch(&predecoder.asr, &duration_bucket, expanded_frames)?;
             let f0 = select_trimmed_batch_2d(
@@ -969,11 +1048,15 @@ impl KokoroTtsModel {
                 .map(|&row| rows[row].rng_seed)
                 .collect::<Vec<_>>();
             let t2 = Instant::now();
-            let samples = self.decoder.forward_batch(&asr, &f0, &n, &style, &seeds)?;
+            let samples =
+                self.decoder
+                    .forward_batch(&asr, &f0, &n, &style, &seeds, padded_frames)?;
             log_kokoro_profile("tts.decoder", t2.elapsed());
-            for (&bucket_row, samples) in duration_bucket.iter().zip(samples) {
+            for ((&bucket_row, samples), &frames) in
+                duration_bucket.iter().zip(samples).zip(&row_frames)
+            {
                 let request_index = indices[bucket_row];
-                let max_samples = self.output_sample_limit(expanded_frames)?;
+                let max_samples = self.output_sample_limit(frames)?;
                 if samples.len() > max_samples || samples.capacity() > max_samples {
                     return Err(Error::InferenceError(format!(
                         "Kokoro decoder output exceeded its hard sample contract: len={}, capacity={}, max={max_samples}",
@@ -1173,6 +1256,9 @@ impl KokoroTtsModel {
             .iter()
             .any(|row| row.token_ids.len() != token_width)
         {
+            if self.padded_batching {
+                return self.run_predecoder_padded(prepared);
+            }
             return Err(Error::InvalidInput(
                 "Kokoro static predecoder batch requires equal token widths".to_string(),
             ));
@@ -1197,13 +1283,71 @@ impl KokoroTtsModel {
             .map_err(Error::from)?
             .transpose(1, 2)
             .map_err(Error::from)?;
-        let prosody = self.prosody.forward_batch(&d_en, &ref_style, &speeds)?;
+        let prosody = self
+            .prosody
+            .forward_batch(&d_en, &ref_style, &speeds, None)?;
         let t_en = self.text_encoder.forward(&input_ids)?;
         let pred_aln = build_alignment_matrix_batch(&prosody.duration_frames, &self.device.device)?;
         let asr = t_en
             .contiguous()
             .map_err(Error::from)?
             .matmul(&pred_aln.contiguous().map_err(Error::from)?)
+            .map_err(Error::from)?;
+        Ok(KokoroPredecoderBatchOutput { prosody, asr })
+    }
+
+    /// The predecoder over rows of different token counts, padded to the
+    /// longest: ALBERT masks the padding as keys, the LSTMs run each row
+    /// over its own tokens, the text encoder zeroes padding before each
+    /// convolution, and the alignment gives a padded token no frame.
+    fn run_predecoder_padded(
+        &self,
+        prepared: &[&KokoroPreparedRequest],
+    ) -> Result<KokoroPredecoderBatchOutput> {
+        let device = &self.device.device;
+        // Each row is `[0, tokens.., 0]`.
+        let lengths = prepared
+            .iter()
+            .map(|row| row.token_ids.len() + 2)
+            .collect::<Vec<_>>();
+        let width = lengths.iter().copied().max().unwrap_or(0);
+        let mut ids = vec![0u32; prepared.len() * width];
+        let mut valid = vec![0.0f32; prepared.len() * width];
+        for (row, request) in prepared.iter().enumerate() {
+            let base = row * width;
+            ids[base + 1..base + 1 + request.token_ids.len()].copy_from_slice(&request.token_ids);
+            valid[base..base + lengths[row]].fill(1.0);
+        }
+        let input_ids =
+            Tensor::from_vec(ids, (prepared.len(), width), device).map_err(Error::from)?;
+        let attention =
+            Tensor::from_vec(valid, (prepared.len(), width), device).map_err(Error::from)?;
+        let style_refs = prepared
+            .iter()
+            .map(|row| &row.ref_style)
+            .collect::<Vec<_>>();
+        let ref_style = Tensor::cat(&style_refs, 0).map_err(Error::from)?;
+        let speeds = prepared.iter().map(|row| row.speed).collect::<Vec<_>>();
+
+        let bert_hidden = self.bert.forward(&input_ids, Some(&attention))?;
+        let d_en = self
+            .bert_encoder
+            .forward(&bert_hidden)
+            .map_err(Error::from)?
+            .transpose(1, 2)
+            .map_err(Error::from)?;
+        let prosody = self
+            .prosody
+            .forward_batch(&d_en, &ref_style, &speeds, Some(&lengths))?;
+        let t_en = self
+            .text_encoder
+            .forward_lengths(&input_ids, Some(&lengths))?;
+        let pred_aln =
+            prosody::build_alignment_matrix_padded(&prosody.duration_frames, width, device)?;
+        let asr = t_en
+            .contiguous()
+            .map_err(Error::from)?
+            .matmul(&pred_aln)
             .map_err(Error::from)?;
         Ok(KokoroPredecoderBatchOutput { prosody, asr })
     }
@@ -1958,6 +2102,114 @@ mod tests {
         assert_eq!(result.sample_rate, KokoroConfig::TARGET_SAMPLE_RATE);
         assert!(!result.samples.is_empty());
         assert!(result.samples.iter().all(|v| v.is_finite()));
+    }
+
+    /// Padded buckets take the longest rows first, keep rows of at least
+    /// six tenths of a bucket's longest, respect the launch width, and
+    /// return rows and buckets in request order.
+    #[test]
+    fn padded_buckets_group_rows_of_similar_length() {
+        assert_eq!(
+            kokoro_padded_buckets(&[100, 30, 70, 59, 95, 20], 8),
+            vec![vec![0, 2, 4], vec![1, 5], vec![3]]
+        );
+        assert_eq!(
+            kokoro_padded_buckets(&[10, 10, 10, 9, 9], 2),
+            vec![vec![0, 1], vec![2, 3], vec![4]]
+        );
+        assert_eq!(kokoro_padded_buckets(&[], 4), Vec::<Vec<usize>>::new());
+        assert_eq!(kokoro_padded_buckets(&[7], 0), vec![vec![0]]);
+    }
+
+    const PADDED_TEXTS: [&str; 3] = [
+        "Speech models turn text into sound in several steps, and each step has its own cost.",
+        "The first step reads the words and decides how long every sound should last.",
+        "The last step paints the waveform itself, sample by sample.",
+    ];
+
+    /// Rows of different token and frame counts in one padded launch
+    /// against their solo runs, on `model` with padded batching forced on.
+    fn assert_padded_rows_match_solo(model: &mut KokoroTtsModel, min_snr_db: f64) {
+        model.padded_batching = true;
+        model.native_batch_width = 4;
+        let seeded = |model: &KokoroTtsModel, text: &str, seed| {
+            let mut prepared = model
+                .prepare_request(text, Some("af_heart"), None, 1.0)
+                .expect("prepare a seeded Kokoro row");
+            prepared.rng_seed = Some(seed);
+            prepared
+        };
+        let rows = PADDED_TEXTS
+            .iter()
+            .zip(11u64..)
+            .map(|(text, seed)| seeded(model, text, seed))
+            .collect::<Vec<_>>();
+        let widths = rows
+            .iter()
+            .map(|row| row.token_ids.len())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kokoro_padded_buckets(&widths, 4).len(),
+            1,
+            "the rows share one padded launch: {widths:?}"
+        );
+        assert!(widths.iter().any(|&width| width != widths[0]), "{widths:?}");
+        let solo = rows
+            .iter()
+            .map(|row| {
+                model
+                    .generate_prepared_batch(std::slice::from_ref(row))
+                    .expect("solo synthesis")
+                    .pop()
+                    .expect("one row")
+                    .samples
+            })
+            .collect::<Vec<_>>();
+        let batch = model
+            .generate_prepared_batch(&rows)
+            .expect("padded batch synthesis");
+        for (row, (batched, alone)) in batch.iter().zip(&solo).enumerate() {
+            assert_eq!(batched.samples.len(), alone.len(), "row {row} frame count");
+            let snr = snr_db(alone, &batched.samples);
+            eprintln!(
+                "kokoro padded row {row} ({} tokens, {} samples) vs solo: {snr:.1} dB",
+                widths[row],
+                alone.len()
+            );
+            assert!(
+                snr > min_snr_db,
+                "padded row {row} differs from solo: {snr:.1} dB"
+            );
+        }
+    }
+
+    /// The padded-batch graph on the CPU: every row has its solo run's
+    /// sample count and waveform. A padded batch normalizes with masked
+    /// tensor ops where a solo CPU row uses the fused kernels, so the two
+    /// differ by rounding carried through the vocoder (42-50 dB measured,
+    /// the longest, unpadded row included), as Metal differs from the CPU.
+    #[test]
+    fn kokoro_local_padded_rows_match_solo_on_cpu_if_env_set() {
+        let Some(model_dir) = std::env::var_os("IZWI_KOKORO_MODEL_DIR") else {
+            return;
+        };
+        let device = DeviceSelector::detect_with_preference(Some("cpu")).expect("cpu device");
+        let mut model =
+            KokoroTtsModel::load(Path::new(&model_dir), device).expect("load local Kokoro model");
+        assert_padded_rows_match_solo(&mut model, 35.0);
+    }
+
+    /// The same on an accelerator, where the rows are `B = 3` device
+    /// tensors and every masked operator runs as device ops.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn kokoro_local_padded_rows_match_solo_on_metal_if_env_set() {
+        let Some((mut model, _dir, _lease)) =
+            local_metal_model("kokoro_local_padded_rows_match_solo_on_metal_if_env_set")
+        else {
+            return;
+        };
+        assert_padded_rows_match_solo(&mut model, 35.0);
     }
 
     /// The local model on Metal, or `None` (no artifact, or no Metal device).

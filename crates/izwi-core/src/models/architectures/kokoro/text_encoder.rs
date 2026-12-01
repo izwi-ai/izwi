@@ -4,7 +4,7 @@ use candle_nn::{embedding, ops, Embedding, Module, VarBuilder};
 use crate::error::{Error, Result};
 
 use super::config::KokoroConfig;
-use super::prosody::{load_weight_norm_conv1d, BiLstm1};
+use super::prosody::{load_weight_norm_conv1d, masked, BiLstm1, RowMask};
 
 #[derive(Debug)]
 pub struct KokoroTextEncoder {
@@ -42,14 +42,29 @@ impl KokoroTextEncoder {
     /// Input: `[B, T]` token ids
     /// Output: `[B, C, T]` features
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let (_b, _t) = input_ids.dims2().map_err(Error::from)?;
+        self.forward_lengths(input_ids, None)
+    }
+
+    /// The encoder over a padded batch: row `i` holds `lengths[i]` tokens.
+    /// A row's padding is zeroed before each convolution (as upstream's
+    /// `masked_fill` does), and its output past its tokens is zero.
+    pub(crate) fn forward_lengths(
+        &self,
+        input_ids: &Tensor,
+        lengths: Option<&[usize]>,
+    ) -> Result<Tensor> {
+        let (_b, t) = input_ids.dims2().map_err(Error::from)?;
+        let mask = match lengths {
+            Some(lengths) => RowMask::new(lengths, t, input_ids.device())?,
+            None => None,
+        };
         let mut x = self.embedding.forward(input_ids).map_err(Error::from)?; // [B,T,C]
-        x = x.transpose(1, 2).map_err(Error::from)?; // [B,C,T]
+        x = masked(x.transpose(1, 2).map_err(Error::from)?, mask.as_ref())?; // [B,C,T]
         for block in &self.cnn {
-            x = block.forward(&x)?;
+            x = masked(block.forward(&x)?, mask.as_ref())?;
         }
         let x_bt = x.transpose(1, 2).map_err(Error::from)?; // [B,T,C]
-        let x_bt = self.lstm.forward(&x_bt)?; // [B,T,C]
+        let x_bt = self.lstm.forward_lengths(&x_bt, lengths)?; // [B,T,C]
         let x = x_bt.transpose(1, 2).map_err(Error::from)?; // [B,C,T]
         let (_b, c, _t) = x.dims3().map_err(Error::from)?;
         if c != self.channels {
