@@ -1188,6 +1188,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     )
     .aliases(&[("serial", false), ("sequential", false)]),
     CoreEnvVar::new(
+        "IZWI_KOKORO_CUDA_CONV_TILING",
+        Flag,
+        "true",
+        Once,
+        "Bounds each Kokoro CUDA convolution's working set by output-time tiles; false runs a stride-1 convolution as one cuDNN call with the implicit-precomputed-GEMM algorithm (cuDNN builds only).",
+    ),
+    CoreEnvVar::new(
         "IZWI_KOKORO_DEVICE_ISTFT",
         Flag,
         "true on CUDA, false on CPU and Metal",

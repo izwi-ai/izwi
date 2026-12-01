@@ -1681,6 +1681,19 @@ pub(crate) struct KokoroConv1d {
     direct: Option<DirectConv1d>,
     #[cfg(feature = "metal")]
     tile: Option<MetalConv1d>,
+    /// On CUDA with cuDNN: the same conv with a fixed algorithm, run whole.
+    cudnn_whole: Option<Conv1d>,
+}
+
+/// `IZWI_KOKORO_CUDA_CONV_TILING` (default true): bound each CUDA conv1d's
+/// working set by output-time tiles. False runs a stride-1 conv as one
+/// cuDNN call with the implicit-precomputed-GEMM algorithm: cuDNN builds no
+/// im2col, so tiles only multiply launches (each one creates descriptors,
+/// picks an algorithm and zero-fills a workspace).
+fn kokoro_cuda_conv_tiling_enabled() -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_KOKORO_CUDA_CONV_TILING", true));
+    ENABLED.get()
 }
 
 #[cfg(feature = "metal")]
@@ -1703,11 +1716,27 @@ impl KokoroConv1d {
         } else {
             None
         };
+        let cudnn_whole = (cfg!(feature = "cudnn")
+            && conv.weight().device().is_cuda()
+            && conv.config().stride == 1
+            && conv.config().groups == 1
+            && !kokoro_cuda_conv_tiling_enabled())
+        .then(|| {
+            Conv1d::new(
+                conv.weight().clone(),
+                conv.bias().cloned(),
+                Conv1dConfig {
+                    cudnn_fwd_algo: Some(candle_core::conv::CudnnFwdAlgo::ImplicitPrecompGemm),
+                    ..*conv.config()
+                },
+            )
+        });
         Ok(Self {
             conv,
             direct,
             #[cfg(feature = "metal")]
             tile,
+            cudnn_whole,
         })
     }
 
@@ -1741,9 +1770,10 @@ impl KokoroConv1d {
         x: &Tensor,
         max_im2col_bytes: u64,
     ) -> candle_core::Result<Tensor> {
-        match self.kernel_forward(x) {
-            Some(out) => out,
-            None => conv1d_bounded(x, &self.conv, max_im2col_bytes),
+        match (self.kernel_forward(x), &self.cudnn_whole) {
+            (Some(out), _) => out,
+            (None, Some(whole)) if x.device().is_cuda() => whole.forward(x),
+            (None, _) => conv1d_bounded(x, &self.conv, max_im2col_bytes),
         }
     }
 }
