@@ -1210,6 +1210,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     )
     .aliases(&[("serial", false), ("sequential", false)]),
     CoreEnvVar::new(
+        "IZWI_KOKORO_METAL_TILE_CONV",
+        Flag,
+        "true",
+        Once,
+        "Runs Kokoro's stride-1 convolutions on Metal as one tiled compute kernel with no im2col; false keeps Candle's im2col convolution.",
+    ),
+    CoreEnvVar::new(
         "IZWI_KOKORO_PROFILE",
         Flag,
         "false",

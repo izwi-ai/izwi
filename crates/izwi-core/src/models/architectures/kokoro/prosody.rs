@@ -22,6 +22,8 @@ use crate::kernels::conv1d_direct::DirectConv1d;
 use crate::kernels::conv_tiling::conv1d_bounded;
 use crate::kernels::depthwise_conv;
 #[cfg(feature = "metal")]
+use crate::kernels::metal_conv1d::MetalConv1d;
+#[cfg(feature = "metal")]
 use crate::kernels::metal_encoder::IzwiMetalCommandEncoderExt;
 
 use super::config::KokoroConfig;
@@ -1669,13 +1671,23 @@ pub(crate) fn kokoro_cpu_direct_conv_enabled() -> bool {
     ENABLED.get()
 }
 
-/// A Kokoro conv1d. On the CPU a stride-1 conv runs as shifted matrix
-/// products with no im2col (`kernels::conv1d_direct`); everywhere else it is
-/// Candle's conv1d, with its im2col bounded when the caller asks.
+/// A Kokoro conv1d. A stride-1 conv runs with no im2col on the CPU (shifted
+/// matrix products, `kernels::conv1d_direct`) and on Metal (one tiled
+/// kernel, `kernels::metal_conv1d`); everywhere else it is Candle's conv1d,
+/// with its im2col bounded when the caller asks.
 #[derive(Debug, Clone)]
 pub(crate) struct KokoroConv1d {
     conv: Conv1d,
     direct: Option<DirectConv1d>,
+    #[cfg(feature = "metal")]
+    tile: Option<MetalConv1d>,
+}
+
+#[cfg(feature = "metal")]
+fn kokoro_metal_tile_conv_enabled() -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_KOKORO_METAL_TILE_CONV", true));
+    ENABLED.get()
 }
 
 impl KokoroConv1d {
@@ -1685,16 +1697,39 @@ impl KokoroConv1d {
         } else {
             None
         };
-        Ok(Self { conv, direct })
+        #[cfg(feature = "metal")]
+        let tile = if kokoro_metal_tile_conv_enabled() {
+            MetalConv1d::from_conv(&conv).map_err(Error::from)?
+        } else {
+            None
+        };
+        Ok(Self {
+            conv,
+            direct,
+            #[cfg(feature = "metal")]
+            tile,
+        })
     }
 
     fn direct_for(&self, x: &Tensor) -> Option<&DirectConv1d> {
         self.direct.as_ref().filter(|direct| direct.accepts(x))
     }
 
+    /// The backend kernel's result for `x`, when one applies.
+    fn kernel_forward(&self, x: &Tensor) -> Option<candle_core::Result<Tensor>> {
+        if let Some(direct) = self.direct_for(x) {
+            return Some(direct.forward(x));
+        }
+        #[cfg(feature = "metal")]
+        if let Some(tile) = self.tile.as_ref().filter(|tile| tile.accepts(x)) {
+            return Some(tile.forward(x));
+        }
+        None
+    }
+
     pub(crate) fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        match self.direct_for(x) {
-            Some(direct) => direct.forward(x),
+        match self.kernel_forward(x) {
+            Some(out) => out,
             None => self.conv.forward(x),
         }
     }
@@ -1706,8 +1741,8 @@ impl KokoroConv1d {
         x: &Tensor,
         max_im2col_bytes: u64,
     ) -> candle_core::Result<Tensor> {
-        match self.direct_for(x) {
-            Some(direct) => direct.forward(x),
+        match self.kernel_forward(x) {
+            Some(out) => out,
             None => conv1d_bounded(x, &self.conv, max_im2col_bytes),
         }
     }
