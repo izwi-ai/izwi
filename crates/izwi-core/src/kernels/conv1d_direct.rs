@@ -1,4 +1,5 @@
-//! Stride-1 conv1d on the CPU as shifted matrix products, with no im2col.
+//! Stride-1 conv1d (and the 2x-overlap transposed conv1d) on the CPU as
+//! shifted matrix products, with no im2col.
 //!
 //! Candle lowers a CPU conv1d to im2col + matmul: it gathers a
 //! `[T, C_in·k]` matrix on one thread, multiplies, then copies the
@@ -21,11 +22,12 @@ use candle_nn::Conv1d;
 use rayon::prelude::*;
 
 /// Output steps per block. With 128-256 channels a block's input and output
-/// windows (64-128 KB each) stay in the core's first-level cache across the
-/// `k` taps, and a second of 24 kHz audio is tens of blocks for the pool.
-/// Measured on an M1 Pro with Kokoro's generator: 128 steps ran a 22 s chunk
-/// in 2.96 s, 32 in 3.31 s, 1,024 in 3.43 s, 8,192 in 4.39 s (im2col: 5.40 s).
-const BLOCK_STEPS: usize = 128;
+/// windows (130-260 KB each) stay in the core's cache across the `k` taps,
+/// and a second of 24 kHz audio is tens of blocks for the pool. Measured on
+/// an M1 Pro with Kokoro's generator on a 22 s chunk: with Accelerate, 128 to
+/// 1,024 steps are level (1.5-1.6 s) and 4,096 is slower (1.9 s); with the
+/// portable GEMM, 128 steps ran in 2.96 s, 256 in 3.12 s, 1,024 in 3.43 s.
+const BLOCK_STEPS: usize = 256;
 
 /// A stride-1, ungrouped conv1d prepared for [`DirectConv1d::forward`].
 #[derive(Debug, Clone)]
@@ -166,6 +168,217 @@ impl CustomOp1 for DirectConv1d {
                 }
             }
         });
+        Ok((CpuStorage::F32(out), Shape::from((batch, c_out, t_out))))
+    }
+}
+
+/// Input steps per block of [`DirectConvTranspose1d`]: the block's phase
+/// matrix (`C_out · stride` rows) stays within a few hundred KB.
+const TRANSPOSE_BLOCK_STEPS: usize = 32;
+
+/// A transposed conv1d with `kernel = 2 · stride` and `padding = stride / 2`
+/// (the usual 2x-overlap upsampler, output length `T · stride`), on the CPU.
+///
+/// Output step `m · stride + r` (phase `r`) reads input step `m` through tap
+/// `r + padding` and one neighbour: step `m − 1` through tap
+/// `r + padding + stride` for the early phases, step `m + 1` through tap
+/// `r + padding − stride` for the late ones. So a block of input steps
+/// becomes three GEMMs into a `[stride · C_out, block]` phase matrix, which
+/// is then interleaved into the output. Phases partition the output, so
+/// blocks write disjoint ranges and run on the rayon pool.
+#[derive(Debug, Clone)]
+pub struct DirectConvTranspose1d {
+    inner: Arc<TransposeInner>,
+}
+
+#[derive(Debug)]
+struct TransposeInner {
+    /// `[stride · c_out, c_in]`, row `r · c_out + o`: tap `r + padding`.
+    center: Vec<f32>,
+    /// `[(stride − padding) · c_out, c_in]`: phases `0..stride − padding`
+    /// read step `m − 1` through tap `r + padding + stride`.
+    previous: Vec<f32>,
+    /// `[padding · c_out, c_in]`: phases `stride − padding..stride` read step
+    /// `m + 1` through tap `r + padding − stride`.
+    next: Vec<f32>,
+    bias: Option<Vec<f32>>,
+    c_in: usize,
+    c_out: usize,
+    stride: usize,
+    padding: usize,
+}
+
+impl DirectConvTranspose1d {
+    /// The direct form of `conv`, or `None` when its shape is not the 2x
+    /// overlap upsampler, it is not F32, or its weights are not on the CPU.
+    pub fn from_conv(conv: &candle_nn::ConvTranspose1d) -> Result<Option<Self>> {
+        let cfg = conv.config();
+        let weight = conv.weight();
+        let (c_in, c_out, kernel) = weight.dims3()?;
+        let stride = cfg.stride;
+        if stride < 2
+            || kernel != 2 * stride
+            || cfg.padding * 2 != stride
+            || cfg.output_padding != 0
+            || cfg.dilation != 1
+            || cfg.groups != 1
+            || weight.dtype() != DType::F32
+            || !weight.device().is_cpu()
+        {
+            return Ok(None);
+        }
+        let padding = cfg.padding;
+        let flat = weight.flatten_all()?.to_vec1::<f32>()?;
+        let tap_rows = |phases: std::ops::Range<usize>, tap_of: &dyn Fn(usize) -> usize| {
+            let mut rows = vec![0.0f32; phases.len() * c_out * c_in];
+            for (row_phase, r) in phases.enumerate() {
+                let j = tap_of(r);
+                for o in 0..c_out {
+                    for i in 0..c_in {
+                        rows[(row_phase * c_out + o) * c_in + i] =
+                            flat[(i * c_out + o) * kernel + j];
+                    }
+                }
+            }
+            rows
+        };
+        let bias = match conv.bias() {
+            Some(bias) => Some(bias.flatten_all()?.to_vec1::<f32>()?),
+            None => None,
+        };
+        Ok(Some(Self {
+            inner: Arc::new(TransposeInner {
+                center: tap_rows(0..stride, &|r| r + padding),
+                previous: tap_rows(0..stride - padding, &|r| r + padding + stride),
+                next: tap_rows(stride - padding..stride, &|r| r + padding - stride),
+                bias,
+                c_in,
+                c_out,
+                stride,
+                padding,
+            }),
+        }))
+    }
+
+    /// The transposed convolution of an F32 CPU tensor `[B, C_in, T]`.
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        x.contiguous()?.apply_op1_no_bwd(self)
+    }
+
+    /// Whether `x` can take [`Self::forward`].
+    pub fn accepts(&self, x: &Tensor) -> bool {
+        x.device().is_cpu() && x.dtype() == DType::F32
+    }
+}
+
+impl CustomOp1 for DirectConvTranspose1d {
+    fn name(&self) -> &'static str {
+        "conv-transpose1d-direct-cpu"
+    }
+
+    fn cpu_fwd(&self, storage: &CpuStorage, layout: &Layout) -> Result<(CpuStorage, Shape)> {
+        let inner = &*self.inner;
+        let CpuStorage::F32(values) = storage else {
+            candle_core::bail!("conv-transpose1d-direct-cpu only supports F32 input")
+        };
+        let Some((start, end)) = layout.contiguous_offsets() else {
+            candle_core::bail!("conv-transpose1d-direct-cpu requires contiguous input")
+        };
+        let x = &values[start..end];
+        let (batch, c_in, time) = layout.shape().dims3()?;
+        if c_in != inner.c_in || time == 0 {
+            candle_core::bail!(
+                "conv-transpose1d-direct-cpu expects [B, {}, T > 0], got [{batch}, {c_in}, {time}]",
+                inner.c_in
+            )
+        }
+        let (c_out, stride, padding) = (inner.c_out, inner.stride, inner.padding);
+        let early = stride - padding; // phases that read step m − 1
+        let t_out = time * stride;
+        let mut out = vec![0.0f32; batch * c_out * t_out];
+        let blocks = time.div_ceil(TRANSPOSE_BLOCK_STEPS);
+        let out_ptr = SendPtr(out.as_mut_ptr());
+        (0..batch * blocks).into_par_iter().for_each_init(
+            || vec![0.0f32; stride * c_out * TRANSPOSE_BLOCK_STEPS],
+            |phase, job| {
+                let (b, block) = (job / blocks, job % blocks);
+                let (m0, m1) = (
+                    block * TRANSPOSE_BLOCK_STEPS,
+                    ((block + 1) * TRANSPOSE_BLOCK_STEPS).min(time),
+                );
+                let width = m1 - m0;
+                let x_row = &x[b * c_in * time..(b + 1) * c_in * time];
+                let phase = &mut phase[..stride * c_out * width];
+                match &inner.bias {
+                    Some(bias) => {
+                        for (row, values) in phase.chunks_mut(width).enumerate() {
+                            values.fill(bias[row % c_out]);
+                        }
+                    }
+                    None => phase.fill(0.0),
+                }
+                // SAFETY: every product stays inside `phase` (rows × width)
+                // and reads input columns within `0..time` of this batch row.
+                unsafe {
+                    gemm_accumulate(
+                        stride * c_out,
+                        width,
+                        c_in,
+                        inner.center.as_ptr(),
+                        x_row.as_ptr().add(m0),
+                        time,
+                        phase.as_mut_ptr(),
+                        width,
+                    );
+                    // Step m − 1 does not exist for m = 0.
+                    let skip = usize::from(m0 == 0);
+                    if width > skip {
+                        gemm_accumulate(
+                            early * c_out,
+                            width - skip,
+                            c_in,
+                            inner.previous.as_ptr(),
+                            x_row.as_ptr().add(m0 + skip - 1),
+                            time,
+                            phase.as_mut_ptr().add(skip),
+                            width,
+                        );
+                    }
+                    // Step m + 1 does not exist for the last step.
+                    let cut = usize::from(m1 == time);
+                    if padding > 0 && width > cut {
+                        gemm_accumulate(
+                            padding * c_out,
+                            width - cut,
+                            c_in,
+                            inner.next.as_ptr(),
+                            x_row.as_ptr().add(m0 + 1),
+                            time,
+                            phase.as_mut_ptr().add(early * c_out * width),
+                            width,
+                        );
+                    }
+                }
+                // Interleave: output step m · stride + r of channel o is
+                // phase row r · c_out + o, column m − m0.
+                for o in 0..c_out {
+                    // SAFETY: steps `m0 · stride .. m1 · stride` of this
+                    // output row belong to this block alone.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            out_ptr.get().add((b * c_out + o) * t_out + m0 * stride),
+                            width * stride,
+                        )
+                    };
+                    for r in 0..stride {
+                        let src = &phase[(r * c_out + o) * width..(r * c_out + o + 1) * width];
+                        for (m, value) in src.iter().enumerate() {
+                            dst[m * stride + r] = *value;
+                        }
+                    }
+                }
+            },
+        );
         Ok((CpuStorage::F32(out), Shape::from((batch, c_out, t_out))))
     }
 }
@@ -366,6 +579,64 @@ mod tests {
             },
         );
         assert!(DirectConv1d::from_conv(&grouped).unwrap().is_none());
+    }
+
+    /// The direct transposed conv equals Candle's for the 2x-overlap
+    /// upsampler shapes (Kokoro's 10/20 and 6/12 among them), over several
+    /// blocks and a batch, with one-step and one-block inputs.
+    #[test]
+    fn direct_conv_transpose1d_matches_candle() {
+        use candle_nn::{ConvTranspose1d, ConvTranspose1dConfig};
+        let dev = Device::Cpu;
+        for (c_in, c_out, stride, time, batch, bias) in [
+            (6, 4, 10, 3 * TRANSPOSE_BLOCK_STEPS + 7, 2, true),
+            (5, 3, 6, TRANSPOSE_BLOCK_STEPS, 1, true),
+            (4, 4, 2, 1, 1, false),
+            (3, 5, 4, 2, 3, true),
+            (4, 2, 6, TRANSPOSE_BLOCK_STEPS + 1, 1, false),
+        ] {
+            let weight = Tensor::randn(0f32, 1.0, (c_in, c_out, 2 * stride), &dev).unwrap();
+            let bias = bias.then(|| Tensor::randn(0f32, 1.0, c_out, &dev).unwrap());
+            let conv = ConvTranspose1d::new(
+                weight,
+                bias,
+                ConvTranspose1dConfig {
+                    padding: stride / 2,
+                    output_padding: 0,
+                    stride,
+                    dilation: 1,
+                    groups: 1,
+                },
+            );
+            let x = Tensor::randn(0f32, 1.0, (batch, c_in, time), &dev).unwrap();
+            let direct = DirectConvTranspose1d::from_conv(&conv).unwrap().unwrap();
+            let got = direct.forward(&x).unwrap();
+            assert_eq!(got.dims(), &[batch, c_out, time * stride]);
+            let diff = max_abs_diff(&got, &conv.forward(&x).unwrap());
+            assert!(diff < 1e-3, "stride {stride} T={time}: diff {diff}");
+        }
+    }
+
+    /// Other transposed-conv shapes keep Candle's path.
+    #[test]
+    fn direct_conv_transpose1d_declines_other_shapes() {
+        use candle_nn::{ConvTranspose1d, ConvTranspose1dConfig};
+        let dev = Device::Cpu;
+        for (kernel, stride, padding, output_padding) in [(3, 2, 1, 1), (12, 6, 0, 0), (9, 3, 3, 0)]
+        {
+            let conv = ConvTranspose1d::new(
+                Tensor::randn(0f32, 1.0, (4, 4, kernel), &dev).unwrap(),
+                None,
+                ConvTranspose1dConfig {
+                    padding,
+                    output_padding,
+                    stride,
+                    dilation: 1,
+                    groups: 1,
+                },
+            );
+            assert!(DirectConvTranspose1d::from_conv(&conv).unwrap().is_none());
+        }
     }
 
     /// The portable GEMM accumulates like the reference triple loop, with

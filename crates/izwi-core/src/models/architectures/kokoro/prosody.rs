@@ -1446,7 +1446,7 @@ fn load_weight_norm(vb: &VarBuilder) -> Result<Tensor> {
         .map_err(Error::from)
 }
 
-fn kokoro_cpu_direct_conv_enabled() -> bool {
+pub(crate) fn kokoro_cpu_direct_conv_enabled() -> bool {
     static ENABLED: crate::env::ReadOnce<bool> =
         crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_KOKORO_CPU_DIRECT_CONV", true));
     ENABLED.get()

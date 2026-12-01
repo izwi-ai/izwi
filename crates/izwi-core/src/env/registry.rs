@@ -1161,7 +1161,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Flag,
         "true",
         Once,
-        "Runs Kokoro's stride-1 convolutions on CPU as shifted matrix products with no im2col; false keeps Candle's im2col convolution.",
+        "Runs Kokoro's stride-1 convolutions and generator upsample layers on CPU as shifted matrix products with no im2col; false keeps Candle's convolutions.",
     ),
     CoreEnvVar::new(
         "IZWI_KOKORO_CPU_PREDECODER",

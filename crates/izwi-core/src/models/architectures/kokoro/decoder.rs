@@ -28,13 +28,15 @@ use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
 use crate::error::{Error, Result};
+use crate::kernels::conv1d_direct::DirectConvTranspose1d;
 #[cfg(feature = "metal")]
 use crate::kernels::metal_encoder::IzwiMetalCommandEncoderExt;
 
 use super::config::{KokoroConfig, KokoroIstftNetConfig};
 use super::prosody::{
-    load_plain_conv1d, load_weight_norm_conv1d, load_weight_norm_conv1d_no_bias,
-    load_weight_norm_conv_transpose1d, AdaIN1d, AdainResBlk1d, KokoroConv1d,
+    kokoro_cpu_direct_conv_enabled, load_plain_conv1d, load_weight_norm_conv1d,
+    load_weight_norm_conv1d_no_bias, load_weight_norm_conv_transpose1d, AdaIN1d, AdainResBlk1d,
+    KokoroConv1d,
 };
 use super::{
     KOKORO_ACTIVATION_DTYPE_BYTES, KOKORO_DECODER_TIME_EXPANSION,
@@ -391,9 +393,9 @@ struct KokoroIstftGenerator {
     sine_amp: f32,
     noise_std: f32,
     voiced_threshold: f32,
-    ups: Vec<ConvTranspose1d>,
+    ups: Vec<KokoroUpsample>,
     resblocks: Vec<AdaInResBlock1>,
-    noise_convs: Vec<Conv1d>,
+    noise_convs: Vec<KokoroConv1d>,
     noise_res: Vec<AdaInResBlock1>,
     conv_post: KokoroConv1d,
     source_linear_w: [f32; 9],
@@ -435,7 +437,7 @@ impl KokoroIstftGenerator {
                     groups: 1,
                 },
             )?;
-            ups.push(ct);
+            ups.push(KokoroUpsample::new(ct)?);
         }
 
         let mut resblocks = Vec::with_capacity(num_upsamples * num_kernels);
@@ -467,7 +469,7 @@ impl KokoroIstftGenerator {
                     .copied()
                     .product::<usize>();
                 let padding = stride_f0.div_ceil(2);
-                noise_convs.push(load_plain_conv1d(
+                noise_convs.push(KokoroConv1d::new(load_plain_conv1d(
                     vb.pp(format!("noise_convs.{i}")),
                     Conv1dConfig {
                         padding,
@@ -476,7 +478,7 @@ impl KokoroIstftGenerator {
                         groups: 1,
                         cudnn_fwd_algo: None,
                     },
-                )?);
+                )?)?);
                 noise_res.push(AdaInResBlock1::load(
                     c_cur,
                     7,
@@ -485,10 +487,10 @@ impl KokoroIstftGenerator {
                     vb.pp(format!("noise_res.{i}")),
                 )?);
             } else {
-                noise_convs.push(load_plain_conv1d(
+                noise_convs.push(KokoroConv1d::new(load_plain_conv1d(
                     vb.pp(format!("noise_convs.{i}")),
                     Conv1dConfig::default(),
-                )?);
+                )?)?);
                 noise_res.push(AdaInResBlock1::load(
                     c_cur,
                     11,
@@ -594,6 +596,70 @@ impl KokoroIstftGenerator {
         style: &Tensor,
         har: &Tensor,
     ) -> Result<Vec<Vec<f32>>> {
+        if x.device().is_cpu() && kokoro_cpu_stage_branches_parallel_enabled() {
+            // Every stage's noise branch reads only the harmonic features and
+            // the style, so on the CPU all of them start now, on their own
+            // threads, and each stage joins its own after its upsample.
+            return thread::scope(|scope| {
+                let mut sources = (0..self.num_upsamples)
+                    .map(|i| {
+                        scope.spawn(move || {
+                            self.source_branch(i, har, style).map_err(|e| e.to_string())
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                self.forward_stages(x, style, &mut |i, x| {
+                    let profile = kokoro_profile_enabled();
+                    let t0 = if profile { Some(Instant::now()) } else { None };
+                    let x_up = self.ups[i].forward(x)?;
+                    if let Some(t) = t0 {
+                        log_kokoro_profile(
+                            &format!("generator.stage.{i}.branch.upsample"),
+                            t.elapsed(),
+                        );
+                    }
+                    let t1 = if profile { Some(Instant::now()) } else { None };
+                    let x_source = match sources.next().map(|handle| handle.join()) {
+                        Some(Ok(Ok(source))) => source,
+                        Some(Ok(Err(message))) => return Err(Error::InferenceError(message)),
+                        _ => {
+                            return Err(Error::InferenceError(
+                                "Kokoro generator source branch worker thread panicked".to_string(),
+                            ))
+                        }
+                    };
+                    if let Some(t) = t1 {
+                        log_kokoro_profile(
+                            &format!("generator.stage.{i}.branch.source_wait"),
+                            t.elapsed(),
+                        );
+                    }
+                    Ok((x_up, x_source))
+                })
+            });
+        }
+        self.forward_stages(x, style, &mut |i, x| {
+            let x_source = self.source_branch(i, har, style)?;
+            let profile = kokoro_profile_enabled();
+            let t0 = if profile { Some(Instant::now()) } else { None };
+            let x_up = self.ups[i].forward(x)?;
+            if let Some(t) = t0 {
+                sync_kokoro_profile_tensor(&x_up);
+                log_kokoro_profile(&format!("generator.stage.{i}.branch.upsample"), t.elapsed());
+            }
+            Ok((x_up, x_source))
+        })
+    }
+
+    /// The upsample stages, `conv_post` and the inverse STFT. `branches`
+    /// gives stage `i` its upsampled input and its noise-branch features.
+    fn forward_stages(
+        &self,
+        x: &Tensor,
+        style: &Tensor,
+        branches: &mut dyn FnMut(usize, &Tensor) -> Result<(Tensor, Tensor)>,
+    ) -> Result<Vec<Vec<f32>>> {
         let profile = kokoro_profile_enabled();
         let t1 = Instant::now();
         let mut x = x.clone();
@@ -606,7 +672,7 @@ impl KokoroIstftGenerator {
                 log_kokoro_profile(&format!("generator.stage.{i}.leaky_relu"), t.elapsed());
             }
             let t_stage_branches = if profile { Some(Instant::now()) } else { None };
-            let (x_up, x_source) = self.run_stage_branches(i, &x, har, style)?;
+            let (x_up, x_source) = branches(i, &x)?;
             if let Some(t) = t_stage_branches {
                 sync_kokoro_profile_tensor(&x_up);
                 sync_kokoro_profile_tensor(&x_source);
@@ -787,17 +853,9 @@ impl KokoroIstftGenerator {
         Ok(har_t)
     }
 
-    fn run_stage_branches(
-        &self,
-        i: usize,
-        x: &Tensor,
-        har: &Tensor,
-        style: &Tensor,
-    ) -> Result<(Tensor, Tensor)> {
-        if x.device().is_cpu() && kokoro_cpu_stage_branches_parallel_enabled() {
-            return self.run_stage_branches_parallel_cpu(i, x, har, style);
-        }
-
+    /// Stage `i`'s noise branch: the harmonic features through the stage's
+    /// source conv and its residual block.
+    fn source_branch(&self, i: usize, har: &Tensor, style: &Tensor) -> Result<Tensor> {
         let profile = kokoro_profile_enabled();
         let t0 = if profile { Some(Instant::now()) } else { None };
         let mut x_source = self.noise_convs[i].forward(har).map_err(Error::from)?;
@@ -823,88 +881,7 @@ impl KokoroIstftGenerator {
                 t.elapsed(),
             );
         }
-        let t2 = if profile { Some(Instant::now()) } else { None };
-        let x_up = kokoro_upsample_conv_transpose1d(&self.ups[i], x)?;
-        if let Some(t) = t2 {
-            sync_kokoro_profile_tensor(&x_up);
-            log_kokoro_profile(&format!("generator.stage.{i}.branch.upsample"), t.elapsed());
-        }
-        Ok((x_up, x_source))
-    }
-
-    fn run_stage_branches_parallel_cpu(
-        &self,
-        i: usize,
-        x: &Tensor,
-        har: &Tensor,
-        style: &Tensor,
-    ) -> Result<(Tensor, Tensor)> {
-        let profile = kokoro_profile_enabled();
-        thread::scope(|scope| {
-            let noise_conv = &self.noise_convs[i];
-            let noise_res = &self.noise_res[i];
-            let up = &self.ups[i];
-            let har = har.clone();
-            let style = style.clone();
-            let x = x.clone();
-
-            let source_handle = scope.spawn(move || {
-                let t0 = if profile { Some(Instant::now()) } else { None };
-                let mut x_source = noise_conv.forward(&har).map_err(|e| e.to_string())?;
-                if let Some(t) = t0 {
-                    log_kokoro_profile(
-                        &format!("generator.stage.{i}.branch.source_conv"),
-                        t.elapsed(),
-                    );
-                }
-                let t1 = if profile { Some(Instant::now()) } else { None };
-                x_source = noise_res
-                    .forward(&x_source, &style)
-                    .map_err(|e| e.to_string())?;
-                if let Some(t) = t1 {
-                    log_kokoro_profile(
-                        &format!("generator.stage.{i}.branch.source_res"),
-                        t.elapsed(),
-                    );
-                }
-                Ok::<Tensor, String>(x_source)
-            });
-            let up_handle = scope.spawn(move || {
-                let t0 = if profile { Some(Instant::now()) } else { None };
-                let out = up
-                    .forward(&x)
-                    .map_err(Error::from)
-                    .map_err(|e| e.to_string());
-                if let Some(t) = t0 {
-                    log_kokoro_profile(
-                        &format!("generator.stage.{i}.branch.upsample"),
-                        t.elapsed(),
-                    );
-                }
-                out
-            });
-
-            let x_source = match source_handle.join() {
-                Ok(Ok(t)) => t,
-                Ok(Err(msg)) => return Err(Error::InferenceError(msg)),
-                Err(_) => {
-                    return Err(Error::InferenceError(
-                        "Kokoro generator source branch worker thread panicked".to_string(),
-                    ))
-                }
-            };
-            let x_up = match up_handle.join() {
-                Ok(Ok(t)) => t,
-                Ok(Err(msg)) => return Err(Error::InferenceError(msg)),
-                Err(_) => {
-                    return Err(Error::InferenceError(
-                        "Kokoro generator upsample branch worker thread panicked".to_string(),
-                    ))
-                }
-            };
-
-            Ok((x_up, x_source))
-        })
+        Ok(x_source)
     }
 
     fn run_stage_resblocks(&self, base: usize, x: &Tensor, style: &Tensor) -> Result<Tensor> {
@@ -971,6 +948,32 @@ impl KokoroIstftGenerator {
             acc = (acc + y).map_err(Error::from)?;
         }
         Ok(acc)
+    }
+}
+
+/// A generator upsample layer: the CPU's direct transposed conv when it
+/// applies (`kernels::conv1d_direct`), the Metal stride kernel, else Candle's.
+#[derive(Debug)]
+struct KokoroUpsample {
+    conv: ConvTranspose1d,
+    direct: Option<DirectConvTranspose1d>,
+}
+
+impl KokoroUpsample {
+    fn new(conv: ConvTranspose1d) -> Result<Self> {
+        let direct = if kokoro_cpu_direct_conv_enabled() {
+            DirectConvTranspose1d::from_conv(&conv).map_err(Error::from)?
+        } else {
+            None
+        };
+        Ok(Self { conv, direct })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self.direct.as_ref().filter(|direct| direct.accepts(x)) {
+            Some(direct) => direct.forward(x).map_err(Error::from),
+            None => kokoro_upsample_conv_transpose1d(&self.conv, x),
+        }
     }
 }
 
