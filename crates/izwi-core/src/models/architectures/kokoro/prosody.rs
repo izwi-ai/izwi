@@ -947,8 +947,7 @@ const SNAKE_BLOCK: usize = 1024;
 fn row_mean_biased_var(values: &[f32]) -> (f32, f32) {
     fn lane_sum(values: &[f32], term: impl Fn(f32) -> f32) -> f32 {
         let mut acc = [0.0f32; 8];
-        let chunks = values.chunks_exact(8);
-        let tail = chunks.remainder();
+        let (chunks, tail) = values.as_chunks::<8>();
         for chunk in chunks {
             for lane in 0..8 {
                 acc[lane] += term(chunk[lane]);
@@ -1802,9 +1801,9 @@ fn matvec_accumulate_lanes(w: &[f32], h: &[f32], g: &mut [f32]) {
     let n = h.len();
     for (row, out) in w.chunks_exact(n).zip(g.iter_mut()) {
         let mut acc = [0.0f32; 8];
-        let (row_chunks, row_tail) = row.split_at(n - n % 8);
-        let (h_chunks, h_tail) = h.split_at(n - n % 8);
-        for (wr, hr) in row_chunks.chunks_exact(8).zip(h_chunks.chunks_exact(8)) {
+        let (row_chunks, row_tail) = row.as_chunks::<8>();
+        let (h_chunks, h_tail) = h.as_chunks::<8>();
+        for (wr, hr) in row_chunks.iter().zip(h_chunks) {
             for lane in 0..8 {
                 acc[lane] += wr[lane] * hr[lane];
             }
