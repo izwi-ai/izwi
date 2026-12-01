@@ -2126,6 +2126,147 @@ mod tests {
         }
     }
 
+    /// Prints the phonemes izwi feeds the model for `IZWI_KOKORO_TEXT`
+    /// (run with `--ignored --nocapture`): the `--phonemes` argument of
+    /// `scripts/fixtures/generate_kokoro_reference.py`.
+    #[test]
+    #[ignore = "fixture helper; needs IZWI_KOKORO_MODEL_DIR and IZWI_KOKORO_TEXT"]
+    fn kokoro_local_print_phonemes() {
+        let model_dir = std::env::var_os("IZWI_KOKORO_MODEL_DIR").expect("IZWI_KOKORO_MODEL_DIR");
+        let text = std::env::var("IZWI_KOKORO_TEXT").expect("IZWI_KOKORO_TEXT");
+        let voice = std::env::var("IZWI_KOKORO_VOICE").unwrap_or_else(|_| "af_heart".into());
+        let device = DeviceSelector::detect_with_preference(Some("cpu")).expect("cpu device");
+        let model = KokoroTtsModel::load(Path::new(&model_dir), device).expect("load Kokoro");
+        let prepared = model
+            .prepare_request(&text, Some(&voice), None, 1.0)
+            .expect("prepare");
+        eprintln!("kokoro phonemes: {}", prepared.phonemes);
+    }
+
+    /// The port against upstream's PyTorch `KModel` on the same phonemes
+    /// and voice row, with the reference's sine-source noise injected: the
+    /// same token ids and style row, the same durations frame for frame,
+    /// the same F0 and noise curves, sine source and waveform.
+    /// `IZWI_KOKORO_REFERENCE` is the file
+    /// `scripts/fixtures/generate_kokoro_reference.py` writes.
+    #[test]
+    fn kokoro_local_matches_the_upstream_reference_if_env_set() {
+        let (Some(model_dir), Some(reference)) = (
+            std::env::var_os("IZWI_KOKORO_MODEL_DIR"),
+            std::env::var_os("IZWI_KOKORO_REFERENCE"),
+        ) else {
+            return;
+        };
+        let cpu = candle_core::Device::Cpu;
+        let reference = candle_core::safetensors::load(reference, &cpu).expect("load reference");
+        let text = |key: &str| {
+            String::from_utf8(reference[key].to_vec1::<u8>().expect("utf-8 bytes")).expect("utf-8")
+        };
+        let floats = |key: &str| {
+            reference[key]
+                .flatten_all()
+                .and_then(|t| t.to_vec1::<f32>())
+                .expect("f32 tensor")
+        };
+        let (phonemes, voice) = (text("phonemes_utf8"), text("voice_utf8"));
+        let speed = floats("speed")[0];
+
+        let device = DeviceSelector::detect_with_preference(Some("cpu")).expect("cpu device");
+        let mut model =
+            KokoroTtsModel::load(Path::new(&model_dir), device).expect("load local Kokoro model");
+        model.decoder.inject_source_noise(floats("source_noise"));
+        let prepared = model
+            .prepared_from_phonemes("", None, None, speed, &voice, phonemes)
+            .expect("prepare the reference phonemes");
+
+        let ids = model
+            .build_model_input_ids(&prepared)
+            .and_then(|ids| ids.flatten_all().map_err(Error::from))
+            .and_then(|ids| ids.to_vec1::<u32>().map_err(Error::from))
+            .expect("input ids");
+        let reference_ids = reference["input_ids"]
+            .flatten_all()
+            .and_then(|t| t.to_vec1::<i64>())
+            .expect("reference ids");
+        assert_eq!(
+            ids.iter().map(|&id| i64::from(id)).collect::<Vec<_>>(),
+            reference_ids,
+            "token ids"
+        );
+        let style = prepared
+            .ref_style
+            .flatten_all()
+            .and_then(|t| t.to_vec1::<f32>())
+            .expect("style row");
+        assert_eq!(style, floats("ref_s"), "voice-pack style row");
+
+        let predecoder = model.run_predecoder(&prepared).expect("predecoder");
+        let reference_durations = reference["pred_dur"]
+            .to_vec1::<i64>()
+            .expect("reference durations");
+        assert_eq!(
+            predecoder
+                .prosody
+                .duration_frames
+                .iter()
+                .map(|&frames| i64::from(frames))
+                .collect::<Vec<_>>(),
+            reference_durations,
+            "predicted durations"
+        );
+        let curve = |tensor: &Tensor| {
+            tensor
+                .flatten_all()
+                .and_then(|t| t.to_vec1::<f32>())
+                .expect("curve")
+        };
+        let (f0, noise) = (curve(&predecoder.prosody.f0), curve(&predecoder.prosody.n));
+        let (f0_snr, noise_snr) = (snr_db(&floats("f0"), &f0), snr_db(&floats("noise"), &noise));
+
+        let source = model.decoder.harmonic_source_for_test(&f0);
+        let source_snr = snr_db(&floats("harmonic_source"), &source);
+        let decoder_style = prepared
+            .ref_style
+            .i((.., 0..model.config.style_dim))
+            .expect("decoder style");
+        let audio = model
+            .decoder
+            .forward_with_seed(
+                &predecoder.asr,
+                &predecoder.prosody.f0,
+                &predecoder.prosody.n,
+                &decoder_style,
+                Some(0),
+            )
+            .expect("decode");
+        let audio_snr = snr_db(&floats("audio"), &audio);
+        eprintln!(
+            "kokoro vs upstream: {} frames, F0 {f0_snr:.1} dB, noise curve {noise_snr:.1} dB, sine source {source_snr:.1} dB, audio {audio_snr:.1} dB over {} samples",
+            predecoder.prosody.expanded_frames,
+            audio.len()
+        );
+        assert!(
+            f0_snr > 60.0,
+            "F0 curve differs from upstream: {f0_snr:.1} dB"
+        );
+        assert!(
+            noise_snr > 60.0,
+            "noise curve differs from upstream: {noise_snr:.1} dB"
+        );
+        // The sine phase reaches 1e5 radians in F32 over ten seconds, so
+        // two sine routines agree to 66 dB on 1.6 s and 48 dB on 10.9 s, and
+        // the vocoder carries that to 41 and 31 dB in the waveform. With a
+        // negative F0 clamped to zero the source matched at -1 dB.
+        assert!(
+            source_snr > 40.0,
+            "sine source differs from upstream: {source_snr:.1} dB"
+        );
+        assert!(
+            audio_snr > 25.0,
+            "waveform differs from upstream: {audio_snr:.1} dB"
+        );
+    }
+
     /// KOK-3 live: punctuation reaches the model as tokens, so pauses and
     /// sentence ends change the (deterministic) durations.
     #[test]

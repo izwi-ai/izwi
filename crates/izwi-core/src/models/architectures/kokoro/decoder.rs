@@ -263,6 +263,36 @@ impl KokoroDecoder {
         self.forward_with_seed(asr, f0_curve, n_curve, style, None)
     }
 
+    /// Replaces the sine source's noise with `noise` (`[T, 9]` normals) and
+    /// zeroes its initial phase (upstream parity test).
+    #[cfg(test)]
+    pub(crate) fn inject_source_noise(&mut self, noise: Vec<f32>) {
+        self.generator.injected_noise = Some(Arc::new(noise));
+    }
+
+    /// The sine source for one row's F0 curve (upstream parity test).
+    #[cfg(test)]
+    pub(crate) fn harmonic_source_for_test(&self, f0_curve: &[f32]) -> Vec<f32> {
+        let generator = &self.generator;
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
+        synth_harmonic_source_kokoro(
+            &repeat_nearest(f0_curve, generator.total_scale),
+            generator.harmonic_num,
+            generator.total_scale,
+            generator.sine_amp,
+            generator.noise_std,
+            generator.voiced_threshold,
+            &generator.source_linear_w,
+            generator.source_linear_b,
+            KokoroConfig::TARGET_SAMPLE_RATE as f32,
+            generator
+                .injected_noise
+                .as_ref()
+                .map(|noise| noise.as_slice()),
+            &mut rng,
+        )
+    }
+
     pub(crate) fn forward_with_seed(
         &self,
         asr: &Tensor,      // [B, 512, T]
@@ -395,6 +425,9 @@ struct KokoroIstftGenerator {
     sine_amp: f32,
     noise_std: f32,
     voiced_threshold: f32,
+    /// The upstream parity test's sine-source noise (`[T, 9]` normals,
+    /// with a zero initial phase), in place of the seeded draws.
+    injected_noise: Option<Arc<Vec<f32>>>,
     ups: Vec<KokoroUpsample>,
     resblocks: Vec<AdaInResBlock1>,
     noise_convs: Vec<KokoroConv1d>,
@@ -548,6 +581,7 @@ impl KokoroIstftGenerator {
             sine_amp: 0.1,
             noise_std: 0.003,
             voiced_threshold: 10.0,
+            injected_noise: None,
             ups,
             resblocks,
             noise_convs,
@@ -813,6 +847,7 @@ impl KokoroIstftGenerator {
                     &self.source_linear_w,
                     self.source_linear_b,
                     KokoroConfig::TARGET_SAMPLE_RATE as f32,
+                    self.injected_noise.as_ref().map(|noise| noise.as_slice()),
                     &mut rng,
                 )
             })
@@ -1782,6 +1817,7 @@ fn synth_harmonic_source_kokoro(
     linear_w: &[f32; 9],
     linear_b: f32,
     sample_rate: f32,
+    injected_noise: Option<&[f32]>,
     rng: &mut ChaCha8Rng,
 ) -> Vec<f32> {
     let t = upsampled_f0.len();
@@ -1804,7 +1840,15 @@ fn synth_harmonic_source_kokoro(
             }
         });
 
-    let sine_waves = sinegen_f02sine(&f0_values, t, dim, sample_rate, upsample_scale, rng);
+    let sine_waves = sinegen_f02sine(
+        &f0_values,
+        t,
+        dim,
+        sample_rate,
+        upsample_scale,
+        injected_noise.is_none(),
+        rng,
+    );
     drop(f0_values);
     let noise_base = rng.clone();
     let mut out = vec![0.0f32; t];
@@ -1826,7 +1870,10 @@ fn synth_harmonic_source_kokoro(
                 let noise_amp = uv * noise_std + (1.0 - uv) * (sine_amp / 3.0);
                 let mut acc = linear_b;
                 for h in 0..dim {
-                    let z: f32 = StandardNormal.sample(&mut noise_rng);
+                    let z: f32 = match injected_noise {
+                        Some(noise) => noise[ti * dim + h],
+                        None => StandardNormal.sample(&mut noise_rng),
+                    };
                     let wave = sine_waves[ti * dim + h] * sine_amp * uv + noise_amp * z;
                     acc += linear_w[h] * wave;
                 }
@@ -1842,6 +1889,7 @@ fn sinegen_f02sine(
     dim: usize,
     sample_rate: f32,
     upsample_scale: usize,
+    random_initial_phase: bool,
     rng: &mut ChaCha8Rng,
 ) -> Vec<f32> {
     if t == 0 || dim == 0 {
@@ -1854,7 +1902,11 @@ fn sinegen_f02sine(
         .zip(f0_values.par_iter())
         .for_each(|(rad, f0)| *rad = (f0 * inv_sr).rem_euclid(1.0));
     for h in 0..dim {
-        let init = if h == 0 { 0.0 } else { rng.random::<f32>() };
+        let init = if h == 0 || !random_initial_phase {
+            0.0
+        } else {
+            rng.random::<f32>()
+        };
         rad_values[h] += init;
     }
 
@@ -2113,7 +2165,7 @@ mod tests {
         let t = 200_000;
         let f0 = vec![2_962.963f32; t];
         let mut rng = ChaCha8Rng::seed_from_u64(1);
-        let sines = sinegen_f02sine(&f0, t, 1, 24_000.0, 1, &mut rng);
+        let sines = sinegen_f02sine(&f0, t, 1, 24_000.0, 1, true, &mut rng);
         let rad = (2_962.963f32 * (1.0f32 / 24_000.0)).rem_euclid(1.0);
         let mut acc = 0.0f64;
         let mut worst = 0.0f32;
@@ -2137,7 +2189,7 @@ mod tests {
         let clamped = f0.iter().map(|v| v.max(0.0)).collect::<Vec<_>>();
         let sines = |values: &[f32]| {
             let mut rng = ChaCha8Rng::seed_from_u64(3);
-            sinegen_f02sine(values, values.len(), 1, 24_000.0, scale, &mut rng)
+            sinegen_f02sine(values, values.len(), 1, 24_000.0, scale, true, &mut rng)
         };
         let (kept, zeroed) = (sines(&f0), sines(&clamped));
         let voiced = 8 * scale + scale..;
@@ -2160,7 +2212,7 @@ mod tests {
         let run = |seed| {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             synth_harmonic_source_kokoro(
-                &f0, 8, 300, 0.1, 0.003, 10.0, &weights, 0.0, 24_000.0, &mut rng,
+                &f0, 8, 300, 0.1, 0.003, 10.0, &weights, 0.0, 24_000.0, None, &mut rng,
             )
         };
         let (a, b) = (run(5), run(5));
@@ -2189,6 +2241,7 @@ mod tests {
             &weights,
             0.0,
             24_000.0,
+            None,
             &mut rng_a1,
         );
         let a2 = synth_harmonic_source_kokoro(
@@ -2201,10 +2254,11 @@ mod tests {
             &weights,
             0.0,
             24_000.0,
+            None,
             &mut rng_a2,
         );
         let b = synth_harmonic_source_kokoro(
-            &f0, 8, 5, 0.1, 0.003, 10.0, &weights, 0.0, 24_000.0, &mut rng_b,
+            &f0, 8, 5, 0.1, 0.003, 10.0, &weights, 0.0, 24_000.0, None, &mut rng_b,
         );
         assert_eq!(a1.len(), f0.len());
         assert_eq!(a1, a2);
