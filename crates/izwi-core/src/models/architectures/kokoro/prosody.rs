@@ -1696,6 +1696,17 @@ fn kokoro_cuda_conv_tiling_enabled() -> bool {
     ENABLED.get()
 }
 
+/// Compiles Kokoro's Metal kernels for `device` at load (a no-op off
+/// Metal), so the first request does not pay for the shader builds.
+#[cfg(feature = "metal")]
+pub(crate) fn warm_metal_kernels(device: &candle_core::Device) -> CandleResult<()> {
+    if let candle_core::Device::Metal(metal) = device {
+        adain1d_snake_pipeline(metal.metal_device())?;
+        crate::kernels::metal_conv1d::warm(device)?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "metal")]
 pub(crate) fn kokoro_metal_tile_conv_enabled() -> bool {
     static ENABLED: crate::env::ReadOnce<bool> =

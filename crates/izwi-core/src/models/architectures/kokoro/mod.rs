@@ -648,6 +648,8 @@ impl KokoroTtsModel {
         let prosody = KokoroProsodyPredictor::load(&config, checkpoint.submodule("predictor")?)?;
         let text_encoder = KokoroTextEncoder::load(&config, checkpoint.submodule("text_encoder")?)?;
         let decoder = decoder::KokoroDecoder::load(&config, checkpoint.submodule("decoder")?)?;
+        #[cfg(feature = "metal")]
+        prosody::warm_metal_kernels(&device.device).map_err(Error::from)?;
         let checkpoint_tensor_counts = checkpoint.tensor_counts;
 
         info!(
