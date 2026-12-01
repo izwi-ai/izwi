@@ -1136,9 +1136,19 @@ fn trimmed_unpadded_conv_transpose1d(
     padding: usize,
     x: &Tensor,
 ) -> CandleResult<Tensor> {
-    let full = unpadded.forward(x)?;
-    let length = full.dim(2)?;
-    full.narrow(2, padding, length - 2 * padding)?.contiguous()
+    // One row at a time: Candle's col2im path broadcasts the kernel over the
+    // batch through a zero stride, which its CPU GEMM reads wrongly for a
+    // second row (measured: batch 2 differs by 1.8 from the padded layer),
+    // so no backend is trusted with a batch here.
+    let batch = x.dim(0)?;
+    let rows = (0..batch)
+        .map(|row| {
+            let full = unpadded.forward(&x.narrow(0, row, 1)?.contiguous()?)?;
+            let length = full.dim(2)?;
+            full.narrow(2, padding, length - 2 * padding)
+        })
+        .collect::<CandleResult<Vec<_>>>()?;
+    Tensor::cat(&rows, 0)?.contiguous()
 }
 
 impl KokoroUpsample {
@@ -2381,7 +2391,8 @@ mod tests {
     }
 
     /// The CUDA upsample form: the layer without padding, trimmed, equals
-    /// the padded layer (checked here on the CPU, where both paths exist).
+    /// the padded layer for one row and for a batch (checked here on the
+    /// CPU, where both paths exist).
     #[test]
     fn unpadded_trimmed_upsample_matches_the_padded_layer() {
         use crate::kernels::numeric_check::{host_f32, max_abs_diff, xorshift_tensor};
@@ -2398,13 +2409,16 @@ mod tests {
                     groups: 1,
                 },
             );
-            let x = xorshift_tensor(&[2, 5, time], 79, 1.0, &device).unwrap();
-            let unpadded = unpadded_conv_transpose1d(&conv).expect("a padded layer");
-            let trimmed = trimmed_unpadded_conv_transpose1d(&unpadded, stride / 2, &x).unwrap();
-            let expected = conv.forward(&x).unwrap();
-            assert_eq!(trimmed.dims(), expected.dims());
-            let diff = max_abs_diff(&host_f32(&trimmed).unwrap(), &host_f32(&expected).unwrap());
-            assert!(diff < 1e-4, "stride {stride}: {diff}");
+            for batch in [1usize, 2, 3] {
+                let x = xorshift_tensor(&[batch, 5, time], 79, 1.0, &device).unwrap();
+                let unpadded = unpadded_conv_transpose1d(&conv).expect("a padded layer");
+                let trimmed = trimmed_unpadded_conv_transpose1d(&unpadded, stride / 2, &x).unwrap();
+                let expected = conv.forward(&x).unwrap();
+                assert_eq!(trimmed.dims(), expected.dims());
+                let diff =
+                    max_abs_diff(&host_f32(&trimmed).unwrap(), &host_f32(&expected).unwrap());
+                assert!(diff < 1e-4, "stride {stride} batch {batch}: {diff}");
+            }
         }
     }
 
