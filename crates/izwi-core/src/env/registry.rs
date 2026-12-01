@@ -1195,6 +1195,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Runs the Kokoro generator's inverse STFT on the device (one transposed convolution and one waveform readback per batch); false reads the magnitude and phase back and runs the host FFT.",
     ),
     CoreEnvVar::new(
+        "IZWI_KOKORO_HOST_LSTM",
+        Flag,
+        "true",
+        Once,
+        "Runs the recurrence of Kokoro's small bidirectional LSTMs on the host (the input projection stays one device matmul); false steps them as device tensor ops.",
+    ),
+    CoreEnvVar::new(
         "IZWI_KOKORO_METAL_HARMONIC_OVERLAP",
         Flag,
         "true",

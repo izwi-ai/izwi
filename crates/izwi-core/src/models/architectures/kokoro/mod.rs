@@ -489,7 +489,7 @@ fn kokoro_profile_enabled() -> bool {
     ENABLED.get()
 }
 
-fn log_kokoro_profile(stage: &str, dur: Duration) {
+pub(super) fn log_kokoro_profile(stage: &str, dur: Duration) {
     if kokoro_profile_enabled() {
         eprintln!(
             "kokoro profile: {stage} = {:.2} ms",
@@ -1096,7 +1096,9 @@ impl KokoroTtsModel {
         input_ids: &Tensor,
         prepared: &KokoroPreparedRequest,
     ) -> Result<KokoroProsodyOutput> {
+        let t_bert = Instant::now();
         let bert_hidden = self.bert.forward(input_ids, None)?;
+        log_kokoro_profile("predecoder.bert", t_bert.elapsed());
         let d_en = self
             .bert_encoder
             .forward(&bert_hidden)
@@ -1127,12 +1129,14 @@ impl KokoroTtsModel {
     fn run_predecoder(&self, prepared: &KokoroPreparedRequest) -> Result<KokoroPredecoderOutput> {
         let input_ids = self.build_model_input_ids(prepared)?;
         let (prosody, t_en) = self.run_predecoder_branches(&input_ids, prepared)?;
+        let t_align = Instant::now();
         let pred_aln = build_alignment_matrix(&prosody.duration_frames, &self.device.device)?;
         let asr = t_en
             .contiguous()
             .map_err(Error::from)?
             .matmul(&pred_aln.contiguous().map_err(Error::from)?)
             .map_err(Error::from)?;
+        log_kokoro_profile("predecoder.text_alignment_expand", t_align.elapsed());
         let text_encoder_shape = t_en.shape().dims().to_vec();
         Ok(KokoroPredecoderOutput {
             prosody,

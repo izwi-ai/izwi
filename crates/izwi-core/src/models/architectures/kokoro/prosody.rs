@@ -251,8 +251,12 @@ impl KokoroProsodyPredictor {
 
         let style = predictor_style(ref_style, self.style_dim)?;
 
+        let t_dur = std::time::Instant::now();
         let d = self.duration_encoder.forward(d_en, &style)?; // [B, T, hidden+style]
+        super::log_kokoro_profile("predecoder.duration_encoder", t_dur.elapsed());
+        let t_lstm = std::time::Instant::now();
         let x = self.duration_lstm.forward(&d)?; // [B, T, hidden]
+        super::log_kokoro_profile("predecoder.duration_lstm", t_lstm.elapsed());
         let duration_logits = self.duration_proj.forward(&x).map_err(Error::from)?; // [B,T,max_dur]
         let duration = ops::sigmoid(&duration_logits).map_err(Error::from)?;
         let duration = duration.sum_keepdim(2).map_err(Error::from)?; // [B,T,1]
@@ -304,8 +308,11 @@ impl KokoroProsodyPredictor {
             let pred_aln = build_alignment_matrix_batch(&durations, d.device())?;
             let d_rows = select_batch_rows(&d_t, &rows)?;
             let style_rows = select_batch_rows(&style, &rows)?;
+            let t_f0n = std::time::Instant::now();
             let en = d_rows.matmul(&pred_aln).map_err(Error::from)?;
+            super::log_kokoro_profile("predecoder.alignment_expand", t_f0n.elapsed());
             let (f0, n) = self.f0n_train(&en, &style_rows)?;
+            super::log_kokoro_profile("predecoder.f0n_total", t_f0n.elapsed());
             for (bucket_row, &original_row) in rows.iter().enumerate() {
                 f0_rows[original_row] = Some(f0.narrow(0, bucket_row, 1).map_err(Error::from)?);
                 n_rows[original_row] = Some(n.narrow(0, bucket_row, 1).map_err(Error::from)?);
@@ -347,7 +354,9 @@ impl KokoroProsodyPredictor {
 
     fn f0n_train(&self, x: &Tensor, style: &Tensor) -> Result<(Tensor, Tensor)> {
         let x_bt = x.transpose(1, 2).map_err(Error::from)?; // [B,T,C]
+        let t_shared = std::time::Instant::now();
         let shared = self.shared_lstm.forward(&x_bt)?; // [B,T,hidden]
+        super::log_kokoro_profile("predecoder.f0n_shared_lstm", t_shared.elapsed());
         let mut f0 = shared.transpose(1, 2).map_err(Error::from)?; // [B,H,T]
         for block in &self.f0_blocks {
             f0 = block.forward(&f0, style)?;
@@ -705,7 +714,6 @@ impl CustomOp3 for AdaIN1dCpuOp {
         }
 
         let mut out = vec![0.0f32; x.len()];
-        let denom_scale = time as f32;
         out.par_chunks_mut(time)
             .enumerate()
             .for_each(|(row, out_row)| {
@@ -713,15 +721,7 @@ impl CustomOp3 for AdaIN1dCpuOp {
                 let c = row % channels;
                 let base = row * time;
                 let values = &x[base..base + time];
-                let mean = values.iter().copied().sum::<f32>() / time as f32;
-                let var = values
-                    .iter()
-                    .map(|v| {
-                        let d = *v - mean;
-                        d * d
-                    })
-                    .sum::<f32>()
-                    / denom_scale;
+                let (mean, var) = row_mean_biased_var(values);
                 let inv_std = 1.0f32 / (var + self.eps as f32).sqrt();
                 let affine_idx = b * channels + c;
                 let scale = gamma[affine_idx] + 1.0;
@@ -732,6 +732,51 @@ impl CustomOp3 for AdaIN1dCpuOp {
                 }
             });
         Ok((CpuStorage::F32(out), x_layout.shape().clone()))
+    }
+}
+
+/// Samples per block of the fused AdaIN+Snake sine pass (4 KB of angles).
+const SNAKE_BLOCK: usize = 1024;
+
+/// Mean and biased variance (divide by n) of one channel row, each summed in
+/// eight lanes: the compiler vectorizes lane sums, and they round better
+/// than one running `f32` sum over a hundred thousand samples.
+fn row_mean_biased_var(values: &[f32]) -> (f32, f32) {
+    fn lane_sum(values: &[f32], term: impl Fn(f32) -> f32) -> f32 {
+        let mut acc = [0.0f32; 8];
+        let chunks = values.chunks_exact(8);
+        let tail = chunks.remainder();
+        for chunk in chunks {
+            for lane in 0..8 {
+                acc[lane] += term(chunk[lane]);
+            }
+        }
+        acc.iter().sum::<f32>() + tail.iter().map(|v| term(*v)).sum::<f32>()
+    }
+    let n = values.len() as f32;
+    let mean = lane_sum(values, |v| v) / n;
+    let var = lane_sum(values, |v| (v - mean) * (v - mean)) / n;
+    (mean, var)
+}
+
+/// `values[i] = sin(values[i])`: Accelerate's vector sine where it is
+/// linked, the scalar sine elsewhere.
+fn sin_in_place(values: &mut [f32]) {
+    #[cfg(all(target_os = "macos", feature = "accelerate"))]
+    {
+        #[link(name = "Accelerate", kind = "framework")]
+        extern "C" {
+            fn vvsinf(y: *mut f32, x: *const f32, n: *const i32);
+        }
+        let n = values.len() as i32;
+        // SAFETY: vvsinf reads and writes `n` floats; in-place is allowed.
+        unsafe { vvsinf(values.as_mut_ptr(), values.as_ptr(), &n) };
+    }
+    #[cfg(not(all(target_os = "macos", feature = "accelerate")))]
+    {
+        for value in values {
+            *value = value.sin();
+        }
     }
 }
 
@@ -997,7 +1042,6 @@ impl CustomOp3 for AdaIN1dSnakeCpuOp {
         }
 
         let mut out = vec![0.0f32; x.len()];
-        let denom_scale = time as f32;
         out.par_chunks_mut(time)
             .enumerate()
             .for_each(|(row, out_row)| {
@@ -1005,24 +1049,32 @@ impl CustomOp3 for AdaIN1dSnakeCpuOp {
                 let c = row % channels;
                 let base = row * time;
                 let values = &x[base..base + time];
-                let mean = values.iter().copied().sum::<f32>() / time as f32;
-                let var = values
-                    .iter()
-                    .map(|v| {
-                        let d = *v - mean;
-                        d * d
-                    })
-                    .sum::<f32>()
-                    / denom_scale;
+                let (mean, var) = row_mean_biased_var(values);
                 let inv_std = 1.0f32 / (var + self.eps as f32).sqrt();
                 let h_base = b * channels * 2;
                 let scale = h[h_base + c] + 1.0;
                 let bias = h[h_base + channels + c];
                 let alpha = if alpha_by_channel { alpha[c] } else { alpha[0] };
-                for t in 0..time {
-                    let y = (values[t] - mean) * inv_std * scale + bias;
-                    let s = (y * alpha).sin();
-                    out_row[t] = y + (s * s) / alpha;
+                // y = normalized affine; out = y + sin²(αy)/α, the sines a
+                // block at a time through the vector library.
+                let gain = inv_std * scale;
+                let offset = bias - mean * gain;
+                let inv_alpha = 1.0 / alpha;
+                let mut angles = [0.0f32; SNAKE_BLOCK];
+                for (out_block, in_block) in out_row
+                    .chunks_mut(SNAKE_BLOCK)
+                    .zip(values.chunks(SNAKE_BLOCK))
+                {
+                    let angles = &mut angles[..in_block.len()];
+                    for ((y, angle), v) in out_block.iter_mut().zip(angles.iter_mut()).zip(in_block)
+                    {
+                        *y = *v * gain + offset;
+                        *angle = *y * alpha;
+                    }
+                    sin_in_place(angles);
+                    for (y, s) in out_block.iter_mut().zip(angles.iter()) {
+                        *y += s * s * inv_alpha;
+                    }
                 }
             });
         Ok((CpuStorage::F32(out), x_layout.shape().clone()))
@@ -1231,6 +1283,9 @@ pub(crate) struct BiLstm1 {
     bias: Tensor,
     /// `[2, H, 4H]`: forward and backward `W_hhᵀ`.
     w_hh_t: Tensor,
+    /// Forward and backward `W_hh`, `[4H, H]` row-major, for the host
+    /// recurrence.
+    w_hh_host: [Vec<f32>; 2],
     hidden_dim: usize,
 }
 
@@ -1245,6 +1300,7 @@ impl BiLstm1 {
         let host = vb.clone().set_device(candle_core::Device::Cpu);
         let mut w_ih_t = Vec::with_capacity(2);
         let mut w_hh_t = Vec::with_capacity(2);
+        let mut w_hh_host = Vec::with_capacity(2);
         let mut bias = Vec::with_capacity(2);
         for suffix in ["", "_reverse"] {
             let w_ih = host
@@ -1259,6 +1315,11 @@ impl BiLstm1 {
             let b_hh = host
                 .get(gates, &format!("bias_hh_l0{suffix}"))
                 .map_err(Error::from)?;
+            w_hh_host.push(
+                w_hh.flatten_all()
+                    .and_then(|w| w.to_vec1::<f32>())
+                    .map_err(Error::from)?,
+            );
             w_ih_t.push(w_ih.t().map_err(Error::from)?);
             w_hh_t.push(w_hh.t().map_err(Error::from)?);
             bias.push((b_ih + b_hh).map_err(Error::from)?);
@@ -1276,12 +1337,76 @@ impl BiLstm1 {
                 .and_then(|w| w.contiguous())
                 .and_then(|w| w.to_device(device))
                 .map_err(Error::from)?,
+            w_hh_host: w_hh_host.try_into().map_err(|_| {
+                Error::ModelLoadError("Kokoro BiLSTM expects two directions".to_string())
+            })?,
             hidden_dim,
         })
     }
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if kokoro_host_lstm_enabled() && x.dtype() == DType::F32 {
+            return self.forward_host(x).map_err(Error::from);
+        }
         self.forward_inner(x).map_err(Error::from)
+    }
+
+    /// The input projection on the device (one matmul), the recurrence on
+    /// the host. The hidden state is a few hundred floats, so a recurrent
+    /// step is a small matrix-vector product: as tensor ops it is about ten
+    /// allocations (CPU) or kernel launches (Metal, CUDA) per frame, which
+    /// cost far more than the arithmetic. Rows and directions are
+    /// independent and run on the rayon pool.
+    fn forward_host(&self, x: &Tensor) -> CandleResult<Tensor> {
+        let (b, t, c) = x.dims3()?;
+        let h = self.hidden_dim;
+        let gates = 4 * h;
+        // [B, T, 2, 4H] input projections for both directions in one matmul.
+        let projected = x
+            .contiguous()?
+            .reshape((b * t, c))?
+            .matmul(&self.w_ih_t)?
+            .broadcast_add(&self.bias)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let mut out = vec![0.0f32; b * t * 2 * h];
+        let out_ptr = HostLstmOut(out.as_mut_ptr());
+        (0..b * 2).into_par_iter().for_each(|job| {
+            let (row, dir) = (job / 2, job % 2);
+            let w_hh = &self.w_hh_host[dir];
+            let mut hidden = vec![0.0f32; h];
+            let mut cell = vec![0.0f32; h];
+            let mut g = vec![0.0f32; gates];
+            for step in 0..t {
+                let frame = if dir == 0 { step } else { t - 1 - step };
+                let base = ((row * t + frame) * 2 + dir) * gates;
+                g.copy_from_slice(&projected[base..base + gates]);
+                if step > 0 {
+                    matvec_accumulate(w_hh, &hidden, &mut g);
+                }
+                for k in 0..h {
+                    let input_gate = sigmoid_f32(g[k]);
+                    let forget_gate = sigmoid_f32(g[h + k]);
+                    let cell_gate = g[2 * h + k].tanh();
+                    let output_gate = sigmoid_f32(g[3 * h + k]);
+                    cell[k] = forget_gate * cell[k] + input_gate * cell_gate;
+                    hidden[k] = output_gate * cell[k].tanh();
+                }
+                // SAFETY: `[row, frame, dir·H .. (dir+1)·H]` of the output
+                // belongs to this (row, direction) job alone.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        hidden.as_ptr(),
+                        out_ptr.get().add((row * t + frame) * 2 * h + dir * h),
+                        h,
+                    );
+                }
+            }
+        });
+        for _ in 0..t {
+            record_fused_lstm_step();
+        }
+        Tensor::from_vec(out, (b, t, 2 * h), x.device())
     }
 
     fn forward_inner(&self, x: &Tensor) -> CandleResult<Tensor> {
@@ -1337,6 +1462,98 @@ impl BiLstm1 {
         // Concatenating the transposed views lays `[B, T, 2H]` out as
         // `[2H, T, B]`; a CUDA matmul cannot take that once B exceeds one.
         Tensor::cat(&[fwd, bwd], 2)?.contiguous()
+    }
+}
+
+fn kokoro_host_lstm_enabled() -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_KOKORO_HOST_LSTM", true));
+    ENABLED.get()
+}
+
+#[derive(Clone, Copy)]
+struct HostLstmOut(*mut f32);
+// SAFETY: only used to write disjoint (row, direction) ranges.
+unsafe impl Send for HostLstmOut {}
+unsafe impl Sync for HostLstmOut {}
+impl HostLstmOut {
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
+
+fn sigmoid_f32(v: f32) -> f32 {
+    1.0 / (1.0 + (-v).exp())
+}
+
+/// `g += W · h` for row-major `W [g.len(), h.len()]`.
+fn matvec_accumulate(w: &[f32], h: &[f32], g: &mut [f32]) {
+    debug_assert_eq!(w.len(), g.len() * h.len());
+    #[cfg(all(target_os = "macos", feature = "accelerate"))]
+    {
+        const ROW_MAJOR: i32 = 101;
+        const NO_TRANS: i32 = 111;
+        #[link(name = "Accelerate", kind = "framework")]
+        extern "C" {
+            fn cblas_sgemv(
+                order: i32,
+                trans: i32,
+                m: i32,
+                n: i32,
+                alpha: f32,
+                a: *const f32,
+                lda: i32,
+                x: *const f32,
+                incx: i32,
+                beta: f32,
+                y: *mut f32,
+                incy: i32,
+            );
+        }
+        // SAFETY: `w` covers `g.len()` rows of `h.len()` columns (asserted).
+        unsafe {
+            cblas_sgemv(
+                ROW_MAJOR,
+                NO_TRANS,
+                g.len() as i32,
+                h.len() as i32,
+                1.0,
+                w.as_ptr(),
+                h.len() as i32,
+                h.as_ptr(),
+                1,
+                1.0,
+                g.as_mut_ptr(),
+                1,
+            );
+        }
+    }
+    #[cfg(not(all(target_os = "macos", feature = "accelerate")))]
+    {
+        matvec_accumulate_portable(w, h, g);
+    }
+}
+
+/// [`matvec_accumulate`] in plain Rust: eight running sums per row, which
+/// the compiler turns into vector code (a single running sum is not, since
+/// float addition does not reorder).
+#[cfg_attr(all(target_os = "macos", feature = "accelerate"), allow(dead_code))]
+fn matvec_accumulate_portable(w: &[f32], h: &[f32], g: &mut [f32]) {
+    let n = h.len();
+    for (row, out) in w.chunks_exact(n).zip(g.iter_mut()) {
+        let mut acc = [0.0f32; 8];
+        let (row_chunks, row_tail) = row.split_at(n - n % 8);
+        let (h_chunks, h_tail) = h.split_at(n - n % 8);
+        for (wr, hr) in row_chunks.chunks_exact(8).zip(h_chunks.chunks_exact(8)) {
+            for lane in 0..8 {
+                acc[lane] += wr[lane] * hr[lane];
+            }
+        }
+        let mut sum = acc.iter().sum::<f32>();
+        for (wv, hv) in row_tail.iter().zip(h_tail) {
+            sum += wv * hv;
+        }
+        *out += sum;
     }
 }
 
@@ -1647,6 +1864,57 @@ mod tests {
         };
         let diff = max_abs_diff(&run(&metal), &run(&candle_core::Device::Cpu));
         assert!(diff <= 1e-4, "max |diff| {diff}");
+    }
+
+    /// The host recurrence equals the tensor-op recurrence, and the portable
+    /// matrix-vector product equals the reference loop.
+    #[test]
+    fn host_bilstm_recurrence_matches_the_tensor_recurrence() {
+        use crate::kernels::numeric_check::{host_f32, max_abs_diff, xorshift_tensor};
+
+        let device = candle_core::Device::Cpu;
+        let (batch, frames, input, hidden) = (3usize, 41usize, 40usize, 12usize);
+        let mut tensors = std::collections::HashMap::new();
+        for (n, suffix) in ["", "_reverse"].into_iter().enumerate() {
+            for (k, (name, shape)) in [
+                ("weight_ih_l0", vec![4 * hidden, input]),
+                ("weight_hh_l0", vec![4 * hidden, hidden]),
+                ("bias_ih_l0", vec![4 * hidden]),
+                ("bias_hh_l0", vec![4 * hidden]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                tensors.insert(
+                    format!("{name}{suffix}"),
+                    xorshift_tensor(&shape, 700 + (n * 4 + k) as u64, 0.3, &device).unwrap(),
+                );
+            }
+        }
+        let lstm = BiLstm1::load(
+            input,
+            hidden,
+            VarBuilder::from_tensors(tensors, DType::F32, &device),
+        )
+        .unwrap();
+        let x = xorshift_tensor(&[batch, frames, input], 799, 1.0, &device).unwrap();
+        let host = lstm.forward_host(&x).unwrap();
+        let tensor = lstm.forward_inner(&x).unwrap();
+        assert_eq!(host.dims(), tensor.dims());
+        let diff = max_abs_diff(&host_f32(&host).unwrap(), &host_f32(&tensor).unwrap());
+        assert!(diff <= 1e-5, "max |diff| {diff}");
+
+        let (rows, cols) = (5usize, 19usize);
+        let w = (0..rows * cols)
+            .map(|v| (v % 13) as f32 * 0.25 - 1.0)
+            .collect::<Vec<_>>();
+        let h = (0..cols).map(|v| v as f32 * 0.1 - 0.7).collect::<Vec<_>>();
+        let mut g = vec![1.0f32; rows];
+        matvec_accumulate_portable(&w, &h, &mut g);
+        for (row, got) in g.iter().enumerate() {
+            let want = 1.0 + (0..cols).map(|c| w[row * cols + c] * h[c]).sum::<f32>();
+            assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+        }
     }
 
     /// KOK-10: the fused bidirectional LSTM (one input-projection matmul,
