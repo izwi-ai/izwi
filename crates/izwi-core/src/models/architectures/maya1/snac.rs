@@ -89,8 +89,18 @@ impl Snake {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let sin = x.broadcast_mul(&self.alpha)?.sin()?;
-        Ok(x.add(&sin.sqr()?.broadcast_mul(&self.inv_alpha)?)?)
+        if x.device().is_cuda() && snac_fused_snake_enabled() {
+            return Ok(crate::kernels::snake::snake(
+                x,
+                &self.alpha,
+                &self.inv_alpha,
+            )?);
+        }
+        Ok(crate::kernels::snake::reference(
+            x,
+            &self.alpha,
+            &self.inv_alpha,
+        )?)
     }
 }
 
@@ -287,6 +297,15 @@ impl DecoderBlock {
             .add(&half(stride)?.pad_with_zeros(2, stride, 0)?)?;
         Ok(full.narrow(2, stride.div_ceil(2), steps * stride)?)
     }
+}
+
+/// Kill switch for SNAC's Snake activations as one launch each on CUDA.
+pub(crate) const SNAC_FUSED_SNAKE_ENV: &str = "IZWI_MAYA1_SNAC_FUSED_SNAKE";
+
+fn snac_fused_snake_enabled() -> bool {
+    static ON: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(SNAC_FUSED_SNAKE_ENV, true));
+    ON.get()
 }
 
 /// Kill switch for SNAC's upsampling as matrix products on CUDA.

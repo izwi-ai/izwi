@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/kernels/cuda/greedy.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/race_sampler.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/swiglu.cu");
+    println!("cargo:rerun-if-changed=src/kernels/cuda/snake.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/depthwise_conv.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/adain1d.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/penalized_topk.cu");
@@ -83,6 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "src/kernels/cuda/small_attention.cu",
             "src/kernels/cuda/bias_rows.cu",
             "src/kernels/cuda/rope_pairs.cu",
+            "src/kernels/cuda/snake.cu",
         ])
         .arg("-std=c++17")
         .arg("-O3")

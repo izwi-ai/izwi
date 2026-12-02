@@ -3696,6 +3696,12 @@ pub(crate) fn cuda_ptx_race_sampler() -> &'static str {
     cuda_ptx::RACE_SAMPLER
 }
 
+/// The PTX of `kernels/cuda/snake.cu` (`kernels::snake`).
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_ptx_snake() -> &'static str {
+    cuda_ptx::SNAKE
+}
+
 /// The PTX of `kernels/cuda/swiglu.cu` (`kernels::swiglu`).
 #[cfg(feature = "cuda")]
 pub(crate) fn cuda_ptx_swiglu() -> &'static str {

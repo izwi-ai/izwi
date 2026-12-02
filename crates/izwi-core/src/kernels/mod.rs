@@ -50,6 +50,7 @@ pub mod qk_norm_rope;
 pub mod relpos_attention;
 pub mod race_sampler;
 pub mod residual_norm;
+pub mod snake;
 pub mod swiglu;
 pub mod transducer_greedy;
 
