@@ -218,7 +218,11 @@ impl Maya2Backbone {
             let layout =
                 MixedRowLayout::new(group.iter().map(|&i| spans[i]).collect(), decode_rows)?;
             group_tokens.push(layout.total_tokens());
-            steps.push(PreparedPhysicalMixedStep::new(&caches, layout)?);
+            // Row-length partitions: CUDA's split decode otherwise sizes a
+            // row's partitions from the batch, and a request would sound
+            // different under load than alone.
+            steps
+                .push(PreparedPhysicalMixedStep::new(&caches, layout)?.with_row_invariant_decode());
         }
 
         let result = (|| -> Result<Tensor> {
