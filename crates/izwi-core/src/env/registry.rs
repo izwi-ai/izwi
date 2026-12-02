@@ -1595,6 +1595,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Scheduler token budget per step; 0 or invalid ignored, leaving the backend's automatic budget.",
     ),
     CoreEnvVar::new(
+        "IZWI_MAYA1_CPU_Q8_PROMPT_TILES",
+        Flag,
+        "true",
+        Once,
+        "Kill switch: false runs a Maya1 Q8_0 prompt of more than 32 tokens through Candle's CPU Q8_0 matmul, which reads every weight once per token, instead of widening 256 weight rows at a time to F32 and multiplying with SGEMM (the same weights, summed in another order).",
+    ),
+    CoreEnvVar::new(
         "IZWI_MAYA1_DEVICE_SAMPLING",
         Flag,
         "true",

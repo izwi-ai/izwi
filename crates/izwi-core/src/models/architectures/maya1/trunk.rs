@@ -38,6 +38,18 @@ pub(crate) enum Projection {
 /// longer span is one request's prefill, whose shape is its own).
 pub(crate) const MAX_DECODE_GROUP: usize = 32;
 
+/// Weight rows a CPU Q8_0 prompt tile widens at a time.
+const CPU_Q8_TILE_ROWS: usize = 256;
+
+/// Kill switch for the Q8_0 trunk's prompt tiles on the CPU.
+pub(crate) const CPU_Q8_PROMPT_TILES_ENV: &str = "IZWI_MAYA1_CPU_Q8_PROMPT_TILES";
+
+fn cpu_q8_prompt_tiles_enabled() -> bool {
+    static ON: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(CPU_Q8_PROMPT_TILES_ENV, true));
+    ON.get()
+}
+
 impl Projection {
     /// A dense `[out, in]` weight: the CPU row kernel for an F32 weight on
     /// the CPU (unless `IZWI_CPU_ROWS_LINEAR` is off), else the tensor.
@@ -65,6 +77,20 @@ impl Projection {
             return Ok(weight.forward(x)?);
         }
         let rows = x.dim(0)?;
+        if rows > MAX_DECODE_GROUP && x.device().is_cpu() && cpu_q8_prompt_tiles_enabled() {
+            // A prompt on the CPU: Candle's Q8_0 matmul streams the whole
+            // weight once per token, so widen tiles of weight rows to F32
+            // once and let SGEMM read each tile for every token.
+            if let Self::Quantized(QMatMul::QTensor(weight)) = self {
+                if weight.dtype() == candle_core::quantized::GgmlDType::Q8_0 {
+                    return Ok(crate::kernels::cpu_q8::dequant_tile_matmul(
+                        &x.contiguous()?,
+                        weight,
+                        CPU_Q8_TILE_ROWS,
+                    )?);
+                }
+            }
+        }
         if rows > MAX_DECODE_GROUP || (x.device().is_cpu() && matches!(self, Self::Quantized(_))) {
             return self.matmul(x);
         }
@@ -930,6 +956,31 @@ pub(crate) mod tests {
             assert!(diff > 0.0, "BF16 K/V did not run");
             assert!(diff < 3e-2 * scale.max(1.0), "BF16 K/V moved logits {diff}");
         }
+    }
+
+    /// A CPU Q8_0 prompt of more than a decode group's rows takes the
+    /// tiles, and gets the dequantized weight's products.
+    #[test]
+    fn a_long_cpu_q8_prompt_matches_the_dequantized_weight() {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let weight = Tensor::randn(0f32, 1.0, (48, 64), &Device::Cpu).unwrap();
+        let quantized = Arc::new(QTensor::quantize(&weight, GgmlDType::Q8_0).unwrap());
+        let dense = quantized.dequantize(&Device::Cpu).unwrap();
+        let projection = Projection::Quantized(QMatMul::QTensor(quantized));
+        let rows = MAX_DECODE_GROUP + 8;
+        let x = Tensor::randn(0f32, 1.0, (rows, 64), &Device::Cpu).unwrap();
+        let got = projection.forward(&x).unwrap();
+        assert_eq!(got.dims(), [rows, 48]);
+        let expected = x.matmul(&dense.t().unwrap()).unwrap();
+        let diff = (got - expected)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(diff < 1e-4, "{rows} rows differ by {diff}");
     }
 
     #[test]
