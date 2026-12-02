@@ -369,9 +369,15 @@ impl Maya1Trunk {
             group_tokens.push(layout.total_tokens());
             // Row-length partitions: CUDA's split decode otherwise sizes a
             // row's partitions from the batch, and a request would sound
-            // different under load than alone.
-            steps
-                .push(PreparedPhysicalMixedStep::new(&caches, layout)?.with_row_invariant_decode());
+            // different under load than alone. F32 K/V does not take that
+            // kernel (its attention is already the same alone as in a
+            // batch), and asking would run its rows one call each.
+            let step = PreparedPhysicalMixedStep::new(&caches, layout)?;
+            steps.push(if matches!(self.kv_dtype, DType::F16 | DType::BF16) {
+                step.with_row_invariant_decode()
+            } else {
+                step
+            });
         }
 
         let result = (|| -> Result<Tensor> {
