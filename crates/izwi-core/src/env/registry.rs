@@ -1665,6 +1665,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Kill switch: false reads each Maya 2 row's whole codebook-0 logits back every frame and samples on the host, instead of its top candidates under the temperature, end-of-audio bias and presence penalty computed on the device (CUDA).",
     ),
     CoreEnvVar::new(
+        "IZWI_MAYA2_FUSED_LAYER_OPS",
+        Flag,
+        "true",
+        Once,
+        "Kill switch: false runs each Maya 2 backbone layer's RMSNorms, per-head q/k norms with RoPE, and SwiGLU on CUDA as Candle's chains of element-wise kernels instead of one launch each. Seeded CUDA output differs in rounding between the two.",
+    ),
+    CoreEnvVar::new(
         "IZWI_MAYA2_MIMI_BATCHING",
         Flag,
         "true",

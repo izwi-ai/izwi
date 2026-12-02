@@ -14,11 +14,13 @@
 use std::sync::Arc;
 
 use candle_core::{DType, Device, Module, Tensor, D};
-use candle_nn::{RmsNorm, VarBuilder};
+use candle_nn::VarBuilder;
 
 use super::config::Maya2BackboneConfig;
 use crate::error::{Error, Result};
 use crate::kernels::cpu_rows_linear::DenseWeight;
+use crate::kernels::qk_norm_rope::{qk_norm_rope, QkNormRopeSpec, RopeLayout};
+use crate::kernels::residual_norm::DeviceRmsNorm;
 use crate::models::shared::attention::mixed::{
     MixedRowLayout, MixedRowSpan, PreparedPhysicalMixedStep,
 };
@@ -26,14 +28,45 @@ use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use crate::models::shared::rope::{rope_frequencies, RopeScaling};
 use crate::models::shared::row_groups::{metal_shared_row_group, padded_row_groups};
 
+/// Kill switch for the backbone's one-launch layer ops on CUDA.
+pub(crate) const FUSED_LAYER_OPS_ENV: &str = "IZWI_MAYA2_FUSED_LAYER_OPS";
+
+/// Whether a backbone on `device` runs its RMSNorms, the q/k norms with
+/// RoPE, and SwiGLU as one launch each (`IZWI_MAYA2_FUSED_LAYER_OPS`,
+/// default on; CUDA only).
+pub(crate) fn fused_layer_ops(device: &Device) -> bool {
+    static ON: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(FUSED_LAYER_OPS_ENV, true));
+    device.is_cuda() && ON.get()
+}
+
+fn layer_norm(weight: Tensor, eps: f64, fused: bool) -> Result<DeviceRmsNorm> {
+    Ok(if fused {
+        DeviceRmsNorm::new(weight, eps)?
+    } else {
+        DeviceRmsNorm::eager(weight, eps)
+    })
+}
+
+/// What the fused q/k norm + RoPE reads besides the projection: the F32
+/// tables `[positions, head_dim / 2]` and each token's position.
+struct FusedRope<'a> {
+    cos: &'a Tensor,
+    sin: &'a Tensor,
+    positions: &'a Tensor,
+}
+
 struct Layer {
-    input_norm: RmsNorm,
+    input_norm: DeviceRmsNorm,
     /// q, k and v stacked: [q_out + 2 kv_out, hidden].
     qkv: DenseWeight,
     q_norm: Tensor,
     k_norm: Tensor,
+    /// The q and k gains in F32, for the fused q/k norm.
+    q_gain: Tensor,
+    k_gain: Tensor,
     o_proj: DenseWeight,
-    post_norm: RmsNorm,
+    post_norm: DeviceRmsNorm,
     /// gate and up stacked: [2 intermediate, hidden].
     gate_up: DenseWeight,
     down: DenseWeight,
@@ -44,10 +77,15 @@ pub struct Maya2Backbone {
     dtype: DType,
     device: Device,
     layers: Vec<Layer>,
-    norm: RmsNorm,
+    norm: DeviceRmsNorm,
     /// RoPE cos/sin, [positions, head_dim / 2], built on the host in F64.
     rope_cos: Tensor,
     rope_sin: Tensor,
+    /// The same tables in F32, for the fused q/k norm + RoPE.
+    rope_cos_f32: Tensor,
+    rope_sin_f32: Tensor,
+    /// Norms, q/k norm + RoPE and SwiGLU take their one-launch kernels.
+    fused: bool,
     max_positions: usize,
 }
 
@@ -103,16 +141,31 @@ impl Maya2Backbone {
     /// Load the decoder layers from `vb` (the `backbone.lm.model` prefix) in
     /// its dtype; only `cfg.num_hidden_layers` layers are read.
     pub fn load(cfg: Maya2BackboneConfig, vb: VarBuilder, max_positions: usize) -> Result<Self> {
+        let fused = fused_layer_ops(vb.device());
+        Self::load_with(cfg, vb, max_positions, fused)
+    }
+
+    /// [`Self::load`] with the fused layer ops on or off.
+    pub(crate) fn load_with(
+        cfg: Maya2BackboneConfig,
+        vb: VarBuilder,
+        max_positions: usize,
+        fused: bool,
+    ) -> Result<Self> {
         let dtype = vb.dtype();
         let device = vb.device().clone();
         let layers = (0..cfg.num_hidden_layers)
-            .map(|index| load_layer(&cfg, &vb.pp(format!("layers.{index}"))))
+            .map(|index| load_layer(&cfg, &vb.pp(format!("layers.{index}")), fused))
             .collect::<Result<Vec<_>>>()?;
-        let norm = candle_nn::rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("norm"))?;
+        let norm = layer_norm(
+            vb.pp("norm").get(cfg.hidden_size, "weight")?,
+            cfg.rms_norm_eps,
+            fused,
+        )?;
         let freqs = rope_frequencies(cfg.head_dim, cfg.rope_theta, &RopeScaling::Default)?;
         let (cos, sin) = freqs.cos_sin_table(0, max_positions);
         let pairs = cfg.head_dim / 2;
-        let table = |values: Vec<f32>| -> Result<Tensor> {
+        let table = |values: Vec<f32>, dtype: DType| -> Result<Tensor> {
             Ok(
                 Tensor::from_vec(values, (max_positions, pairs), &Device::Cpu)?
                     .to_dtype(dtype)?
@@ -120,8 +173,11 @@ impl Maya2Backbone {
             )
         };
         Ok(Self {
-            rope_cos: table(cos)?,
-            rope_sin: table(sin)?,
+            rope_cos_f32: table(cos.clone(), DType::F32)?,
+            rope_sin_f32: table(sin.clone(), DType::F32)?,
+            rope_cos: table(cos, dtype)?,
+            rope_sin: table(sin, dtype)?,
+            fused,
             cfg,
             dtype,
             device,
@@ -267,11 +323,17 @@ impl Maya2Backbone {
                 .iter()
                 .map(|group| group.iter().map(|&i| &*rows[i].cache).collect::<Vec<_>>())
                 .collect::<Vec<_>>();
+            let fused = self.fused.then_some(FusedRope {
+                cos: &self.rope_cos_f32,
+                sin: &self.rope_sin_f32,
+                positions: &positions,
+            });
             for (index, layer) in self.layers.iter().enumerate() {
                 hidden = layer.forward(
                     &hidden,
                     &cos,
                     &sin,
+                    fused.as_ref(),
                     cfg,
                     index,
                     &mut steps,
@@ -321,7 +383,7 @@ impl Maya2Backbone {
     }
 }
 
-fn load_layer(cfg: &Maya2BackboneConfig, vb: &VarBuilder) -> Result<Layer> {
+fn load_layer(cfg: &Maya2BackboneConfig, vb: &VarBuilder, fused: bool) -> Result<Layer> {
     let hidden = cfg.hidden_size;
     let attn = vb.pp("self_attn");
     let mlp = vb.pp("mlp");
@@ -343,16 +405,24 @@ fn load_layer(cfg: &Maya2BackboneConfig, vb: &VarBuilder) -> Result<Layer> {
         ],
         0,
     )?;
+    let q_norm = attn.pp("q_norm").get(cfg.head_dim, "weight")?;
+    let k_norm = attn.pp("k_norm").get(cfg.head_dim, "weight")?;
     Ok(Layer {
-        input_norm: candle_nn::rms_norm(hidden, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
-        qkv: DenseWeight::new(qkv)?,
-        q_norm: attn.pp("q_norm").get(cfg.head_dim, "weight")?,
-        k_norm: attn.pp("k_norm").get(cfg.head_dim, "weight")?,
-        o_proj: DenseWeight::new(weight(attn.pp("o_proj"), hidden, cfg.q_out())?)?,
-        post_norm: candle_nn::rms_norm(
-            hidden,
+        input_norm: layer_norm(
+            vb.pp("input_layernorm").get(hidden, "weight")?,
             cfg.rms_norm_eps,
-            vb.pp("post_attention_layernorm"),
+            fused,
+        )?,
+        qkv: DenseWeight::new(qkv)?,
+        q_gain: q_norm.to_dtype(DType::F32)?,
+        k_gain: k_norm.to_dtype(DType::F32)?,
+        q_norm,
+        k_norm,
+        o_proj: DenseWeight::new(weight(attn.pp("o_proj"), hidden, cfg.q_out())?)?,
+        post_norm: layer_norm(
+            vb.pp("post_attention_layernorm").get(hidden, "weight")?,
+            cfg.rms_norm_eps,
+            fused,
         )?,
         gate_up: DenseWeight::new(gate_up)?,
         down: DenseWeight::new(weight(mlp.pp("down_proj"), hidden, cfg.intermediate_size)?)?,
@@ -366,6 +436,7 @@ impl Layer {
         x: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
+        fused: Option<&FusedRope<'_>>,
         cfg: &Maya2BackboneConfig,
         layer: usize,
         steps: &mut [PreparedPhysicalMixedStep],
@@ -376,20 +447,53 @@ impl Layer {
         let (q_out, kv_out, head_dim) = (cfg.q_out(), cfg.kv_out(), cfg.head_dim);
         let eps = cfg.rms_norm_eps as f32;
         let qkv = rows_apart_matmul(&self.input_norm.forward(x)?, &self.qkv)?;
-        let q = qkv
-            .narrow(1, 0, q_out)?
-            .reshape((tokens, cfg.num_attention_heads, head_dim))?;
-        let k =
-            qkv.narrow(1, q_out, kv_out)?
-                .reshape((tokens, cfg.num_key_value_heads, head_dim))?;
-        let v = qkv
-            .narrow(1, q_out + kv_out, kv_out)?
-            .reshape((tokens, cfg.num_key_value_heads, head_dim))?
-            .contiguous()?;
-        let q = candle_nn::ops::rms_norm(&q.contiguous()?, &self.q_norm, eps)?;
-        let k = candle_nn::ops::rms_norm(&k.contiguous()?, &self.k_norm, eps)?;
-        let q = rotate_half_split(&q, cos, sin)?;
-        let k = rotate_half_split(&k, cos, sin)?;
+        let (q, k, v) = match fused {
+            // q and k normed per head and rotated, and v, in one launch
+            // straight from the packed projection.
+            Some(rope) => qk_norm_rope(
+                &qkv,
+                &self.q_gain,
+                &self.k_gain,
+                rope.cos,
+                rope.sin,
+                rope.positions,
+                QkNormRopeSpec {
+                    heads: cfg.num_attention_heads,
+                    kv_heads: cfg.num_key_value_heads,
+                    head_dim,
+                    rotary_dims: head_dim,
+                    layout: RopeLayout::HalfSplit,
+                    q_offset: 0,
+                    q_stride: head_dim,
+                    k_offset: q_out,
+                    v_offset: q_out + kv_out,
+                    eps,
+                },
+            )?,
+            None => {
+                let q = qkv.narrow(1, 0, q_out)?.reshape((
+                    tokens,
+                    cfg.num_attention_heads,
+                    head_dim,
+                ))?;
+                let k = qkv.narrow(1, q_out, kv_out)?.reshape((
+                    tokens,
+                    cfg.num_key_value_heads,
+                    head_dim,
+                ))?;
+                let v = qkv
+                    .narrow(1, q_out + kv_out, kv_out)?
+                    .reshape((tokens, cfg.num_key_value_heads, head_dim))?
+                    .contiguous()?;
+                let q = candle_nn::ops::rms_norm(&q.contiguous()?, &self.q_norm, eps)?;
+                let k = candle_nn::ops::rms_norm(&k.contiguous()?, &self.k_norm, eps)?;
+                (
+                    rotate_half_split(&q, cos, sin)?,
+                    rotate_half_split(&k, cos, sin)?,
+                    v,
+                )
+            }
+        };
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut outputs = Vec::with_capacity(steps.len());
         let mut offset = 0usize;
@@ -415,9 +519,14 @@ impl Layer {
         let attn = rows_apart_matmul(&attn.reshape((tokens, q_out))?, &self.o_proj)?;
         let x = x.add(&attn)?;
         let gate_up = rows_apart_matmul(&self.post_norm.forward(&x)?, &self.gate_up)?;
-        let gate = gate_up.narrow(1, 0, cfg.intermediate_size)?;
-        let up = gate_up.narrow(1, cfg.intermediate_size, cfg.intermediate_size)?;
-        let mlp = rows_apart_matmul(&candle_nn::ops::silu(&gate)?.mul(&up)?, &self.down)?;
+        let gated = if fused.is_some() {
+            crate::kernels::swiglu::swiglu(&gate_up, x.dtype())?
+        } else {
+            let gate = gate_up.narrow(1, 0, cfg.intermediate_size)?;
+            let up = gate_up.narrow(1, cfg.intermediate_size, cfg.intermediate_size)?;
+            candle_nn::ops::silu(&gate)?.mul(&up)?
+        };
+        let mlp = rows_apart_matmul(&gated, &self.down)?;
         Ok(x.add(&mlp)?)
     }
 }
@@ -459,18 +568,27 @@ mod tests {
     }
 
     fn tiny_backbone(device: &Device, dtype: DType) -> Maya2Backbone {
+        tiny_backbone_with(device, dtype, fused_layer_ops(device))
+    }
+
+    fn tiny_backbone_with(device: &Device, dtype: DType, fused: bool) -> Maya2Backbone {
         let varmap = VarMap::new();
         let load = || {
-            Maya2Backbone::load(
+            Maya2Backbone::load_with(
                 tiny_config(),
                 VarBuilder::from_varmap(&varmap, dtype, device),
                 64,
+                fused,
             )
             .unwrap()
         };
         load();
         let mut seed = 5u64;
-        for (name, var) in varmap.data().lock().unwrap().iter() {
+        // In name order, so two backbones hold the same weights.
+        let data = varmap.data().lock().unwrap();
+        let mut vars = data.iter().collect::<Vec<_>>();
+        vars.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, var) in vars {
             let shape = var.shape().clone();
             let values = (0..shape.elem_count())
                 .map(|_| {
@@ -486,6 +604,7 @@ mod tests {
             let value = Tensor::from_vec(values, shape, device).unwrap();
             var.set(&value.to_dtype(dtype).unwrap()).unwrap();
         }
+        drop(data);
         load()
     }
 
@@ -573,6 +692,51 @@ mod tests {
                 .fold(0f32, f32::max)
         };
         diff(&alone_prefill, &batched_prefill).max(diff(&alone_decode, &batched_decode))
+    }
+
+    /// The one-launch layer ops (norms, q/k norm with RoPE, SwiGLU) are the
+    /// same model as Candle's chains: a prompt and a decode step agree.
+    #[test]
+    fn fused_layer_ops_are_the_same_model() {
+        let device = Device::Cpu;
+        let cfg = tiny_config();
+        let run = |fused: bool| {
+            let backbone = tiny_backbone_with(&device, DType::F32, fused);
+            let mut cache =
+                crate::models::shared::attention::physical::test_physical_caches_with_dtype_on(
+                    &device,
+                    DType::F32,
+                    cfg.num_hidden_layers,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    64,
+                    1,
+                )
+                .pop()
+                .unwrap();
+            let mut out = Vec::new();
+            for (positions, salt) in [(9, 1u64), (1, 2), (1, 3)] {
+                let hidden = backbone
+                    .forward_batch(&mut [Maya2BackboneRow {
+                        embeds: embeds(positions, salt, &device, DType::F32),
+                        cache: &mut cache,
+                    }])
+                    .unwrap();
+                out.extend(values(&hidden));
+            }
+            out
+        };
+        let (eager, fused) = (run(false), run(true));
+        assert_eq!(eager.len(), fused.len());
+        let diff = eager
+            .iter()
+            .zip(&fused)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            diff < 1e-4,
+            "fused layer ops move the hidden states by {diff}"
+        );
     }
 
     #[test]
