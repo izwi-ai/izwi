@@ -786,7 +786,7 @@ mod tests {
 
     /// The phase kernel on Metal equals Candle's CPU transposed conv for
     /// the 2x-overlap upsampler shapes (Kokoro's 10/20 and 6/12 among
-    /// them), with channel counts off the tile size and one-step inputs.
+    /// them), with channel counts off the tile size and two-step inputs.
     #[test]
     fn metal_phase_conv_transpose1d_matches_cpu() {
         use candle_nn::{ConvTranspose1d, ConvTranspose1dConfig};
@@ -799,7 +799,7 @@ mod tests {
         for (case, (c_in, c_out, stride, time, batch, bias)) in [
             (6usize, 8usize, 10usize, 37usize, 2usize, true),
             (5, 3, 6, 64, 1, true),
-            (4, 12, 2, 1, 1, false),
+            (4, 12, 2, 2, 1, false),
             (3, 5, 4, 2, 3, true),
             (16, 9, 6, 301, 1, false),
         ]

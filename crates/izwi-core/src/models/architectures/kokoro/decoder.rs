@@ -2397,7 +2397,7 @@ mod tests {
     fn unpadded_trimmed_upsample_matches_the_padded_layer() {
         use crate::kernels::numeric_check::{host_f32, max_abs_diff, xorshift_tensor};
         let device = candle_core::Device::Cpu;
-        for (stride, time) in [(10usize, 23usize), (6, 40), (2, 1)] {
+        for (stride, time) in [(10usize, 23usize), (6, 40), (2, 2)] {
             let conv = ConvTranspose1d::new(
                 xorshift_tensor(&[5, 4, 2 * stride], 77, 0.3, &device).unwrap(),
                 Some(xorshift_tensor(&[4], 78, 0.3, &device).unwrap()),

@@ -583,7 +583,9 @@ mod tests {
 
     /// The direct transposed conv equals Candle's for the 2x-overlap
     /// upsampler shapes (Kokoro's 10/20 and 6/12 among them), over several
-    /// blocks and a batch, with one-step and one-block inputs.
+    /// blocks and a batch, with two-step and one-block inputs. (Candle's
+    /// output-length arithmetic underflows for a padded one-step input, so
+    /// the reference cannot be asked for one in a debug build.)
     #[test]
     fn direct_conv_transpose1d_matches_candle() {
         use candle_nn::{ConvTranspose1d, ConvTranspose1dConfig};
@@ -591,7 +593,7 @@ mod tests {
         for (c_in, c_out, stride, time, batch, bias) in [
             (6, 4, 10, 3 * TRANSPOSE_BLOCK_STEPS + 7, 2, true),
             (5, 3, 6, TRANSPOSE_BLOCK_STEPS, 1, true),
-            (4, 4, 2, 1, 1, false),
+            (4, 4, 2, 2, 1, false),
             (3, 5, 4, 2, 3, true),
             (4, 2, 6, TRANSPOSE_BLOCK_STEPS + 1, 1, false),
         ] {
