@@ -1630,11 +1630,25 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Kill switch: false reads each Maya 2 row's whole codebook-0 logits back every frame and samples on the host, instead of its top candidates under the temperature, end-of-audio bias and presence penalty computed on the device (CUDA).",
     ),
     CoreEnvVar::new(
+        "IZWI_MAYA2_MIMI_BATCHING",
+        Flag,
+        "true",
+        Once,
+        "Kill switch: false decodes one Maya 2 audio window per Mimi call and one request's window per audio quantum on CUDA, instead of every Mimi call at IZWI_MAYA2_MIMI_CALL_ROWS rows (spare rows zero) and the due windows of up to the engine rows in one quantum, windows of one length sharing calls. A load-time check decodes a seeded stream alone and beside others and keeps one window per call unless the samples are the same bits; `mimi_call_rows` in the model diagnostics reports the rows in use. Seeded CUDA output differs between the two.",
+    ),
+    CoreEnvVar::new(
         "IZWI_MAYA2_MIMI_BF16",
         Flag,
         "false",
         Once,
         "On CUDA, true runs the SEANet half of Maya 2's Mimi decoder (the convolutions after its transformer; the quantizer, upsample and transformer stay F32, samples come back F32) in BF16 when its load-time check keeps it: twelve seeded frames streamed through the F32 and BF16 decoders, the BF16 samples within 5% relative L2 error of F32 and all finite; otherwise it stays F32. Off by default until GPU parity, a speech-recognition round trip and listening confirm it. Loads that ask for it price the BF16 copy built beside the F32 one. `mimi_precision` in the model diagnostics reports the dtype, why, and the check's measured error.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_MAYA2_MIMI_CALL_ROWS",
+        Int,
+        "8",
+        Once,
+        "Rows of every batched Maya 2 Mimi call on CUDA (1 to 64; anything else keeps 8). Seeded output differs between row counts.",
     ),
     CoreEnvVar::new(
         "IZWI_MAYA2_MODEL_DIR",

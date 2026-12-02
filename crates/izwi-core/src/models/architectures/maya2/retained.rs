@@ -71,6 +71,101 @@ pub const MAYA2_AUDIO_PLAN: Maya2AudioPlan = Maya2AudioPlan {
     frames: 4,
 };
 
+/// Rows every Mimi call runs on CUDA when windows batch
+/// ([`MimiDecoder::decode_stream_rows`]), unless
+/// [`MAYA2_MIMI_CALL_ROWS_ENV`] says otherwise.
+pub const MAYA2_MIMI_CUDA_CALL_ROWS: usize = 8;
+
+/// Kill switch for batching audio windows on CUDA.
+pub(crate) const MAYA2_MIMI_BATCHING_ENV: &str = "IZWI_MAYA2_MIMI_BATCHING";
+
+/// Rows of every batched Mimi call (1 to 64).
+pub(crate) const MAYA2_MIMI_CALL_ROWS_ENV: &str = "IZWI_MAYA2_MIMI_CALL_ROWS";
+
+/// Whether CUDA Mimi calls run at fixed rows and audio quanta batch across
+/// requests (`IZWI_MAYA2_MIMI_BATCHING`, default on).
+pub(crate) fn mimi_batching_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::env::flag_or(MAYA2_MIMI_BATCHING_ENV, true))
+}
+
+/// Rows of a batched Mimi call.
+pub(crate) fn mimi_call_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        crate::env::value(MAYA2_MIMI_CALL_ROWS_ENV)
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|rows| (1..=64).contains(rows))
+            .unwrap_or(MAYA2_MIMI_CUDA_CALL_ROWS)
+    })
+}
+
+/// The due audio window of each of `states`: its samples (clamped to ±1),
+/// or `None` where none is due. With `call_rows`, windows of one length
+/// share Mimi calls of that many rows, and a lone window runs the same call
+/// with spare rows, so a request gets the same samples alone as under load;
+/// without it each window is its own call.
+pub(crate) fn decode_due_windows(
+    mimi: &MimiDecoder,
+    states: &mut [&mut Maya2RetainedState],
+    call_rows: Option<usize>,
+) -> Result<Vec<Option<Vec<f32>>>> {
+    let Some(call_rows) = call_rows else {
+        return states
+            .iter_mut()
+            .map(|state| state.decode_window(mimi))
+            .collect();
+    };
+    let windows = states
+        .iter()
+        .map(|state| state.next_window())
+        .collect::<Vec<_>>();
+    let mut lengths = windows
+        .iter()
+        .flatten()
+        .map(|w| w.len())
+        .collect::<Vec<_>>();
+    lengths.sort_unstable();
+    lengths.dedup();
+    let mut decoded = vec![None; states.len()];
+    for length in lengths {
+        let members = (0..states.len())
+            .filter(|&index| windows[index].as_ref().is_some_and(|w| w.len() == length))
+            .collect::<Vec<_>>();
+        for call in members.chunks(call_rows) {
+            let mut streams = Vec::with_capacity(call.len());
+            let mut codes = Vec::with_capacity(call.len());
+            for (index, state) in states.iter_mut().enumerate() {
+                let Some(window) = windows[index].as_ref().filter(|_| call.contains(&index)) else {
+                    continue;
+                };
+                let state = &mut **state;
+                if state.audio.is_none() {
+                    state.audio = Some(mimi.new_state()?);
+                }
+                let Some(stream) = state.audio.as_mut() else {
+                    continue;
+                };
+                streams.push(stream);
+                codes.push(&state.codes[window.start * CODEBOOKS..window.end * CODEBOOKS]);
+            }
+            let rows = mimi
+                .decode_stream_rows(&mut streams, &codes, call_rows)?
+                .to_vec2::<f32>()?;
+            for (&index, mut samples) in call.iter().zip(rows) {
+                for sample in &mut samples {
+                    *sample = sample.clamp(-1.0, 1.0);
+                }
+                let state = &mut *states[index];
+                state.decoded_frames += length;
+                state.samples += samples.len();
+                decoded[index] = Some(samples);
+            }
+        }
+    }
+    Ok(decoded)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Maya2Phase {
     Prefill,

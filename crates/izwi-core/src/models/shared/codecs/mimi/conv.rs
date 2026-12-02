@@ -233,6 +233,15 @@ impl CausalConvTranspose1d {
     /// The untrimmed output, `(T − 1)·s + k` samples.
     fn full(&self, x: &Tensor) -> Result<Tensor> {
         Ok(match &self.kind {
+            // Candle's CPU transposed convolution gives wrong samples for
+            // every row after the first, so rows go through one at a time
+            // there.
+            TransposeKind::Dense { conv } if x.device().is_cpu() && x.dim(0)? > 1 => {
+                let rows = (0..x.dim(0)?)
+                    .map(|row| Ok(conv.forward(&x.narrow(0, row, 1)?)?))
+                    .collect::<Result<Vec<_>>>()?;
+                Tensor::cat(&rows, 0)?
+            }
             TransposeKind::Dense { conv } => conv.forward(x)?,
             TransposeKind::Depthwise { weight } => {
                 depthwise_conv_transpose1d(x, weight, None, self.stride, 0, 0)?

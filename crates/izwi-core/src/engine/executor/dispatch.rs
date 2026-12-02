@@ -1631,6 +1631,30 @@ impl NativeExecutor {
         )
     }
 
+    pub(super) fn execute_static_maya2_audio_requests_with_rows(
+        &self,
+        requests: &[&EngineCoreRequest],
+        scheduled: &[ScheduledRequest],
+        rows: Option<&[ReadyQuantum]>,
+    ) -> Result<Vec<ExecutorStepResult>> {
+        let ordered = scheduled
+            .iter()
+            .map(|scheduled| {
+                Self::find_request(requests, scheduled).ok_or_else(|| {
+                    Error::InferenceError("static Maya2 audio row lost request".into())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let outputs = self.maya2_tts_audio_batch(&ordered, scheduled)?;
+        self.finish_scheduled_execution(
+            requests,
+            scheduled,
+            outputs,
+            BatchDispatch::new(BatchDispatchKind::TensorStatic, scheduled.len()),
+            rows,
+        )
+    }
+
     pub(super) fn execute_static_ming_tts_audio_requests_with_rows(
         &self,
         requests: &[&EngineCoreRequest],
