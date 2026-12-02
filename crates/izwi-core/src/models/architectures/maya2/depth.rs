@@ -31,6 +31,7 @@ use crate::kernels::counter_noise;
 use crate::kernels::cpu_rows_linear::DenseWeight;
 use crate::kernels::cuda::shape_graphs::{ShapeGraphLimits, ShapeGraphs};
 use crate::models::shared::attention::flash::try_fused_self_attention;
+use crate::models::shared::row_groups::{metal_shared_row_group, padded_row_groups};
 
 /// Kill switch for the depth decoder's CUDA frame graphs (a boolean; on
 /// when unset). Load pricing and the decoder read it.
@@ -213,6 +214,19 @@ fn linear(x: &Tensor, weight: &DenseWeight) -> Result<Tensor> {
 fn linear_tensor(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     if x.device().is_cuda() {
         return padded_group_linear(x, weight);
+    }
+    if x.device().is_metal() {
+        if let Some(group) = metal_shared_row_group() {
+            let mut dims = x.dims().to_vec();
+            let inner = dims.pop().unwrap_or(0);
+            let rows = dims.iter().product::<usize>();
+            let weight_t = weight.t()?;
+            let out = padded_row_groups(&x.reshape((rows, inner))?, group, |rows| {
+                Ok(rows.matmul(&weight_t)?)
+            })?;
+            dims.push(weight.dim(0)?);
+            return Ok(out.reshape(dims)?);
+        }
     }
     // Each request's rows on their own: a matmul's kernel and tiles follow
     // its row count, so rows folded with another request's would round

@@ -24,6 +24,7 @@ use crate::models::shared::attention::mixed::{
 };
 use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use crate::models::shared::rope::{rope_frequencies, RopeScaling};
+use crate::models::shared::row_groups::{metal_shared_row_group, padded_row_groups};
 
 struct Layer {
     input_norm: RmsNorm,
@@ -77,6 +78,11 @@ pub(super) fn rows_apart_matmul(x: &Tensor, weight: &DenseWeight) -> Result<Tens
     if x.device().is_cuda() {
         let padded = x.pad_with_zeros(0, 0, MAX_DECODE_GROUP - rows)?;
         return Ok(padded.matmul(&weight)?.narrow(0, 0, rows)?);
+    }
+    if x.device().is_metal() {
+        if let Some(group) = metal_shared_row_group() {
+            return padded_row_groups(x, group, |rows| Ok(rows.matmul(&weight)?));
+        }
     }
     if rows == 1 {
         return Ok(x.matmul(&weight)?);
