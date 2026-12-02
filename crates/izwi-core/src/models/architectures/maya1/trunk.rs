@@ -1073,8 +1073,8 @@ pub(crate) mod tests {
         let codes = [128_266u32, 132_400, 136_500];
         let all = prompt.iter().chain(&codes).copied().collect::<Vec<_>>();
         let reference = dense_reference(&cfg, &weights, &all);
-        let mut position = prompt.len() - 1;
-        for tokens in [&prompt[..], &codes[..1], &codes[1..2], &codes[2..]] {
+        let steps = [&prompt[..], &codes[..1], &codes[1..2], &codes[2..]];
+        for (position, tokens) in (prompt.len() - 1..).zip(steps) {
             let logits = trunk
                 .forward(&mut [Maya1ForwardRow {
                     tokens,
@@ -1085,7 +1085,6 @@ pub(crate) mod tests {
                 .unwrap();
             let diff = max_diff(&logits[0], &reference[position]);
             assert!(diff < 1e-4, "position {position}: {diff}");
-            position += 1;
         }
     }
 
