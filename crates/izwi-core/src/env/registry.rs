@@ -1609,6 +1609,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, true runs Maya1's SNAC decoder in BF16 (weights and activations; samples come back F32) when its load-time check keeps it: three seeded six-frame windows decoded through the F32 and BF16 decoders, the BF16 samples within 5% relative L2 error of F32 and all finite; otherwise SNAC stays F32. Off by default until GPU parity, a speech-recognition round trip and listening confirm it. Loads that ask for it price the BF16 copy built beside the F32 one. `snac_precision` in the model diagnostics reports the dtype, why, and the check's measured error.",
     ),
     CoreEnvVar::new(
+        "IZWI_MAYA1_SNAC_PRODUCT_UPSAMPLE",
+        Flag,
+        "true",
+        Once,
+        "Kill switch: false runs the four upsampling layers of Maya1's SNAC decoder through Candle's CUDA transposed convolution (about half of SNAC's GPU time at 32 streams) instead of one matrix product and an overlap-add each (CUDA; the same sum in another order, so seeded CUDA samples differ in their last bits between the two).",
+    ),
+    CoreEnvVar::new(
         "IZWI_MAYA2_DEPTH_GRAPHS",
         Flag,
         "true",
