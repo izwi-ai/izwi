@@ -1602,6 +1602,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Kill switch: false reads each Maya1 row's whole head logits (~115 KB) back every step and samples on the host, instead of its top candidates under the repetition penalty and bans computed on the device (CUDA).",
     ),
     CoreEnvVar::new(
+        "IZWI_MAYA1_GGUF_BF16_KV",
+        Flag,
+        "true",
+        Once,
+        "Kill switch: false keeps the K/V arena of Maya1's Q8_0 variant in F32 on CUDA, whose decode attention took 541 us a layer on an H100, instead of BF16 K/V under the F32 activations (queries, keys and values cast at the attention call), which takes the 16-bit decode kernel the safetensors variant uses and halves the K/V memory. Seeded CUDA output differs between the two.",
+    ),
+    CoreEnvVar::new(
         "IZWI_MAYA1_SNAC_BATCHING",
         Flag,
         "true",

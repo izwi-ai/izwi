@@ -128,6 +128,9 @@ pub(crate) struct Maya1Layer {
 pub struct Maya1Trunk {
     cfg: Maya1LmConfig,
     dtype: DType,
+    /// What the K/V arena holds and attention runs in: `dtype`, or BF16
+    /// under F32 activations ([`Self::with_kv_dtype`]).
+    kv_dtype: DType,
     device: Device,
     embed: TokenTable,
     head: Projection,
@@ -201,6 +204,7 @@ impl Maya1Trunk {
             rope_sin: table(sin)?,
             cfg,
             dtype,
+            kv_dtype: dtype,
             device,
             embed,
             head,
@@ -208,6 +212,19 @@ impl Maya1Trunk {
             norm,
             max_positions,
         })
+    }
+
+    /// This trunk with its K/V arena and attention in `kv_dtype`: queries,
+    /// keys and values are cast at the attention call and its output cast
+    /// back. CUDA's fast decode attention reads 16-bit K/V only.
+    pub(crate) fn with_kv_dtype(mut self, kv_dtype: DType) -> Self {
+        self.kv_dtype = kv_dtype;
+        self
+    }
+
+    /// The dtype of the K/V arena.
+    pub fn kv_dtype(&self) -> DType {
+        self.kv_dtype
     }
 
     pub fn config(&self) -> &Maya1LmConfig {
@@ -352,6 +369,7 @@ impl Maya1Trunk {
                     &cos,
                     &sin,
                     cfg,
+                    self.kv_dtype,
                     index,
                     &mut steps,
                     &caches,
@@ -446,6 +464,7 @@ impl Maya1Layer {
         cos: &Tensor,
         sin: &Tensor,
         cfg: &Maya1LmConfig,
+        kv_dtype: DType,
         layer: usize,
         steps: &mut [PreparedPhysicalMixedStep],
         caches: &[Vec<&PhysicalPagedKvCache>],
@@ -464,8 +483,9 @@ impl Maya1Layer {
             .narrow(1, q_out + kv_out, kv_out)?
             .reshape((tokens, cfg.num_key_value_heads, head_dim))?
             .contiguous()?;
-        let q = rotate_half_split(&q, cos, sin)?;
-        let k = rotate_half_split(&k, cos, sin)?;
+        let q = rotate_half_split(&q, cos, sin)?.to_dtype(kv_dtype)?;
+        let k = rotate_half_split(&k, cos, sin)?.to_dtype(kv_dtype)?;
+        let v = v.to_dtype(kv_dtype)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut outputs = Vec::with_capacity(steps.len());
         let mut offset = 0usize;
@@ -488,7 +508,9 @@ impl Maya1Layer {
         } else {
             Tensor::cat(&outputs, 0)?
         };
-        let attn = self.o_proj.forward(&attn.reshape((tokens, q_out))?)?;
+        let attn = self
+            .o_proj
+            .forward(&attn.to_dtype(x.dtype())?.reshape((tokens, q_out))?)?;
         let x = x.add(&attn)?;
         let gate_up = self.gate_up.forward(&self.post_norm.forward(&x)?)?;
         let gate = gate_up.narrow(1, 0, cfg.intermediate_size)?;
@@ -862,6 +884,52 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(cache_a.context_len(), full_a.len());
+    }
+
+    /// BF16 K/V under F32 activations (the Q8_0 trunk on CUDA): the logits
+    /// stay close to the all-F32 trunk's over a prompt and a few steps.
+    #[test]
+    fn bf16_kv_under_f32_activations_tracks_the_f32_trunk() {
+        let cfg = tiny_config();
+        let load = || {
+            let vb = VarBuilder::from_tensors(tiny_weights(&cfg), DType::F32, &Device::Cpu);
+            Maya1Trunk::load(cfg.clone(), vb, 64).unwrap()
+        };
+        let run = |trunk: &Maya1Trunk| {
+            assert_eq!(trunk.dtype(), DType::F32);
+            let mut cache = PhysicalPagedKvCache::scratch_for_probe(
+                &Device::Cpu,
+                trunk.kv_dtype(),
+                cfg.num_hidden_layers,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                64,
+            )
+            .unwrap();
+            let prompt = [128_259u32, 128_000, 40, 7_000, 52_011, 128_009, 128_260];
+            let mut logits = Vec::new();
+            for tokens in [&prompt[..], &[128_266], &[132_400], &[136_500]] {
+                logits.extend(
+                    trunk
+                        .forward(&mut [Maya1ForwardRow {
+                            tokens,
+                            cache: &mut cache,
+                        }])
+                        .unwrap()
+                        .to_vec2::<f32>()
+                        .unwrap(),
+                );
+            }
+            logits
+        };
+        let reference = run(&load());
+        let mixed = run(&load().with_kv_dtype(DType::BF16));
+        let scale = reference.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+        for (mixed, reference) in mixed.iter().zip(&reference) {
+            let diff = max_diff(mixed, reference);
+            assert!(diff > 0.0, "BF16 K/V did not run");
+            assert!(diff < 3e-2 * scale.max(1.0), "BF16 K/V moved logits {diff}");
+        }
     }
 
     #[test]

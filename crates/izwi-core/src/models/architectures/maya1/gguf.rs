@@ -115,7 +115,7 @@ pub(crate) fn load_gguf_trunk(
         })
         .collect::<Result<Vec<_>>>()?;
     let output_norm = norm("output_norm.weight")?;
-    Maya1Trunk::assemble(
+    let trunk = Maya1Trunk::assemble(
         cfg,
         DType::F32,
         device.clone(),
@@ -124,7 +124,25 @@ pub(crate) fn load_gguf_trunk(
         layers,
         output_norm,
         max_positions,
-    )
+    )?;
+    Ok(if device.is_cuda() && gguf_bf16_kv_enabled() {
+        trunk.with_kv_dtype(DType::BF16)
+    } else {
+        trunk
+    })
+}
+
+/// Kill switch for the Q8_0 trunk's BF16 K/V on CUDA.
+pub(crate) const GGUF_BF16_KV_ENV: &str = "IZWI_MAYA1_GGUF_BF16_KV";
+
+/// Whether the Q8_0 trunk keeps its K/V in BF16 on CUDA
+/// (`IZWI_MAYA1_GGUF_BF16_KV`, default on). The F32 decode attention took
+/// 541 µs a layer on an H100 against 30 µs for the 16-bit kernel the
+/// safetensors variant uses: 15 ms of each 24 ms token.
+fn gguf_bf16_kv_enabled() -> bool {
+    static ON: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(GGUF_BF16_KV_ENV, true));
+    ON.get()
 }
 
 /// The GGUF's geometry must be the pinned config's.

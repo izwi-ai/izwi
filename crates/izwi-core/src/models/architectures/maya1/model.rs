@@ -185,7 +185,14 @@ impl Maya1TtsModel {
             variant: self.variant.to_string(),
             sample_rate: SAMPLE_RATE,
             dtype: if self.variant.is_maya1_gguf() {
-                "Q8_0 weights, F32 activations".to_string()
+                if self.runtime.kv_dtype() == self.runtime.lm_dtype() {
+                    "Q8_0 weights, F32 activations".to_string()
+                } else {
+                    format!(
+                        "Q8_0 weights, F32 activations, {:?} K/V",
+                        self.runtime.kv_dtype()
+                    )
+                }
             } else {
                 format!("{:?}", self.runtime.lm_dtype())
             },
@@ -198,7 +205,7 @@ impl Maya1TtsModel {
 
     /// Bytes of one retained K/V element.
     pub(crate) fn state_element_bytes(&self) -> usize {
-        self.runtime.lm_dtype().size_in_bytes()
+        self.runtime.kv_dtype().size_in_bytes()
     }
 
     pub(crate) fn physical_state_spec(
@@ -207,7 +214,7 @@ impl Maya1TtsModel {
     ) -> Result<Maya1PhysicalStateSpec> {
         let retained = maya1_retained_contract(
             self.runtime.trunk().config(),
-            self.runtime.lm_dtype(),
+            self.runtime.kv_dtype(),
             default_kv_page_size(),
         )?;
         maya1_physical_state_spec(stage_graphs, retained, self.context_tokens())
