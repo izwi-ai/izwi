@@ -3696,6 +3696,12 @@ pub(crate) fn cuda_ptx_race_sampler() -> &'static str {
     cuda_ptx::RACE_SAMPLER
 }
 
+/// The PTX of `kernels/cuda/depth_ops.cu` (`kernels::depth_ops`).
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_ptx_depth_ops() -> &'static str {
+    cuda_ptx::DEPTH_OPS
+}
+
 /// The PTX of `kernels/cuda/snake.cu` (`kernels::snake`).
 #[cfg(feature = "cuda")]
 pub(crate) fn cuda_ptx_snake() -> &'static str {

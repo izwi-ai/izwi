@@ -1644,6 +1644,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Kill switch: false runs the four upsampling layers of Maya1's SNAC decoder through Candle's CUDA transposed convolution (about half of SNAC's GPU time at 32 streams) instead of one matrix product and an overlap-add each (CUDA; the same sum in another order, so seeded CUDA samples differ in their last bits between the two).",
     ),
     CoreEnvVar::new(
+        "IZWI_MAYA2_CUDA_DEPTH_KERNELS",
+        Flag,
+        "true",
+        Once,
+        "Kill switch: false runs Maya 2's depth decoder on CUDA through Candle's generic launches (three strided copies to split q, k and v, FlashAttention with layout copies for the causal prefix, and two sorts with five element-wise launches per sampled level) instead of one kernel each. Seeded CUDA output differs in rounding between the two.",
+    ),
+    CoreEnvVar::new(
         "IZWI_MAYA2_DEPTH_GRAPHS",
         Flag,
         "true",

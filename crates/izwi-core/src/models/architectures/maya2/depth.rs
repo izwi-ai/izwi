@@ -168,13 +168,19 @@ pub const GROUP_OF_LEVEL: [usize; CODEBOOKS] = [
 /// Kill switch for the depth decoder's Metal kernels.
 pub(crate) const METAL_DEPTH_KERNELS_ENV: &str = "IZWI_MAYA2_METAL_DEPTH_KERNELS";
 
-/// Whether the depth decoder on Metal splits heads, attends causally and
-/// samples through `kernels::metal_depth_ops`
-/// (`IZWI_MAYA2_METAL_DEPTH_KERNELS`, default on).
-pub(crate) fn metal_depth_kernels(device: &Device) -> bool {
-    static ON: crate::env::ReadOnce<bool> =
+/// Kill switch for the depth decoder's CUDA kernels.
+pub(crate) const CUDA_DEPTH_KERNELS_ENV: &str = "IZWI_MAYA2_CUDA_DEPTH_KERNELS";
+
+/// Whether the depth decoder on `device` splits heads, attends causally
+/// and samples through `kernels::depth_ops`: on Metal unless
+/// `IZWI_MAYA2_METAL_DEPTH_KERNELS` is off, on CUDA unless
+/// `IZWI_MAYA2_CUDA_DEPTH_KERNELS` is, never on the CPU.
+pub(crate) fn depth_kernels(device: &Device) -> bool {
+    static METAL: crate::env::ReadOnce<bool> =
         crate::env::ReadOnce::new(|| crate::env::flag_or(METAL_DEPTH_KERNELS_ENV, true));
-    device.is_metal() && ON.get()
+    static CUDA: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(CUDA_DEPTH_KERNELS_ENV, true));
+    (device.is_metal() && METAL.get()) || (device.is_cuda() && CUDA.get())
 }
 
 struct DepthLayer {
@@ -753,9 +759,10 @@ impl Maya2Depth {
             self.geometry.heads,
             self.geometry.head_dim(),
         ))?;
-        // One position splits without a copy; the kernel pays from two up.
-        if tokens > 1 && metal_depth_kernels(&self.device) {
-            if let Some(parts) = crate::kernels::metal_depth_ops::split_heads(&qkv)? {
+        // On Metal one position splits without a copy and the kernel pays
+        // from two up; CUDA's rows are strided at any length.
+        if (tokens > 1 || self.device.is_cuda()) && depth_kernels(&self.device) {
+            if let Some(parts) = crate::kernels::depth_ops::split_heads(&qkv)? {
                 return Ok(parts);
             }
         }
@@ -807,9 +814,9 @@ impl Maya2Depth {
 /// GPU, otherwise in F32; `causal` masks keys after each query (query and
 /// key lengths equal).
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Tensor> {
-    if causal && metal_depth_kernels(q.device()) {
+    if causal && depth_kernels(q.device()) {
         let scale = 1.0 / (q.dim(D::Minus1)? as f32).sqrt();
-        if let Some(out) = crate::kernels::metal_depth_ops::causal_attention(q, k, v, scale)? {
+        if let Some(out) = crate::kernels::depth_ops::causal_attention(q, k, v, scale)? {
             return Ok(out);
         }
     }
@@ -1366,7 +1373,7 @@ mod metal_timing {
         });
         let a = f16(&[1, 9, 1024]);
         time("add [1,9,1024]", n, &device, || (&a + &a).unwrap());
-        use crate::kernels::metal_depth_ops as ops;
+        use crate::kernels::depth_ops as ops;
         for tokens in [1usize, 9, 24] {
             let q = f16(&[1, 16, tokens, 64]);
             time(&format!("kernel causal T={tokens}"), n, &device, || {

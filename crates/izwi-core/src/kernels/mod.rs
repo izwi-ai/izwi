@@ -22,6 +22,7 @@ pub mod greedy;
 pub mod grouped_gemm;
 pub mod inkling2_rows;
 pub(crate) mod lfm_shortconv_step;
+pub mod depth_ops;
 pub mod mamba2;
 pub mod metal;
 #[cfg(feature = "metal")]
@@ -30,7 +31,6 @@ pub mod metal_fp8;
 pub mod metal_fp8_gemm;
 #[cfg(feature = "metal")]
 pub mod metal_conv1d;
-pub mod metal_depth_ops;
 #[cfg(feature = "metal")]
 pub(crate) mod metal_dense_mv;
 #[cfg(feature = "metal")]

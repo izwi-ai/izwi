@@ -481,9 +481,9 @@ pub fn sample_depth_level(
     top_k: usize,
     gumbel: &Tensor,
 ) -> Result<Tensor> {
-    if super::depth::metal_depth_kernels(logits.device()) {
+    if super::depth::depth_kernels(logits.device()) {
         let inv = (1.0 / f64::from(temperature)) as f32;
-        if let Some(codes) = crate::kernels::metal_depth_ops::topk_gumbel_argmax(
+        if let Some(codes) = crate::kernels::depth_ops::topk_gumbel_argmax(
             &logits.to_dtype(DType::F32)?,
             gumbel,
             inv,

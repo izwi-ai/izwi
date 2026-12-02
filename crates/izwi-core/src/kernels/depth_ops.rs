@@ -1,6 +1,6 @@
-//! Metal kernels for a small per-frame depth decoder (Maya 2's): each
-//! replaces a chain of generic launches that cost more in dispatch than in
-//! arithmetic on short sequences.
+//! Metal and CUDA kernels for a small per-frame depth decoder (Maya 2's):
+//! each replaces a chain of generic launches that cost more in dispatch
+//! than in arithmetic on short sequences.
 //!
 //! - [`split_heads`]: q, k and v `[B, H, T, d]` out of a packed projection
 //!   `[B, T, 3, H, d]` in one launch (three strided copies before).
@@ -15,8 +15,13 @@
 //! for a shape or dtype it has no form of, and the caller keeps its chain.
 use candle_core::{Result, Tensor};
 
-/// q, k and v `[B, H, T, d]` of `packed` `[B, T, 3, H, d]` (F32 or F16).
+/// q, k and v `[B, H, T, d]` of `packed` `[B, T, 3, H, d]` (F32 or F16,
+/// and BF16 on CUDA).
 pub fn split_heads(packed: &Tensor) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    #[cfg(feature = "cuda")]
+    if packed.device().is_cuda() {
+        return cuda_impl::split_heads(packed);
+    }
     #[cfg(feature = "metal")]
     if packed.device().is_metal() {
         return metal_impl::split_heads(packed);
@@ -28,6 +33,10 @@ pub fn split_heads(packed: &Tensor) -> Result<Option<(Tensor, Tensor, Tensor)>> 
 /// Causal self-attention of `q`, `k`, `v` `[B, H, T, d]` (F32 or F16) with
 /// scores scaled by `scale`: query `t` sees keys `0..=t`.
 pub fn causal_attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Result<Option<Tensor>> {
+    #[cfg(feature = "cuda")]
+    if q.device().is_cuda() {
+        return cuda_impl::causal_attention(q, k, v, scale);
+    }
     #[cfg(feature = "metal")]
     if q.device().is_metal() {
         return metal_impl::causal_attention(q, k, v, scale);
@@ -45,12 +54,239 @@ pub fn topk_gumbel_argmax(
     inv_temperature: f32,
     top_k: usize,
 ) -> Result<Option<Tensor>> {
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda() {
+        return cuda_impl::topk_gumbel_argmax(logits, gumbel, inv_temperature, top_k);
+    }
     #[cfg(feature = "metal")]
     if logits.device().is_metal() {
         return metal_impl::topk_gumbel_argmax(logits, gumbel, inv_temperature, top_k);
     }
     let _ = (logits, gumbel, inv_temperature, top_k);
     Ok(None)
+}
+
+#[cfg(feature = "cuda")]
+mod cuda_impl {
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::{CudaStorage, WrapErr};
+    use candle_core::op::BackpropOp;
+    use candle_core::{DType, Result, Shape, Storage, Tensor};
+    use half::{bf16, f16};
+
+    const MODULE: &str = "izwi_depth_ops";
+
+    fn tag(dtype: DType) -> Option<&'static str> {
+        match dtype {
+            DType::F32 => Some("f32"),
+            DType::F16 => Some("f16"),
+            DType::BF16 => Some("bf16"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn split_heads(packed: &Tensor) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+        let dims = packed.dims().to_vec();
+        let (Some(name), true) = (tag(packed.dtype()), dims.len() == 5 && dims[2] == 3) else {
+            return Ok(None);
+        };
+        let (batch, tokens, heads, d) = (dims[0], dims[1], dims[3], dims[4]);
+        let total = batch * heads * tokens * d;
+        if total == 0 {
+            return Ok(None);
+        }
+        let packed = packed.contiguous()?;
+        let device = packed.device().as_cuda_device()?;
+        let function = device.get_or_load_custom_func(
+            &format!("izwi_depth_split_{name}"),
+            MODULE,
+            super::super::cuda::cuda_ptx_depth_ops(),
+        )?;
+        let (storage, layout) = packed.storage_and_layout();
+        let Storage::Cuda(cuda) = &*storage else {
+            candle_core::bail!("the CUDA head split needs a CUDA tensor")
+        };
+        let start = layout.start_offset();
+        let config = LaunchConfig {
+            grid_dim: (total.div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let shape = Shape::from((batch, heads, tokens, d));
+        macro_rules! go {
+            ($t:ty) => {{
+                let x = cuda.as_cuda_slice::<$t>()?.slice(start..start + 3 * total);
+                // SAFETY: the kernel writes every element of each output.
+                let (q, k, v) = unsafe {
+                    (
+                        device.alloc::<$t>(total)?,
+                        device.alloc::<$t>(total)?,
+                        device.alloc::<$t>(total)?,
+                    )
+                };
+                let mut builder = function.builder();
+                builder.arg(&x);
+                builder.arg(&q);
+                builder.arg(&k);
+                builder.arg(&v);
+                candle_core::builder_arg!(
+                    builder,
+                    tokens as i32,
+                    heads as i32,
+                    d as i32,
+                    total as i64
+                );
+                // SAFETY: argument order and types match the kernel.
+                unsafe { builder.launch(config) }.w()?;
+                let wrap = |slice| {
+                    Tensor::from_storage(
+                        Storage::Cuda(CudaStorage::wrap_cuda_slice(slice, device.clone())),
+                        shape.clone(),
+                        BackpropOp::none(),
+                        false,
+                    )
+                };
+                (wrap(q), wrap(k), wrap(v))
+            }};
+        }
+        Ok(Some(match packed.dtype() {
+            DType::F32 => go!(f32),
+            DType::F16 => go!(f16),
+            _ => go!(bf16),
+        }))
+    }
+
+    pub(super) fn causal_attention(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        scale: f32,
+    ) -> Result<Option<Tensor>> {
+        let dtype = q.dtype();
+        let Some(name) = tag(dtype) else {
+            return Ok(None);
+        };
+        if q.rank() != 4
+            || k.dims() != q.dims()
+            || v.dims() != q.dims()
+            || k.dtype() != dtype
+            || v.dtype() != dtype
+        {
+            return Ok(None);
+        }
+        let (batch, heads, tokens, d) = q.dims4()?;
+        if tokens == 0 || tokens > 64 || d == 0 || d > 64 || batch * heads == 0 {
+            return Ok(None);
+        }
+        if batch * heads > 65_535 {
+            return Ok(None);
+        }
+        let (q, k, v) = (q.contiguous()?, k.contiguous()?, v.contiguous()?);
+        let device = q.device().as_cuda_device()?;
+        let function = device.get_or_load_custom_func(
+            &format!("izwi_depth_causal_{name}"),
+            MODULE,
+            super::super::cuda::cuda_ptx_depth_ops(),
+        )?;
+        let total = batch * heads * tokens * d;
+        let storages = [&q, &k, &v].map(|t| t.storage_and_layout());
+        let config = LaunchConfig {
+            grid_dim: (tokens as u32, (batch * heads) as u32, 1),
+            block_dim: (64, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        macro_rules! go {
+            ($t:ty) => {{
+                let mut views = Vec::with_capacity(3);
+                for (storage, layout) in &storages {
+                    let Storage::Cuda(cuda) = &**storage else {
+                        candle_core::bail!("the CUDA causal attention needs CUDA tensors")
+                    };
+                    let start = layout.start_offset();
+                    views.push(cuda.as_cuda_slice::<$t>()?.slice(start..start + total));
+                }
+                // SAFETY: the kernel writes every output element.
+                let out = unsafe { device.alloc::<$t>(total)? };
+                let mut builder = function.builder();
+                builder.arg(&views[0]);
+                builder.arg(&views[1]);
+                builder.arg(&views[2]);
+                builder.arg(&out);
+                candle_core::builder_arg!(builder, tokens as i32, d as i32, scale);
+                // SAFETY: argument order and types match the kernel.
+                unsafe { builder.launch(config) }.w()?;
+                Tensor::from_storage(
+                    Storage::Cuda(CudaStorage::wrap_cuda_slice(out, device.clone())),
+                    Shape::from((batch, heads, tokens, d)),
+                    BackpropOp::none(),
+                    false,
+                )
+            }};
+        }
+        Ok(Some(match dtype {
+            DType::F32 => go!(f32),
+            DType::F16 => go!(f16),
+            _ => go!(bf16),
+        }))
+    }
+
+    pub(super) fn topk_gumbel_argmax(
+        logits: &Tensor,
+        gumbel: &Tensor,
+        inv_temperature: f32,
+        top_k: usize,
+    ) -> Result<Option<Tensor>> {
+        if logits.dtype() != DType::F32
+            || gumbel.dtype() != DType::F32
+            || logits.rank() != 2
+            || gumbel.dims() != logits.dims()
+        {
+            return Ok(None);
+        }
+        let (rows, n) = logits.dims2()?;
+        if rows == 0 || n == 0 || n > 2048 {
+            return Ok(None);
+        }
+        let (logits, gumbel) = (logits.contiguous()?, gumbel.contiguous()?);
+        let device = logits.device().as_cuda_device()?;
+        let function = device.get_or_load_custom_func(
+            "izwi_depth_topk_gumbel",
+            MODULE,
+            super::super::cuda::cuda_ptx_depth_ops(),
+        )?;
+        let (l_storage, l_layout) = logits.storage_and_layout();
+        let (g_storage, g_layout) = gumbel.storage_and_layout();
+        let (Storage::Cuda(l), Storage::Cuda(g)) = (&*l_storage, &*g_storage) else {
+            candle_core::bail!("the CUDA depth sampler needs CUDA tensors")
+        };
+        let total = rows * n;
+        let l = l
+            .as_cuda_slice::<f32>()?
+            .slice(l_layout.start_offset()..l_layout.start_offset() + total);
+        let g = g
+            .as_cuda_slice::<f32>()?
+            .slice(g_layout.start_offset()..g_layout.start_offset() + total);
+        // SAFETY: thread 0 of every block writes its row's code.
+        let out = unsafe { device.alloc::<u32>(rows)? };
+        let mut builder = function.builder();
+        builder.arg(&l);
+        builder.arg(&g);
+        builder.arg(&out);
+        candle_core::builder_arg!(builder, n as i32, top_k.clamp(1, n) as i32, inv_temperature);
+        let config = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (1024, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: argument order and types match the kernel.
+        unsafe { builder.launch(config) }.w()?;
+        Ok(Some(Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out, device.clone())),
+            Shape::from(rows),
+            BackpropOp::none(),
+            false,
+        )))
+    }
 }
 
 #[cfg(feature = "metal")]
@@ -429,7 +665,7 @@ kernel void izwi_topk_gumbel_argmax(
 "#;
 }
 
-#[cfg(all(test, feature = "metal"))]
+#[cfg(all(test, any(feature = "metal", feature = "cuda")))]
 mod tests {
     use super::*;
     use crate::kernels::numeric_check::xorshift_values;
@@ -456,15 +692,33 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "metal")]
     #[test]
-    fn split_heads_is_the_strided_copy() {
+    fn metal_matches_the_chains() {
         let Some((device, _lease)) =
-            crate::backends::metal_test_device_or_skip("metal_depth_ops_split_heads")
+            crate::backends::metal_test_device_or_skip("depth_ops_metal_matches_the_chains")
         else {
             return;
         };
+        split_heads_is_the_strided_copy(&device);
+        causal_attention_matches_the_masked_reference(&device);
+        topk_gumbel_argmax_draws_the_chains_code(&device);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_matches_the_chains() {
+        let Some(device) = crate::kernels::cuda::cuda_test_device() else {
+            return;
+        };
+        split_heads_is_the_strided_copy(&device);
+        causal_attention_matches_the_masked_reference(&device);
+        topk_gumbel_argmax_draws_the_chains_code(&device);
+    }
+
+    fn split_heads_is_the_strided_copy(device: &Device) {
         for dtype in [DType::F32, DType::F16] {
-            let packed = random(&[3, 5, 3, 4, 8], 3, 2.0, dtype, &device);
+            let packed = random(&[3, 5, 3, 4, 8], 3, 2.0, dtype, device);
             let (q, k, v) = split_heads(&packed).unwrap().unwrap();
             for (index, got) in [q, k, v].iter().enumerate() {
                 let want = packed
@@ -482,19 +736,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn causal_attention_matches_the_masked_reference() {
-        let Some((device, _lease)) =
-            crate::backends::metal_test_device_or_skip("metal_depth_ops_causal_attention")
-        else {
-            return;
-        };
+    fn causal_attention_matches_the_masked_reference(device: &Device) {
         for (dtype, bound) in [(DType::F32, 1e-5f32), (DType::F16, 5e-3)] {
             for tokens in [1usize, 2, 9, 32] {
                 let shape = [2, 4, tokens, 64];
-                let q = random(&shape, 5, 1.0, dtype, &device);
-                let k = random(&shape, 6, 1.0, dtype, &device);
-                let v = random(&shape, 7, 1.0, dtype, &device);
+                let q = random(&shape, 5, 1.0, dtype, device);
+                let k = random(&shape, 6, 1.0, dtype, device);
+                let v = random(&shape, 7, 1.0, dtype, device);
                 let got = causal_attention(&q, &k, &v, 0.125).unwrap().unwrap();
                 let f = |t: &Tensor| t.to_dtype(DType::F32).unwrap().to_device(&Device::Cpu);
                 let (qc, kc, vc) = (f(&q).unwrap(), f(&k).unwrap(), f(&v).unwrap());
@@ -523,21 +771,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn topk_gumbel_argmax_draws_the_chains_code() {
-        let Some((device, _lease)) =
-            crate::backends::metal_test_device_or_skip("metal_depth_ops_topk_gumbel")
-        else {
-            return;
-        };
+    fn topk_gumbel_argmax_draws_the_chains_code(device: &Device) {
         for (n, top_k, seed) in [(2048usize, 50usize, 1u64), (2048, 1, 2), (700, 2048, 3)] {
             let rows = 5;
             let logits = xorshift_values(rows * n, seed, 6.0);
             let gumbel = xorshift_values(rows * n, seed + 50, 3.0);
             let inv_t = (1.0 / f64::from(0.8f32)) as f32;
             let got = topk_gumbel_argmax(
-                &Tensor::from_vec(logits.clone(), (rows, n), &device).unwrap(),
-                &Tensor::from_vec(gumbel.clone(), (rows, n), &device).unwrap(),
+                &Tensor::from_vec(logits.clone(), (rows, n), device).unwrap(),
+                &Tensor::from_vec(gumbel.clone(), (rows, n), device).unwrap(),
                 inv_t,
                 top_k,
             )
