@@ -219,6 +219,13 @@ impl Maya2RetainedState {
         self.stop_reason
     }
 
+    /// Why this request failed, when its own state did (the rows it shared a
+    /// step with are unaffected).
+    pub(crate) fn failure(&self) -> Option<&'static str> {
+        (self.stop_reason == Some(Maya2StopReason::NonFiniteLogits))
+            .then_some("Maya2 cb0 logits are not finite")
+    }
+
     pub(crate) fn loop_boosts(&self) -> usize {
         self.guard.boosts
     }
@@ -498,6 +505,15 @@ fn draw_cb0_rows(
         };
         for (&index, logits) in whole.iter().zip(&host) {
             let state = &mut *rows[index].state;
+            if logits.iter().any(|value| !value.is_finite()) {
+                // This request fails; the rows beside it go on.
+                draws[index] = Some(Cb0Draw {
+                    code: 0,
+                    stop: Some(Maya2StopReason::NonFiniteLogits),
+                    p_aeos: 0.0,
+                });
+                continue;
+            }
             draws[index] = Some(sample_cb0(
                 logits,
                 &state.params.sampling,

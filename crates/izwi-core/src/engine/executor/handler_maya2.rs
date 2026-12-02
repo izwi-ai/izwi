@@ -307,6 +307,7 @@ impl NativeExecutor {
                 row.checkpoint = None;
                 let mut lease = row.lease.take().expect("armed Maya2 lease");
                 let window_due = model.retained_window_due(&lease.require_state_mut()?.state);
+                let failure = lease.require_state_mut()?.state.failure();
                 lease.mark_clean();
                 lease.restore()?;
                 // A row that stopped this step (on the end-of-audio draw, its
@@ -322,10 +323,13 @@ impl NativeExecutor {
                     finished: false,
                     phase_timing_override: None,
                     asr_diagnostics: None,
-                    error: None,
+                    error: failure.map(str::to_string),
                     logprobs: Vec::new(),
                 };
-                let result = if done {
+                let result = if failure.is_some() {
+                    // A row-scoped failure: the other rows of the step commit.
+                    ModelSessionResult::sequence(output)
+                } else if done {
                     ModelSessionResult::yielded(
                         output,
                         crate::engine::YieldReason::AwaitingAudioDecode { max_frames: 1 },

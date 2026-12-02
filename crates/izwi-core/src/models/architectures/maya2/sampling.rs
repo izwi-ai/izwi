@@ -8,12 +8,15 @@
 //!   distribution, then end of audio is removed and a code drawn from the
 //!   rest.
 //! - **Depth** (device, all rows at once): logits / T, top-k keeping ties,
-//!   Gumbel-max with noise from each row's own host stream, so a frame's 31
-//!   levels need no read-back until the frame is done.
+//!   Gumbel-max, so a frame's 31 levels need no read-back until the frame is
+//!   done. On the CPU and Metal the noise comes from each row's own host
+//!   stream; on CUDA it is generated on the device from the request's seed
+//!   and frame index (`IZWI_MAYA2_DEVICE_NOISE`), so a seeded request sounds
+//!   different on CUDA than on the other backends.
 //!
-//! Every draw comes from the request's own SplitMix64 streams, never from
-//! the batch: a row samples the same whoever shares its step (upstream's
-//! output changes with batch composition).
+//! Every draw comes from the request's own seed, never from the batch: a
+//! row samples the same whoever shares its step (upstream's output changes
+//! with batch composition).
 
 use candle_core::{DType, Device, Tensor, D};
 
