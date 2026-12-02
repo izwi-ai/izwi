@@ -277,7 +277,12 @@ fn padded_group_linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
         groups.push(group.matmul(&weight_t)?.narrow(0, 0, count)?);
         start += count;
     }
-    let out = Tensor::cat(&groups, 0)?;
+    // One group needs no copy to join it.
+    let out = if groups.len() == 1 {
+        groups.pop().expect("one group")
+    } else {
+        Tensor::cat(&groups, 0)?
+    };
     dims.push(weight.dim(0)?);
     Ok(out.reshape(dims)?)
 }
@@ -770,7 +775,12 @@ impl Maya2Depth {
         cross: &Tensor,
     ) -> Result<Tensor> {
         let (batch, tokens, width) = x.dims3()?;
-        let attended = attended.transpose(1, 2)?.reshape((batch, tokens, width))?;
+        // `[B, H, 1, d]` is already `[B, 1, width]` in memory: no copy.
+        let attended = if tokens == 1 {
+            attended.reshape((batch, tokens, width))?
+        } else {
+            attended.transpose(1, 2)?.reshape((batch, tokens, width))?
+        };
         let x = (x + linear(&attended, &block.o)?)?;
         let ffn = linear(
             &linear(&block.n2.forward(&x)?, &block.f1)?.gelu_erf()?,
