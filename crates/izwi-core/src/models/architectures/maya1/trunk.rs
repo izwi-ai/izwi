@@ -13,11 +13,12 @@ use std::sync::Arc;
 
 use candle_core::quantized::QMatMul;
 use candle_core::{DType, Device, Module, Tensor, D};
-use candle_nn::{RmsNorm, VarBuilder};
+use candle_nn::VarBuilder;
 
 use super::config::{Maya1LmConfig, HEAD_FIRST_TOKEN, HEAD_ROWS};
 use crate::error::{Error, Result};
 use crate::kernels::cpu_rows_linear::{cpu_rows_linear_enabled, CpuRowsLinear};
+use crate::kernels::residual_norm::DeviceRmsNorm;
 use crate::models::shared::attention::mixed::{
     MixedRowLayout, MixedRowSpan, PreparedPhysicalMixedStep,
 };
@@ -146,12 +147,54 @@ impl TokenTable {
     }
 }
 
+/// Kill switch for the one-launch layer ops on CUDA.
+pub(crate) const FUSED_LAYER_OPS_ENV: &str = "IZWI_MAYA1_FUSED_LAYER_OPS";
+
+/// Whether a trunk on `device` runs its RMSNorms, SwiGLU and RoPE as one
+/// launch each (`IZWI_MAYA1_FUSED_LAYER_OPS`, default on; CUDA only). A
+/// token's element-wise work was about 900 of its 1,134 kernel launches on
+/// an H100. The fused RoPE rotates adjacent pairs, so a trunk loaded this
+/// way holds each head's q and k rows in that order.
+pub(crate) fn fused_layer_ops(device: &Device) -> bool {
+    static ON: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(FUSED_LAYER_OPS_ENV, true));
+    device.is_cuda() && ON.get()
+}
+
+/// An RMSNorm gain as this trunk runs it.
+pub(crate) fn layer_norm(weight: Tensor, eps: f64, fused: bool) -> Result<DeviceRmsNorm> {
+    Ok(if fused {
+        DeviceRmsNorm::new(weight, eps)?
+    } else {
+        DeviceRmsNorm::eager(weight, eps)
+    })
+}
+
+/// The rows of a q or k weight `[heads · dim, in]` reordered from the
+/// checkpoint's half-split RoPE order to adjacent pairs: row `2i + s` of a
+/// head is its row `s · dim/2 + i`. q·k is unchanged (both take the same
+/// order).
+fn adjacent_pair_rows(weight: &Tensor, heads: usize) -> Result<Tensor> {
+    let rows = weight.dim(0)?;
+    let dim = rows / heads;
+    let half = dim / 2;
+    let order = (0..heads)
+        .flat_map(|head| {
+            (0..half).flat_map(move |index| {
+                (0..2).map(move |second| (head * dim + second * half + index) as u32)
+            })
+        })
+        .collect::<Vec<_>>();
+    let order = Tensor::from_vec(order, rows, weight.device())?;
+    Ok(weight.index_select(&order, 0)?.contiguous()?)
+}
+
 pub(crate) struct Maya1Layer {
-    pub(crate) input_norm: RmsNorm,
+    pub(crate) input_norm: DeviceRmsNorm,
     /// q, k and v stacked: [q_out + 2 kv_out, hidden].
     pub(crate) qkv: Projection,
     pub(crate) o_proj: Projection,
-    pub(crate) post_norm: RmsNorm,
+    pub(crate) post_norm: DeviceRmsNorm,
     /// gate and up stacked: [2 intermediate, hidden].
     pub(crate) gate_up: Projection,
     pub(crate) down: Projection,
@@ -167,10 +210,16 @@ pub struct Maya1Trunk {
     embed: TokenTable,
     head: Projection,
     layers: Vec<Maya1Layer>,
-    norm: RmsNorm,
+    norm: DeviceRmsNorm,
     /// RoPE cos/sin, [positions, head_dim / 2], built on the host in F64.
     rope_cos: Tensor,
     rope_sin: Tensor,
+    /// The same tables in F32, for the adjacent-pair rotation.
+    rope_cos_f32: Tensor,
+    rope_sin_f32: Tensor,
+    /// q and k rows are in adjacent-pair RoPE order, and norms, SwiGLU and
+    /// RoPE take their one-launch kernels where the device has them.
+    fused: bool,
     max_positions: usize,
 }
 
@@ -184,6 +233,18 @@ impl Maya1Trunk {
     /// Load the decoder from a Transformers-layout `vb` in its dtype; only
     /// `cfg.num_hidden_layers` layers are read (fixtures truncate them).
     pub fn load(cfg: Maya1LmConfig, vb: VarBuilder, max_positions: usize) -> Result<Self> {
+        let fused = fused_layer_ops(vb.device());
+        Self::load_with(cfg, vb, max_positions, fused)
+    }
+
+    /// [`Self::load`] with the fused layer ops (and their q/k row order) on
+    /// or off.
+    pub(crate) fn load_with(
+        cfg: Maya1LmConfig,
+        vb: VarBuilder,
+        max_positions: usize,
+        fused: bool,
+    ) -> Result<Self> {
         let dtype = vb.dtype();
         let device = vb.device().clone();
         let hidden = cfg.hidden_size;
@@ -195,9 +256,13 @@ impl Maya1Trunk {
                 .contiguous()?,
         )?;
         let layers = (0..cfg.num_hidden_layers)
-            .map(|index| load_dense_layer(&cfg, &model.pp(format!("layers.{index}"))))
+            .map(|index| load_dense_layer(&cfg, &model.pp(format!("layers.{index}")), fused))
             .collect::<Result<Vec<_>>>()?;
-        let norm = candle_nn::rms_norm(hidden, cfg.rms_norm_eps, model.pp("norm"))?;
+        let norm = layer_norm(
+            model.pp("norm").get(hidden, "weight")?,
+            cfg.rms_norm_eps,
+            fused,
+        )?;
         Self::assemble(
             cfg,
             dtype,
@@ -207,6 +272,7 @@ impl Maya1Trunk {
             layers,
             norm,
             max_positions,
+            fused,
         )
     }
 
@@ -218,13 +284,14 @@ impl Maya1Trunk {
         embed: TokenTable,
         head: Projection,
         layers: Vec<Maya1Layer>,
-        norm: RmsNorm,
+        norm: DeviceRmsNorm,
         max_positions: usize,
+        fused: bool,
     ) -> Result<Self> {
         let freqs = rope_frequencies(cfg.head_dim, cfg.rope_theta, &cfg.rope_scaling)?;
         let (cos, sin) = freqs.cos_sin_table(0, max_positions);
         let pairs = cfg.head_dim / 2;
-        let table = |values: Vec<f32>| -> Result<Tensor> {
+        let table = |values: Vec<f32>, dtype: DType| -> Result<Tensor> {
             Ok(
                 Tensor::from_vec(values, (max_positions, pairs), &Device::Cpu)?
                     .to_dtype(dtype)?
@@ -232,8 +299,11 @@ impl Maya1Trunk {
             )
         };
         Ok(Self {
-            rope_cos: table(cos)?,
-            rope_sin: table(sin)?,
+            rope_cos_f32: table(cos.clone(), DType::F32)?,
+            rope_sin_f32: table(sin.clone(), DType::F32)?,
+            rope_cos: table(cos, dtype)?,
+            rope_sin: table(sin, dtype)?,
+            fused,
             cfg,
             dtype,
             kv_dtype: dtype,
@@ -395,8 +465,13 @@ impl Maya1Trunk {
                 })
                 .collect::<Vec<_>>();
             let positions = Tensor::from_vec(positions.clone(), positions.len(), &self.device)?;
-            let cos = self.rope_cos.index_select(&positions, 0)?;
-            let sin = self.rope_sin.index_select(&positions, 0)?;
+            let (cos, sin) = if self.fused {
+                (&self.rope_cos_f32, &self.rope_sin_f32)
+            } else {
+                (&self.rope_cos, &self.rope_sin)
+            };
+            let cos = cos.index_select(&positions, 0)?;
+            let sin = sin.index_select(&positions, 0)?;
             let caches = groups
                 .iter()
                 .map(|group| group.iter().map(|&i| &*rows[i].cache).collect::<Vec<_>>())
@@ -408,6 +483,7 @@ impl Maya1Trunk {
                     &sin,
                     cfg,
                     self.kv_dtype,
+                    self.fused,
                     index,
                     &mut steps,
                     &caches,
@@ -458,17 +534,30 @@ impl Maya1Trunk {
     }
 }
 
-fn load_dense_layer(cfg: &Maya1LmConfig, vb: &VarBuilder) -> Result<Maya1Layer> {
+fn load_dense_layer(cfg: &Maya1LmConfig, vb: &VarBuilder, fused: bool) -> Result<Maya1Layer> {
     let hidden = cfg.hidden_size;
     let attn = vb.pp("self_attn");
     let mlp = vb.pp("mlp");
     let weight = |vb: VarBuilder, rows: usize, cols: usize| -> Result<Tensor> {
         Ok(vb.get((rows, cols), "weight")?)
     };
+    let rope_rows = |weight: Tensor, heads: usize| -> Result<Tensor> {
+        if fused {
+            adjacent_pair_rows(&weight, heads)
+        } else {
+            Ok(weight)
+        }
+    };
     let qkv = Tensor::cat(
         &[
-            weight(attn.pp("q_proj"), cfg.q_out(), hidden)?,
-            weight(attn.pp("k_proj"), cfg.kv_out(), hidden)?,
+            rope_rows(
+                weight(attn.pp("q_proj"), cfg.q_out(), hidden)?,
+                cfg.num_attention_heads,
+            )?,
+            rope_rows(
+                weight(attn.pp("k_proj"), cfg.kv_out(), hidden)?,
+                cfg.num_key_value_heads,
+            )?,
             weight(attn.pp("v_proj"), cfg.kv_out(), hidden)?,
         ],
         0,
@@ -481,13 +570,17 @@ fn load_dense_layer(cfg: &Maya1LmConfig, vb: &VarBuilder) -> Result<Maya1Layer> 
         0,
     )?;
     Ok(Maya1Layer {
-        input_norm: candle_nn::rms_norm(hidden, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
+        input_norm: layer_norm(
+            vb.pp("input_layernorm").get(hidden, "weight")?,
+            cfg.rms_norm_eps,
+            fused,
+        )?,
         qkv: Projection::dense(qkv)?,
         o_proj: Projection::dense(weight(attn.pp("o_proj"), hidden, cfg.q_out())?)?,
-        post_norm: candle_nn::rms_norm(
-            hidden,
+        post_norm: layer_norm(
+            vb.pp("post_attention_layernorm").get(hidden, "weight")?,
             cfg.rms_norm_eps,
-            vb.pp("post_attention_layernorm"),
+            fused,
         )?,
         gate_up: Projection::dense(gate_up)?,
         down: Projection::dense(weight(mlp.pp("down_proj"), hidden, cfg.intermediate_size)?)?,
@@ -503,6 +596,7 @@ impl Maya1Layer {
         sin: &Tensor,
         cfg: &Maya1LmConfig,
         kv_dtype: DType,
+        fused: bool,
         layer: usize,
         steps: &mut [PreparedPhysicalMixedStep],
         caches: &[Vec<&PhysicalPagedKvCache>],
@@ -521,8 +615,13 @@ impl Maya1Layer {
             .narrow(1, q_out + kv_out, kv_out)?
             .reshape((tokens, cfg.num_key_value_heads, head_dim))?
             .contiguous()?;
-        let q = rotate_half_split(&q, cos, sin)?.to_dtype(kv_dtype)?;
-        let k = rotate_half_split(&k, cos, sin)?.to_dtype(kv_dtype)?;
+        let rotate = if fused {
+            rotate_adjacent_pairs
+        } else {
+            rotate_half_split
+        };
+        let q = rotate(&q, cos, sin)?.to_dtype(kv_dtype)?;
+        let k = rotate(&k, cos, sin)?.to_dtype(kv_dtype)?;
         let v = v.to_dtype(kv_dtype)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut outputs = Vec::with_capacity(steps.len());
@@ -551,11 +650,39 @@ impl Maya1Layer {
             .forward(&attn.to_dtype(x.dtype())?.reshape((tokens, q_out))?)?;
         let x = x.add(&attn)?;
         let gate_up = self.gate_up.forward(&self.post_norm.forward(&x)?)?;
-        let gate = gate_up.narrow(1, 0, cfg.intermediate_size)?;
-        let up = gate_up.narrow(1, cfg.intermediate_size, cfg.intermediate_size)?;
-        let mlp = self.down.forward(&candle_nn::ops::silu(&gate)?.mul(&up)?)?;
+        let gated = if fused && x.device().is_cuda() {
+            crate::kernels::swiglu::swiglu(&gate_up, x.dtype())?
+        } else {
+            let gate = gate_up.narrow(1, 0, cfg.intermediate_size)?;
+            let up = gate_up.narrow(1, cfg.intermediate_size, cfg.intermediate_size)?;
+            candle_nn::ops::silu(&gate)?.mul(&up)?
+        };
+        let mlp = self.down.forward(&gated)?;
         Ok(x.add(&mlp)?)
     }
+}
+
+/// The rotation of `x` [tokens, heads, dim] in adjacent pairs `(2i, 2i + 1)`
+/// by per-token F32 `cos`/`sin` [tokens, dim / 2]: one launch where the
+/// device has the kernel, else the eager chain in `x`'s dtype.
+fn rotate_adjacent_pairs(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    let (tokens, heads, dim) = x.dims3()?;
+    if x.device().is_cuda() && crate::kernels::cuda::rope_pairs::serves(x.device(), x.dtype()) {
+        return Ok(crate::kernels::cuda::rope_pairs::rotate(
+            &x.reshape((1, tokens, heads, dim))?,
+            cos,
+            sin,
+        )?
+        .reshape((tokens, heads, dim))?);
+    }
+    let pairs = x.reshape((tokens, heads, dim / 2, 2))?;
+    let x1 = pairs.narrow(3, 0, 1)?.squeeze(3)?;
+    let x2 = pairs.narrow(3, 1, 1)?.squeeze(3)?;
+    let cos = cos.to_dtype(x.dtype())?.unsqueeze(1)?;
+    let sin = sin.to_dtype(x.dtype())?.unsqueeze(1)?;
+    let first = x1.broadcast_mul(&cos)?.sub(&x2.broadcast_mul(&sin)?)?;
+    let second = x1.broadcast_mul(&sin)?.add(&x2.broadcast_mul(&cos)?)?;
+    Ok(Tensor::stack(&[first, second], 3)?.reshape((tokens, heads, dim))?)
 }
 
 /// Llama's half-split rotation of `x` [tokens, heads, dim] by per-token
@@ -922,6 +1049,44 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(cache_a.context_len(), full_a.len());
+    }
+
+    /// The fused form (q and k rows in adjacent-pair order, rotated in
+    /// pairs) is the same model as the half-split form: a prompt and decode
+    /// steps match the dense reference.
+    #[test]
+    fn adjacent_pair_rope_is_the_same_model() {
+        let cfg = tiny_config();
+        let weights = tiny_weights(&cfg);
+        let vb = VarBuilder::from_tensors(weights.clone(), DType::F32, &Device::Cpu);
+        let trunk = Maya1Trunk::load_with(cfg.clone(), vb, 64, true).unwrap();
+        let mut cache = PhysicalPagedKvCache::scratch_for_probe(
+            &Device::Cpu,
+            DType::F32,
+            cfg.num_hidden_layers,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            64,
+        )
+        .unwrap();
+        let prompt = [128_259u32, 128_000, 40, 7_000, 52_011, 128_009, 128_260];
+        let codes = [128_266u32, 132_400, 136_500];
+        let all = prompt.iter().chain(&codes).copied().collect::<Vec<_>>();
+        let reference = dense_reference(&cfg, &weights, &all);
+        let mut position = prompt.len() - 1;
+        for tokens in [&prompt[..], &codes[..1], &codes[1..2], &codes[2..]] {
+            let logits = trunk
+                .forward(&mut [Maya1ForwardRow {
+                    tokens,
+                    cache: &mut cache,
+                }])
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap();
+            let diff = max_diff(&logits[0], &reference[position]);
+            assert!(diff < 1e-4, "position {position}: {diff}");
+            position += 1;
+        }
     }
 
     /// BF16 K/V under F32 activations (the Q8_0 trunk on CUDA): the logits

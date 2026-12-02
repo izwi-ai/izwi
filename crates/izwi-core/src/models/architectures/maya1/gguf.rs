@@ -12,12 +12,12 @@ use std::path::Path;
 
 use candle_core::quantized::QMatMul;
 use candle_core::{DType, Device};
-use candle_nn::RmsNorm;
 
 use super::config::{Maya1LmConfig, HEAD_FIRST_TOKEN, HEAD_ROWS};
-use super::trunk::{Maya1Layer, Maya1Trunk, Projection, TokenTable};
+use super::trunk::{fused_layer_ops, layer_norm, Maya1Layer, Maya1Trunk, Projection, TokenTable};
 use crate::backends::BackendKind;
 use crate::error::{Error, Result};
+use crate::kernels::residual_norm::DeviceRmsNorm;
 use crate::models::shared::rope::{rope_frequencies, RopeScaling};
 use crate::models::shared::weights::gguf::GgufLoader;
 use crate::models::shared::weights::gguf_projection::{
@@ -36,6 +36,18 @@ pub(crate) fn load_gguf_trunk(
     device: &Device,
     max_positions: usize,
 ) -> Result<Maya1Trunk> {
+    load_gguf_trunk_with(path, cfg, device, max_positions, fused_layer_ops(device))
+}
+
+/// [`load_gguf_trunk`] with the fused layer ops (and their q/k row order) on
+/// or off.
+pub(crate) fn load_gguf_trunk_with(
+    path: &Path,
+    cfg: Maya1LmConfig,
+    device: &Device,
+    max_positions: usize,
+    fused: bool,
+) -> Result<Maya1Trunk> {
     if !path.is_file() {
         return Err(Error::ModelLoadError(format!(
             "Maya1 GGUF weights {} are missing",
@@ -53,11 +65,11 @@ pub(crate) fn load_gguf_trunk(
         device,
     )?)?;
     let eps = cfg.rms_norm_eps;
-    let norm = |name: &str| -> Result<RmsNorm> {
-        Ok(RmsNorm::new(
-            gguf.load_tensor(name, DType::F32, device)?,
-            eps,
-        ))
+    // The GGUF stores each head's q and k rows in adjacent-pair RoPE order,
+    // which the fused rotation takes as it is.
+    let rope_heads = |heads: usize| (!fused).then_some(heads);
+    let norm = |name: &str| -> Result<DeviceRmsNorm> {
+        layer_norm(gguf.load_tensor(name, DType::F32, device)?, eps, fused)
     };
     let layers = (0..cfg.num_hidden_layers)
         .map(|layer| -> Result<Maya1Layer> {
@@ -81,11 +93,11 @@ pub(crate) fn load_gguf_trunk(
                     &[
                         QuantizedPart {
                             name: &q,
-                            rope_heads: Some(cfg.num_attention_heads),
+                            rope_heads: rope_heads(cfg.num_attention_heads),
                         },
                         QuantizedPart {
                             name: &k,
-                            rope_heads: Some(cfg.num_key_value_heads),
+                            rope_heads: rope_heads(cfg.num_key_value_heads),
                         },
                         QuantizedPart {
                             name: &v,
@@ -124,6 +136,7 @@ pub(crate) fn load_gguf_trunk(
         layers,
         output_norm,
         max_positions,
+        fused,
     )?;
     Ok(if device.is_cuda() && gguf_bf16_kv_enabled() {
         trunk.with_kv_dtype(DType::BF16)
@@ -372,6 +385,9 @@ mod tests {
         let held = write_tiny_gguf(&cfg, &path);
         let trunk = load_gguf_trunk(&path, cfg.clone(), &Device::Cpu, 64).unwrap();
         assert_eq!(trunk.dtype(), DType::F32);
+        // The same file with q and k left in the adjacent-pair order it
+        // stores, rotated in pairs: the same model.
+        let paired = load_gguf_trunk_with(&path, cfg.clone(), &Device::Cpu, 64, true).unwrap();
 
         let tokens = [
             128_259u32, 128_000, 40, 7_000, 52_011, 128_009, 128_260, 128_261, 128_257, 128_266,
@@ -401,6 +417,25 @@ mod tests {
         let scale = expected.iter().fold(0f32, |worst, v| worst.max(v.abs()));
         let diff = max_diff(&logits[0], expected);
         assert!(diff < 0.02 * scale, "{diff} against logits up to {scale}");
+        let mut paired_cache = PhysicalPagedKvCache::scratch_for_probe(
+            &Device::Cpu,
+            DType::F32,
+            cfg.num_hidden_layers,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            64,
+        )
+        .unwrap();
+        let paired_logits = paired
+            .forward(&mut [Maya1ForwardRow {
+                tokens: &tokens,
+                cache: &mut paired_cache,
+            }])
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        let paired_diff = max_diff(&paired_logits[0], expected);
+        assert!(paired_diff < 0.02 * scale, "paired RoPE: {paired_diff}");
 
         // Q and K left interleaved would be a different model: the loader's
         // reorder is what the agreement rests on.

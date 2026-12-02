@@ -1609,6 +1609,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Kill switch: false reads each Maya1 row's whole head logits (~115 KB) back every step and samples on the host, instead of its top candidates under the repetition penalty and bans computed on the device (CUDA).",
     ),
     CoreEnvVar::new(
+        "IZWI_MAYA1_FUSED_LAYER_OPS",
+        Flag,
+        "true",
+        Once,
+        "Kill switch: false runs each Maya1 layer's RMSNorms, SwiGLU and RoPE on CUDA as Candle's chains of element-wise kernels (about 900 of a token's 1,134 launches on an H100) instead of one launch each. The fused RoPE rotates adjacent pairs, so the trunk then holds each head's q and k rows in that order (the same model; the Q8_0 file already stores them so). Seeded CUDA output differs in rounding between the two.",
+    ),
+    CoreEnvVar::new(
         "IZWI_MAYA1_GGUF_BF16_KV",
         Flag,
         "true",
