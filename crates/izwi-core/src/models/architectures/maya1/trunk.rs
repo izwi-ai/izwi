@@ -24,7 +24,6 @@ use crate::models::shared::attention::mixed::{
 };
 use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use crate::models::shared::rope::rope_frequencies;
-use crate::models::shared::row_groups::{metal_shared_row_group, padded_row_groups};
 
 /// A projection `[out, in]`: dense in the model dtype, or quantized.
 pub(crate) enum Projection {
@@ -73,11 +72,6 @@ impl Projection {
         if x.device().is_cuda() {
             let padded = x.pad_with_zeros(0, 0, MAX_DECODE_GROUP - rows)?;
             return Ok(self.matmul(&padded)?.narrow(0, 0, rows)?);
-        }
-        if x.device().is_metal() {
-            if let Some(group) = metal_shared_row_group() {
-                return padded_row_groups(x, group, |rows| self.matmul(rows));
-            }
         }
         match self {
             Self::Quantized(weight) => {

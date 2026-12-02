@@ -1756,13 +1756,6 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Allows Metal SDPA for masked attention when the mask shape is supported.",
     ),
     CoreEnvVar::new(
-        "IZWI_METAL_SHARED_ROW_GROUP",
-        Int,
-        "unset (one product per decode row)",
-        Once,
-        "Opt-in for Metal servers running several Maya1 or Maya 2 requests at once: 2 to 32 pads every decode projection to that many rows (spare rows zero) so concurrent requests share one product, instead of one single-row product per request. A lone request then pays for the padded product (about 2.4 single rows on an M1 Pro), so a desktop serving one request at a time should leave it unset. A request sounds the same alone as under load either way; seeded Metal output differs between the two and between row counts.",
-    ),
-    CoreEnvVar::new(
         "IZWI_MING_TTS_AUDIO_BATCH",
         Flag,
         "true",
