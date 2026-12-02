@@ -1157,6 +1157,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Keeps the Parakeet and Nemotron ASR .nemo archives after a load from their extracted checkpoints; by default they are deleted (2.4-2.5 GB each).",
     ),
     CoreEnvVar::new(
+        "IZWI_KOKORO_CPU_DIRECT_CONV",
+        Flag,
+        "true",
+        Once,
+        "Runs Kokoro's stride-1 convolutions and generator upsample layers on CPU as shifted matrix products with no im2col; false keeps Candle's convolutions.",
+    ),
+    CoreEnvVar::new(
         "IZWI_KOKORO_CPU_PREDECODER",
         Flag,
         "true",
@@ -1181,11 +1188,32 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     )
     .aliases(&[("serial", false), ("sequential", false)]),
     CoreEnvVar::new(
+        "IZWI_KOKORO_CUDA_ADAIN",
+        Flag,
+        "true",
+        Once,
+        "Runs Kokoro's AdaIN and AdaIN+Snake on CUDA as one kernel launch per call, masked to each row's length in a padded batch; false composes them from tensor ops.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_KOKORO_CUDA_CONV_TILING",
+        Flag,
+        "false",
+        Once,
+        "Bounds each Kokoro CUDA convolution's working set by output-time tiles. By default a cuDNN build runs a stride-1 convolution as one cuDNN call with the implicit-precomputed-GEMM algorithm (builds without cuDNN always tile).",
+    ),
+    CoreEnvVar::new(
         "IZWI_KOKORO_DEVICE_ISTFT",
         Flag,
         "true on CUDA, false on CPU and Metal",
         Once,
         "Runs the Kokoro generator's inverse STFT on the device (one transposed convolution and one waveform readback per batch); false reads the magnitude and phase back and runs the host FFT.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_KOKORO_HOST_LSTM",
+        Flag,
+        "true",
+        Once,
+        "Runs the recurrence of Kokoro's small bidirectional LSTMs on the host (the input projection stays one device matmul); false steps them as device tensor ops.",
     ),
     CoreEnvVar::new(
         "IZWI_KOKORO_METAL_HARMONIC_OVERLAP",
@@ -1195,6 +1223,20 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Overlaps Kokoro harmonic-source generation with decoder blocks on Metal; off/serial disables the overlap.",
     )
     .aliases(&[("serial", false), ("sequential", false)]),
+    CoreEnvVar::new(
+        "IZWI_KOKORO_METAL_TILE_CONV",
+        Flag,
+        "true",
+        Once,
+        "Runs Kokoro's stride-1 convolutions and generator upsample layers on Metal as tiled compute kernels with no im2col; false keeps Candle's convolution and the earlier per-sample upsample kernel.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_KOKORO_PADDED_BATCH",
+        Flag,
+        "true on CUDA, false on CPU and Metal",
+        Once,
+        "Lets Kokoro rows of different token and frame counts share one launch, padded to the longest and masked so each row equals its solo run; false batches only rows of identical shape.",
+    ),
     CoreEnvVar::new(
         "IZWI_KOKORO_PROFILE",
         Flag,

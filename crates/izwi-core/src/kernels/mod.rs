@@ -9,6 +9,8 @@
 //! - Fallback to Candle operations for unsupported backends and kernels
 
 pub mod buffer_pool;
+pub mod adain1d;
+pub mod conv1d_direct;
 pub mod conv_tiling;
 pub mod counter_noise;
 pub mod cpu_q8;
@@ -25,6 +27,8 @@ pub mod metal;
 pub(crate) mod metal_encoder;
 pub mod metal_fp8;
 pub mod metal_fp8_gemm;
+#[cfg(feature = "metal")]
+pub mod metal_conv1d;
 #[cfg(feature = "metal")]
 pub(crate) mod metal_dense_mv;
 #[cfg(feature = "metal")]

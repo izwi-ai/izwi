@@ -117,6 +117,9 @@ impl RuntimeService {
             .or(request.config.options.voice);
         let language = request.language;
         let speed = request.config.options.speed;
+        // A request seed seeds each chunk's decoder noise, offset by the
+        // chunk's position, as on the engine route: a seeded stream repeats.
+        let seed = request.config.options.speech.seed;
         let model_for_plan = model.clone();
         let speaker_for_plan = speaker.clone();
         let language_for_plan = language.clone();
@@ -184,6 +187,7 @@ impl RuntimeService {
                             speaker_for_task.as_deref(),
                             language_for_task.as_deref(),
                             speed,
+                            seed.map(|seed| seed.wrapping_add(sequence as u64)),
                             chunk_sample_limit,
                         )?;
                         Ok((residency_lease, synthesis))
@@ -244,9 +248,11 @@ fn synthesize_planned_kokoro(
     speaker: Option<&str>,
     language: Option<&str>,
     speed: f32,
+    rng_seed: Option<u64>,
     max_samples: usize,
 ) -> Result<KokoroSynthesisResult> {
-    let prepared = model.prepare_planned(chunk, speaker, language, speed)?;
+    let mut prepared = model.prepare_planned(chunk, speaker, language, speed)?;
+    prepared.rng_seed = rng_seed;
     let result = model
         .generate_prepared_batch(&[prepared])?
         .pop()
@@ -674,7 +680,7 @@ mod tests {
             let policy = KokoroChunkPolicy::streaming(KOKORO_STREAM_TARGET_CHARS);
             for chunk in model.plan(text, voice, None, policy).unwrap() {
                 let samples =
-                    synthesize_planned_kokoro(&model, &chunk, voice, None, 1.0, usize::MAX)
+                    synthesize_planned_kokoro(&model, &chunk, voice, None, 1.0, None, usize::MAX)
                         .unwrap()
                         .samples
                         .len();

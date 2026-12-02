@@ -3702,6 +3702,12 @@ pub(crate) fn cuda_ptx_swiglu() -> &'static str {
     cuda_ptx::SWIGLU
 }
 
+/// The PTX of `kernels/cuda/adain1d.cu` (`kernels::adain1d`).
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_ptx_adain1d() -> &'static str {
+    cuda_ptx::ADAIN1D
+}
+
 /// The PTX of `kernels/cuda/depthwise_conv.cu` (`kernels::depthwise_conv`).
 #[cfg(feature = "cuda")]
 pub(crate) fn cuda_ptx_depthwise_conv() -> &'static str {

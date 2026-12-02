@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/kernels/cuda/race_sampler.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/swiglu.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/depthwise_conv.cu");
+    println!("cargo:rerun-if-changed=src/kernels/cuda/adain1d.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/penalized_topk.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/counter_noise.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/relpos_attention.cu");
@@ -74,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "src/kernels/cuda/race_sampler.cu",
             "src/kernels/cuda/swiglu.cu",
             "src/kernels/cuda/depthwise_conv.cu",
+            "src/kernels/cuda/adain1d.cu",
             "src/kernels/cuda/penalized_topk.cu",
             "src/kernels/cuda/counter_noise.cu",
             "src/kernels/cuda/relpos_attention.cu",

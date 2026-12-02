@@ -657,6 +657,20 @@ and per-model fields; `--tts-extra` adds fields for a model it does not know.
 The bearer token is `--api-key` or `$IZWI_BENCH_API_KEY`. It is
 standard-library Python; its tests run in the hygiene lane.
 
+## TTS latency by text length
+
+`run-tts-length-matrix.py` measures one request at a time for four English
+texts (about 3, 11, 23 and 44 s of speech), buffered and streamed: wall time,
+time to the first 100 ms of audio, and seconds of audio per second. Each point
+is the median of five requests after a warm-up. `compare` prints two runs side
+by side, which is how a kernel change is checked on each backend.
+
+```bash
+python3 scripts/bench/run-tts-length-matrix.py --base http://127.0.0.1:8080 \
+    --model Kokoro-82M --voice af_heart --out target/kokoro-new.json
+python3 scripts/bench/run-tts-length-matrix.py compare target/kokoro-old.json target/kokoro-new.json
+```
+
 ## Telephony audio accuracy
 
 `run-telephony-accuracy.py` measures what telephone audio costs a

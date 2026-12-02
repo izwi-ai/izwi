@@ -28,14 +28,17 @@ use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
 use crate::error::{Error, Result};
-use crate::kernels::conv_tiling::conv1d_bounded;
+use crate::kernels::conv1d_direct::DirectConvTranspose1d;
+#[cfg(feature = "metal")]
+use crate::kernels::metal_conv1d::MetalConvTranspose1d;
 #[cfg(feature = "metal")]
 use crate::kernels::metal_encoder::IzwiMetalCommandEncoderExt;
 
 use super::config::{KokoroConfig, KokoroIstftNetConfig};
 use super::prosody::{
-    load_plain_conv1d, load_weight_norm_conv1d, load_weight_norm_conv1d_no_bias,
-    load_weight_norm_conv_transpose1d, AdaIN1d, AdainResBlk1d,
+    kokoro_cpu_direct_conv_enabled, load_plain_conv1d, load_weight_norm_conv1d,
+    load_weight_norm_conv1d_no_bias, load_weight_norm_conv_transpose1d, masked, AdaIN1d,
+    AdainResBlk1d, KokoroConv1d, RowMask,
 };
 use super::{
     KOKORO_ACTIVATION_DTYPE_BYTES, KOKORO_DECODER_TIME_EXPANSION,
@@ -260,6 +263,36 @@ impl KokoroDecoder {
         self.forward_with_seed(asr, f0_curve, n_curve, style, None)
     }
 
+    /// Replaces the sine source's noise with `noise` (`[T, 9]` normals) and
+    /// zeroes its initial phase (upstream parity test).
+    #[cfg(test)]
+    pub(crate) fn inject_source_noise(&mut self, noise: Vec<f32>) {
+        self.generator.injected_noise = Some(Arc::new(noise));
+    }
+
+    /// The sine source for one row's F0 curve (upstream parity test).
+    #[cfg(test)]
+    pub(crate) fn harmonic_source_for_test(&self, f0_curve: &[f32]) -> Vec<f32> {
+        let generator = &self.generator;
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
+        synth_harmonic_source_kokoro(
+            &repeat_nearest(f0_curve, generator.total_scale),
+            generator.harmonic_num,
+            generator.total_scale,
+            generator.sine_amp,
+            generator.noise_std,
+            generator.voiced_threshold,
+            &generator.source_linear_w,
+            generator.source_linear_b,
+            KokoroConfig::TARGET_SAMPLE_RATE as f32,
+            generator
+                .injected_noise
+                .as_ref()
+                .map(|noise| noise.as_slice()),
+            &mut rng,
+        )
+    }
+
     pub(crate) fn forward_with_seed(
         &self,
         asr: &Tensor,      // [B, 512, T]
@@ -268,7 +301,7 @@ impl KokoroDecoder {
         style: &Tensor,    // [B, 128]
         rng_seed: Option<u64>,
     ) -> Result<Vec<f32>> {
-        let mut rows = self.forward_batch(asr, f0_curve, n_curve, style, &[rng_seed])?;
+        let mut rows = self.forward_batch(asr, f0_curve, n_curve, style, &[rng_seed], None)?;
         rows.pop().ok_or_else(|| {
             Error::InferenceError("Kokoro decoder returned an empty scalar batch".to_string())
         })
@@ -281,8 +314,19 @@ impl KokoroDecoder {
         n_curve: &Tensor,  // [B, 2T]
         style: &Tensor,    // [B, 128]
         rng_seeds: &[Option<u64>],
+        frames: Option<&[usize]>,
     ) -> Result<Vec<Vec<f32>>> {
-        let (batch, _, _) = asr.dims3().map_err(Error::from)?;
+        let (batch, _, asr_frames) = asr.dims3().map_err(Error::from)?;
+        // Rows of different frame counts (`frames`) share the batch, each
+        // masked to its own length at every rate.
+        let frame_mask = match frames {
+            Some(frames) => RowMask::new(frames, asr_frames, asr.device())?,
+            None => None,
+        };
+        let curve_lengths = frame_mask
+            .as_ref()
+            .map(|mask| mask.lengths().iter().map(|&f| f * 2).collect::<Vec<_>>());
+        let curve_lengths = curve_lengths.as_deref();
         if batch == 0 || rng_seeds.len() != batch {
             return Err(Error::InvalidInput(format!(
                 "Kokoro decoder batch has {batch} rows but {} RNG seeds",
@@ -298,21 +342,31 @@ impl KokoroDecoder {
                 let generator = &self.generator;
                 Some(scope.spawn(move || {
                     generator
-                        .harmonic_features_batch(f0_curve, f0_curve.device(), rng_seeds)
+                        .harmonic_features_batch(
+                            f0_curve,
+                            f0_curve.device(),
+                            rng_seeds,
+                            curve_lengths,
+                        )
                         .map_err(|e| e.to_string())
                 }))
             } else {
                 None
             };
 
-            let f0 = self
-                .f0_conv
-                .forward(&f0_curve.unsqueeze(1).map_err(Error::from)?)
-                .map_err(Error::from)?;
-            let n = self
-                .n_conv
-                .forward(&n_curve.unsqueeze(1).map_err(Error::from)?)
-                .map_err(Error::from)?;
+            // Each conv's bias fills a short row's padding: zero it again.
+            let f0 = masked(
+                self.f0_conv
+                    .forward(&f0_curve.unsqueeze(1).map_err(Error::from)?)
+                    .map_err(Error::from)?,
+                frame_mask.as_ref(),
+            )?;
+            let n = masked(
+                self.n_conv
+                    .forward(&n_curve.unsqueeze(1).map_err(Error::from)?)
+                    .map_err(Error::from)?,
+                frame_mask.as_ref(),
+            )?;
             if profile {
                 log_kokoro_profile("decoder.f0n_conv", t0.elapsed());
             }
@@ -333,8 +387,11 @@ impl KokoroDecoder {
 
             let t1 = Instant::now();
             let x = Tensor::cat(&[asr.clone(), f0.clone(), n.clone()], 1).map_err(Error::from)?;
-            let mut x = self.encode.forward(&x, style)?;
-            let asr_res = self.asr_res.forward(asr).map_err(Error::from)?;
+            let (mut x, mut x_mask) = self.encode.forward_masked(&x, style, frame_mask.as_ref())?;
+            let asr_res = masked(
+                self.asr_res.forward(asr).map_err(Error::from)?,
+                frame_mask.as_ref(),
+            )?;
 
             let mut still_concat_res = true;
             for block in &self.decode {
@@ -342,7 +399,7 @@ impl KokoroDecoder {
                     x = Tensor::cat(&[x, asr_res.clone(), f0.clone(), n.clone()], 1)
                         .map_err(Error::from)?;
                 }
-                x = block.forward(&x, style)?;
+                (x, x_mask) = block.forward_masked(&x, style, x_mask.as_ref())?;
                 let (_b, _c, t) = x.dims3().map_err(Error::from)?;
                 let (_, _, asr_t) = asr_res.dims3().map_err(Error::from)?;
                 if t > asr_t {
@@ -368,10 +425,17 @@ impl KokoroDecoder {
                 if let Some(t) = t_join {
                     log_kokoro_profile("decoder.harmonic_overlap_join", t.elapsed());
                 }
-                self.generator.forward_with_harmonic(&x, style, &har)?
-            } else {
                 self.generator
-                    .forward_batch(&x, style, f0_curve, rng_seeds)?
+                    .forward_with_harmonic(&x, style, &har, x_mask.as_ref())?
+            } else {
+                self.generator.forward_batch(
+                    &x,
+                    style,
+                    f0_curve,
+                    rng_seeds,
+                    curve_lengths,
+                    x_mask.as_ref(),
+                )?
             };
             if profile {
                 log_kokoro_profile("decoder.generator_total", t2.elapsed());
@@ -392,11 +456,14 @@ struct KokoroIstftGenerator {
     sine_amp: f32,
     noise_std: f32,
     voiced_threshold: f32,
-    ups: Vec<ConvTranspose1d>,
+    /// The upstream parity test's sine-source noise (`[T, 9]` normals,
+    /// with a zero initial phase), in place of the seeded draws.
+    injected_noise: Option<Arc<Vec<f32>>>,
+    ups: Vec<KokoroUpsample>,
     resblocks: Vec<AdaInResBlock1>,
-    noise_convs: Vec<Conv1d>,
+    noise_convs: Vec<KokoroConv1d>,
     noise_res: Vec<AdaInResBlock1>,
-    conv_post: Conv1d,
+    conv_post: KokoroConv1d,
     source_linear_w: [f32; 9],
     source_linear_b: f32,
     stft: KokoroStft,
@@ -436,7 +503,7 @@ impl KokoroIstftGenerator {
                     groups: 1,
                 },
             )?;
-            ups.push(ct);
+            ups.push(KokoroUpsample::new(ct)?);
         }
 
         let mut resblocks = Vec::with_capacity(num_upsamples * num_kernels);
@@ -468,7 +535,7 @@ impl KokoroIstftGenerator {
                     .copied()
                     .product::<usize>();
                 let padding = stride_f0.div_ceil(2);
-                noise_convs.push(load_plain_conv1d(
+                noise_convs.push(KokoroConv1d::new(load_plain_conv1d(
                     vb.pp(format!("noise_convs.{i}")),
                     Conv1dConfig {
                         padding,
@@ -477,7 +544,7 @@ impl KokoroIstftGenerator {
                         groups: 1,
                         cudnn_fwd_algo: None,
                     },
-                )?);
+                )?)?);
                 noise_res.push(AdaInResBlock1::load(
                     c_cur,
                     7,
@@ -486,10 +553,10 @@ impl KokoroIstftGenerator {
                     vb.pp(format!("noise_res.{i}")),
                 )?);
             } else {
-                noise_convs.push(load_plain_conv1d(
+                noise_convs.push(KokoroConv1d::new(load_plain_conv1d(
                     vb.pp(format!("noise_convs.{i}")),
                     Conv1dConfig::default(),
-                )?);
+                )?)?);
                 noise_res.push(AdaInResBlock1::load(
                     c_cur,
                     11,
@@ -500,7 +567,7 @@ impl KokoroIstftGenerator {
             }
         }
 
-        let conv_post = load_weight_norm_conv1d(
+        let conv_post = KokoroConv1d::new(load_weight_norm_conv1d(
             vb.pp("conv_post"),
             Conv1dConfig {
                 padding: 3,
@@ -509,7 +576,7 @@ impl KokoroIstftGenerator {
                 groups: 1,
                 cudnn_fwd_algo: None,
             },
-        )?;
+        )?)?;
 
         let source_linear_w_t = vb
             .pp("m_source.l_linear")
@@ -545,6 +612,7 @@ impl KokoroIstftGenerator {
             sine_amp: 0.1,
             noise_std: 0.003,
             voiced_threshold: 10.0,
+            injected_noise: None,
             ups,
             resblocks,
             noise_convs,
@@ -563,7 +631,7 @@ impl KokoroIstftGenerator {
         f0_curve: &Tensor,
         rng_seed: Option<u64>,
     ) -> Result<Vec<f32>> {
-        let mut rows = self.forward_batch(x, style, f0_curve, &[rng_seed])?;
+        let mut rows = self.forward_batch(x, style, f0_curve, &[rng_seed], None, None)?;
         rows.pop().ok_or_else(|| {
             Error::InferenceError("Kokoro generator returned an empty scalar batch".to_string())
         })
@@ -575,25 +643,109 @@ impl KokoroIstftGenerator {
         style: &Tensor,
         f0_curve: &Tensor,
         rng_seeds: &[Option<u64>],
+        curve_lengths: Option<&[usize]>,
+        mask: Option<&RowMask>,
     ) -> Result<Vec<Vec<f32>>> {
         let profile = kokoro_profile_enabled();
         let t0 = Instant::now();
-        let har = self.harmonic_features_batch(f0_curve, x.device(), rng_seeds)?; // [B, n_fft+2, T_har]
+        let har = self.harmonic_features_batch(f0_curve, x.device(), rng_seeds, curve_lengths)?; // [B, n_fft+2, T_har]
         if profile {
             log_kokoro_profile("generator.harmonic_features", t0.elapsed());
         }
-        let out = self.forward_with_harmonic(x, style, &har)?;
+        let out = self.forward_with_harmonic(x, style, &har, mask)?;
         if profile {
             log_kokoro_profile("generator.total", t0.elapsed());
         }
         Ok(out)
     }
 
+    /// `mask` holds each row's valid steps of `x` (twice its frame count)
+    /// when the batch is padded.
     fn forward_with_harmonic(
         &self,
         x: &Tensor,
         style: &Tensor,
         har: &Tensor,
+        mask: Option<&RowMask>,
+    ) -> Result<Vec<Vec<f32>>> {
+        // Stage `i` runs at the input rate times its upsample rates; the
+        // last stage's reflection pad adds one step.
+        let mut stage_masks = Vec::with_capacity(self.num_upsamples);
+        let mut scale = 1usize;
+        for i in 0..self.num_upsamples {
+            scale *= self.cfg.upsample_rates[i];
+            let extra = usize::from(i + 1 == self.num_upsamples);
+            stage_masks.push(match mask {
+                Some(mask) => Some(mask.rescaled(scale, extra)?),
+                None => None,
+            });
+        }
+        let stage_masks = &stage_masks;
+        if x.device().is_cpu() && kokoro_cpu_stage_branches_parallel_enabled() {
+            // Every stage's noise branch reads only the harmonic features and
+            // the style, so on the CPU all of them start now, on their own
+            // threads, and each stage joins its own after its upsample.
+            return thread::scope(|scope| {
+                let mut sources = (0..self.num_upsamples)
+                    .map(|i| {
+                        scope.spawn(move || {
+                            self.source_branch(i, har, style, stage_masks[i].as_ref())
+                                .map_err(|e| e.to_string())
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                self.forward_stages(x, style, stage_masks, &mut |i, x| {
+                    let profile = kokoro_profile_enabled();
+                    let t0 = if profile { Some(Instant::now()) } else { None };
+                    let x_up = self.ups[i].forward(x)?;
+                    if let Some(t) = t0 {
+                        log_kokoro_profile(
+                            &format!("generator.stage.{i}.branch.upsample"),
+                            t.elapsed(),
+                        );
+                    }
+                    let t1 = if profile { Some(Instant::now()) } else { None };
+                    let x_source = match sources.next().map(|handle| handle.join()) {
+                        Some(Ok(Ok(source))) => source,
+                        Some(Ok(Err(message))) => return Err(Error::InferenceError(message)),
+                        _ => {
+                            return Err(Error::InferenceError(
+                                "Kokoro generator source branch worker thread panicked".to_string(),
+                            ))
+                        }
+                    };
+                    if let Some(t) = t1 {
+                        log_kokoro_profile(
+                            &format!("generator.stage.{i}.branch.source_wait"),
+                            t.elapsed(),
+                        );
+                    }
+                    Ok((x_up, x_source))
+                })
+            });
+        }
+        self.forward_stages(x, style, stage_masks, &mut |i, x| {
+            let x_source = self.source_branch(i, har, style, stage_masks[i].as_ref())?;
+            let profile = kokoro_profile_enabled();
+            let t0 = if profile { Some(Instant::now()) } else { None };
+            let x_up = self.ups[i].forward(x)?;
+            if let Some(t) = t0 {
+                sync_kokoro_profile_tensor(&x_up);
+                log_kokoro_profile(&format!("generator.stage.{i}.branch.upsample"), t.elapsed());
+            }
+            Ok((x_up, x_source))
+        })
+    }
+
+    /// The upsample stages, `conv_post` and the inverse STFT. `branches`
+    /// gives stage `i` its upsampled input and its noise-branch features.
+    fn forward_stages(
+        &self,
+        x: &Tensor,
+        style: &Tensor,
+        stage_masks: &[Option<RowMask>],
+        branches: &mut dyn FnMut(usize, &Tensor) -> Result<(Tensor, Tensor)>,
     ) -> Result<Vec<Vec<f32>>> {
         let profile = kokoro_profile_enabled();
         let t1 = Instant::now();
@@ -607,7 +759,7 @@ impl KokoroIstftGenerator {
                 log_kokoro_profile(&format!("generator.stage.{i}.leaky_relu"), t.elapsed());
             }
             let t_stage_branches = if profile { Some(Instant::now()) } else { None };
-            let (x_up, x_source) = self.run_stage_branches(i, &x, har, style)?;
+            let (x_up, x_source) = branches(i, &x)?;
             if let Some(t) = t_stage_branches {
                 sync_kokoro_profile_tensor(&x_up);
                 sync_kokoro_profile_tensor(&x_source);
@@ -627,7 +779,7 @@ impl KokoroIstftGenerator {
 
             let base = i * self.num_kernels;
             let t_stage_resblocks = if profile { Some(Instant::now()) } else { None };
-            let xs = self.run_stage_resblocks(base, &x, style)?;
+            let xs = self.run_stage_resblocks(base, &x, style, stage_masks[i].as_ref())?;
             if let Some(t) = t_stage_resblocks {
                 sync_kokoro_profile_tensor(&xs);
                 log_kokoro_profile(&format!("generator.stage.{i}.resblocks"), t.elapsed());
@@ -648,7 +800,10 @@ impl KokoroIstftGenerator {
 
         let t2 = Instant::now();
         x = ops::leaky_relu(&x, 0.01).map_err(Error::from)?;
-        x = conv1d_bounded(&x, &self.conv_post, KOKORO_IM2COL_TILE_BYTES).map_err(Error::from)?;
+        x = self
+            .conv_post
+            .forward_bounded(&x, KOKORO_IM2COL_TILE_BYTES)
+            .map_err(Error::from)?;
         if profile {
             sync_kokoro_profile_tensor(&x);
         }
@@ -677,10 +832,39 @@ impl KokoroIstftGenerator {
             log_kokoro_profile("generator.conv_post_spec_phase", t2.elapsed());
         }
         let t3 = Instant::now();
-        let audio = if kokoro_device_istft_enabled(spec.device()) {
-            self.stft.inverse_on_device(&spec, &phase)
-        } else {
-            self.stft.inverse(&spec, &phase)
+        let inverse = |spec: &Tensor, phase: &Tensor| {
+            if kokoro_device_istft_enabled(spec.device()) {
+                self.stft.inverse_on_device(spec, phase)
+            } else {
+                self.stft.inverse(spec, phase)
+            }
+        };
+        let audio = match stage_masks.last().and_then(Option::as_ref) {
+            // A padded batch: each row's inverse STFT over its own frames,
+            // so its last samples see the end of a signal, as when alone.
+            Some(mask) => mask
+                .lengths()
+                .iter()
+                .enumerate()
+                .map(|(row, &frames)| {
+                    let rows = inverse(
+                        &spec
+                            .narrow(0, row, 1)
+                            .and_then(|spec| spec.narrow(2, 0, frames))
+                            .and_then(|spec| spec.contiguous())
+                            .map_err(Error::from)?,
+                        &phase
+                            .narrow(0, row, 1)
+                            .and_then(|phase| phase.narrow(2, 0, frames))
+                            .and_then(|phase| phase.contiguous())
+                            .map_err(Error::from)?,
+                    )?;
+                    rows.into_iter().next().ok_or_else(|| {
+                        Error::InferenceError("Kokoro iSTFT returned no row".to_string())
+                    })
+                })
+                .collect::<Result<Vec<_>>>(),
+            None => inverse(&spec, &phase),
         };
         audio.inspect(|_| {
             if profile {
@@ -695,7 +879,7 @@ impl KokoroIstftGenerator {
         device: &candle_core::Device,
         rng_seed: Option<u64>,
     ) -> Result<Tensor> {
-        self.harmonic_features_batch(f0_curve, device, &[rng_seed])
+        self.harmonic_features_batch(f0_curve, device, &[rng_seed], None)
     }
 
     fn harmonic_features_batch(
@@ -703,6 +887,7 @@ impl KokoroIstftGenerator {
         f0_curve: &Tensor,
         device: &candle_core::Device,
         rng_seeds: &[Option<u64>],
+        curve_lengths: Option<&[usize]>,
     ) -> Result<Tensor> {
         let profile = kokoro_profile_enabled();
         let t0 = Instant::now();
@@ -716,7 +901,14 @@ impl KokoroIstftGenerator {
         // Candle does not currently expose an exact device STFT/phase-accumulation
         // primitive on every supported backend. Download the complete cohort once,
         // then upload one stacked harmonic tensor rather than synchronizing per row.
-        let f0_rows = f0_curve.to_vec2::<f32>().map_err(Error::from)?;
+        let mut f0_rows = f0_curve.to_vec2::<f32>().map_err(Error::from)?;
+        // A padded row's source covers its own curve; its features are
+        // zero past it, as the stage convolutions expect.
+        if let Some(lengths) = curve_lengths {
+            for (row, &length) in f0_rows.iter_mut().zip(lengths) {
+                row.truncate(length);
+            }
+        }
         if profile {
             log_kokoro_profile("generator.harmonic.f0_download", t0.elapsed());
         }
@@ -726,24 +918,28 @@ impl KokoroIstftGenerator {
             ));
         }
         let t1 = Instant::now();
-        let mut harmonic_rows = Vec::with_capacity(batch);
-        for (f0, rng_seed) in f0_rows.iter().zip(rng_seeds) {
-            let upsampled_f0 = repeat_nearest(f0, self.total_scale);
-            let seed = rng_seed.unwrap_or_else(rand::random::<u64>);
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            harmonic_rows.push(synth_harmonic_source_kokoro(
-                &upsampled_f0,
-                self.harmonic_num,
-                self.total_scale,
-                self.sine_amp,
-                self.noise_std,
-                self.voiced_threshold,
-                &self.source_linear_w,
-                self.source_linear_b,
-                KokoroConfig::TARGET_SAMPLE_RATE as f32,
-                &mut rng,
-            ));
-        }
+        let harmonic_rows = f0_rows
+            .par_iter()
+            .zip(rng_seeds.par_iter())
+            .map(|(f0, rng_seed)| {
+                let upsampled_f0 = repeat_nearest(f0, self.total_scale);
+                let seed = rng_seed.unwrap_or_else(rand::random::<u64>);
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
+                synth_harmonic_source_kokoro(
+                    &upsampled_f0,
+                    self.harmonic_num,
+                    self.total_scale,
+                    self.sine_amp,
+                    self.noise_std,
+                    self.voiced_threshold,
+                    &self.source_linear_w,
+                    self.source_linear_b,
+                    KokoroConfig::TARGET_SAMPLE_RATE as f32,
+                    self.injected_noise.as_ref().map(|noise| noise.as_slice()),
+                    &mut rng,
+                )
+            })
+            .collect::<Vec<_>>();
         if profile {
             log_kokoro_profile("generator.harmonic.source", t1.elapsed());
         }
@@ -757,19 +953,21 @@ impl KokoroIstftGenerator {
         }
         let n_bins = self.cfg.gen_istft_n_fft / 2 + 1;
         let frames = spectra
-            .first()
+            .iter()
             .map(|(mag, _)| mag.len().checked_div(n_bins).unwrap_or(0))
+            .max()
             .unwrap_or(0);
         let mut har = vec![0.0f32; batch * n_bins * 2 * frames];
         for (batch_index, (mag, phase)) in spectra.iter().enumerate() {
-            if mag.len() != n_bins * frames || phase.len() != n_bins * frames {
+            let row_frames = mag.len().checked_div(n_bins).unwrap_or(0);
+            if phase.len() != mag.len() || (curve_lengths.is_none() && row_frames != frames) {
                 return Err(Error::InferenceError(
                     "Kokoro duration bucket produced mismatched harmonic widths".to_string(),
                 ));
             }
             let row_base = batch_index * n_bins * 2 * frames;
             for k in 0..n_bins {
-                for t in 0..frames {
+                for t in 0..row_frames {
                     har[row_base + k * frames + t] = mag[t * n_bins + k];
                     har[row_base + (n_bins + k) * frames + t] = phase[t * n_bins + k];
                 }
@@ -785,17 +983,15 @@ impl KokoroIstftGenerator {
         Ok(har_t)
     }
 
-    fn run_stage_branches(
+    /// Stage `i`'s noise branch: the harmonic features through the stage's
+    /// source conv and its residual block.
+    fn source_branch(
         &self,
         i: usize,
-        x: &Tensor,
         har: &Tensor,
         style: &Tensor,
-    ) -> Result<(Tensor, Tensor)> {
-        if x.device().is_cpu() && kokoro_cpu_stage_branches_parallel_enabled() {
-            return self.run_stage_branches_parallel_cpu(i, x, har, style);
-        }
-
+        mask: Option<&RowMask>,
+    ) -> Result<Tensor> {
         let profile = kokoro_profile_enabled();
         let t0 = if profile { Some(Instant::now()) } else { None };
         let mut x_source = self.noise_convs[i].forward(har).map_err(Error::from)?;
@@ -812,8 +1008,12 @@ impl KokoroIstftGenerator {
         } else {
             None
         };
-        x_source =
-            self.noise_res[i].forward_profiled(&x_source, style, source_res_prefix.as_deref())?;
+        x_source = self.noise_res[i].forward_profiled(
+            &x_source,
+            style,
+            source_res_prefix.as_deref(),
+            mask,
+        )?;
         if let Some(t) = t1 {
             sync_kokoro_profile_tensor(&x_source);
             log_kokoro_profile(
@@ -821,93 +1021,18 @@ impl KokoroIstftGenerator {
                 t.elapsed(),
             );
         }
-        let t2 = if profile { Some(Instant::now()) } else { None };
-        let x_up = kokoro_upsample_conv_transpose1d(&self.ups[i], x)?;
-        if let Some(t) = t2 {
-            sync_kokoro_profile_tensor(&x_up);
-            log_kokoro_profile(&format!("generator.stage.{i}.branch.upsample"), t.elapsed());
-        }
-        Ok((x_up, x_source))
+        Ok(x_source)
     }
 
-    fn run_stage_branches_parallel_cpu(
+    fn run_stage_resblocks(
         &self,
-        i: usize,
+        base: usize,
         x: &Tensor,
-        har: &Tensor,
         style: &Tensor,
-    ) -> Result<(Tensor, Tensor)> {
-        let profile = kokoro_profile_enabled();
-        thread::scope(|scope| {
-            let noise_conv = &self.noise_convs[i];
-            let noise_res = &self.noise_res[i];
-            let up = &self.ups[i];
-            let har = har.clone();
-            let style = style.clone();
-            let x = x.clone();
-
-            let source_handle = scope.spawn(move || {
-                let t0 = if profile { Some(Instant::now()) } else { None };
-                let mut x_source = noise_conv.forward(&har).map_err(|e| e.to_string())?;
-                if let Some(t) = t0 {
-                    log_kokoro_profile(
-                        &format!("generator.stage.{i}.branch.source_conv"),
-                        t.elapsed(),
-                    );
-                }
-                let t1 = if profile { Some(Instant::now()) } else { None };
-                x_source = noise_res
-                    .forward(&x_source, &style)
-                    .map_err(|e| e.to_string())?;
-                if let Some(t) = t1 {
-                    log_kokoro_profile(
-                        &format!("generator.stage.{i}.branch.source_res"),
-                        t.elapsed(),
-                    );
-                }
-                Ok::<Tensor, String>(x_source)
-            });
-            let up_handle = scope.spawn(move || {
-                let t0 = if profile { Some(Instant::now()) } else { None };
-                let out = up
-                    .forward(&x)
-                    .map_err(Error::from)
-                    .map_err(|e| e.to_string());
-                if let Some(t) = t0 {
-                    log_kokoro_profile(
-                        &format!("generator.stage.{i}.branch.upsample"),
-                        t.elapsed(),
-                    );
-                }
-                out
-            });
-
-            let x_source = match source_handle.join() {
-                Ok(Ok(t)) => t,
-                Ok(Err(msg)) => return Err(Error::InferenceError(msg)),
-                Err(_) => {
-                    return Err(Error::InferenceError(
-                        "Kokoro generator source branch worker thread panicked".to_string(),
-                    ))
-                }
-            };
-            let x_up = match up_handle.join() {
-                Ok(Ok(t)) => t,
-                Ok(Err(msg)) => return Err(Error::InferenceError(msg)),
-                Err(_) => {
-                    return Err(Error::InferenceError(
-                        "Kokoro generator upsample branch worker thread panicked".to_string(),
-                    ))
-                }
-            };
-
-            Ok((x_up, x_source))
-        })
-    }
-
-    fn run_stage_resblocks(&self, base: usize, x: &Tensor, style: &Tensor) -> Result<Tensor> {
+        mask: Option<&RowMask>,
+    ) -> Result<Tensor> {
         if x.device().is_cpu() && self.num_kernels > 1 && kokoro_cpu_resblocks_parallel_enabled() {
-            return self.run_stage_resblocks_parallel_cpu(base, x, style);
+            return self.run_stage_resblocks_parallel_cpu(base, x, style, mask);
         }
         let profile = kokoro_profile_enabled();
         let mut xs = if profile {
@@ -915,9 +1040,10 @@ impl KokoroIstftGenerator {
                 x,
                 style,
                 Some(&format!("generator.resblock.{base}")),
+                mask,
             )?
         } else {
-            self.resblocks[base].forward(x, style)?
+            self.resblocks[base].forward(x, style, mask)?
         };
         for j in 1..self.num_kernels {
             let idx = base + j;
@@ -926,9 +1052,10 @@ impl KokoroIstftGenerator {
                     x,
                     style,
                     Some(&format!("generator.resblock.{idx}")),
+                    mask,
                 )?
             } else {
-                self.resblocks[idx].forward(x, style)?
+                self.resblocks[idx].forward(x, style, mask)?
             };
             xs = (xs + y).map_err(Error::from)?;
         }
@@ -940,6 +1067,7 @@ impl KokoroIstftGenerator {
         base: usize,
         x: &Tensor,
         style: &Tensor,
+        mask: Option<&RowMask>,
     ) -> Result<Tensor> {
         let mut outputs = thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.num_kernels);
@@ -947,8 +1075,9 @@ impl KokoroIstftGenerator {
                 let block = &self.resblocks[base + j];
                 let xj = x.clone();
                 let sj = style.clone();
-                handles
-                    .push(scope.spawn(move || block.forward(&xj, &sj).map_err(|e| e.to_string())));
+                handles.push(
+                    scope.spawn(move || block.forward(&xj, &sj, mask).map_err(|e| e.to_string())),
+                );
             }
             let mut outs = Vec::with_capacity(handles.len());
             for h in handles {
@@ -969,6 +1098,100 @@ impl KokoroIstftGenerator {
             acc = (acc + y).map_err(Error::from)?;
         }
         Ok(acc)
+    }
+}
+
+/// A generator upsample layer: the CPU's direct transposed conv when it
+/// applies (`kernels::conv1d_direct`), the Metal stride kernel, else Candle's.
+#[derive(Debug)]
+struct KokoroUpsample {
+    conv: ConvTranspose1d,
+    direct: Option<DirectConvTranspose1d>,
+    #[cfg(feature = "metal")]
+    phase: Option<MetalConvTranspose1d>,
+    /// On CUDA: the same layer with no padding, whose output is trimmed.
+    unpadded: Option<ConvTranspose1d>,
+}
+
+/// `conv` with its padding removed: Candle's transposed conv takes its
+/// matmul + col2im path only without padding (with padding it runs one
+/// thread per output sample), and padding `p` only trims `p` samples from
+/// each end of the unpadded output.
+fn unpadded_conv_transpose1d(conv: &ConvTranspose1d) -> Option<ConvTranspose1d> {
+    let cfg = *conv.config();
+    (cfg.padding > 0 && cfg.output_padding == 0 && cfg.dilation == 1 && cfg.groups == 1).then(
+        || {
+            ConvTranspose1d::new(
+                conv.weight().clone(),
+                conv.bias().cloned(),
+                ConvTranspose1dConfig { padding: 0, ..cfg },
+            )
+        },
+    )
+}
+
+/// `unpadded`'s output trimmed to what the layer with `padding` returns.
+fn trimmed_unpadded_conv_transpose1d(
+    unpadded: &ConvTranspose1d,
+    padding: usize,
+    x: &Tensor,
+) -> CandleResult<Tensor> {
+    // One row at a time: Candle's col2im path broadcasts the kernel over the
+    // batch through a zero stride, which its CPU GEMM reads wrongly for a
+    // second row (measured: batch 2 differs by 1.8 from the padded layer),
+    // so no backend is trusted with a batch here.
+    let batch = x.dim(0)?;
+    let rows = (0..batch)
+        .map(|row| {
+            let full = unpadded.forward(&x.narrow(0, row, 1)?.contiguous()?)?;
+            let length = full.dim(2)?;
+            full.narrow(2, padding, length - 2 * padding)
+        })
+        .collect::<CandleResult<Vec<_>>>()?;
+    Tensor::cat(&rows, 0)?.contiguous()
+}
+
+impl KokoroUpsample {
+    fn new(conv: ConvTranspose1d) -> Result<Self> {
+        let direct = if kokoro_cpu_direct_conv_enabled() {
+            DirectConvTranspose1d::from_conv(&conv).map_err(Error::from)?
+        } else {
+            None
+        };
+        #[cfg(feature = "metal")]
+        let phase = if super::prosody::kokoro_metal_tile_conv_enabled() {
+            MetalConvTranspose1d::from_conv(&conv).map_err(Error::from)?
+        } else {
+            None
+        };
+        let unpadded = conv
+            .weight()
+            .device()
+            .is_cuda()
+            .then(|| unpadded_conv_transpose1d(&conv))
+            .flatten();
+        Ok(Self {
+            conv,
+            direct,
+            #[cfg(feature = "metal")]
+            phase,
+            unpadded,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if let Some(direct) = self.direct.as_ref().filter(|direct| direct.accepts(x)) {
+            return direct.forward(x).map_err(Error::from);
+        }
+        #[cfg(feature = "metal")]
+        if let Some(phase) = self.phase.as_ref().filter(|phase| phase.accepts(x)) {
+            return phase.forward(x).map_err(Error::from);
+        }
+        if let Some(unpadded) = self.unpadded.as_ref().filter(|_| x.device().is_cuda()) {
+            return trimmed_unpadded_conv_transpose1d(unpadded, self.conv.config().padding, x)
+                .map_err(Error::from);
+        }
+        kokoro_upsample_conv_transpose1d(&self.conv, x)
     }
 }
 
@@ -1185,8 +1408,8 @@ fn kokoro_conv_transpose1d_stride_pipeline(device: &MetalDevice) -> CandleResult
 
 #[derive(Debug)]
 struct AdaInResBlock1 {
-    convs1: Vec<Conv1d>,
-    convs2: Vec<Conv1d>,
+    convs1: Vec<KokoroConv1d>,
+    convs2: Vec<KokoroConv1d>,
     adain1: Vec<AdaIN1d>,
     adain2: Vec<AdaIN1d>,
     alpha1: Vec<Tensor>,
@@ -1215,7 +1438,7 @@ impl AdaInResBlock1 {
         let mut alpha2 = Vec::with_capacity(3);
         for j in 0..3 {
             let d1 = dilations[j];
-            convs1.push(load_weight_norm_conv1d_no_bias(
+            convs1.push(KokoroConv1d::new(load_weight_norm_conv1d_no_bias(
                 vb.pp(format!("convs1.{j}")),
                 Conv1dConfig {
                     padding: get_padding(kernel_size, d1),
@@ -1224,8 +1447,8 @@ impl AdaInResBlock1 {
                     groups: 1,
                     cudnn_fwd_algo: None,
                 },
-            )?);
-            convs2.push(load_weight_norm_conv1d(
+            )?)?);
+            convs2.push(KokoroConv1d::new(load_weight_norm_conv1d(
                 vb.pp(format!("convs2.{j}")),
                 Conv1dConfig {
                     padding: get_padding(kernel_size, 1),
@@ -1234,7 +1457,7 @@ impl AdaInResBlock1 {
                     groups: 1,
                     cudnn_fwd_algo: None,
                 },
-            )?);
+            )?)?);
             adain1.push(AdaIN1d::load(
                 style_dim,
                 channels,
@@ -1264,40 +1487,47 @@ impl AdaInResBlock1 {
         })
     }
 
-    fn forward(&self, x: &Tensor, style: &Tensor) -> Result<Tensor> {
-        self.forward_profiled(x, style, None)
+    fn forward(&self, x: &Tensor, style: &Tensor, mask: Option<&RowMask>) -> Result<Tensor> {
+        self.forward_profiled(x, style, None, mask)
     }
 
+    /// With a mask (a padded batch) the input's padding may hold anything:
+    /// both AdaINs take their statistics over a row's valid steps and zero
+    /// its padding, so each conv reads zeros past the row's end, and the
+    /// output's padding is zeroed.
     fn forward_profiled(
         &self,
         x: &Tensor,
         style: &Tensor,
         profile_prefix: Option<&str>,
+        mask: Option<&RowMask>,
     ) -> Result<Tensor> {
         let profile = profile_prefix.is_some() && kokoro_profile_enabled();
         let mut x = x.clone();
         for j in 0..3 {
             let t_adain1 = if profile { Some(Instant::now()) } else { None };
-            let mut xt = self.adain1[j].forward_snake(&x, style, &self.alpha1[j])?;
+            let mut xt = self.adain1[j].forward_snake_masked(&x, style, &self.alpha1[j], mask)?;
             if let (Some(prefix), Some(t)) = (profile_prefix, t_adain1) {
                 sync_kokoro_profile_tensor(&xt);
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.adain1_snake"), t.elapsed());
             }
             let t_conv1 = if profile { Some(Instant::now()) } else { None };
-            xt = conv1d_bounded(&xt, &self.convs1[j], KOKORO_IM2COL_TILE_BYTES)
+            xt = self.convs1[j]
+                .forward_bounded(&xt, KOKORO_IM2COL_TILE_BYTES)
                 .map_err(Error::from)?;
             if let (Some(prefix), Some(t)) = (profile_prefix, t_conv1) {
                 sync_kokoro_profile_tensor(&xt);
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.conv1"), t.elapsed());
             }
             let t_adain2 = if profile { Some(Instant::now()) } else { None };
-            xt = self.adain2[j].forward_snake(&xt, style, &self.alpha2[j])?;
+            xt = self.adain2[j].forward_snake_masked(&xt, style, &self.alpha2[j], mask)?;
             if let (Some(prefix), Some(t)) = (profile_prefix, t_adain2) {
                 sync_kokoro_profile_tensor(&xt);
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.adain2_snake"), t.elapsed());
             }
             let t_conv2 = if profile { Some(Instant::now()) } else { None };
-            xt = conv1d_bounded(&xt, &self.convs2[j], KOKORO_IM2COL_TILE_BYTES)
+            xt = self.convs2[j]
+                .forward_bounded(&xt, KOKORO_IM2COL_TILE_BYTES)
                 .map_err(Error::from)?;
             if let (Some(prefix), Some(t)) = (profile_prefix, t_conv2) {
                 sync_kokoro_profile_tensor(&xt);
@@ -1310,7 +1540,7 @@ impl AdaInResBlock1 {
                 log_kokoro_profile(&format!("{prefix}.iter.{j}.residual_add"), t.elapsed());
             }
         }
-        Ok(x)
+        masked(x, mask)
     }
 }
 
@@ -1471,20 +1701,31 @@ impl KokoroStft {
         let frames = (padded.len() - self.n_fft) / self.hop + 1;
         let mut mag = vec![0.0f32; frames * n_bins];
         let mut phase = vec![0.0f32; frames * n_bins];
-        let mut buf = vec![Complex32::new(0.0, 0.0); self.n_fft];
-
-        for frame_idx in 0..frames {
-            let start = frame_idx * self.hop;
-            for i in 0..self.n_fft {
-                buf[i] = Complex32::new(padded[start + i] * self.window[i], 0.0);
-            }
-            self.fft_fwd.process(&mut buf);
-            for k in 0..n_bins {
-                let c = buf[k];
-                mag[frame_idx * n_bins + k] = c.norm();
-                phase[frame_idx * n_bins + k] = c.arg();
-            }
-        }
+        // Frames are independent: blocks of them run on the rayon pool.
+        const FRAME_BLOCK: usize = 1_024;
+        mag.par_chunks_mut(FRAME_BLOCK * n_bins)
+            .zip(phase.par_chunks_mut(FRAME_BLOCK * n_bins))
+            .enumerate()
+            .for_each_init(
+                || vec![Complex32::new(0.0, 0.0); self.n_fft],
+                |buf, (block, (mag_block, phase_block))| {
+                    for (frame, (mag_frame, phase_frame)) in mag_block
+                        .chunks_mut(n_bins)
+                        .zip(phase_block.chunks_mut(n_bins))
+                        .enumerate()
+                    {
+                        let start = (block * FRAME_BLOCK + frame) * self.hop;
+                        for i in 0..self.n_fft {
+                            buf[i] = Complex32::new(padded[start + i] * self.window[i], 0.0);
+                        }
+                        self.fft_fwd.process(buf);
+                        for k in 0..n_bins {
+                            mag_frame[k] = buf[k].norm();
+                            phase_frame[k] = buf[k].arg();
+                        }
+                    }
+                },
+            );
         Ok((mag, phase))
     }
 
@@ -1727,6 +1968,11 @@ fn repeat_nearest(input: &[f32], factor: usize) -> Vec<f32> {
     out
 }
 
+/// Samples per block of the harmonic source: each block draws its noise
+/// from its own ChaCha stream, so blocks run on the rayon pool and a seed
+/// still fixes every sample.
+const HARMONIC_NOISE_BLOCK: usize = 4_096;
+
 fn synth_harmonic_source_kokoro(
     upsampled_f0: &[f32],
     harmonic_num: usize,
@@ -1737,6 +1983,7 @@ fn synth_harmonic_source_kokoro(
     linear_w: &[f32; 9],
     linear_b: f32,
     sample_rate: f32,
+    injected_noise: Option<&[f32]>,
     rng: &mut ChaCha8Rng,
 ) -> Vec<f32> {
     let t = upsampled_f0.len();
@@ -1746,42 +1993,59 @@ fn synth_harmonic_source_kokoro(
     let dim = harmonic_num + 1;
     debug_assert_eq!(dim, 9);
 
+    // Harmonic frequencies, as upstream's `f0 * [1..=9]`: a negative F0 (an
+    // unvoiced frame of the predictor) is kept, and wraps in the phase.
     let mut f0_values = vec![0.0f32; t * dim];
-    let mut uv = vec![0.0f32; t];
-    for (ti, &f0) in upsampled_f0.iter().enumerate() {
-        let voiced = f0.is_finite() && f0 > voiced_threshold;
-        uv[ti] = if voiced { 1.0 } else { 0.0 };
-        let base = if f0.is_finite() { f0.max(0.0) } else { 0.0 };
-        for h in 0..dim {
-            f0_values[ti * dim + h] = base * (h + 1) as f32;
-        }
-    }
+    f0_values
+        .par_chunks_mut(dim)
+        .zip(upsampled_f0.par_iter())
+        .for_each(|(row, &f0)| {
+            let base = if f0.is_finite() { f0 } else { 0.0 };
+            for (h, value) in row.iter_mut().enumerate() {
+                *value = base * (h + 1) as f32;
+            }
+        });
 
-    let mut sine_waves = sinegen_f02sine(&f0_values, t, dim, sample_rate, upsample_scale, rng);
-    for ti in 0..t {
-        let noise_amp = uv[ti] * noise_std + (1.0 - uv[ti]) * (sine_amp / 3.0);
-        for h in 0..dim {
-            let idx = ti * dim + h;
-            let z: f32 = StandardNormal.sample(rng);
-            let noise = noise_amp * z;
-            sine_waves[idx] = sine_waves[idx] * sine_amp * uv[ti] + noise;
-        }
-    }
-
+    let sine_waves = sinegen_f02sine(
+        &f0_values,
+        t,
+        dim,
+        sample_rate,
+        upsample_scale,
+        injected_noise.is_none(),
+        rng,
+    );
+    drop(f0_values);
+    let noise_base = rng.clone();
     let mut out = vec![0.0f32; t];
-    for ti in 0..t {
-        let mut acc = linear_b;
-        for h in 0..dim {
-            acc += linear_w[h] * sine_waves[ti * dim + h];
-        }
-        out[ti] = acc.tanh();
-    }
-
-    // Mirror SourceModuleHnNSF's unused noise branch RNG draw for behavior parity.
-    for _ in 0..t {
-        let _z: f32 = StandardNormal.sample(rng);
-        let _unused_noise = _z * (sine_amp / 3.0);
-    }
+    out.par_chunks_mut(HARMONIC_NOISE_BLOCK)
+        .enumerate()
+        .for_each(|(block, out_block)| {
+            let mut noise_rng = noise_base.clone();
+            noise_rng.set_stream(block as u64 + 1);
+            noise_rng.set_word_pos(0);
+            let start = block * HARMONIC_NOISE_BLOCK;
+            for (offset, sample) in out_block.iter_mut().enumerate() {
+                let ti = start + offset;
+                let f0 = upsampled_f0[ti];
+                let uv = if f0.is_finite() && f0 > voiced_threshold {
+                    1.0f32
+                } else {
+                    0.0
+                };
+                let noise_amp = uv * noise_std + (1.0 - uv) * (sine_amp / 3.0);
+                let mut acc = linear_b;
+                for h in 0..dim {
+                    let z: f32 = match injected_noise {
+                        Some(noise) => noise[ti * dim + h],
+                        None => StandardNormal.sample(&mut noise_rng),
+                    };
+                    let wave = sine_waves[ti * dim + h] * sine_amp * uv + noise_amp * z;
+                    acc += linear_w[h] * wave;
+                }
+                *sample = acc.tanh();
+            }
+        });
     out
 }
 
@@ -1791,6 +2055,7 @@ fn sinegen_f02sine(
     dim: usize,
     sample_rate: f32,
     upsample_scale: usize,
+    random_initial_phase: bool,
     rng: &mut ChaCha8Rng,
 ) -> Vec<f32> {
     if t == 0 || dim == 0 {
@@ -1798,17 +2063,22 @@ fn sinegen_f02sine(
     }
     let mut rad_values = vec![0.0f32; f0_values.len()];
     let inv_sr = 1.0f32 / sample_rate.max(1.0);
-    for i in 0..f0_values.len() {
-        let v = f0_values[i] * inv_sr;
-        rad_values[i] = v.rem_euclid(1.0);
-    }
+    rad_values
+        .par_iter_mut()
+        .zip(f0_values.par_iter())
+        .for_each(|(rad, f0)| *rad = (f0 * inv_sr).rem_euclid(1.0));
     for h in 0..dim {
-        let init = if h == 0 { 0.0 } else { rng.random::<f32>() };
+        let init = if h == 0 || !random_initial_phase {
+            0.0
+        } else {
+            rng.random::<f32>()
+        };
         rad_values[h] += init;
     }
 
     let down_t = (t / upsample_scale.max(1)).max(1);
     let rad_down = linear_resample_time_time_major(&rad_values, t, down_t, dim);
+    drop(rad_values);
     // `torch.cumsum(rad_values, dim=1) * 2 * torch.pi`: Torch's CPU cumsum
     // accumulates F32 in f64 and stores each prefix as F32.
     let mut phase_down = vec![0.0f32; rad_down.len()];
@@ -1824,8 +2094,11 @@ fn sinegen_f02sine(
     for v in &mut phase_down {
         *v *= scale;
     }
-    let phase = linear_resample_time_time_major(&phase_down, down_t, t, dim);
-    phase.into_iter().map(f32::sin).collect()
+    let mut phase = linear_resample_time_time_major(&phase_down, down_t, t, dim);
+    phase
+        .par_chunks_mut(HARMONIC_NOISE_BLOCK)
+        .for_each(super::prosody::sin_in_place);
+    phase
 }
 
 fn linear_resample_time_time_major(
@@ -1843,23 +2116,24 @@ fn linear_resample_time_time_major(
     let mut out = vec![0.0f32; out_t * channels];
     let scale = in_t as f32 / out_t as f32;
     let max_x = (in_t - 1) as f32;
-    for ot in 0..out_t {
-        let mut x = (ot as f32 + 0.5) * scale - 0.5;
-        if !x.is_finite() {
-            x = 0.0;
-        }
-        x = x.clamp(0.0, max_x);
-        let x0 = x.floor() as usize;
-        let x1 = (x0 + 1).min(in_t - 1);
-        let w1 = (x - x0 as f32).clamp(0.0, 1.0);
-        let w0 = 1.0 - w1;
-        let in0 = x0 * channels;
-        let in1 = x1 * channels;
-        let out_base = ot * channels;
-        for c in 0..channels {
-            out[out_base + c] = input[in0 + c] * w0 + input[in1 + c] * w1;
-        }
-    }
+    out.par_chunks_mut(channels)
+        .enumerate()
+        .for_each(|(ot, out_row)| {
+            let mut x = (ot as f32 + 0.5) * scale - 0.5;
+            if !x.is_finite() {
+                x = 0.0;
+            }
+            x = x.clamp(0.0, max_x);
+            let x0 = x.floor() as usize;
+            let x1 = (x0 + 1).min(in_t - 1);
+            let w1 = (x - x0 as f32).clamp(0.0, 1.0);
+            let w0 = 1.0 - w1;
+            let in0 = x0 * channels;
+            let in1 = x1 * channels;
+            for (c, value) in out_row.iter_mut().enumerate() {
+                *value = input[in0 + c] * w0 + input[in1 + c] * w1;
+            }
+        });
     out
 }
 
@@ -2057,7 +2331,7 @@ mod tests {
         let t = 200_000;
         let f0 = vec![2_962.963f32; t];
         let mut rng = ChaCha8Rng::seed_from_u64(1);
-        let sines = sinegen_f02sine(&f0, t, 1, 24_000.0, 1, &mut rng);
+        let sines = sinegen_f02sine(&f0, t, 1, 24_000.0, 1, true, &mut rng);
         let rad = (2_962.963f32 * (1.0f32 / 24_000.0)).rem_euclid(1.0);
         let mut acc = 0.0f64;
         let mut worst = 0.0f32;
@@ -2066,6 +2340,85 @@ mod tests {
             let expected = ((acc as f32) * (2.0 * PI)).sin();
             worst = worst.max((sine - expected).abs());
             assert!(worst.is_finite() && worst < 1e-3, "sample {index}: {worst}");
+        }
+    }
+
+    /// Unvoiced frames with a negative predicted F0 keep it, as upstream
+    /// does: the phase wraps (`(f0 / sr) % 1`), so harmonics of a later
+    /// voiced segment start from the phase upstream gives them, not from
+    /// the phase a zero F0 would leave.
+    #[test]
+    fn negative_f0_wraps_in_the_sine_phase_like_torch_modulo() {
+        let scale = 4usize;
+        let mut f0 = vec![-40.0f32; 8 * scale];
+        f0.extend(vec![220.0f32; 8 * scale]);
+        let clamped = f0.iter().map(|v| v.max(0.0)).collect::<Vec<_>>();
+        let sines = |values: &[f32]| {
+            let mut rng = ChaCha8Rng::seed_from_u64(3);
+            sinegen_f02sine(values, values.len(), 1, 24_000.0, scale, true, &mut rng)
+        };
+        let (kept, zeroed) = (sines(&f0), sines(&clamped));
+        let voiced = 8 * scale + scale..;
+        let differs = kept[voiced.clone()]
+            .iter()
+            .zip(&zeroed[voiced])
+            .any(|(a, b)| (a - b).abs() > 1e-3);
+        assert!(differs, "a negative F0 must advance the phase");
+        // The wrapped value is torch's `%`: -40/24000 % 1 = 1 - 40/24000.
+        let rad = (-40.0f32 / 24_000.0).rem_euclid(1.0);
+        assert!((rad - (1.0 - 40.0 / 24_000.0)).abs() < 1e-6);
+    }
+
+    /// The harmonic source draws each block's noise from its own stream:
+    /// a long row is repeatable, and its blocks do not repeat each other.
+    #[test]
+    fn harmonic_noise_blocks_are_seeded_and_distinct() {
+        let f0 = vec![0.0f32; 3 * HARMONIC_NOISE_BLOCK];
+        let weights = [0.1f32; 9];
+        let run = |seed| {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            synth_harmonic_source_kokoro(
+                &f0, 8, 300, 0.1, 0.003, 10.0, &weights, 0.0, 24_000.0, None, &mut rng,
+            )
+        };
+        let (a, b) = (run(5), run(5));
+        assert_eq!(a, b);
+        assert_ne!(a, run(6));
+        assert_ne!(
+            a[..HARMONIC_NOISE_BLOCK],
+            a[HARMONIC_NOISE_BLOCK..2 * HARMONIC_NOISE_BLOCK]
+        );
+    }
+
+    /// The CUDA upsample form: the layer without padding, trimmed, equals
+    /// the padded layer for one row and for a batch (checked here on the
+    /// CPU, where both paths exist).
+    #[test]
+    fn unpadded_trimmed_upsample_matches_the_padded_layer() {
+        use crate::kernels::numeric_check::{host_f32, max_abs_diff, xorshift_tensor};
+        let device = candle_core::Device::Cpu;
+        for (stride, time) in [(10usize, 23usize), (6, 40), (2, 2)] {
+            let conv = ConvTranspose1d::new(
+                xorshift_tensor(&[5, 4, 2 * stride], 77, 0.3, &device).unwrap(),
+                Some(xorshift_tensor(&[4], 78, 0.3, &device).unwrap()),
+                ConvTranspose1dConfig {
+                    padding: stride / 2,
+                    output_padding: 0,
+                    stride,
+                    dilation: 1,
+                    groups: 1,
+                },
+            );
+            for batch in [1usize, 2, 3] {
+                let x = xorshift_tensor(&[batch, 5, time], 79, 1.0, &device).unwrap();
+                let unpadded = unpadded_conv_transpose1d(&conv).expect("a padded layer");
+                let trimmed = trimmed_unpadded_conv_transpose1d(&unpadded, stride / 2, &x).unwrap();
+                let expected = conv.forward(&x).unwrap();
+                assert_eq!(trimmed.dims(), expected.dims());
+                let diff =
+                    max_abs_diff(&host_f32(&trimmed).unwrap(), &host_f32(&expected).unwrap());
+                assert!(diff < 1e-4, "stride {stride} batch {batch}: {diff}");
+            }
         }
     }
 
@@ -2086,6 +2439,7 @@ mod tests {
             &weights,
             0.0,
             24_000.0,
+            None,
             &mut rng_a1,
         );
         let a2 = synth_harmonic_source_kokoro(
@@ -2098,10 +2452,11 @@ mod tests {
             &weights,
             0.0,
             24_000.0,
+            None,
             &mut rng_a2,
         );
         let b = synth_harmonic_source_kokoro(
-            &f0, 8, 5, 0.1, 0.003, 10.0, &weights, 0.0, 24_000.0, &mut rng_b,
+            &f0, 8, 5, 0.1, 0.003, 10.0, &weights, 0.0, 24_000.0, None, &mut rng_b,
         );
         assert_eq!(a1.len(), f0.len());
         assert_eq!(a1, a2);
