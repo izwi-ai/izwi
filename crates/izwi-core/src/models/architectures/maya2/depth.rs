@@ -165,6 +165,18 @@ pub const GROUP_OF_LEVEL: [usize; CODEBOOKS] = [
     10,
 ];
 
+/// Kill switch for the depth decoder's Metal kernels.
+pub(crate) const METAL_DEPTH_KERNELS_ENV: &str = "IZWI_MAYA2_METAL_DEPTH_KERNELS";
+
+/// Whether the depth decoder on Metal splits heads, attends causally and
+/// samples through `kernels::metal_depth_ops`
+/// (`IZWI_MAYA2_METAL_DEPTH_KERNELS`, default on).
+pub(crate) fn metal_depth_kernels(device: &Device) -> bool {
+    static ON: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(METAL_DEPTH_KERNELS_ENV, true));
+    device.is_metal() && ON.get()
+}
+
 struct DepthLayer {
     n1: LayerNorm,
     qkv: DenseWeight,
@@ -741,6 +753,12 @@ impl Maya2Depth {
             self.geometry.heads,
             self.geometry.head_dim(),
         ))?;
+        // One position splits without a copy; the kernel pays from two up.
+        if tokens > 1 && metal_depth_kernels(&self.device) {
+            if let Some(parts) = crate::kernels::metal_depth_ops::split_heads(&qkv)? {
+                return Ok(parts);
+            }
+        }
         let heads = |index: usize| -> Result<Tensor> {
             Ok(qkv
                 .narrow(2, index, 1)?
@@ -789,6 +807,12 @@ impl Maya2Depth {
 /// GPU, otherwise in F32; `causal` masks keys after each query (query and
 /// key lengths equal).
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Tensor> {
+    if causal && metal_depth_kernels(q.device()) {
+        let scale = 1.0 / (q.dim(D::Minus1)? as f32).sqrt();
+        if let Some(out) = crate::kernels::metal_depth_ops::causal_attention(q, k, v, scale)? {
+            return Ok(out);
+        }
+    }
     if let Some(out) = try_fused_self_attention(q, k, v, None, q.dim(D::Minus1)?, causal)? {
         return Ok(out);
     }
@@ -1342,6 +1366,43 @@ mod metal_timing {
         });
         let a = f16(&[1, 9, 1024]);
         time("add [1,9,1024]", n, &device, || (&a + &a).unwrap());
+        use crate::kernels::metal_depth_ops as ops;
+        for tokens in [1usize, 9, 24] {
+            let q = f16(&[1, 16, tokens, 64]);
+            time(&format!("kernel causal T={tokens}"), n, &device, || {
+                ops::causal_attention(&q, &q, &q, 0.125).unwrap().unwrap()
+            });
+            time(&format!("sdpa causal T={tokens}"), n, &device, || {
+                try_fused_self_attention(&q, &q, &q, None, 64, true)
+                    .unwrap()
+                    .unwrap()
+            });
+            let packed = f16(&[1, tokens, 3, 16, 64]);
+            time(&format!("kernel split T={tokens}"), n, &device, || {
+                ops::split_heads(&packed).unwrap().unwrap().2
+            });
+            time(&format!("eager split T={tokens}"), n, &device, || {
+                let part = |i: usize| {
+                    packed
+                        .narrow(2, i, 1)
+                        .unwrap()
+                        .squeeze(2)
+                        .unwrap()
+                        .transpose(1, 2)
+                        .unwrap()
+                        .contiguous()
+                        .unwrap()
+                };
+                part(0);
+                part(1);
+                part(2)
+            });
+        }
+        time("kernel sampler [1,2048]", n, &device, || {
+            ops::topk_gumbel_argmax(&logits, &gumbel, 1.0 / 0.7, 64)
+                .unwrap()
+                .unwrap()
+        });
         time("qkv split contiguous", n, &device, || {
             f16(&[1, 9, 3, 16, 64])
                 .narrow(2, 0, 1)

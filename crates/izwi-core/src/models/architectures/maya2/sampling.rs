@@ -481,6 +481,17 @@ pub fn sample_depth_level(
     top_k: usize,
     gumbel: &Tensor,
 ) -> Result<Tensor> {
+    if super::depth::metal_depth_kernels(logits.device()) {
+        let inv = (1.0 / f64::from(temperature)) as f32;
+        if let Some(codes) = crate::kernels::metal_depth_ops::topk_gumbel_argmax(
+            &logits.to_dtype(DType::F32)?,
+            gumbel,
+            inv,
+            top_k,
+        )? {
+            return Ok(codes);
+        }
+    }
     let scaled = (logits.to_dtype(DType::F32)? * (1.0 / f64::from(temperature)))?;
     let kth = kth_largest(&scaled, top_k)?;
     let keep = scaled.broadcast_ge(&kth)?;

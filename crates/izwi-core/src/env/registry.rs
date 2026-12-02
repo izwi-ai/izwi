@@ -1672,6 +1672,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Kill switch: false runs each Maya 2 backbone layer's per-head q/k norms with RoPE and SwiGLU (and on CUDA its RMSNorms) as Candle's chains of element-wise kernels instead of one launch each on CUDA and Metal. Seeded output differs in rounding between the two.",
     ),
     CoreEnvVar::new(
+        "IZWI_MAYA2_METAL_DEPTH_KERNELS",
+        Flag,
+        "true",
+        Once,
+        "Kill switch: false runs Maya 2's depth decoder on Metal through Candle's generic launches (three strided copies to split q, k and v, Metal's scaled-dot-product attention for the causal prefix, and two sorts with five element-wise launches per sampled level) instead of one kernel each. Seeded Metal output differs in rounding between the two.",
+    ),
+    CoreEnvVar::new(
         "IZWI_MAYA2_MIMI_BATCHING",
         Flag,
         "true",
