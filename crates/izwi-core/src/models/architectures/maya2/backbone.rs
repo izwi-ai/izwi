@@ -28,16 +28,16 @@ use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use crate::models::shared::rope::{rope_frequencies, RopeScaling};
 use crate::models::shared::row_groups::{metal_shared_row_group, padded_row_groups};
 
-/// Kill switch for the backbone's one-launch layer ops on CUDA.
+/// Kill switch for the backbone's one-launch layer ops.
 pub(crate) const FUSED_LAYER_OPS_ENV: &str = "IZWI_MAYA2_FUSED_LAYER_OPS";
 
-/// Whether a backbone on `device` runs its RMSNorms, the q/k norms with
-/// RoPE, and SwiGLU as one launch each (`IZWI_MAYA2_FUSED_LAYER_OPS`,
-/// default on; CUDA only).
+/// Whether a backbone on `device` runs the q/k norms with RoPE and SwiGLU
+/// (and on CUDA its RMSNorms) as one launch each
+/// (`IZWI_MAYA2_FUSED_LAYER_OPS`, default on; never on the CPU).
 pub(crate) fn fused_layer_ops(device: &Device) -> bool {
     static ON: crate::env::ReadOnce<bool> =
         crate::env::ReadOnce::new(|| crate::env::flag_or(FUSED_LAYER_OPS_ENV, true));
-    device.is_cuda() && ON.get()
+    (device.is_cuda() || device.is_metal()) && ON.get()
 }
 
 fn layer_norm(weight: Tensor, eps: f64, fused: bool) -> Result<DeviceRmsNorm> {
@@ -698,14 +698,39 @@ mod tests {
     /// same model as Candle's chains: a prompt and a decode step agree.
     #[test]
     fn fused_layer_ops_are_the_same_model() {
-        let device = Device::Cpu;
+        let diff = fused_layer_ops_diff(&Device::Cpu, DType::F32);
+        assert!(
+            diff < 1e-4,
+            "fused layer ops move the hidden states by {diff}"
+        );
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn fused_layer_ops_are_the_same_model_on_metal() {
+        use crate::backends::{BackendPreference, DeviceSelector};
+        let _lease = crate::backends::metal_test_device_or_skip(
+            "fused_layer_ops_are_the_same_model_on_metal",
+        );
+        let profile = DeviceSelector::detect_for_preference(BackendPreference::Metal).unwrap();
+        for (dtype, bound) in [(DType::F32, 1e-3), (DType::F16, 0.1)] {
+            let diff = fused_layer_ops_diff(&profile.device, dtype);
+            assert!(
+                diff < bound,
+                "{dtype:?}: fused layer ops move the hidden states by {diff}"
+            );
+        }
+    }
+
+    fn fused_layer_ops_diff(device: &Device, dtype: DType) -> f32 {
+        let device = device.clone();
         let cfg = tiny_config();
         let run = |fused: bool| {
-            let backbone = tiny_backbone_with(&device, DType::F32, fused);
+            let backbone = tiny_backbone_with(&device, dtype, fused);
             let mut cache =
                 crate::models::shared::attention::physical::test_physical_caches_with_dtype_on(
                     &device,
-                    DType::F32,
+                    dtype,
                     cfg.num_hidden_layers,
                     cfg.num_key_value_heads,
                     cfg.head_dim,
@@ -718,7 +743,7 @@ mod tests {
             for (positions, salt) in [(9, 1u64), (1, 2), (1, 3)] {
                 let hidden = backbone
                     .forward_batch(&mut [Maya2BackboneRow {
-                        embeds: embeds(positions, salt, &device, DType::F32),
+                        embeds: embeds(positions, salt, &device, dtype),
                         cache: &mut cache,
                     }])
                     .unwrap();
@@ -728,15 +753,11 @@ mod tests {
         };
         let (eager, fused) = (run(false), run(true));
         assert_eq!(eager.len(), fused.len());
-        let diff = eager
+        eager
             .iter()
             .zip(&fused)
             .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(
-            diff < 1e-4,
-            "fused layer ops move the hidden states by {diff}"
-        );
+            .fold(0f32, f32::max)
     }
 
     #[test]

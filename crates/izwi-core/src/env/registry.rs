@@ -1669,7 +1669,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Flag,
         "true",
         Once,
-        "Kill switch: false runs each Maya 2 backbone layer's RMSNorms, per-head q/k norms with RoPE, and SwiGLU on CUDA as Candle's chains of element-wise kernels instead of one launch each. Seeded CUDA output differs in rounding between the two.",
+        "Kill switch: false runs each Maya 2 backbone layer's per-head q/k norms with RoPE and SwiGLU (and on CUDA its RMSNorms) as Candle's chains of element-wise kernels instead of one launch each on CUDA and Metal. Seeded output differs in rounding between the two.",
     ),
     CoreEnvVar::new(
         "IZWI_MAYA2_MIMI_BATCHING",
