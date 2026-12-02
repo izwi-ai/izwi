@@ -14,6 +14,7 @@ pub mod conv1d_direct;
 pub mod conv_tiling;
 pub mod counter_noise;
 pub mod cpu_q8;
+pub mod cpu_rows_linear;
 pub mod cuda;
 pub mod depthwise_conv;
 pub mod f16_weight_linear;

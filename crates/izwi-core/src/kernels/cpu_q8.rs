@@ -76,7 +76,7 @@ thread_local! {
 /// `out[i, start + j] = sum_p x[i, p] * tile[j, p]` for `i < m`, `j < rows`,
 /// with `out` `[m, n]` row-major.
 #[allow(clippy::too_many_arguments)]
-fn tile_product(
+pub(crate) fn tile_product(
     x: &[f32],
     m: usize,
     k: usize,

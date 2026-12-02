@@ -18,6 +18,7 @@ use candle_nn::{RmsNorm, VarBuilder};
 
 use super::config::Maya2BackboneConfig;
 use crate::error::{Error, Result};
+use crate::kernels::cpu_rows_linear::DenseWeight;
 use crate::models::shared::attention::mixed::{
     MixedRowLayout, MixedRowSpan, PreparedPhysicalMixedStep,
 };
@@ -27,14 +28,14 @@ use crate::models::shared::rope::{rope_frequencies, RopeScaling};
 struct Layer {
     input_norm: RmsNorm,
     /// q, k and v stacked: [q_out + 2 kv_out, hidden].
-    qkv: Tensor,
+    qkv: DenseWeight,
     q_norm: Tensor,
     k_norm: Tensor,
-    o_proj: Tensor,
+    o_proj: DenseWeight,
     post_norm: RmsNorm,
     /// gate and up stacked: [2 intermediate, hidden].
-    gate_up: Tensor,
-    down: Tensor,
+    gate_up: DenseWeight,
+    down: DenseWeight,
 }
 
 pub struct Maya2Backbone {
@@ -62,7 +63,12 @@ pub(crate) const MAX_DECODE_GROUP: usize = 32;
 /// decode-sized call takes the single-row kernel a lone request gets; on
 /// CUDA the call is padded to [`MAX_DECODE_GROUP`] rows, one shape for every
 /// batch.
-pub(super) fn rows_apart_matmul(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+pub(super) fn rows_apart_matmul(x: &Tensor, weight: &DenseWeight) -> Result<Tensor> {
+    let weight = match weight {
+        // Rows are apart by construction (a prompt's span takes SGEMM).
+        DenseWeight::CpuRows(weight) => return Ok(weight.forward(x)?),
+        DenseWeight::Tensor(weight) => weight,
+    };
     let rows = x.dim(0)?;
     let weight = weight.t()?;
     if rows > MAX_DECODE_GROUP {
@@ -327,17 +333,17 @@ fn load_layer(cfg: &Maya2BackboneConfig, vb: &VarBuilder) -> Result<Layer> {
     )?;
     Ok(Layer {
         input_norm: candle_nn::rms_norm(hidden, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
-        qkv,
+        qkv: DenseWeight::new(qkv)?,
         q_norm: attn.pp("q_norm").get(cfg.head_dim, "weight")?,
         k_norm: attn.pp("k_norm").get(cfg.head_dim, "weight")?,
-        o_proj: weight(attn.pp("o_proj"), hidden, cfg.q_out())?,
+        o_proj: DenseWeight::new(weight(attn.pp("o_proj"), hidden, cfg.q_out())?)?,
         post_norm: candle_nn::rms_norm(
             hidden,
             cfg.rms_norm_eps,
             vb.pp("post_attention_layernorm"),
         )?,
-        gate_up,
-        down: weight(mlp.pp("down_proj"), hidden, cfg.intermediate_size)?,
+        gate_up: DenseWeight::new(gate_up)?,
+        down: DenseWeight::new(weight(mlp.pp("down_proj"), hidden, cfg.intermediate_size)?)?,
     })
 }
 

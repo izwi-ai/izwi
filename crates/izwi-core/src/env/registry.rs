@@ -364,6 +364,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Chooses CPU block-FP8 projection residency: auto, q8 (requantize to Q8_0) or expanded (F32); invalid = startup error.",
     ),
     CoreEnvVar::new(
+        "IZWI_CPU_ROWS_LINEAR",
+        Flag,
+        "true",
+        Once,
+        "Kill switch: false runs the dense (safetensors) projections of Maya1 and Maya 2 on the CPU as Candle F32 matmuls, one single-thread product per decode row, instead of the threaded row kernel that keeps a BF16 checkpoint's weights in 16 bits (half the memory and half the bytes read per token; the same weights, summed in another order).",
+    ),
+    CoreEnvVar::new(
         "IZWI_CUDA_CONTEXT_RESERVE_BYTES",
         Bytes,
         "unset (max of 1 GiB reserve and 3% of device memory)",

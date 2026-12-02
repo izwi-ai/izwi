@@ -28,6 +28,7 @@ use super::sampling::sample_depth_level;
 use crate::backends::BackendKind;
 use crate::error::{Error, Result};
 use crate::kernels::counter_noise;
+use crate::kernels::cpu_rows_linear::DenseWeight;
 use crate::kernels::cuda::shape_graphs::{ShapeGraphLimits, ShapeGraphs};
 use crate::models::shared::attention::flash::try_fused_self_attention;
 
@@ -166,18 +167,18 @@ pub const GROUP_OF_LEVEL: [usize; CODEBOOKS] = [
 
 struct DepthLayer {
     n1: LayerNorm,
-    qkv: Tensor,
-    o: Tensor,
+    qkv: DenseWeight,
+    o: DenseWeight,
     n2: LayerNorm,
-    f1: Tensor,
-    f2: Tensor,
+    f1: DenseWeight,
+    f2: DenseWeight,
 }
 
 pub struct Maya2Depth {
     geometry: DepthGeometry,
     dtype: DType,
     device: Device,
-    in_proj: Tensor,
+    in_proj: DenseWeight,
     level0: Tensor,
     /// `code_up(code_lo[c + k·2048]) + level_emb[k + 1]`, `[31·2048, 1024]`.
     embed: Tensor,
@@ -186,13 +187,30 @@ pub struct Maya2Depth {
     cross_v: Vec<Tensor>,
     cross_o: Vec<Tensor>,
     norm: LayerNorm,
-    heads: Vec<Tensor>,
+    heads: Vec<DenseWeight>,
     spk_proj: Tensor,
     null_mem: Tensor,
     graphs: DepthGraphs,
 }
 
-fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+/// `x` `[.., in]` · `weight`ᵀ, every request's rows rounded as they are
+/// alone.
+fn linear(x: &Tensor, weight: &DenseWeight) -> Result<Tensor> {
+    match weight {
+        DenseWeight::Tensor(weight) => linear_tensor(x, weight),
+        DenseWeight::CpuRows(weight) => {
+            // Dot products row by row: the same bits in any batch.
+            let mut dims = x.dims().to_vec();
+            let inner = dims.pop().unwrap_or(0);
+            let rows = dims.iter().product::<usize>();
+            let out = weight.forward_rows_apart(&x.reshape((rows, inner))?)?;
+            dims.push(weight.out_features());
+            Ok(out.reshape(dims)?)
+        }
+    }
+}
+
+fn linear_tensor(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     if x.device().is_cuda() {
         return padded_group_linear(x, weight);
     }
@@ -203,7 +221,7 @@ fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     let batch = x.dim(0)?;
     if batch > 1 {
         let rows = (0..batch)
-            .map(|row| linear(&x.narrow(0, row, 1)?, weight))
+            .map(|row| linear_tensor(&x.narrow(0, row, 1)?, weight))
             .collect::<Result<Vec<_>>>()?;
         return Ok(Tensor::cat(&rows, 0)?);
     }
@@ -274,11 +292,11 @@ impl Maya2Depth {
                         let vb = vb.pp(format!("groups.{group}.{layer}"));
                         Ok(DepthLayer {
                             n1: layer_norm(vb.pp("n1"))?,
-                            qkv: vb.get((3 * width, width), "qkv.weight")?,
-                            o: vb.get((width, width), "o.weight")?,
+                            qkv: DenseWeight::new(vb.get((3 * width, width), "qkv.weight")?)?,
+                            o: DenseWeight::new(vb.get((width, width), "o.weight")?)?,
                             n2: layer_norm(vb.pp("n2"))?,
-                            f1: vb.get((ffn, width), "f1.weight")?,
-                            f2: vb.get((width, ffn), "f2.weight")?,
+                            f1: DenseWeight::new(vb.get((ffn, width), "f1.weight")?)?,
+                            f2: DenseWeight::new(vb.get((width, ffn), "f2.weight")?)?,
                         })
                     })
                     .collect::<Result<Vec<_>>>()
@@ -313,10 +331,15 @@ impl Maya2Depth {
             .reshape((DEPTH_LEVELS * codebook_size, width))?
             .to_dtype(dtype)?;
         let heads = (0..DEPTH_LEVELS)
-            .map(|level| Ok(vb.get((codebook_size, width), &format!("heads.{level}.weight"))?))
+            .map(|level| {
+                Ok(DenseWeight::new(vb.get(
+                    (codebook_size, width),
+                    &format!("heads.{level}.weight"),
+                )?)?)
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            in_proj: vb.get((width, backbone_width), "in_proj.weight")?,
+            in_proj: DenseWeight::new(vb.get((width, backbone_width), "in_proj.weight")?)?,
             level0: level_emb.get(0)?,
             embed,
             groups,
@@ -351,7 +374,7 @@ impl Maya2Depth {
     /// null memory without one. Computed in F32.
     pub fn cross_constants(&self, ecapa: Option<&Tensor>) -> Result<Tensor> {
         let memory = match ecapa {
-            Some(ecapa) => linear(
+            Some(ecapa) => linear_tensor(
                 &ecapa
                     .to_dtype(DType::F32)?
                     .to_device(&self.device)?
@@ -364,7 +387,7 @@ impl Maya2Depth {
             .cross_v
             .iter()
             .zip(&self.cross_o)
-            .map(|(v, o)| linear(&linear(&memory, v)?, o))
+            .map(|(v, o)| linear_tensor(&linear_tensor(&memory, v)?, o))
             .collect::<Result<Vec<_>>>()?;
         Ok(Tensor::cat(&rows, 0)?.to_dtype(self.dtype)?)
     }
@@ -1249,7 +1272,7 @@ mod metal_timing {
                 &format!("linear qkv x[1,{tokens},1024]"),
                 n,
                 &device,
-                || linear(&x, &w_qkv).unwrap(),
+                || linear_tensor(&x, &w_qkv).unwrap(),
             );
             let x2 = x.reshape((tokens, 1024)).unwrap();
             time(
@@ -1277,7 +1300,7 @@ mod metal_timing {
             n,
             &device,
             || {
-                linear(&last, &w_head)
+                linear_tensor(&last, &w_head)
                     .unwrap()
                     .to_dtype(DType::F32)
                     .unwrap()

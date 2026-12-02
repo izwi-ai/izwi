@@ -23,6 +23,7 @@ use super::backbone::rows_apart_matmul;
 use super::config::{CB0_CLASSES, CODEBOOKS, CODEBOOK_SIZE};
 use super::prompt::{Maya2Prompt, PromptItem};
 use crate::error::{Error, Result};
+use crate::kernels::cpu_rows_linear::DenseWeight;
 
 /// The eps `nn.RMSNorm()` computes with in every dtype:
 /// `std::numeric_limits<opmath_t>::epsilon()`, opmath being F32.
@@ -42,7 +43,7 @@ pub struct Maya2Inputs {
     anchor_fc1: (Tensor, Tensor),
     anchor_fc2: (Tensor, Tensor),
     anchor_null: Tensor,
-    cb0_head: Tensor,
+    cb0_head: DenseWeight,
 }
 
 impl Maya2Inputs {
@@ -73,7 +74,7 @@ impl Maya2Inputs {
                 f32(anchor.get(hidden, "fc2.bias")?)?,
             ),
             anchor_null: f32(anchor.get(ECAPA_DIM, "null_vec")?)?,
-            cb0_head: vb.get((CB0_CLASSES, hidden), "backbone.cb0_head.weight")?,
+            cb0_head: DenseWeight::new(vb.get((CB0_CLASSES, hidden), "backbone.cb0_head.weight")?)?,
         })
     }
 

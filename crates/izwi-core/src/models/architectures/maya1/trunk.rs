@@ -17,6 +17,7 @@ use candle_nn::{RmsNorm, VarBuilder};
 
 use super::config::{Maya1LmConfig, HEAD_FIRST_TOKEN, HEAD_ROWS};
 use crate::error::{Error, Result};
+use crate::kernels::cpu_rows_linear::{cpu_rows_linear_enabled, CpuRowsLinear};
 use crate::models::shared::attention::mixed::{
     MixedRowLayout, MixedRowSpan, PreparedPhysicalMixedStep,
 };
@@ -27,6 +28,9 @@ use crate::models::shared::rope::rope_frequencies;
 pub(crate) enum Projection {
     Dense(Tensor),
     Quantized(QMatMul),
+    /// A dense CPU weight as a threaded row kernel, in the checkpoint's 16
+    /// bits when it has them.
+    Rows(CpuRowsLinear),
 }
 
 /// The most decode rows one forward takes, and the span up to which a
@@ -35,6 +39,15 @@ pub(crate) enum Projection {
 pub(crate) const MAX_DECODE_GROUP: usize = 32;
 
 impl Projection {
+    /// A dense `[out, in]` weight: the CPU row kernel for an F32 weight on
+    /// the CPU (unless `IZWI_CPU_ROWS_LINEAR` is off), else the tensor.
+    pub(crate) fn dense(weight: Tensor) -> Result<Self> {
+        if weight.device().is_cpu() && weight.dtype() == DType::F32 && cpu_rows_linear_enabled() {
+            return Ok(Self::Rows(CpuRowsLinear::new(&weight)?));
+        }
+        Ok(Self::Dense(weight))
+    }
+
     /// `x` [tokens, in] → [tokens, out], each row rounded the same however
     /// many requests share the call, so a request sounds the same under
     /// load as alone. Candle picks a matmul's kernel and tiles from its row
@@ -45,8 +58,12 @@ impl Projection {
     /// batch (Metal's dense GEMM costs a third more than `gemv` for one row,
     /// its Q8_0 GEMM 1.8x the `mv` kernel). The CPU's quantized matmul is
     /// already row by row. On CUDA the call is padded to [`MAX_DECODE_GROUP`]
-    /// rows, one shape for every batch.
+    /// rows, one shape for every batch. A dense CPU weight runs through
+    /// [`CpuRowsLinear`], whose rows are independent by construction.
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if let Self::Rows(weight) = self {
+            return Ok(weight.forward(x)?);
+        }
         let rows = x.dim(0)?;
         if rows > MAX_DECODE_GROUP || (x.device().is_cpu() && matches!(self, Self::Quantized(_))) {
             return self.matmul(x);
@@ -62,6 +79,7 @@ impl Projection {
                 let products = weight.forward(&x.reshape((rows, 1, columns))?)?;
                 Ok(products.reshape((rows, ()))?)
             }
+            Self::Rows(weight) => Ok(weight.forward(x)?),
             Self::Dense(_) => {
                 let products = (0..rows)
                     .map(|row| self.matmul(&x.narrow(0, row, 1)?))
@@ -75,6 +93,7 @@ impl Projection {
         Ok(match self {
             Self::Dense(weight) => x.matmul(&weight.t()?)?,
             Self::Quantized(weight) => weight.forward(x)?,
+            Self::Rows(weight) => weight.forward(x)?,
         })
     }
 }
@@ -135,11 +154,11 @@ impl Maya1Trunk {
         let hidden = cfg.hidden_size;
         let model = vb.pp("model");
         let table = model.get((cfg.vocab_size, hidden), "embed_tokens.weight")?;
-        let head = Projection::Dense(
+        let head = Projection::dense(
             table
                 .narrow(0, HEAD_FIRST_TOKEN as usize, HEAD_ROWS)?
                 .contiguous()?,
-        );
+        )?;
         let layers = (0..cfg.num_hidden_layers)
             .map(|index| load_dense_layer(&cfg, &model.pp(format!("layers.{index}"))))
             .collect::<Result<Vec<_>>>()?;
@@ -407,15 +426,15 @@ fn load_dense_layer(cfg: &Maya1LmConfig, vb: &VarBuilder) -> Result<Maya1Layer> 
     )?;
     Ok(Maya1Layer {
         input_norm: candle_nn::rms_norm(hidden, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
-        qkv: Projection::Dense(qkv),
-        o_proj: Projection::Dense(weight(attn.pp("o_proj"), hidden, cfg.q_out())?),
+        qkv: Projection::dense(qkv)?,
+        o_proj: Projection::dense(weight(attn.pp("o_proj"), hidden, cfg.q_out())?)?,
         post_norm: candle_nn::rms_norm(
             hidden,
             cfg.rms_norm_eps,
             vb.pp("post_attention_layernorm"),
         )?,
-        gate_up: Projection::Dense(gate_up),
-        down: Projection::Dense(weight(mlp.pp("down_proj"), hidden, cfg.intermediate_size)?),
+        gate_up: Projection::dense(gate_up)?,
+        down: Projection::dense(weight(mlp.pp("down_proj"), hidden, cfg.intermediate_size)?)?,
     })
 }
 
