@@ -1565,15 +1565,15 @@ where
 {
     const LANES: usize = 8;
     let mut lanes = [0.0_f32; LANES];
-    let mut a_chunks = a.chunks_exact(LANES);
-    let mut b_chunks = b.chunks_exact(LANES);
-    for (a, b) in (&mut a_chunks).zip(&mut b_chunks) {
+    let (a_chunks, a_rest) = a.as_chunks::<LANES>();
+    let (b_chunks, b_rest) = b.as_chunks::<LANES>();
+    for (a, b) in a_chunks.iter().zip(b_chunks) {
         for lane in 0..LANES {
             lanes[lane] += a[lane] * f32::from(b[lane]);
         }
     }
     let mut sum = lanes.iter().sum::<f32>();
-    for (&a, &b) in a_chunks.remainder().iter().zip(b_chunks.remainder()) {
+    for (&a, &b) in a_rest.iter().zip(b_rest) {
         sum += a * f32::from(b);
     }
     sum
