@@ -1469,7 +1469,7 @@ fn online_static_attention<T>(
     softmax_scale: f32,
 ) -> Result<Vec<f32>>
 where
-    T: Copy,
+    T: Copy + Sync,
     f32: From<T>,
 {
     let required_query_elements = total_queries
@@ -1484,40 +1484,99 @@ where
     }
     let queries_per_kv_head = query_heads / kv_heads;
     let mut output = vec![0.0_f32; total_queries * query_heads * value_dim];
+    if value_dim == 0 {
+        return Ok(output);
+    }
+    let key_stride = kv_heads * key_dim;
+    let value_stride = kv_heads * value_dim;
 
-    for query in 0..total_queries {
-        for query_head in 0..query_heads {
-            let kv_head = query_head / queries_per_kv_head;
-            let query_offset = query_start + (query * query_heads + query_head) * key_dim;
-            let mut running_max = f32::NEG_INFINITY;
-            let mut running_sum = 0.0_f32;
-            let mut accumulator = vec![0.0_f32; value_dim];
-            for token in 0..memory_tokens {
-                let key_offset = key_start + (token * kv_heads + kv_head) * key_dim;
-                let value_offset = value_start + (token * kv_heads + kv_head) * value_dim;
-                let mut score = 0.0_f32;
-                for dim in 0..key_dim {
-                    score +=
-                        f32::from(queries[query_offset + dim]) * f32::from(keys[key_offset + dim]);
-                }
-                score *= softmax_scale;
-                let next_max = running_max.max(score);
-                let previous_weight = (running_max - next_max).exp();
-                let token_weight = (score - next_max).exp();
-                running_sum = running_sum * previous_weight + token_weight;
-                for dim in 0..value_dim {
-                    accumulator[dim] = accumulator[dim] * previous_weight
-                        + f32::from(values[value_offset + dim]) * token_weight;
-                }
-                running_max = next_max;
+    // One query head over the whole memory, in two passes: every score
+    // first, then the weighted values. The weights are the plain softmax
+    // `exp(score - max) / sum`, the scores and the value sums run over
+    // contiguous slices the compiler vectorizes, and each head costs one
+    // `exp` per token.
+    let attend = |index: usize, out: &mut [f32], scores: &mut Vec<f32>, query: &mut Vec<f32>| {
+        let query_head = index % query_heads;
+        let kv_head = query_head / queries_per_kv_head;
+        let query_offset = query_start + index * key_dim;
+        query.clear();
+        query.extend(
+            queries[query_offset..query_offset + key_dim]
+                .iter()
+                .map(|&value| f32::from(value)),
+        );
+        scores.clear();
+        let mut max = f32::NEG_INFINITY;
+        for token in 0..memory_tokens {
+            let key_offset = key_start + token * key_stride + kv_head * key_dim;
+            let score = dot_f32(query, &keys[key_offset..key_offset + key_dim]) * softmax_scale;
+            max = max.max(score);
+            scores.push(score);
+        }
+        let mut sum = 0.0_f32;
+        for score in scores.iter_mut() {
+            *score = (*score - max).exp();
+            sum += *score;
+        }
+        for (token, &weight) in scores.iter().enumerate() {
+            let value_offset = value_start + token * value_stride + kv_head * value_dim;
+            let row = &values[value_offset..value_offset + value_dim];
+            for (acc, &value) in out.iter_mut().zip(row) {
+                *acc += f32::from(value) * weight;
             }
-            let output_offset = (query * query_heads + query_head) * value_dim;
-            for dim in 0..value_dim {
-                output[output_offset + dim] = accumulator[dim] / running_sum;
-            }
+        }
+        for acc in out.iter_mut() {
+            *acc /= sum;
+        }
+    };
+
+    // A decoder step attends a few dozen heads over a long memory (Whisper:
+    // 20 heads over 1,500 frames per row and layer). Past this much work the
+    // heads run on the rayon pool; below it one thread is faster.
+    const PARALLEL_SCORES: usize = 16 * 1024;
+    let heads = total_queries * query_heads;
+    if heads > 1 && heads.saturating_mul(memory_tokens) >= PARALLEL_SCORES {
+        use rayon::prelude::*;
+        output.par_chunks_mut(value_dim).enumerate().for_each_init(
+            || {
+                (
+                    Vec::with_capacity(memory_tokens),
+                    Vec::with_capacity(key_dim),
+                )
+            },
+            |(scores, query), (index, out)| attend(index, out, scores, query),
+        );
+    } else {
+        let mut scores = Vec::with_capacity(memory_tokens);
+        let mut query = Vec::with_capacity(key_dim);
+        for (index, out) in output.chunks_mut(value_dim).enumerate() {
+            attend(index, out, &mut scores, &mut query);
         }
     }
     Ok(output)
+}
+
+/// `a · b` with `b` widened to F32, summed in eight lanes so the loop
+/// vectorizes (a single running sum must add in order and cannot).
+fn dot_f32<T>(a: &[f32], b: &[T]) -> f32
+where
+    T: Copy,
+    f32: From<T>,
+{
+    const LANES: usize = 8;
+    let mut lanes = [0.0_f32; LANES];
+    let mut a_chunks = a.chunks_exact(LANES);
+    let mut b_chunks = b.chunks_exact(LANES);
+    for (a, b) in (&mut a_chunks).zip(&mut b_chunks) {
+        for lane in 0..LANES {
+            lanes[lane] += a[lane] * f32::from(b[lane]);
+        }
+    }
+    let mut sum = lanes.iter().sum::<f32>();
+    for (&a, &b) in a_chunks.remainder().iter().zip(b_chunks.remainder()) {
+        sum += a * f32::from(b);
+    }
+    sum
 }
 
 /// Zero `rows` rows of `var` from `start` along its first axis: the whole
