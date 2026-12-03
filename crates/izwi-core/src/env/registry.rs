@@ -3508,9 +3508,9 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     CoreEnvVar::new(
         "IZWI_WHISPER_METAL_SDPA",
         Flag,
-        "false",
+        "true",
         Once,
-        "Allows the Metal SDPA kernel for Whisper dense attention.",
+        "Runs Whisper dense attention in the fused Metal kernel; 0 returns to the blocked path.",
     ),
     CoreEnvVar::new(
         "IZWI_WHISPER_MIN_NEW_TOKENS",

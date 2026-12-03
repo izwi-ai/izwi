@@ -105,9 +105,13 @@ fn to_add_dtype(tensor: Tensor, dtype: DType) -> Result<Tensor> {
 /// only its own scores, so blocks of rows compute the same values.
 const DENSE_ATTENTION_QUERY_BLOCK: usize = 256;
 
+/// Whether dense attention on Metal runs in the fused kernel. It scores and
+/// normalizes in F32 whatever the model dtype, as the blocked path below
+/// does, and takes a third of that path's time on a 30 s encoder window.
+/// `IZWI_WHISPER_METAL_SDPA=0` returns to the blocked path.
 fn whisper_metal_sdpa_enabled() -> bool {
     static ENABLED: crate::env::ReadOnce<bool> =
-        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_WHISPER_METAL_SDPA", false));
+        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_WHISPER_METAL_SDPA", true));
     ENABLED.get()
 }
 
@@ -1593,14 +1597,14 @@ mod tests {
     }
 
     #[test]
-    fn whisper_metal_sdpa_is_opt_in() {
+    fn whisper_metal_sdpa_is_on_unless_switched_off() {
         let _guard = crate::env_test_lock().lock().expect("env lock");
         for (value, expected) in [
             ("1", true),
             ("true", true),
             ("YES", true),
             (" on ", true),
-            ("", false),
+            ("", true),
             ("0", false),
             ("off", false),
         ] {
@@ -1608,7 +1612,7 @@ mod tests {
             assert_eq!(whisper_metal_sdpa_enabled(), expected, "{value:?}");
         }
         std::env::remove_var("IZWI_WHISPER_METAL_SDPA");
-        assert!(!whisper_metal_sdpa_enabled());
+        assert!(whisper_metal_sdpa_enabled());
     }
 
     /// The tiny model at `dtype` on `device`, and its probe on the shared
