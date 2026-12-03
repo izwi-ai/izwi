@@ -563,6 +563,14 @@ fn union_sample_len(ranges: &[(usize, usize)]) -> usize {
 const MAX_FRAGMENT_TOKENS: usize = 2;
 /// Upper bound on words spoken per second of overlapping audio.
 const MAX_OVERLAP_WORDS_PER_SEC: f32 = 4.0;
+/// Upper bound on words per second of overlapping audio for the aligned seam
+/// search, which needs four agreeing words and so can afford fast speech.
+const MAX_ALIGNED_WORDS_PER_SEC: f32 = 7.0;
+/// Words at the end of a chunk that may be a mishearing of the word its end
+/// cut, and words at the start of the next chunk that may be the same.
+const MAX_CUT_TAIL_TOKENS: usize = 3;
+/// Agreeing words an aligned seam needs.
+const MIN_ALIGNED_MATCHES: usize = 4;
 /// Characters in an average word and the space after it.
 const CHARS_PER_WORD: usize = 6;
 /// Character-level dedup bounds, for scripts written without spaces.
@@ -701,6 +709,73 @@ impl TranscriptAssembler {
         let cleaned = clean_chunk_text(chunk_text, self.config.max_repeated_chars);
         let delta_start = self.duplicate_prefix_len(&cleaned, overlap_secs);
         self.append_from(&cleaned, delta_start)
+    }
+
+    /// Push the text of a chunk that overlaps the previous one by
+    /// `overlap_secs`, mending a seam the plain merge cannot match. A chunk
+    /// that ends mid-speech often mishears its last word or two ("scaredy."
+    /// for "scared that"), and the two chunks can disagree on a small word
+    /// inside the overlap, so the transcript tail no longer ends with the
+    /// words the next chunk starts with. The two are then aligned word by
+    /// word, the cut words after the aligned stretch leave the transcript and
+    /// the chunk continues from the end of that stretch, since it heard those
+    /// words whole. Text before byte `final_len` is never removed (a stream
+    /// has carried it). Returns the byte length of the earlier transcript
+    /// that was kept; shorter than it was when cut words were removed.
+    pub fn push_chunk_text_mending_seam(
+        &mut self,
+        chunk_text: &str,
+        overlap_secs: f32,
+        final_len: usize,
+    ) -> usize {
+        let cleaned = clean_chunk_text(chunk_text, self.config.max_repeated_chars);
+        if cleaned.is_empty() || !self.dedups(overlap_secs) {
+            let kept = self.merged.len();
+            self.append_from(&cleaned, 0);
+            return kept;
+        }
+        let next = token_views(&cleaned);
+        // The plain word match first, so a seam it joins is left as it was.
+        let bounds = OverlapBounds::new(&self.config, overlap_secs);
+        let plain = dedupe_overlap_word_boundary(
+            &token_views(tail_words(&self.merged, bounds.max_words)),
+            &next,
+            cleaned.len(),
+            bounds.min_words,
+            bounds.max_words,
+            MAX_FRAGMENT_TOKENS,
+        );
+        let max_words = ((overlap_secs * MAX_ALIGNED_WORDS_PER_SEC).ceil() as usize)
+            .min(self.config.max_word_overlap.max(1));
+        let tail = tail_words(&self.merged, max_words + MAX_CUT_TAIL_TOKENS + 1);
+        let tail_offset = self.merged.len() - tail.len();
+        let prev = token_views(tail);
+        let seam = match plain {
+            Some(_) => None,
+            None => align_cut_seam(&prev, &next, max_words),
+        };
+        let Some(seam) = seam else {
+            // Matched plainly, or left to the character and replay matches.
+            let start = plain.unwrap_or_else(|| self.duplicate_prefix_len(&cleaned, overlap_secs));
+            let kept = self.merged.len();
+            self.append_from(&cleaned, start);
+            return kept;
+        };
+        let keep_len = match prev.get(seam.prev_tokens) {
+            Some(cut) => tail_offset + cut.start,
+            None => self.merged.len(),
+        };
+        if keep_len >= final_len && keep_len < self.merged.len() {
+            self.merged.truncate(keep_len);
+            let trimmed = self.merged.trim_end().len();
+            self.merged.truncate(trimmed.max(final_len.min(keep_len)));
+        }
+        let kept = self.merged.len();
+        let resume = next
+            .get(seam.next_tokens)
+            .map_or(cleaned.len(), |token| token.start);
+        self.append_from(&cleaned, resume);
+        kept
     }
 
     /// Settle the overlap for a chunk whose text so far is `partial_text`, or
@@ -1194,6 +1269,113 @@ fn token_windows_match(left: &[TokenView], right: &[TokenView]) -> bool {
         .filter(|(left, right)| left.norm == right.norm)
         .count();
     matched * 5 >= left.len() * 4
+}
+
+/// Where an aligned seam hands over: the transcript keeps its first
+/// `prev_tokens` tail tokens and the chunk resumes at token `next_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CutSeam {
+    prev_tokens: usize,
+    next_tokens: usize,
+}
+
+/// One cell of the seam alignment: the best alignment of the chunk's first
+/// tokens against a stretch of the transcript tail that ends here.
+#[derive(Debug, Clone, Copy)]
+struct SeamCell {
+    score: i32,
+    matches: usize,
+    columns: usize,
+    starts_matched: bool,
+    ends_matched: bool,
+}
+
+impl SeamCell {
+    const START: Self = Self {
+        score: 0,
+        matches: 0,
+        columns: 0,
+        starts_matched: false,
+        ends_matched: false,
+    };
+
+    fn step(self, matched: bool, cost: i32) -> Self {
+        Self {
+            score: self.score + cost,
+            matches: self.matches + usize::from(matched),
+            columns: self.columns + 1,
+            starts_matched: if self.columns == 0 {
+                matched
+            } else {
+                self.starts_matched
+            },
+            ends_matched: matched,
+        }
+    }
+}
+
+/// Align the end of the transcript tail `prev` with the start of the chunk
+/// `next` when up to `MAX_CUT_TAIL_TOKENS` tokens on either side of the
+/// shared stretch are mishearings of a cut word. The stretch may differ by
+/// substituted, missing or extra words: it must open and close on agreeing
+/// words, hold at least `MIN_ALIGNED_MATCHES` of them and agree on 80% of
+/// its columns. Of the stretches that qualify the one with the most
+/// agreement wins, then the one that drops the fewest tokens.
+fn align_cut_seam(prev: &[TokenView], next: &[TokenView], max_words: usize) -> Option<CutSeam> {
+    let mut best: Option<(i32, usize, CutSeam)> = None;
+    for drop in 0..=MAX_CUT_TAIL_TOKENS.min(prev.len()) {
+        let prev = &prev[..prev.len() - drop];
+        for skip in 0..=MAX_CUT_TAIL_TOKENS.min(next.len()) {
+            let window = &next[skip..next.len().min(skip + max_words)];
+            if prev.is_empty() || window.is_empty() {
+                continue;
+            }
+            // `row[j]`: the transcript tail up to the current token against
+            // the chunk's first `j` tokens. The stretch may start anywhere
+            // in the tail and must end at the tail's last kept token.
+            let mut row = vec![SeamCell::START; window.len() + 1];
+            for j in 1..=window.len() {
+                row[j] = row[j - 1].step(false, -1);
+            }
+            for token in prev {
+                let mut diagonal = row[0];
+                for j in 1..=window.len() {
+                    let matched = token.norm == window[j - 1].norm;
+                    let aligned = diagonal.step(matched, if matched { 1 } else { -1 });
+                    let prev_only = row[j].step(false, -1);
+                    let next_only = row[j - 1].step(false, -1);
+                    diagonal = row[j];
+                    row[j] = [aligned, prev_only, next_only]
+                        .into_iter()
+                        .max_by_key(|cell| cell.score)
+                        .unwrap_or(aligned);
+                }
+            }
+            for (j, cell) in row.iter().enumerate().skip(1) {
+                if !(cell.starts_matched && cell.ends_matched)
+                    || cell.matches < MIN_ALIGNED_MATCHES
+                    || cell.matches * 5 < cell.columns * 4
+                {
+                    continue;
+                }
+                let dropped = drop + skip;
+                let better = best.is_none_or(|(score, best_dropped, _)| {
+                    cell.score > score || (cell.score == score && dropped < best_dropped)
+                });
+                if better {
+                    best = Some((
+                        cell.score,
+                        dropped,
+                        CutSeam {
+                            prev_tokens: prev.len(),
+                            next_tokens: skip + j,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, seam)| seam)
 }
 
 fn dedupe_overlap_char_boundary(
@@ -1966,5 +2148,147 @@ mod tests {
             "안녕하세요 반갑습니다"
         );
         assert_eq!(merged(&[("hello", 0.0), ("world", 0.0)]), "hello world");
+    }
+
+    fn mended(chunks: &[&str], overlap_secs: f32) -> String {
+        let mut assembler = TranscriptAssembler::new(AsrLongFormConfig::default());
+        for (index, chunk) in chunks.iter().enumerate() {
+            let overlap = if index == 0 { 0.0 } else { overlap_secs };
+            assembler.push_chunk_text_mending_seam(chunk, overlap, 0);
+        }
+        assembler.finish()
+    }
+
+    #[test]
+    fn a_word_cut_at_the_chunk_end_gives_way_to_the_next_chunk() {
+        assert_eq!(
+            mended(
+                &[
+                    "He didn't really want to talk about his business financials. He was kind of scaredy.",
+                    "didn't really want to talk about his business financials. He was kind of scared that they were too messed up",
+                ],
+                3.0
+            ),
+            "He didn't really want to talk about his business financials. He was kind of scared that they were too messed up"
+        );
+        assert_eq!(
+            mended(
+                &[
+                    "because your voice literally changes other people's heart rates. This is called vocalization.",
+                    "Other people's heart rates. This is called vocal entrainment. This one also blew my mind.",
+                ],
+                3.0
+            ),
+            "because your voice literally changes other people's heart rates. This is called vocal entrainment. This one also blew my mind."
+        );
+        assert_eq!(
+            mended(
+                &[
+                    "It's like, you repeat what you don't repair. You're like, yeah, that's",
+                    "you repeat what you don't repair. You're like, yeah, that is true. I've noticed that, right?",
+                ],
+                3.0
+            ),
+            "It's like, you repeat what you don't repair. You're like, yeah, that is true. I've noticed that, right?"
+        );
+    }
+
+    #[test]
+    fn cut_words_on_both_sides_of_the_seam_are_mended() {
+        assert_eq!(
+            mended(
+                &[
+                    "the emotional signal you send before the words even happen. So if you speak intention,",
+                    "it happen. So if you speak in tension, their nervous system tenses.",
+                ],
+                3.0
+            ),
+            "the emotional signal you send before the words even happen. So if you speak in tension, their nervous system tenses."
+        );
+    }
+
+    #[test]
+    fn fast_speech_with_a_dropped_word_in_the_overlap_is_mended() {
+        assert_eq!(
+            mended(
+                &[
+                    "So I want you to ask yourself, how many times do you worry about all the things that you're going to",
+                    "should ask yourself how many times you worry about all the things that you're going to say to somebody",
+                ],
+                2.92
+            ),
+            "So I want you to ask yourself, how many times do you worry about all the things that you're going to say to somebody"
+        );
+    }
+
+    #[test]
+    fn mending_leaves_seams_the_plain_merge_matches_and_unrelated_text_alone() {
+        let chunks = [
+            "tools that almost all of the top 1% use,",
+            "all of the top 1% use, but nobody else talks about.",
+        ];
+        assert_eq!(
+            mended(&chunks, 3.0),
+            merged(&[(chunks[0], 0.0), (chunks[1], 3.0)])
+        );
+        assert_eq!(
+            mended(
+                &["I sit down and I wait.", "Then the energy shifts back."],
+                3.0
+            ),
+            "I sit down and I wait. Then the energy shifts back."
+        );
+        // Three agreeing words are not enough to drop a tail.
+        assert_eq!(
+            mended(
+                &["we will see you soon enough", "see you soon. Goodbye now"],
+                3.0
+            ),
+            merged(&[
+                ("we will see you soon enough", 0.0),
+                ("see you soon. Goodbye now", 3.0)
+            ])
+        );
+        // Chunks that share no audio are never mended.
+        assert_eq!(
+            mended(
+                &[
+                    "one two three four five sixy",
+                    "one two three four five six seven"
+                ],
+                0.0
+            ),
+            "one two three four five sixy one two three four five six seven"
+        );
+    }
+
+    #[test]
+    fn mending_never_removes_text_a_stream_has_carried() {
+        let mut assembler = TranscriptAssembler::new(AsrLongFormConfig::default());
+        let first = "talk about his business financials. He was kind of scaredy.";
+        assembler.push_chunk_text_mending_seam(first, 0.0, 0);
+        let kept = assembler.push_chunk_text_mending_seam(
+            "about his business financials. He was kind of scared that they",
+            3.0,
+            first.len(),
+        );
+        assert_eq!(kept, first.len());
+        assert_eq!(
+            assembler.text(),
+            "talk about his business financials. He was kind of scaredy. scared that they"
+        );
+
+        let mut assembler = TranscriptAssembler::new(AsrLongFormConfig::default());
+        assembler.push_chunk_text_mending_seam(first, 0.0, 0);
+        let kept = assembler.push_chunk_text_mending_seam(
+            "about his business financials. He was kind of scared that they",
+            3.0,
+            first.len() - 20,
+        );
+        assert_eq!(kept, first.len() - " scaredy.".len());
+        assert_eq!(
+            assembler.text(),
+            "talk about his business financials. He was kind of scared that they"
+        );
     }
 }

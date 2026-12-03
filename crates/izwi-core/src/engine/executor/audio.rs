@@ -1349,6 +1349,9 @@ impl ChunkedAsrRun {
                 chunk_result.diagnostics,
             ));
         let committed_len = self.assembler.text().len();
+        // Less than `committed_len` when the merge replaced words the
+        // earlier chunk's end had cut.
+        let mut kept_len = committed_len;
         let provisional = partials.settled.as_ref().map(|overlap| {
             self.assembler
                 .provisional_chunk_text(&partials.text, overlap)
@@ -1372,11 +1375,23 @@ impl ChunkedAsrRun {
                         self.assembler.push_settled_chunk_text(&chunk_text, overlap);
                     }
                     None => {
-                        self.assembler
-                            .push_chunk_text_with_overlap(&chunk_text, seams.overlap_secs);
+                        // Words a stream has carried stay; the rest of the
+                        // earlier chunk's tail may give way to this chunk.
+                        let final_len = match stream_holdback {
+                            Some(_) => self.cursor.emitted,
+                            None => 0,
+                        };
+                        kept_len = self.assembler.push_chunk_text_mending_seam(
+                            &chunk_text,
+                            seams.overlap_secs,
+                            final_len,
+                        );
                     }
                 }
             }
+        }
+        if kept_len < committed_len {
+            self.retract_committed_text(committed_len - kept_len);
         }
         if provisional.is_some_and(|provisional| {
             !self.assembler.text()[committed_len..].starts_with(&provisional)
@@ -1395,7 +1410,7 @@ impl ChunkedAsrRun {
         {
             entry.insert(
                 "committed_text".to_string(),
-                json!(self.assembler.text()[committed_len..].trim_start()),
+                json!(self.assembler.text()[kept_len..].trim_start()),
             );
         }
         self.cursor.align(self.assembler.text(), "");
@@ -1416,6 +1431,33 @@ impl ChunkedAsrRun {
             self.cursor
                 .advance(self.assembler.text(), "", holdback_chars, is_last_chunk);
         (!stable_delta.is_empty()).then_some(stable_delta)
+    }
+
+    /// Take the last `removed` bytes of transcript back out of the earlier
+    /// chunks' `committed_text`, so the chunk texts still concatenate to the
+    /// transcript after a seam replaced a chunk's cut last words.
+    fn retract_committed_text(&mut self, mut removed: usize) {
+        let earlier = self.chunk_diagnostics.len().saturating_sub(1);
+        for entry in self.chunk_diagnostics[..earlier].iter_mut().rev() {
+            if removed == 0 {
+                break;
+            }
+            let Some(text) = entry
+                .get("committed_text")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let mut keep = text.len().saturating_sub(removed);
+            while !text.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            removed -= text.len() - keep;
+            let kept = text[..keep].trim_end().to_string();
+            // The space that joined this chunk's text to the one before it.
+            removed = removed.saturating_sub(usize::from(keep == 0 && removed > 0));
+            entry["committed_text"] = json!(kept);
+        }
     }
 
     /// The transcript a stream has not carried yet: all of it past the
@@ -2176,6 +2218,70 @@ mod tests {
             .collect();
         assert_eq!(chunked.text, "one two three four five");
         assert_eq!(committed, ["one two three", "four", "five"]);
+    }
+
+    #[test]
+    fn a_seam_replaces_the_word_the_earlier_chunk_end_cut() {
+        let sr = 10u32;
+        let samples = vec![0.0f32; 900];
+        // Three seconds of shared audio at each seam.
+        let chunk_plan = vec![
+            AudioChunk {
+                start_sample: 0,
+                end_sample: 300,
+            },
+            AudioChunk {
+                start_sample: 270,
+                end_sample: 600,
+            },
+            AudioChunk {
+                start_sample: 570,
+                end_sample: 900,
+            },
+        ];
+        let texts = [
+            "He did not want to talk about his business financials. He was kind of scaredy.",
+            "talk about his business financials. He was kind of scared that they were too messed up for me to buy this bus",
+            "they were too messed up for me to buy this business. And so he was getting heightened.",
+        ];
+        let mut sequence = 0usize;
+        let mut idx = 0usize;
+        let chunked = NativeExecutor::transcribe_with_chunk_plan_with_details(
+            "req-seam",
+            &|| false,
+            None,
+            EngineStreamPolicy::FailOnFull,
+            &mut sequence,
+            &samples,
+            sr,
+            &chunk_plan,
+            &NativeExecutor::asr_long_form_config(),
+            |_chunk_audio, _sr| {
+                idx += 1;
+                Ok(AsrChunkTranscription {
+                    text: texts[idx - 1].to_string(),
+                    diagnostics: None,
+                })
+            },
+        )
+        .expect("chunk plan should complete");
+
+        let committed: Vec<&str> = chunked
+            .chunk_diagnostics
+            .iter()
+            .map(|entry| entry["committed_text"].as_str().expect("committed text"))
+            .collect();
+        assert_eq!(
+            chunked.text,
+            "He did not want to talk about his business financials. He was kind of scared that \
+             they were too messed up for me to buy this business. And so he was getting heightened."
+        );
+        // The chunk texts still concatenate to the transcript.
+        assert_eq!(committed.join(" "), chunked.text);
+        assert_eq!(
+            committed[0],
+            "He did not want to talk about his business financials. He was kind of"
+        );
     }
 
     #[test]
