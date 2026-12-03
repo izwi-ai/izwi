@@ -188,6 +188,14 @@ impl ModelFamily {
         matches!(self, Self::WhisperAsr)
     }
 
+    /// Whether a long file with no requested language takes the language its
+    /// first chunk detects for every later chunk, as OpenAI Whisper detects
+    /// once on the first window. Whisper detects per invocation, so without
+    /// this each chunk of a file would choose its own language.
+    pub fn asr_long_form_reuses_detected_language(self) -> bool {
+        matches!(self, Self::WhisperAsr)
+    }
+
     /// Whether the chunked ASR route can stream this family's text token by
     /// token while a chunk decodes. Granite's chunk decode replays earlier
     /// text as a prefix and may re-decode a looping chunk, so its chunk text is

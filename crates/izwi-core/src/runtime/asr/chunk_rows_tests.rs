@@ -419,3 +419,40 @@ fn the_parent_output_sums_its_rows() {
     assert_eq!(latency.total_ms, 900.0);
     assert_eq!(latency.media_decode_ms, Some(12.0));
 }
+
+#[test]
+fn a_finished_row_reports_its_detected_language() {
+    let diagnostics = serde_json::json!({ "language": " de ", "decode": {} });
+    assert_eq!(
+        super::detected_language(Some(&diagnostics)),
+        Some("de".to_string())
+    );
+    assert_eq!(super::detected_language(None), None);
+    assert_eq!(
+        super::detected_language(Some(&serde_json::json!({ "language": "" }))),
+        None
+    );
+    assert_eq!(
+        super::detected_language(Some(&serde_json::json!({ "language": 3 }))),
+        None
+    );
+}
+
+#[test]
+fn the_first_chunk_always_answers_the_rows_waiting_for_its_language() {
+    let (tx, rx) = tokio::sync::watch::channel(None::<Option<String>>);
+    super::FirstChunkLanguage { tx: Some(&tx) }.send(Some("fr".to_string()));
+    assert_eq!(*rx.borrow(), Some(Some("fr".to_string())));
+
+    // A first chunk that fails or is cancelled answers "none", so the
+    // others detect for themselves instead of waiting.
+    let (tx, rx) = tokio::sync::watch::channel(None::<Option<String>>);
+    drop(super::FirstChunkLanguage { tx: Some(&tx) });
+    assert_eq!(*rx.borrow(), Some(None));
+
+    // Rows other than the first announce nothing.
+    let (tx, rx) = tokio::sync::watch::channel(None::<Option<String>>);
+    drop(super::FirstChunkLanguage { tx: None });
+    assert_eq!(*rx.borrow(), None);
+    drop(tx);
+}
