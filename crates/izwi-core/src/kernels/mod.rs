@@ -14,6 +14,7 @@ pub mod conv1d_direct;
 pub mod conv_tiling;
 pub mod counter_noise;
 pub mod cpu_q8;
+pub mod cpu_rows_linear;
 pub mod cuda;
 pub mod depthwise_conv;
 pub mod f16_weight_linear;
@@ -21,6 +22,7 @@ pub mod greedy;
 pub mod grouped_gemm;
 pub mod inkling2_rows;
 pub(crate) mod lfm_shortconv_step;
+pub mod depth_ops;
 pub mod mamba2;
 pub mod metal;
 #[cfg(feature = "metal")]
@@ -49,6 +51,7 @@ pub mod qk_norm_rope;
 pub mod relpos_attention;
 pub mod race_sampler;
 pub mod residual_norm;
+pub mod snake;
 pub mod swiglu;
 pub mod transducer_greedy;
 

@@ -232,6 +232,62 @@ mod tests {
         assert_eq!(first.dim(0).unwrap(), 3 * cfg.samples_per_frame());
     }
 
+    /// Three streams decoded together, each with its own codes, a window at
+    /// a time (past the 3-step attention window): every stream equals its
+    /// whole decode, and a stream's bits do not depend on its row or on the
+    /// streams beside it.
+    #[test]
+    fn streams_decoded_together_equal_their_whole_decodes() {
+        let cfg = tiny_config();
+        let decoder = random(|vb| MimiDecoder::load(&cfg, vb));
+        let streams = (0..3)
+            .map(|stream| {
+                (0..9 * 4)
+                    .map(|i| {
+                        (crate::models::shared::noise::mix(i as u64 + 100 * stream) % 16) as u32
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut states = (0..3)
+            .map(|_| decoder.new_state().unwrap())
+            .collect::<Vec<_>>();
+        let mut streamed = vec![Vec::new(); 3];
+        let mut frame = 0;
+        for size in [1, 4, 2, 2] {
+            let codes = streams
+                .iter()
+                .map(|codes| &codes[frame * 4..(frame + size) * 4])
+                .collect::<Vec<_>>();
+            let mut refs = states.iter_mut().collect::<Vec<_>>();
+            let samples = decoder
+                .decode_stream_rows(&mut refs, &codes, 4)
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap();
+            assert_eq!(samples.len(), 3);
+            for (all, row) in streamed.iter_mut().zip(samples) {
+                all.extend(row);
+            }
+            frame += size;
+        }
+        for (codes, streamed) in streams.iter().zip(&streamed) {
+            let whole = decoder.decode(codes).unwrap().to_vec1::<f32>().unwrap();
+            let scale = whole.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let diff = max_abs_diff(streamed, &whole);
+            assert!(diff <= 1e-5 * scale.max(1.0), "rows differ by {diff}");
+        }
+        assert!(states.iter().all(|state| state.frames() == 9));
+        assert!(decoder.rows_are_independent(4).unwrap());
+        assert!(decoder.rows_are_independent(1).unwrap());
+        // More streams than the call's rows, or ragged windows, are refused.
+        let mut refs = states.iter_mut().collect::<Vec<_>>();
+        let ragged = [&streams[0][..4], &streams[1][..8], &streams[2][..4]];
+        assert!(decoder.decode_stream_rows(&mut refs, &ragged, 4).is_err());
+        let even = [&streams[0][..4], &streams[1][..4], &streams[2][..4]];
+        assert!(decoder.decode_stream_rows(&mut refs, &even, 2).is_err());
+    }
+
     #[test]
     fn windowed_encoder_stack_equals_one_pass() {
         let cfg = tiny_config();

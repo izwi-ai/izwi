@@ -200,6 +200,15 @@ impl DeviceRmsNorm {
         })
     }
 
+    /// The norm as Candle's eager chain on every device.
+    pub fn eager(weight: Tensor, eps: f64) -> Self {
+        Self {
+            inner: candle_nn::RmsNorm::new(weight, eps),
+            gain: None,
+            eps: eps as f32,
+        }
+    }
+
     /// `candle_nn::rms_norm`'s loader: `weight` `[dim]` under `vb`.
     pub fn load(dim: usize, eps: f64, vb: candle_nn::VarBuilder) -> Result<Self> {
         Self::new(vb.get(dim, "weight")?, eps)

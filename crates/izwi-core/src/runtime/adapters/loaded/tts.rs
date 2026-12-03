@@ -1280,23 +1280,48 @@ impl LoadedExecutionAdapter for Maya2TtsExecutionAdapter {
         finalize.concurrency = ConcurrencyClass::Exclusive;
         finalize.max_work_units = 1;
         finalize.max_workspace_bytes = 0;
-        // One Mimi window per quantum, so other requests' quanta run between
-        // them.
+        // One Mimi window per request and quantum, so other requests' quanta
+        // run between them. On CUDA the due windows of up to the engine rows
+        // decode in one quantum, sharing fixed-row Mimi calls
+        // (`maya2::retained::mimi_call_rows`).
+        let batched_audio = self.backend_kind == BackendKind::Cuda
+            && self.max_batch_size > 1
+            && crate::models::architectures::maya2::retained::mimi_batching_enabled();
         let mut acoustic = StageDescriptor::from_execution_profile(
             StageId::new(4),
-            "tts.audio.maya2.scalar",
+            if batched_audio {
+                "tts.audio.maya2.tensor_static"
+            } else {
+                "tts.audio.maya2.scalar"
+            },
             &profile,
-            NativeBatchMode::None,
+            if batched_audio {
+                NativeBatchMode::Static
+            } else {
+                NativeBatchMode::None
+            },
         );
         acoustic.selector = StageWorkSelector::SequenceAudioDecode;
         acoustic.progress = StageProgressKind::Iterative;
         acoustic.shape_policy = StageShapePolicy::Exact;
-        acoustic.max_batch_size = 1;
-        acoustic.concurrency = ConcurrencyClass::Exclusive;
-        acoustic.max_work_units = 1;
+        acoustic.max_padding_basis_points = 0;
+        let rows = if batched_audio {
+            self.max_batch_size
+        } else {
+            1
+        };
+        acoustic.max_batch_size = rows;
+        acoustic.concurrency = if batched_audio {
+            ConcurrencyClass::Batchable
+        } else {
+            ConcurrencyClass::Exclusive
+        };
+        acoustic.max_work_units = rows as u64;
         // Mimi's activations over a window of a few 80 ms frames (1,920
-        // samples each at up to 1,024 channels) and its per-stream state.
-        acoustic.max_workspace_bytes = 64 * 1024 * 1024;
+        // samples each at up to 1,024 channels) and its per-stream state,
+        // for each call's rows.
+        acoustic.max_workspace_bytes =
+            (64 * 1024 * 1024_u64).saturating_mul(rows.div_ceil(4) as u64);
         for stage in [
             &mut preparation,
             &mut prefill,
@@ -2320,7 +2345,8 @@ pub(super) struct Lfm25AudioTtsExecutionAdapter {
     pub(super) metadata: AdapterMetadata,
     pub(super) backend_kind: BackendKind,
     pub(super) max_batch_size: usize,
-    pub(super) ceiling: OnceLock<crate::models::architectures::lfm25_audio::model::Lfm25AudioTtsStageCeiling>,
+    pub(super) ceiling:
+        OnceLock<crate::models::architectures::lfm25_audio::model::Lfm25AudioTtsStageCeiling>,
 }
 
 impl Lfm25AudioTtsExecutionAdapter {

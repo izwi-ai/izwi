@@ -312,10 +312,39 @@ pub mod device_path {
         })
     }
 
+    /// The first word where two packed results disagree. A row both sides
+    /// flag with the same non-finite count agrees whatever its values and
+    /// indices are: a NaN's bits (sign and payload) differ between a GPU
+    /// and the host, so its rank does too, and every sampler discards a
+    /// flagged row and reads its whole logits instead.
+    pub(super) fn first_difference(got: &[u32], expected: &[u32], count: usize) -> Option<usize> {
+        if got.len() != expected.len() {
+            return Some(got.len().min(expected.len()));
+        }
+        let width = 2 * count + 1;
+        for (row, (a, b)) in got
+            .chunks_exact(width)
+            .zip(expected.chunks_exact(width))
+            .enumerate()
+        {
+            if a[2 * count] != b[2 * count] {
+                return Some(row * width + 2 * count);
+            }
+            if a[2 * count] != 0 {
+                continue;
+            }
+            if let Some(at) = a.iter().zip(b).position(|(x, y)| x != y) {
+                return Some(row * width + at);
+            }
+        }
+        None
+    }
+
     /// Rows over every operand form (guidance, scale, bias, both penalties,
     /// bans, non-finite inputs, ties, signed zeros, a width not a multiple
     /// of the block, more candidates than columns), packed on the device and
-    /// on the host: every bit must agree.
+    /// on the host: every bit of every row without non-finite values must
+    /// agree, and the non-finite counts of the rest.
     pub(super) fn self_check(device: &Device) -> crate::Result<()> {
         const WIDTH: usize = 3_001;
         const VOCAB: usize = 2_999;
@@ -363,10 +392,9 @@ pub mod device_path {
             let got = candidates_packed(&on_device, VOCAB, &rows, count)?
                 .flatten_all()?
                 .to_vec1::<u32>()?;
-            if got != expected {
-                let at = got.iter().zip(&expected).position(|(a, b)| a != b);
+            if let Some(at) = first_difference(&got, &expected, count) {
                 return Err(crate::Error::InferenceError(format!(
-                    "device candidates differ from the host at word {at:?} (count {count})"
+                    "device candidates differ from the host at word {at} (count {count})"
                 )));
             }
         }
@@ -376,7 +404,7 @@ pub mod device_path {
         let expected = candidates_packed(&host.narrow(1, 0, 100)?, 100, &rows[3..], 128)?
             .flatten_all()?
             .to_vec1::<u32>()?;
-        if narrow != expected {
+        if first_difference(&narrow, &expected, 128).is_some() {
             return Err(crate::Error::InferenceError(
                 "device candidates of a narrow row differ from the host".into(),
             ));
@@ -466,6 +494,37 @@ mod cuda_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GPU's NaN and the host's differ in sign and payload, so a row both
+    /// sides flag as non-finite agrees whatever its words are; a clean row
+    /// must still match bit for bit, and so must the flags.
+    #[test]
+    fn a_flagged_row_agrees_whatever_its_nan_bits_are() {
+        let count = 2;
+        let clean = [1.0f32.to_bits(), 0.5f32.to_bits(), 4, 9, 0];
+        let host_nan = [f32::NAN.to_bits(), 0.5f32.to_bits(), 3, 9, 1];
+        let device_nan = [0x7fff_ffff, 0.5f32.to_bits(), 9, 3, 1];
+        let host = [clean, host_nan].concat();
+        let device = [clean, device_nan].concat();
+        assert_eq!(device_path::first_difference(&device, &host, count), None);
+
+        let mut wrong_flag = device.clone();
+        wrong_flag[9] = 0;
+        assert_eq!(
+            device_path::first_difference(&wrong_flag, &host, count),
+            Some(9)
+        );
+        let mut wrong_value = device.clone();
+        wrong_value[1] = 0.25f32.to_bits();
+        assert_eq!(
+            device_path::first_difference(&wrong_value, &host, count),
+            Some(1)
+        );
+        assert_eq!(
+            device_path::first_difference(&device[..5], &host, count),
+            Some(5)
+        );
+    }
 
     #[test]
     fn host_scores_follow_each_operand_in_order() {

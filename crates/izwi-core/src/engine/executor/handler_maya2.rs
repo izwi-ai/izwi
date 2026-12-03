@@ -307,6 +307,7 @@ impl NativeExecutor {
                 row.checkpoint = None;
                 let mut lease = row.lease.take().expect("armed Maya2 lease");
                 let window_due = model.retained_window_due(&lease.require_state_mut()?.state);
+                let failure = lease.require_state_mut()?.state.failure();
                 lease.mark_clean();
                 lease.restore()?;
                 // A row that stopped this step (on the end-of-audio draw, its
@@ -322,10 +323,13 @@ impl NativeExecutor {
                     finished: false,
                     phase_timing_override: None,
                     asr_diagnostics: None,
-                    error: None,
+                    error: failure.map(str::to_string),
                     logprobs: Vec::new(),
                 };
-                let result = if done {
+                let result = if failure.is_some() {
+                    // A row-scoped failure: the other rows of the step commit.
+                    ModelSessionResult::sequence(output)
+                } else if done {
                     ModelSessionResult::yielded(
                         output,
                         crate::engine::YieldReason::AwaitingAudioDecode { max_frames: 1 },
@@ -357,64 +361,127 @@ impl NativeExecutor {
         request: &EngineCoreRequest,
         scheduled: &ScheduledRequest,
     ) -> Result<ModelSessionResult> {
-        if !matches!(
-            scheduled.work,
-            crate::engine::WorkUnit::SequenceAudioDecode { max_frames: 1 }
-        ) || scheduled.is_prefill
-        {
-            return Err(Error::InvalidInput(
-                "Maya2 audio stage requires one audio-decode unit".into(),
-            ));
-        }
-        let (model, mut lease) = self.checkout_maya2_audio(request, scheduled)?;
-        lease.mark_dirty();
-        let started = std::time::Instant::now();
-        let progress =
-            Self::run_blocking(|| model.retained_audio_step(&mut lease.require_state_mut()?.state));
-        // A failed window leaves the lease dirty, so its partial state is
-        // discarded with the request.
-        let progress = progress?;
-        tracing::debug!(
-            request_id = %request.id,
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "Maya2 audio window"
-        );
+        // A lone request's failure is the request's own error, as before.
         if request.is_cancelled() {
             return Err(Error::Cancelled(request.id.clone()));
         }
-        let active = lease.require_state_mut()?;
-        if let Maya2AudioProgress::Window(samples) = progress {
-            if !samples.is_empty() {
-                if let Some(tx) = Self::stream_sender(request) {
-                    Self::stream_audio_with_policy(
-                        &tx,
-                        request.stream_policy,
-                        &request.id,
-                        &mut active.stream_sequence,
-                        samples,
-                        SAMPLE_RATE,
-                        false,
-                    )?;
-                } else {
-                    active.rendered.extend(samples);
+        let mut outputs =
+            self.maya2_tts_audio_batch(&[request], std::slice::from_ref(scheduled))?;
+        if request.is_cancelled() {
+            return Err(Error::Cancelled(request.id.clone()));
+        }
+        outputs
+            .pop()
+            .ok_or_else(|| Error::InferenceError("Maya2 row lost its output".into()))
+    }
+
+    /// The due audio windows of several requests in one quantum: windows of
+    /// one length share Mimi calls where the model's load-time check allowed
+    /// it. Each request then goes its own way, as in
+    /// [`Self::maya2_tts_audio_request`].
+    pub(super) fn maya2_tts_audio_batch(
+        &self,
+        requests: &[&EngineCoreRequest],
+        scheduled: &[ScheduledRequest],
+    ) -> Result<Vec<ModelSessionResult>> {
+        if requests.is_empty() || requests.len() != scheduled.len() {
+            return Err(Error::InvalidInput(
+                "Maya2 audio batch rows do not match".into(),
+            ));
+        }
+        let mut outputs = (0..requests.len()).map(|_| None).collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(requests.len());
+        for (index, (request, scheduled)) in requests.iter().zip(scheduled).enumerate() {
+            if !matches!(
+                scheduled.work,
+                crate::engine::WorkUnit::SequenceAudioDecode { max_frames: 1 }
+            ) || scheduled.is_prefill
+            {
+                return Err(Error::InvalidInput(
+                    "Maya2 audio stage requires one audio-decode unit".into(),
+                ));
+            }
+            if request.is_cancelled() {
+                outputs[index] = Some(ModelSessionResult::cancelled_before_dispatch(
+                    ExecutorOutput::cancelled(request.id.clone()),
+                ));
+                continue;
+            }
+            let (model, mut lease) = self.checkout_maya2_audio(request, scheduled)?;
+            lease.mark_dirty();
+            rows.push((index, model, lease));
+        }
+        if rows.is_empty() {
+            return collect_outputs(outputs);
+        }
+        let model = rows[0].1.clone();
+        if rows
+            .iter()
+            .any(|(_, row_model, _)| !Arc::ptr_eq(&row_model.model_arc(), &model.model_arc()))
+        {
+            return Err(Error::InvalidInput(
+                "Maya2 audio batch crossed model identity".into(),
+            ));
+        }
+        let started = std::time::Instant::now();
+        // A failed batch leaves every lease dirty, so the partial states are
+        // discarded with their requests.
+        let progress = {
+            let mut states = rows
+                .iter_mut()
+                .map(|(_, _, lease)| Ok(&mut lease.require_state_mut()?.state))
+                .collect::<Result<Vec<_>>>()?;
+            Self::run_blocking(|| model.retained_audio_batch(&mut states))?
+        };
+        tracing::debug!(
+            rows = rows.len(),
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "Maya2 audio windows"
+        );
+        for ((index, _, mut lease), progress) in rows.into_iter().zip(progress) {
+            let request = requests[index];
+            if request.is_cancelled() {
+                // The dirty lease discards the window's state.
+                outputs[index] = Some(ModelSessionResult::cancelled(ExecutorOutput::cancelled(
+                    request.id.clone(),
+                )));
+                continue;
+            }
+            let active = lease.require_state_mut()?;
+            if let Maya2AudioProgress::Window(samples) = progress {
+                if !samples.is_empty() {
+                    if let Some(tx) = Self::stream_sender(request) {
+                        Self::stream_audio_with_policy(
+                            &tx,
+                            request.stream_policy,
+                            &request.id,
+                            &mut active.stream_sequence,
+                            samples,
+                            SAMPLE_RATE,
+                            false,
+                        )?;
+                    } else {
+                        active.rendered.extend(samples);
+                    }
                 }
             }
+            let reason = if active.state.audio_done() {
+                crate::engine::YieldReason::AwaitingFinalization
+            } else if model.retained_window_due(&active.state) {
+                crate::engine::YieldReason::AwaitingAudioDecode { max_frames: 1 }
+            } else if active.state.stopped() {
+                return Err(Error::InferenceError(
+                    "Maya2 stopped with no audio window left to run".into(),
+                ));
+            } else {
+                // Back to the decoder for the next window's frames.
+                crate::engine::YieldReason::QuantumExhausted
+            };
+            lease.mark_clean();
+            lease.restore()?;
+            outputs[index] = Some(ModelSessionResult::yielded(empty_output(request), reason));
         }
-        let reason = if active.state.audio_done() {
-            crate::engine::YieldReason::AwaitingFinalization
-        } else if model.retained_window_due(&active.state) {
-            crate::engine::YieldReason::AwaitingAudioDecode { max_frames: 1 }
-        } else if active.state.stopped() {
-            return Err(Error::InferenceError(
-                "Maya2 stopped with no audio window left to run".into(),
-            ));
-        } else {
-            // Back to the decoder for the next window's frames.
-            crate::engine::YieldReason::QuantumExhausted
-        };
-        lease.mark_clean();
-        lease.restore()?;
-        Ok(ModelSessionResult::yielded(empty_output(request), reason))
+        collect_outputs(outputs)
     }
 
     /// Hand over the audio: the whole utterance in one output, or, for a

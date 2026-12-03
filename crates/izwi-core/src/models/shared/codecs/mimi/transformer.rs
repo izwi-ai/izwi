@@ -202,6 +202,121 @@ impl MimiTransformer {
     }
 }
 
+impl MimiTransformer {
+    /// The next `T` positions of several streams at once: `x` `[B, T, D]`,
+    /// row `r` continuing `states[r]` (rows past `states.len()` are padding
+    /// and start a stream of their own). Every row attends over the same
+    /// shape, `window − 1` cached keys (zeros and masked where a stream has
+    /// fewer) and its `T` new ones, so a row's arithmetic does not depend on
+    /// how far the streams beside it have run. A state this form has written
+    /// holds `window − 1` cached positions whatever the stream's length, and
+    /// must keep to this form.
+    pub(crate) fn forward_stream_rows(
+        &self,
+        x: &Tensor,
+        states: &mut [&mut MimiTransformerState],
+    ) -> Result<Tensor> {
+        let (rows, tokens, _) = x.dims3()?;
+        let device = x.device();
+        let keep = self.window - 1;
+        let keys = keep + tokens;
+        let half = self.inv_freq.len();
+        let positions = (0..rows)
+            .map(|row| states.get(row).map_or(0, |state| state.position))
+            .collect::<Vec<_>>();
+        let mut cos = Vec::with_capacity(rows * tokens * 2 * half);
+        let mut sin = Vec::with_capacity(rows * tokens * 2 * half);
+        let mut mask = vec![0f32; rows * tokens * keys];
+        for (row, &start) in positions.iter().enumerate() {
+            for position in start..start + tokens {
+                for _ in 0..2 {
+                    for &freq in &self.inv_freq {
+                        let angle = position as f64 * freq;
+                        cos.push(angle.cos() as f32);
+                        sin.push(angle.sin() as f32);
+                    }
+                }
+            }
+            // Cached key `j` sits at `start − keep + j`: real once the stream
+            // has that many positions, and inside query `i`'s window while
+            // `j ≥ i`. New key `m` is visible to queries `m ≤ i < m + window`.
+            let valid = start.min(keep);
+            let row_mask = &mut mask[row * tokens * keys..(row + 1) * tokens * keys];
+            for (query, line) in row_mask.chunks_exact_mut(keys).enumerate() {
+                for (key, value) in line.iter_mut().enumerate() {
+                    let visible = if key < keep {
+                        key >= keep - valid && key >= query
+                    } else {
+                        key - keep <= query && query - (key - keep) < self.window
+                    };
+                    if !visible {
+                        *value = f32::NEG_INFINITY;
+                    }
+                }
+            }
+        }
+        let table = (rows, 1, tokens, 2 * half);
+        let cos = Tensor::from_vec(cos, table, device)?;
+        let sin = Tensor::from_vec(sin, table, device)?;
+        let mask = Tensor::from_vec(mask, (rows, 1, tokens, keys), device)?;
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+        let empty = Tensor::zeros((1, self.heads, keep, self.head_dim), DType::F32, device)?;
+        let heads = |t: &Tensor| -> Result<Tensor> {
+            Ok(t.reshape((rows, tokens, self.heads, self.head_dim))?
+                .transpose(1, 2)?
+                .contiguous()?)
+        };
+        let mut x = x.clone();
+        for (index, layer) in self.layers.iter().enumerate() {
+            let h = layer.input_norm.forward(&x)?;
+            let q = rotate_half(&heads(&layer.q.forward(&h)?)?, &cos, &sin)?;
+            let k = rotate_half(&heads(&layer.k.forward(&h)?)?, &cos, &sin)?;
+            let v = heads(&layer.v.forward(&h)?)?;
+            let mut past_k = Vec::with_capacity(rows);
+            let mut past_v = Vec::with_capacity(rows);
+            for row in 0..rows {
+                let (pk, pv) = match states.get(row).and_then(|state| state.kv[index].as_ref()) {
+                    Some((pk, pv)) => (left_padded(pk, keep)?, left_padded(pv, keep)?),
+                    None => (empty.clone(), empty.clone()),
+                };
+                past_k.push(pk);
+                past_v.push(pv);
+            }
+            let k = Tensor::cat(&[&Tensor::cat(&past_k, 0)?, &k], 2)?;
+            let v = Tensor::cat(&[&Tensor::cat(&past_v, 0)?, &v], 2)?;
+            let scores =
+                (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?.broadcast_add(&mask)?;
+            let a = candle_nn::ops::softmax_last_dim(&scores)?.matmul(&v)?;
+            for (row, state) in states.iter_mut().enumerate() {
+                state.kv[index] = Some((
+                    k.narrow(0, row, 1)?.narrow(2, tokens, keep)?.contiguous()?,
+                    v.narrow(0, row, 1)?.narrow(2, tokens, keep)?.contiguous()?,
+                ));
+            }
+            let a = a
+                .transpose(1, 2)?
+                .reshape((rows, tokens, self.heads * self.head_dim))?;
+            let a = layer.o.forward(&a)?;
+            x = (x + a.broadcast_mul(&layer.attn_scale)?)?;
+            x = Self::feed_forward(layer, &x)?;
+        }
+        for state in states.iter_mut() {
+            state.position += tokens;
+        }
+        Ok(x)
+    }
+}
+
+/// `t` `[1, H, L, d]` with zeros on the left up to `keep` cached positions.
+fn left_padded(t: &Tensor, keep: usize) -> Result<Tensor> {
+    let length = t.dim(2)?;
+    Ok(if length == keep {
+        t.clone()
+    } else {
+        t.pad_with_zeros(2, keep - length, 0)?
+    })
+}
+
 /// Additive `[T, past + T]` mask: key `j` sits at `start − past + j`.
 fn window_mask(
     start: usize,

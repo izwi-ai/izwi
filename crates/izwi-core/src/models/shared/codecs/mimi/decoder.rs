@@ -306,6 +306,187 @@ impl MimiDecoder {
         self.check_length(audio.flatten_all()?, frames)
     }
 
+    /// The next frames of several streams in one call of `call_rows` rows:
+    /// `codes[r]` continues `states[r]`, every row the same whole number of
+    /// frames, and rows past `states.len()` are zero-state padding. Returns
+    /// F32 `[states.len(), frames · samples_per_frame]`.
+    ///
+    /// Every call has the same shape for a given frame count, whichever
+    /// streams share it, so a stream decoded through this form gives the
+    /// same samples alone as beside others ([`Self::rows_are_independent`]
+    /// checks that on the device). A stream must keep to one form: this one
+    /// or [`Self::decode_stream`].
+    pub fn decode_stream_rows(
+        &self,
+        states: &mut [&mut MimiDecoderState],
+        codes: &[&[u32]],
+        call_rows: usize,
+    ) -> Result<Tensor> {
+        let rows = states.len();
+        let books = self.codebooks();
+        let length = codes.first().map_or(0, |row| row.len());
+        if rows == 0
+            || rows != codes.len()
+            || rows > call_rows
+            || length == 0
+            || codes.iter().any(|row| row.len() != length)
+        {
+            return Err(Error::InvalidInput(format!(
+                "Mimi decodes 1 to {call_rows} streams of one length a call, got {rows}"
+            )));
+        }
+        let frames = length / books;
+        let padding = call_rows - rows;
+        let spare = if padding > 0 {
+            Some(self.new_state()?)
+        } else {
+            None
+        };
+        // One field of every row (then the padding rows), stacked on dim 0.
+        let stacked = |states: &[&mut MimiDecoderState],
+                       field: &dyn Fn(&MimiDecoderState) -> &Tensor|
+         -> Result<Tensor> {
+            let mut parts = states.iter().map(|state| field(state)).collect::<Vec<_>>();
+            if let Some(spare) = spare.as_ref() {
+                parts.extend(std::iter::repeat_n(field(spare), padding));
+            }
+            Ok(Tensor::cat(&parts, 0)?)
+        };
+        let row_of =
+            |t: &Tensor, row: usize| -> Result<Tensor> { Ok(t.narrow(0, row, 1)?.contiguous()?) };
+
+        let mut all = Vec::with_capacity(call_rows * length);
+        for row in codes {
+            all.extend_from_slice(row);
+        }
+        all.resize(call_rows * length, 0);
+        // [call_rows · N, hidden] → [call_rows, hidden, N]
+        let hidden = self.upsample.out_channels();
+        let x = self
+            .quantizer
+            .decode(&all, &self.device)?
+            .reshape((call_rows, frames, hidden))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let mut tail = stacked(states, &|state| &state.upsample_tail)?;
+        let x = self.upsample.forward_stream(&x, &mut tail)?;
+        for (row, state) in states.iter_mut().enumerate() {
+            state.upsample_tail = row_of(&tail, row)?;
+        }
+        let x = {
+            let mut transformers = states
+                .iter_mut()
+                .map(|state| &mut state.transformer)
+                .collect::<Vec<_>>();
+            self.transformer
+                .forward_stream_rows(&x.transpose(1, 2)?.contiguous()?, &mut transformers)?
+        };
+        let x = x
+            .transpose(1, 2)?
+            .contiguous()?
+            .to_dtype(self.seanet.dtype)?;
+        let seanet = &self.seanet;
+        let mut history = stacked(states, &|state| &state.first_history)?;
+        let mut x = seanet.first.forward_stream(&x, &mut history)?;
+        for (row, state) in states.iter_mut().enumerate() {
+            state.first_history = row_of(&history, row)?;
+        }
+        for (index, block) in seanet.blocks.iter().enumerate() {
+            let mut tail = stacked(states, &|state| &state.block_tails[index])?;
+            x = block.conv.forward_stream(&x.elu(1.0)?, &mut tail)?;
+            let mut history = stacked(states, &|state| &state.block_histories[index])?;
+            x = block.resnet.forward_stream(&x, &mut history)?;
+            for (row, state) in states.iter_mut().enumerate() {
+                state.block_tails[index] = row_of(&tail, row)?;
+                state.block_histories[index] = row_of(&history, row)?;
+            }
+        }
+        let mut history = stacked(states, &|state| &state.last_history)?;
+        let audio = seanet
+            .last
+            .forward_stream(&x.elu(1.0)?, &mut history)?
+            .to_dtype(DType::F32)?;
+        for (row, state) in states.iter_mut().enumerate() {
+            state.last_history = row_of(&history, row)?;
+            state.frames += frames;
+        }
+        let expected = frames * self.samples_per_frame;
+        let audio = audio.reshape((call_rows, ()))?;
+        if audio.dim(1)? != expected {
+            return Err(Error::InferenceError(format!(
+                "Mimi decoded {} samples for {frames} frames (expected {expected})",
+                audio.dim(1)?
+            )));
+        }
+        Ok(audio.narrow(0, 0, rows)?)
+    }
+
+    /// Whether a stream decoded through [`Self::decode_stream_rows`] at
+    /// `call_rows` gives the same bits alone in row 0 as in the last row
+    /// beside other streams that are further along: two seeded windows (one
+    /// frame, then four) of one stream, both ways.
+    pub(crate) fn rows_are_independent(&self, call_rows: usize) -> Result<bool> {
+        let books = self.codebooks();
+        let mut seed = 0x726f_7773u64;
+        let mut draw = |frames: usize| -> Vec<u32> {
+            (0..frames * books)
+                .map(|_| {
+                    seed = crate::models::shared::noise::mix(seed.wrapping_add(1));
+                    (seed % self.codebook_size as u64) as u32
+                })
+                .collect()
+        };
+        let windows = [draw(1), draw(4)];
+        let others = (0..call_rows.saturating_sub(1))
+            .map(|_| [draw(4), draw(1), draw(4)])
+            .collect::<Vec<_>>();
+
+        let mut alone = self.new_state()?;
+        let mut expected = Vec::new();
+        for window in &windows {
+            expected.push(
+                self.decode_stream_rows(&mut [&mut alone], &[window], call_rows)?
+                    .to_vec2::<f32>()?
+                    .remove(0),
+            );
+        }
+        // The neighbours run a window ahead, so their state differs.
+        let mut beside = others
+            .iter()
+            .map(|_| self.new_state())
+            .collect::<Result<Vec<_>>>()?;
+        if !beside.is_empty() {
+            let mut refs = beside.iter_mut().collect::<Vec<_>>();
+            let codes = others.iter().map(|o| o[0].as_slice()).collect::<Vec<_>>();
+            self.decode_stream_rows(&mut refs, &codes, call_rows)?;
+        }
+        let mut last = self.new_state()?;
+        for (index, window) in windows.iter().enumerate() {
+            let mut refs = beside.iter_mut().collect::<Vec<_>>();
+            refs.push(&mut last);
+            let mut codes = others
+                .iter()
+                .map(|o| o[index + 1].as_slice())
+                .collect::<Vec<_>>();
+            codes.push(window);
+            let got = self
+                .decode_stream_rows(&mut refs, &codes, call_rows)?
+                .to_vec2::<f32>()?
+                .pop()
+                .unwrap_or_default();
+            let same = got.len() == expected[index].len()
+                && got
+                    .iter()
+                    .zip(&expected[index])
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+            if !same {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Every frame of `codes` at once (the reference the stream must equal).
     pub fn decode(&self, codes: &[u32]) -> Result<Tensor> {
         let frames = codes.len() / self.codebooks();

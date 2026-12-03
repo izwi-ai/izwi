@@ -15,8 +15,9 @@ use super::config::{SAMPLE_RATE, STATE_CONTEXT_TOKENS};
 use super::guards::suspend_windows;
 use super::physical::{maya2_physical_state_spec, maya2_retained_contract, Maya2PhysicalStateSpec};
 use super::retained::{
-    maya2_decode_batch, maya2_prefill_batch, Maya2DecodeStep, Maya2Networks, Maya2Phase,
-    Maya2PrefillStep, Maya2PreparedArtifact, Maya2RetainedState, Maya2StepRow,
+    decode_due_windows, maya2_decode_batch, maya2_prefill_batch, mimi_batching_enabled,
+    mimi_call_rows, Maya2DecodeStep, Maya2Networks, Maya2Phase, Maya2PrefillStep,
+    Maya2PreparedArtifact, Maya2RetainedState, Maya2StepRow,
 };
 use super::runtime::{
     frame_budget, Maya2ClonedVoice, Maya2GenerationParams, Maya2Runtime, Maya2Voice,
@@ -40,6 +41,10 @@ pub struct Maya2TtsModel {
     model_identity: u64,
     variant: ModelVariant,
     runtime: Maya2Runtime,
+    /// Rows of every Mimi call when audio windows of several requests
+    /// share calls: fixed rows (CUDA) whose rows decoded together matched
+    /// each alone at load. `None` decodes one window per call.
+    mimi_call_rows: Option<usize>,
     clones: Mutex<VecDeque<([u8; 32], Arc<Maya2ClonedVoice>)>>,
 }
 
@@ -57,6 +62,9 @@ pub struct Maya2TtsDiagnostics {
     /// What Mimi's SEANet decoder runs in (BF16 only on an operator's
     /// opt-in that its load check kept), and the check's measured error.
     pub mimi_precision: serde_json::Value,
+    /// Rows of every Mimi call when audio windows share calls (CUDA), or 1
+    /// when each window is its own call.
+    pub mimi_call_rows: usize,
 }
 
 /// What one audio-window quantum did.
@@ -149,10 +157,37 @@ impl Maya2TtsModel {
         // A depth frame's input is the loaded backbone's hidden state.
         runtime.resolve_depth_graphs();
         runtime.resolve_mimi_precision();
+        let mimi_call_rows =
+            if BackendKind::from(device.kind) == BackendKind::Cuda && mimi_batching_enabled() {
+                let rows = mimi_call_rows();
+                match runtime.mimi().rows_are_independent(rows) {
+                    Ok(true) => {
+                        tracing::info!("Maya2 audio windows share {rows}-row Mimi calls");
+                        Some(rows)
+                    }
+                    Ok(false) => {
+                        tracing::warn!(
+                            "Mimi rows decoded together differ from each alone on {:?}; Maya2 \
+                         decodes one window per call",
+                            device.kind
+                        );
+                        None
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "Mimi's row check failed ({error}); Maya2 decodes one window per call"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
         Ok(Self {
             model_identity: NEXT_MAYA2_MODEL_IDENTITY.fetch_add(1, Ordering::Relaxed),
             variant,
             runtime,
+            mimi_call_rows,
             clones: Mutex::new(VecDeque::with_capacity(CLONE_CACHE_ENTRIES)),
         })
     }
@@ -191,6 +226,7 @@ impl Maya2TtsModel {
             context_tokens: self.context_tokens(),
             depth_graphs: self.runtime.depth().graphs_diagnostics(),
             mimi_precision: self.runtime.mimi_precision().diagnostics(),
+            mimi_call_rows: self.mimi_call_rows.unwrap_or(1),
         }
     }
 
@@ -314,18 +350,23 @@ impl Maya2TtsModel {
         maya2_decode_batch(&self.networks(&conditioning), rows, self.runtime.device())
     }
 
-    /// Decode the request's next audio window, waiting for the device so the
-    /// window's cost lands in its own quantum.
-    pub(crate) fn retained_audio_step(
+    /// Decode the due audio window of each request, waiting for the device
+    /// so the windows' cost lands in their own quantum. Windows of one
+    /// length share Mimi calls when the load-time check allowed it, and each
+    /// request gets the samples it would alone.
+    pub(crate) fn retained_audio_batch(
         &self,
-        state: &mut Maya2RetainedState,
-    ) -> Result<Maya2AudioProgress> {
-        let samples = state.decode_window(self.runtime.mimi())?;
+        states: &mut [&mut Maya2RetainedState],
+    ) -> Result<Vec<Maya2AudioProgress>> {
+        let windows = decode_due_windows(self.runtime.mimi(), states, self.mimi_call_rows)?;
         self.runtime.device().synchronize()?;
-        Ok(match samples {
-            Some(samples) => Maya2AudioProgress::Window(samples),
-            None => Maya2AudioProgress::Idle,
-        })
+        Ok(windows
+            .into_iter()
+            .map(|samples| match samples {
+                Some(samples) => Maya2AudioProgress::Window(samples),
+                None => Maya2AudioProgress::Idle,
+            })
+            .collect())
     }
 
     /// Mark a request whose last window is out as finished.

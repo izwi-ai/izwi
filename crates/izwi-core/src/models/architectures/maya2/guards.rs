@@ -364,6 +364,8 @@ pub enum Maya2StopReason {
     MaxFrames,
     /// A loop persisted after the end-of-audio boost.
     LoopBackstop,
+    /// The codebook-0 logits were not finite: the request fails, alone.
+    NonFiniteLogits,
 }
 
 /// One piece's loop-guard state.

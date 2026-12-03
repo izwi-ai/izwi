@@ -9,30 +9,30 @@ use tracing::{debug, error, info};
 
 #[path = "executor/audio.rs"]
 mod audio;
+#[path = "executor/audio8_pending.rs"]
+mod audio8_pending;
 #[path = "executor/fish_drama3_pending.rs"]
 mod fish_drama3_pending;
 #[path = "executor/fish_pending.rs"]
 mod fish_pending;
-#[path = "executor/audio8_pending.rs"]
-mod audio8_pending;
+use audio8_pending::{Audio8CodecCommit, Audio8StateCoordinator};
 use fish_drama3_pending::{FishDrama3CodecCommit, FishDrama3StateCoordinator};
 use fish_pending::{FishCodecCommit, FishStateCoordinator};
-use audio8_pending::{Audio8CodecCommit, Audio8StateCoordinator};
 #[path = "executor/dispatch.rs"]
 mod dispatch;
 #[path = "executor/handler_asr.rs"]
 mod handler_asr;
+mod handler_audio8;
 #[path = "executor/handler_audio_chat.rs"]
 mod handler_audio_chat;
 #[path = "executor/handler_chat.rs"]
 mod handler_chat;
-mod handler_audio8;
 mod handler_chatterbox;
 mod handler_fish_drama3;
 mod handler_lfm3_audio_rows;
 mod handler_maya1;
-mod handler_ming_tts;
 mod handler_maya2;
+mod handler_ming_tts;
 mod handler_nemotron_transcribe_rows;
 mod handler_sov_transcribe_rows;
 #[path = "executor/handler_tts.rs"]
@@ -99,8 +99,8 @@ use super::execution::{
     RetryDisposition, SequencePhase, SessionKey, StageId, StageWorkSelector, WorkUnit, YieldReason,
 };
 use super::metrics::{
-    begin_engine_physical_dispatch_shaped, record_engine_physical_defer, record_engine_physical_fallback,
-    EnginePhysicalDeferReason, EnginePhysicalFallbackReason,
+    begin_engine_physical_dispatch_shaped, record_engine_physical_defer,
+    record_engine_physical_fallback, EnginePhysicalDeferReason, EnginePhysicalFallbackReason,
 };
 use super::output::StreamingOutput;
 use super::request::{EngineCoreRequest, WorkloadClass};
@@ -3417,14 +3417,14 @@ impl ModelExecutor for NativeExecutor {
             // Inkling 2 activations are F32 on every backend; its paged KV is
             // stored as `inkling2::state::kv_dtype` picks.
             profile.compute_dtype = "f32".into();
-            profile.kv_dtype =
-                match crate::models::architectures::inkling2::state::kv_dtype(self.config.backend)
-                {
-                    crate::kv::v2::StateDType::F16 => "f16",
-                    crate::kv::v2::StateDType::Bf16 => "bf16",
-                    _ => "f32",
-                }
-                .into();
+            profile.kv_dtype = match crate::models::architectures::inkling2::state::kv_dtype(
+                self.config.backend,
+            ) {
+                crate::kv::v2::StateDType::F16 => "f16",
+                crate::kv::v2::StateDType::Bf16 => "bf16",
+                _ => "f32",
+            }
+            .into();
         } else {
             profile.compute_dtype = self.config.dtype.clone();
             profile.kv_dtype = self.config.kv_cache_dtype.clone();
@@ -4432,6 +4432,23 @@ impl ModelExecutor for NativeExecutor {
                     ..
                 } if execution.requests.iter().all(|request| {
                     request.model_variant.is_some_and(|variant| {
+                        variant.family() == crate::catalog::ModelFamily::Maya2Tts
+                    })
+                }) =>
+                {
+                    self.execute_static_maya2_audio_requests_with_rows(
+                        execution.requests,
+                        execution.scheduled,
+                        Some(&execution.batch.rows),
+                    )
+                }
+                NativeBatchRoute::Audio {
+                    task: TaskType::TTS,
+                    stage: NativeAudioStage::SequenceAudioDecode,
+                    mode: NativeBatchMode::Static,
+                    ..
+                } if execution.requests.iter().all(|request| {
+                    request.model_variant.is_some_and(|variant| {
                         variant.family() == crate::catalog::ModelFamily::MingTts
                     })
                 }) =>
@@ -5121,7 +5138,8 @@ impl ModelExecutor for NativeExecutor {
             self.nemotron_transcribe_decode_states.lock(),
             self.sov_transcribe_decode_states.lock(),
             self.lfm3_audio_realtime.states.lock(),
-        ) else {
+        )
+        else {
             return CacheReleaseReport::unconfirmed();
         };
         cleanup_report(
@@ -7926,7 +7944,8 @@ mod tests {
         let threads = recorder.threads.clone();
         let device = crate::backends::DeviceThread::for_location(candle_core::DeviceLocation::Cpu)
             .expect("device thread");
-        let executor = UnifiedExecutor::new_for_test(Box::new(recorder)).with_device_for_test(device);
+        let executor =
+            UnifiedExecutor::new_for_test(Box::new(recorder)).with_device_for_test(device);
         let mut request = EngineCoreRequest::tts("device thread");
         request.id = "device-thread".to_string();
         let (batch, scheduled, _) = single_row_physical_batch(&request);

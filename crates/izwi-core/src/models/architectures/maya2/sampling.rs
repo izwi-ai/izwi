@@ -8,12 +8,15 @@
 //!   distribution, then end of audio is removed and a code drawn from the
 //!   rest.
 //! - **Depth** (device, all rows at once): logits / T, top-k keeping ties,
-//!   Gumbel-max with noise from each row's own host stream, so a frame's 31
-//!   levels need no read-back until the frame is done.
+//!   Gumbel-max, so a frame's 31 levels need no read-back until the frame is
+//!   done. On the CPU and Metal the noise comes from each row's own host
+//!   stream; on CUDA it is generated on the device from the request's seed
+//!   and frame index (`IZWI_MAYA2_DEVICE_NOISE`), so a seeded request sounds
+//!   different on CUDA than on the other backends.
 //!
-//! Every draw comes from the request's own SplitMix64 streams, never from
-//! the batch: a row samples the same whoever shares its step (upstream's
-//! output changes with batch composition).
+//! Every draw comes from the request's own seed, never from the batch: a
+//! row samples the same whoever shares its step (upstream's output changes
+//! with batch composition).
 
 use candle_core::{DType, Device, Tensor, D};
 
@@ -478,6 +481,17 @@ pub fn sample_depth_level(
     top_k: usize,
     gumbel: &Tensor,
 ) -> Result<Tensor> {
+    if super::depth::depth_kernels(logits.device()) {
+        let inv = (1.0 / f64::from(temperature)) as f32;
+        if let Some(codes) = crate::kernels::depth_ops::topk_gumbel_argmax(
+            &logits.to_dtype(DType::F32)?,
+            gumbel,
+            inv,
+            top_k,
+        )? {
+            return Ok(codes);
+        }
+    }
     let scaled = (logits.to_dtype(DType::F32)? * (1.0 / f64::from(temperature)))?;
     let kth = kth_largest(&scaled, top_k)?;
     let keep = scaled.broadcast_ge(&kth)?;

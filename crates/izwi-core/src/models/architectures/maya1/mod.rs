@@ -202,6 +202,11 @@ impl Maya1Runtime {
         self.trunk.dtype()
     }
 
+    /// The dtype of the K/V arena (BF16 under the Q8_0 trunk on CUDA).
+    pub fn kv_dtype(&self) -> DType {
+        self.trunk.kv_dtype()
+    }
+
     pub fn trunk(&self) -> &Maya1Trunk {
         &self.trunk
     }
@@ -239,7 +244,7 @@ impl Maya1Runtime {
         let cfg = self.trunk.config();
         PhysicalPagedKvCache::scratch_for_probe(
             &self.device,
-            self.trunk.dtype(),
+            self.trunk.kv_dtype(),
             cfg.num_hidden_layers,
             cfg.num_key_value_heads,
             cfg.head_dim,

@@ -89,8 +89,18 @@ impl Snake {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let sin = x.broadcast_mul(&self.alpha)?.sin()?;
-        Ok(x.add(&sin.sqr()?.broadcast_mul(&self.inv_alpha)?)?)
+        if x.device().is_cuda() && snac_fused_snake_enabled() {
+            return Ok(crate::kernels::snake::snake(
+                x,
+                &self.alpha,
+                &self.inv_alpha,
+            )?);
+        }
+        Ok(crate::kernels::snake::reference(
+            x,
+            &self.alpha,
+            &self.inv_alpha,
+        )?)
     }
 }
 
@@ -190,6 +200,10 @@ impl ResidualUnit {
 struct DecoderBlock {
     snake: Snake,
     upsample: Tensor,
+    /// `upsample` as `[output · 2·stride, input]` (row `o · 2·stride + j`
+    /// is tap `j` of output channel `o`) when the upsampling runs as one
+    /// matrix product ([`DecoderBlock::upsample_as_product`]).
+    upsample_rows: Option<Tensor>,
     upsample_bias: Tensor,
     stride: usize,
     noise: Pointwise,
@@ -212,6 +226,7 @@ impl DecoderBlock {
             snake: Snake::load(&vb.pp(0), input)?,
             upsample_bias: upsample.get(output, "bias")?.reshape((1, output, 1))?,
             upsample: kernel,
+            upsample_rows: None,
             stride,
             noise: Pointwise::load(&vb.pp(2).pp("linear"), false)?,
             residual: [
@@ -225,16 +240,18 @@ impl DecoderBlock {
     /// `noise` is [batch, 1, time] at this block's output rate.
     fn forward(&self, x: &Tensor, noise: &Tensor) -> Result<Tensor> {
         let x = self.snake.forward(x)?;
-        let x = x
-            .conv_transpose1d(
+        let x = match &self.upsample_rows {
+            Some(rows) => self.upsample_as_product(&x, rows)?,
+            None => x.conv_transpose1d(
                 &self.upsample,
                 self.stride.div_ceil(2),
                 self.stride % 2,
                 self.stride,
                 1,
                 1,
-            )?
-            .broadcast_add(&self.upsample_bias)?;
+            )?,
+        }
+        .broadcast_add(&self.upsample_bias)?;
         let x = x.add(&noise.broadcast_mul(&self.noise.forward(&x)?)?)?;
         let mut x = x;
         for unit in &self.residual {
@@ -242,6 +259,62 @@ impl DecoderBlock {
         }
         Ok(x)
     }
+}
+
+impl DecoderBlock {
+    /// The upsampling kernel laid out for [`Self::upsample_as_product`].
+    fn product_rows(&self) -> Result<Tensor> {
+        let (input, output, kernel) = self.upsample.dims3()?;
+        Ok(self
+            .upsample
+            .permute((1, 2, 0))?
+            .reshape((output * kernel, input))?
+            .contiguous()?)
+    }
+
+    /// The transposed convolution (kernel `2·stride`) of `x` `[B, C, T]` as
+    /// one matrix product and an overlap-add: every input step's `2·stride`
+    /// output taps at once, the first `stride` landing in the step's own
+    /// output block and the rest in the next. Candle's CUDA transposed
+    /// convolution took half of SNAC's time; this is the same sum in another
+    /// order.
+    fn upsample_as_product(&self, x: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        let (batch, _, steps) = x.dims3()?;
+        let stride = self.stride;
+        let output = rows.dim(0)? / (2 * stride);
+        let taps = rows
+            .broadcast_matmul(x)?
+            .reshape((batch, output, 2 * stride, steps))?;
+        let half = |start: usize| -> Result<Tensor> {
+            Ok(taps.narrow(2, start, stride)?.transpose(2, 3)?.reshape((
+                batch,
+                output,
+                steps * stride,
+            ))?)
+        };
+        let full = half(0)?
+            .pad_with_zeros(2, 0, stride)?
+            .add(&half(stride)?.pad_with_zeros(2, stride, 0)?)?;
+        Ok(full.narrow(2, stride.div_ceil(2), steps * stride)?)
+    }
+}
+
+/// Kill switch for SNAC's Snake activations as one launch each on CUDA.
+pub(crate) const SNAC_FUSED_SNAKE_ENV: &str = "IZWI_MAYA1_SNAC_FUSED_SNAKE";
+
+fn snac_fused_snake_enabled() -> bool {
+    static ON: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(SNAC_FUSED_SNAKE_ENV, true));
+    ON.get()
+}
+
+/// Kill switch for SNAC's upsampling as matrix products on CUDA.
+pub(crate) const SNAC_PRODUCT_UPSAMPLE_ENV: &str = "IZWI_MAYA1_SNAC_PRODUCT_UPSAMPLE";
+
+fn snac_product_upsample_enabled() -> bool {
+    static ON: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(SNAC_PRODUCT_UPSAMPLE_ENV, true));
+    ON.get()
 }
 
 struct Quantizer {
@@ -324,6 +397,9 @@ impl SnacDecoder {
             Self::from_var_builder(SnacConfig::snac_24khz(), &vb)?.into_device(device)?;
         if device.is_cuda() && snac_batching_enabled() {
             decoder.call_rows = Some(SNAC_CUDA_CALL_ROWS);
+        }
+        if device.is_cuda() && snac_product_upsample_enabled() {
+            decoder = decoder.with_product_upsample()?;
         }
         let requested = snac_bf16_requested();
         Ok(if device.is_cuda() {
@@ -484,6 +560,14 @@ impl SnacDecoder {
         })
     }
 
+    /// This decoder with every block's upsampling as a matrix product.
+    fn with_product_upsample(mut self) -> Result<Self> {
+        for block in &mut self.blocks {
+            block.upsample_rows = Some(block.product_rows()?);
+        }
+        Ok(self)
+    }
+
     fn into_device(self, device: &Device) -> Result<Self> {
         if device.same_device(&self.device) {
             return Ok(self);
@@ -553,6 +637,7 @@ impl SnacDecoder {
                     Ok(DecoderBlock {
                         snake: move_snake(&b.snake)?,
                         upsample: move_t(&b.upsample)?,
+                        upsample_rows: b.upsample_rows.as_ref().map(move_t).transpose()?,
                         upsample_bias: move_t(&b.upsample_bias)?,
                         stride: b.stride,
                         noise: move_pointwise(&b.noise)?,
@@ -905,6 +990,76 @@ pub(crate) mod tests {
                 None => expected = Some(together),
                 Some(expected) => assert_eq!(expected, &together),
             }
+        }
+    }
+
+    /// The upsampling as a matrix product is the transposed convolution up
+    /// to summation order (each layer to 1e-5; the toy SNAC's ill-conditioned
+    /// weights grow that to ~2e-3 by the samples), and rows still decode
+    /// together as alone.
+    #[test]
+    fn product_upsampling_matches_the_transposed_convolution() {
+        use super::super::noise::snac_noise;
+        let rows = (0..3).map(|seed| random_codes(seed, 5)).collect::<Vec<_>>();
+        let windows = rows
+            .iter()
+            .enumerate()
+            .map(|(index, codes)| (index * 2, codes, 7 + index as u64))
+            .collect::<Vec<_>>();
+        let noise = snac_noise(&SnacConfig::snac_24khz(), &windows);
+        let refs = rows.iter().collect::<Vec<_>>();
+        let plain = tiny_decoder(&Device::Cpu, None);
+        for block in &plain.blocks {
+            let (input, _, _) = block.upsample.dims3().unwrap();
+            let x = Tensor::randn(0f32, 1.0, (3, input, 7), &Device::Cpu).unwrap();
+            let expected = x
+                .conv_transpose1d(
+                    &block.upsample,
+                    block.stride.div_ceil(2),
+                    block.stride % 2,
+                    block.stride,
+                    1,
+                    1,
+                )
+                .unwrap();
+            let got = block
+                .upsample_as_product(&x, &block.product_rows().unwrap())
+                .unwrap();
+            assert_eq!(got.dims(), expected.dims());
+            let scale = expected
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            let diff = (got - expected)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                diff <= 1e-5 * scale.max(1.0),
+                "stride {} differs by {diff} of {scale}",
+                block.stride
+            );
+        }
+        let expected = plain.decode(&refs, &noise).unwrap();
+        let product = tiny_decoder(&Device::Cpu, Some(4))
+            .with_product_upsample()
+            .unwrap();
+        assert!(product.rows_are_independent().unwrap());
+        let got = product.decode(&refs, &noise).unwrap();
+        for (got, expected) in got.iter().zip(&expected) {
+            assert_eq!(got.len(), expected.len());
+            let diff = got
+                .iter()
+                .zip(expected)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(diff < 1e-2, "product upsampling differs by {diff}");
         }
     }
 

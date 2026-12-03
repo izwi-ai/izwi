@@ -28,6 +28,7 @@ use super::sampling::sample_depth_level;
 use crate::backends::BackendKind;
 use crate::error::{Error, Result};
 use crate::kernels::counter_noise;
+use crate::kernels::cpu_rows_linear::DenseWeight;
 use crate::kernels::cuda::shape_graphs::{ShapeGraphLimits, ShapeGraphs};
 use crate::models::shared::attention::flash::try_fused_self_attention;
 
@@ -164,20 +165,38 @@ pub const GROUP_OF_LEVEL: [usize; CODEBOOKS] = [
     10,
 ];
 
+/// Kill switch for the depth decoder's Metal kernels.
+pub(crate) const METAL_DEPTH_KERNELS_ENV: &str = "IZWI_MAYA2_METAL_DEPTH_KERNELS";
+
+/// Kill switch for the depth decoder's CUDA kernels.
+pub(crate) const CUDA_DEPTH_KERNELS_ENV: &str = "IZWI_MAYA2_CUDA_DEPTH_KERNELS";
+
+/// Whether the depth decoder on `device` splits heads, attends causally
+/// and samples through `kernels::depth_ops`: on Metal unless
+/// `IZWI_MAYA2_METAL_DEPTH_KERNELS` is off, on CUDA unless
+/// `IZWI_MAYA2_CUDA_DEPTH_KERNELS` is, never on the CPU.
+pub(crate) fn depth_kernels(device: &Device) -> bool {
+    static METAL: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(METAL_DEPTH_KERNELS_ENV, true));
+    static CUDA: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(CUDA_DEPTH_KERNELS_ENV, true));
+    (device.is_metal() && METAL.get()) || (device.is_cuda() && CUDA.get())
+}
+
 struct DepthLayer {
     n1: LayerNorm,
-    qkv: Tensor,
-    o: Tensor,
+    qkv: DenseWeight,
+    o: DenseWeight,
     n2: LayerNorm,
-    f1: Tensor,
-    f2: Tensor,
+    f1: DenseWeight,
+    f2: DenseWeight,
 }
 
 pub struct Maya2Depth {
     geometry: DepthGeometry,
     dtype: DType,
     device: Device,
-    in_proj: Tensor,
+    in_proj: DenseWeight,
     level0: Tensor,
     /// `code_up(code_lo[c + k·2048]) + level_emb[k + 1]`, `[31·2048, 1024]`.
     embed: Tensor,
@@ -186,13 +205,30 @@ pub struct Maya2Depth {
     cross_v: Vec<Tensor>,
     cross_o: Vec<Tensor>,
     norm: LayerNorm,
-    heads: Vec<Tensor>,
+    heads: Vec<DenseWeight>,
     spk_proj: Tensor,
     null_mem: Tensor,
     graphs: DepthGraphs,
 }
 
-fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+/// `x` `[.., in]` · `weight`ᵀ, every request's rows rounded as they are
+/// alone.
+fn linear(x: &Tensor, weight: &DenseWeight) -> Result<Tensor> {
+    match weight {
+        DenseWeight::Tensor(weight) => linear_tensor(x, weight),
+        DenseWeight::CpuRows(weight) => {
+            // Dot products row by row: the same bits in any batch.
+            let mut dims = x.dims().to_vec();
+            let inner = dims.pop().unwrap_or(0);
+            let rows = dims.iter().product::<usize>();
+            let out = weight.forward_rows_apart(&x.reshape((rows, inner))?)?;
+            dims.push(weight.out_features());
+            Ok(out.reshape(dims)?)
+        }
+    }
+}
+
+fn linear_tensor(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     if x.device().is_cuda() {
         return padded_group_linear(x, weight);
     }
@@ -203,7 +239,7 @@ fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     let batch = x.dim(0)?;
     if batch > 1 {
         let rows = (0..batch)
-            .map(|row| linear(&x.narrow(0, row, 1)?, weight))
+            .map(|row| linear_tensor(&x.narrow(0, row, 1)?, weight))
             .collect::<Result<Vec<_>>>()?;
         return Ok(Tensor::cat(&rows, 0)?);
     }
@@ -245,7 +281,12 @@ fn padded_group_linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
         groups.push(group.matmul(&weight_t)?.narrow(0, 0, count)?);
         start += count;
     }
-    let out = Tensor::cat(&groups, 0)?;
+    // One group needs no copy to join it.
+    let out = if groups.len() == 1 {
+        groups.pop().expect("one group")
+    } else {
+        Tensor::cat(&groups, 0)?
+    };
     dims.push(weight.dim(0)?);
     Ok(out.reshape(dims)?)
 }
@@ -274,11 +315,11 @@ impl Maya2Depth {
                         let vb = vb.pp(format!("groups.{group}.{layer}"));
                         Ok(DepthLayer {
                             n1: layer_norm(vb.pp("n1"))?,
-                            qkv: vb.get((3 * width, width), "qkv.weight")?,
-                            o: vb.get((width, width), "o.weight")?,
+                            qkv: DenseWeight::new(vb.get((3 * width, width), "qkv.weight")?)?,
+                            o: DenseWeight::new(vb.get((width, width), "o.weight")?)?,
                             n2: layer_norm(vb.pp("n2"))?,
-                            f1: vb.get((ffn, width), "f1.weight")?,
-                            f2: vb.get((width, ffn), "f2.weight")?,
+                            f1: DenseWeight::new(vb.get((ffn, width), "f1.weight")?)?,
+                            f2: DenseWeight::new(vb.get((width, ffn), "f2.weight")?)?,
                         })
                     })
                     .collect::<Result<Vec<_>>>()
@@ -313,10 +354,15 @@ impl Maya2Depth {
             .reshape((DEPTH_LEVELS * codebook_size, width))?
             .to_dtype(dtype)?;
         let heads = (0..DEPTH_LEVELS)
-            .map(|level| Ok(vb.get((codebook_size, width), &format!("heads.{level}.weight"))?))
+            .map(|level| {
+                Ok(DenseWeight::new(vb.get(
+                    (codebook_size, width),
+                    &format!("heads.{level}.weight"),
+                )?)?)
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            in_proj: vb.get((width, backbone_width), "in_proj.weight")?,
+            in_proj: DenseWeight::new(vb.get((width, backbone_width), "in_proj.weight")?)?,
             level0: level_emb.get(0)?,
             embed,
             groups,
@@ -351,7 +397,7 @@ impl Maya2Depth {
     /// null memory without one. Computed in F32.
     pub fn cross_constants(&self, ecapa: Option<&Tensor>) -> Result<Tensor> {
         let memory = match ecapa {
-            Some(ecapa) => linear(
+            Some(ecapa) => linear_tensor(
                 &ecapa
                     .to_dtype(DType::F32)?
                     .to_device(&self.device)?
@@ -364,7 +410,7 @@ impl Maya2Depth {
             .cross_v
             .iter()
             .zip(&self.cross_o)
-            .map(|(v, o)| linear(&linear(&memory, v)?, o))
+            .map(|(v, o)| linear_tensor(&linear_tensor(&memory, v)?, o))
             .collect::<Result<Vec<_>>>()?;
         Ok(Tensor::cat(&rows, 0)?.to_dtype(self.dtype)?)
     }
@@ -713,6 +759,13 @@ impl Maya2Depth {
             self.geometry.heads,
             self.geometry.head_dim(),
         ))?;
+        // On Metal one position splits without a copy and the kernel pays
+        // from two up; CUDA's rows are strided at any length.
+        if (tokens > 1 || self.device.is_cuda()) && depth_kernels(&self.device) {
+            if let Some(parts) = crate::kernels::depth_ops::split_heads(&qkv)? {
+                return Ok(parts);
+            }
+        }
         let heads = |index: usize| -> Result<Tensor> {
             Ok(qkv
                 .narrow(2, index, 1)?
@@ -733,7 +786,12 @@ impl Maya2Depth {
         cross: &Tensor,
     ) -> Result<Tensor> {
         let (batch, tokens, width) = x.dims3()?;
-        let attended = attended.transpose(1, 2)?.reshape((batch, tokens, width))?;
+        // `[B, H, 1, d]` is already `[B, 1, width]` in memory: no copy.
+        let attended = if tokens == 1 {
+            attended.reshape((batch, tokens, width))?
+        } else {
+            attended.transpose(1, 2)?.reshape((batch, tokens, width))?
+        };
         let x = (x + linear(&attended, &block.o)?)?;
         let ffn = linear(
             &linear(&block.n2.forward(&x)?, &block.f1)?.gelu_erf()?,
@@ -756,6 +814,12 @@ impl Maya2Depth {
 /// GPU, otherwise in F32; `causal` masks keys after each query (query and
 /// key lengths equal).
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Tensor> {
+    if causal && depth_kernels(q.device()) {
+        let scale = 1.0 / (q.dim(D::Minus1)? as f32).sqrt();
+        if let Some(out) = crate::kernels::depth_ops::causal_attention(q, k, v, scale)? {
+            return Ok(out);
+        }
+    }
     if let Some(out) = try_fused_self_attention(q, k, v, None, q.dim(D::Minus1)?, causal)? {
         return Ok(out);
     }
@@ -1249,7 +1313,7 @@ mod metal_timing {
                 &format!("linear qkv x[1,{tokens},1024]"),
                 n,
                 &device,
-                || linear(&x, &w_qkv).unwrap(),
+                || linear_tensor(&x, &w_qkv).unwrap(),
             );
             let x2 = x.reshape((tokens, 1024)).unwrap();
             time(
@@ -1277,7 +1341,7 @@ mod metal_timing {
             n,
             &device,
             || {
-                linear(&last, &w_head)
+                linear_tensor(&last, &w_head)
                     .unwrap()
                     .to_dtype(DType::F32)
                     .unwrap()
@@ -1309,6 +1373,43 @@ mod metal_timing {
         });
         let a = f16(&[1, 9, 1024]);
         time("add [1,9,1024]", n, &device, || (&a + &a).unwrap());
+        use crate::kernels::depth_ops as ops;
+        for tokens in [1usize, 9, 24] {
+            let q = f16(&[1, 16, tokens, 64]);
+            time(&format!("kernel causal T={tokens}"), n, &device, || {
+                ops::causal_attention(&q, &q, &q, 0.125).unwrap().unwrap()
+            });
+            time(&format!("sdpa causal T={tokens}"), n, &device, || {
+                try_fused_self_attention(&q, &q, &q, None, 64, true)
+                    .unwrap()
+                    .unwrap()
+            });
+            let packed = f16(&[1, tokens, 3, 16, 64]);
+            time(&format!("kernel split T={tokens}"), n, &device, || {
+                ops::split_heads(&packed).unwrap().unwrap().2
+            });
+            time(&format!("eager split T={tokens}"), n, &device, || {
+                let part = |i: usize| {
+                    packed
+                        .narrow(2, i, 1)
+                        .unwrap()
+                        .squeeze(2)
+                        .unwrap()
+                        .transpose(1, 2)
+                        .unwrap()
+                        .contiguous()
+                        .unwrap()
+                };
+                part(0);
+                part(1);
+                part(2)
+            });
+        }
+        time("kernel sampler [1,2048]", n, &device, || {
+            ops::topk_gumbel_argmax(&logits, &gumbel, 1.0 / 0.7, 64)
+                .unwrap()
+                .unwrap()
+        });
         time("qkv split contiguous", n, &device, || {
             f16(&[1, 9, 3, 16, 64])
                 .narrow(2, 0, 1)
