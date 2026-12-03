@@ -268,7 +268,17 @@ pub(crate) struct AsrRouteCapabilities {
     /// does not narrow it. Audio up to it runs in one pass; longer audio is
     /// chunked under the usual margin.
     pub(crate) whole_window_single_pass_secs: Option<f32>,
+    /// The model's own window, when long-form chunks may fill it as well
+    /// (`asr_long_form_chunks_fill_invocation_window`). The chunk planner then
+    /// cuts at this length instead of under the usual margin, and aims its
+    /// cuts close to it.
+    pub(crate) whole_window_chunk_secs: Option<f32>,
 }
+
+/// How far short of a filled window the planner aims a long-form cut. The cut
+/// lands on the quietest point within the silence search of the aim, so the
+/// aim leaves that search some room below the window.
+const WHOLE_WINDOW_CHUNK_TARGET_MARGIN_SECS: f32 = 2.0;
 
 impl AsrRouteCapabilities {
     pub(crate) fn for_family(family: ModelFamily, invocation_limit_secs: Option<f32>) -> Self {
@@ -285,7 +295,25 @@ impl AsrRouteCapabilities {
             chunk_config: NativeExecutor::asr_long_form_config(),
             single_pass_only: false,
             whole_window_single_pass_secs: None,
+            whole_window_chunk_secs: None,
         }
+    }
+
+    /// Let long-form chunks fill `window_secs`, the model's own window: cut
+    /// at it, and aim the cuts just under it. Overrides of the chunk plan
+    /// (`IZWI_ASR_CHUNK_*`) that already ask for longer chunks are kept.
+    pub(crate) fn with_whole_window_chunks(mut self, window_secs: f32) -> Self {
+        if !(window_secs.is_finite() && window_secs > 0.0) {
+            return self;
+        }
+        self.whole_window_chunk_secs = Some(window_secs);
+        let config = &mut self.chunk_config;
+        let hard_max = config.hard_max_chunk_secs.min(window_secs);
+        config.target_chunk_secs = config
+            .target_chunk_secs
+            .max(hard_max - WHOLE_WINDOW_CHUNK_TARGET_MARGIN_SECS)
+            .min(hard_max);
+        self
     }
 
     /// These capabilities for `request`: a long-form chunk row runs in one
@@ -321,6 +349,14 @@ impl AsrRouteCapabilities {
                 .max_audio_seconds
                 .filter(|window| limit.is_some_and(|limit| limit >= *window));
         }
+        if variant
+            .family()
+            .asr_long_form_chunks_fill_invocation_window()
+        {
+            if let Some(window) = capabilities.whole_window_single_pass_secs {
+                capabilities = capabilities.with_whole_window_chunks(window);
+            }
+        }
         Ok(capabilities)
     }
 
@@ -338,7 +374,8 @@ impl AsrRouteCapabilities {
 
     /// Cap the chunk planner applies on top of `config`'s own chunk length.
     fn tuned_chunk_limit_secs(&self, config: &AsrLongFormConfig) -> Option<f32> {
-        self.fit_limit_secs()
+        self.whole_window_chunk_secs
+            .or_else(|| self.fit_limit_secs())
             .map(|v| v.max(config.min_chunk_secs.max(1.0)))
     }
 
@@ -1811,6 +1848,44 @@ mod tests {
         assert_eq!(margined.single_pass_limit_secs(), Some(28.5));
         let plan = NativeExecutor::asr_route_plan(&seconds(29.7), sr, &margined, false);
         assert!(plan.requires_chunk_path());
+    }
+
+    /// A model whose long-form chunks may fill its window cuts at the window
+    /// and aims its cuts close to it, so a long file takes fewer passes.
+    #[test]
+    fn whole_window_chunks_fill_the_model_window() {
+        let sr = 1_000u32;
+        let samples = vec![0.0f32; 600 * sr as usize];
+        let mut margined = caps(ModelFamily::WhisperAsr, Some(30.0));
+        margined.prefers_vad_planner = false;
+        let mut whole = caps(ModelFamily::WhisperAsr, Some(30.0)).with_whole_window_chunks(30.0);
+        whole.prefers_vad_planner = false;
+        whole.whole_window_single_pass_secs = Some(30.0);
+        assert_eq!(whole.chunk_config.target_chunk_secs, 28.0);
+        assert_eq!(whole.single_pass_limit_secs(), Some(30.0));
+
+        let before = NativeExecutor::asr_route_plan(&samples, sr, &margined, false);
+        let after = NativeExecutor::asr_route_plan(&samples, sr, &whole, false);
+        assert!(after.chunks.len() < before.chunks.len());
+        assert!(after.chunks.len() <= 25, "{} chunks", after.chunks.len());
+        let mut covered = 0usize;
+        for chunk in &after.chunks {
+            assert!(chunk.len_samples() as f32 / sr as f32 <= 30.0 + 1e-3);
+            assert!(chunk.start_sample <= covered, "gap before {chunk:?}");
+            covered = covered.max(chunk.end_sample);
+        }
+        assert_eq!(covered, samples.len());
+
+        // A plan that already asks for longer chunks keeps its own target.
+        let mut custom = caps(ModelFamily::WhisperAsr, Some(30.0));
+        custom.chunk_config.target_chunk_secs = 29.5;
+        assert_eq!(
+            custom
+                .with_whole_window_chunks(30.0)
+                .chunk_config
+                .target_chunk_secs,
+            29.5
+        );
     }
 
     #[test]
