@@ -160,6 +160,148 @@ impl DenseWeight {
     }
 }
 
+/// `y = x Wᵀ` for a few rows of `x` against a weight the caller keeps as an
+/// ordinary F32 CPU tensor: the same threaded dot products as
+/// [`CpuRowsLinear`], reading the weight where it is stored, with no second
+/// copy. `x` is `[.., in]` and the result `[.., out]`.
+///
+/// `None` when the kernel does not apply (not the CPU, not F32, a strided
+/// weight, more than [`DOT_ROWS`] rows, or `IZWI_CPU_ROWS_LINEAR` off); the
+/// caller then multiplies as it always did.
+pub fn few_rows_product(weight: &Tensor, x: &Tensor) -> Result<Option<Tensor>> {
+    if !(x.device().is_cpu() && weight.device().is_cpu())
+        || x.dtype() != DType::F32
+        || weight.dtype() != DType::F32
+        || weight.rank() != 2
+        || x.rank() == 0
+        || !weight.is_contiguous()
+        || !cpu_rows_linear_enabled()
+    {
+        return Ok(None);
+    }
+    let (out, input) = weight.dims2()?;
+    let dims = x.dims();
+    if input == 0 || dims[dims.len() - 1] != input {
+        return Ok(None);
+    }
+    let rows = x.elem_count() / input;
+    if rows == 0 || rows > DOT_ROWS {
+        return Ok(None);
+    }
+    let product = x
+        .contiguous()?
+        .reshape((rows, input))?
+        .apply_op2_no_bwd(weight, &BorrowedRowsOp)?;
+    let mut shape = dims[..dims.len() - 1].to_vec();
+    shape.push(out);
+    product.reshape(shape).map(Some)
+}
+
+/// [`few_rows_product`]'s op: `[rows, in]` activations and an `[out, in]`
+/// weight to `[rows, out]`.
+struct BorrowedRowsOp;
+
+impl candle_core::CustomOp2 for BorrowedRowsOp {
+    fn name(&self) -> &'static str {
+        "cpu-few-rows-product"
+    }
+
+    fn cpu_fwd(
+        &self,
+        x_storage: &CpuStorage,
+        x_layout: &Layout,
+        weight_storage: &CpuStorage,
+        weight_layout: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        let (CpuStorage::F32(x), CpuStorage::F32(weight)) = (x_storage, weight_storage) else {
+            candle_core::bail!("cpu-few-rows-product only supports F32")
+        };
+        let (Some((x_start, x_end)), Some((weight_start, weight_end))) = (
+            x_layout.contiguous_offsets(),
+            weight_layout.contiguous_offsets(),
+        ) else {
+            candle_core::bail!("cpu-few-rows-product requires contiguous operands")
+        };
+        let (rows, input) = x_layout.shape().dims2()?;
+        let (out, weight_input) = weight_layout.shape().dims2()?;
+        if input != weight_input || rows == 0 || input == 0 {
+            candle_core::bail!(
+                "cpu-few-rows-product got [{rows}, {input}] against [{out}, {weight_input}]"
+            )
+        }
+        let x = &x[x_start..x_end];
+        let weight = &weight[weight_start..weight_end];
+        // Weight-row major, so each task writes its own rows: `[out, rows]`.
+        let mut products = vec![0f32; out * rows];
+        products
+            .par_chunks_mut(TASK_ROWS * rows)
+            .enumerate()
+            .for_each(|(task, block)| {
+                borrowed_task_rows(weight, input, task * TASK_ROWS, x, rows, block);
+            });
+        if rows == 1 {
+            return Ok((CpuStorage::F32(products), Shape::from((rows, out))));
+        }
+        let mut y = vec![0f32; rows * out];
+        for (o, row) in products.chunks_exact(rows).enumerate() {
+            for (r, value) in row.iter().enumerate() {
+                y[r * out + o] = *value;
+            }
+        }
+        Ok((CpuStorage::F32(y), Shape::from((rows, out))))
+    }
+}
+
+/// [`task_rows`] for a borrowed F32 weight.
+fn borrowed_task_rows(
+    weight: &[f32],
+    input: usize,
+    first: usize,
+    x: &[f32],
+    rows: usize,
+    block: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected on this CPU.
+            unsafe { borrowed_task_rows_avx2(weight, input, first, x, rows, block) };
+            return;
+        }
+    }
+    borrowed_task_rows_body(weight, input, first, x, rows, block);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn borrowed_task_rows_avx2(
+    weight: &[f32],
+    input: usize,
+    first: usize,
+    x: &[f32],
+    rows: usize,
+    block: &mut [f32],
+) {
+    borrowed_task_rows_body(weight, input, first, x, rows, block);
+}
+
+#[inline(always)]
+fn borrowed_task_rows_body(
+    weight: &[f32],
+    input: usize,
+    first: usize,
+    x: &[f32],
+    rows: usize,
+    block: &mut [f32],
+) {
+    for (index, products) in block.chunks_exact_mut(rows).enumerate() {
+        let weight = &weight[(first + index) * input..(first + index + 1) * input];
+        for (product, activation) in products.iter_mut().zip(x.chunks_exact(input)) {
+            *product = dot(weight, activation);
+        }
+    }
+}
+
 struct RowsOp {
     inner: Arc<Inner>,
     dots_only: bool,
@@ -409,5 +551,61 @@ mod tests {
                 .zip(together)
                 .all(|(a, b)| a.to_bits() == b.to_bits()));
         }
+    }
+
+    /// A borrowed weight gives the bits of the owned kernel, for a flat or a
+    /// batched activation, and steps aside where it does not apply.
+    #[test]
+    fn few_rows_product_matches_the_owned_kernel() {
+        let weight = matrix(37, 50, 3);
+        let owned = CpuRowsLinear::new(&weight).unwrap();
+        for rows in [1usize, 2, 5, DOT_ROWS] {
+            let x = matrix(rows, 50, 7 + rows as u64);
+            let expected = owned.forward_rows_apart(&x).unwrap();
+            let product = few_rows_product(&weight, &x).unwrap().expect("applies");
+            assert_eq!(product.dims(), [rows, 37]);
+            assert_eq!(
+                product.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                expected.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+            );
+            let batched = x.reshape((1, rows, 50)).unwrap();
+            let product = few_rows_product(&weight, &batched)
+                .unwrap()
+                .expect("applies");
+            assert_eq!(product.dims(), [1, rows, 37]);
+            assert_eq!(
+                product.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                expected.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+            );
+        }
+        let dense = matrix(3, 50, 11).matmul(&weight.t().unwrap()).unwrap();
+        let product = few_rows_product(&weight, &matrix(3, 50, 11))
+            .unwrap()
+            .unwrap();
+        let largest = (product - dense)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(largest < 1e-4, "{largest}");
+
+        // Too many rows, another dtype or a strided weight: the caller's own
+        // product.
+        assert!(few_rows_product(&weight, &matrix(DOT_ROWS + 1, 50, 1))
+            .unwrap()
+            .is_none());
+        let half = weight.to_dtype(DType::F16).unwrap();
+        assert!(few_rows_product(&half, &matrix(1, 50, 1))
+            .unwrap()
+            .is_none());
+        let strided = matrix(50, 37, 5).t().unwrap();
+        assert!(few_rows_product(&strided, &matrix(1, 50, 1))
+            .unwrap()
+            .is_none());
     }
 }
