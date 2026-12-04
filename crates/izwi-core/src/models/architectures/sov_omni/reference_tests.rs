@@ -66,6 +66,8 @@ fn the_published_checkpoint_matches_the_reference() {
     eprintln!("{}", model.runtime_diagnostics());
     let audio_token = model.model().config().audio_token_id;
     let config = ChatGenerationConfig::default();
+    // Every case runs; what differs is reported together at the end.
+    let mut failures = Vec::<String>::new();
     for case in reference["cases"].as_array().expect("cases") {
         let name = case["name"].as_str().unwrap();
         let messages = [
@@ -142,6 +144,35 @@ fn the_published_checkpoint_matches_the_reference() {
                 0.05,
                 &format!("{name}: audio embeddings"),
             );
+            // Every embedding of every clip, by its norm.
+            let norms = candle_core::Tensor::cat(&embeddings, 0)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .sqr()
+                .unwrap()
+                .sum(1)
+                .unwrap()
+                .sqrt()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let expected = case["audio_embeddings"]["row_norms"].as_array().unwrap();
+            assert_eq!(norms.len(), expected.len(), "{name}: audio embedding count");
+            let (mut worst_norm, mut at) = (0f32, 0);
+            for (index, (ours, theirs)) in norms.iter().zip(expected).enumerate() {
+                let relative = (ours / theirs.as_f64().unwrap() as f32 - 1.0).abs();
+                if relative > worst_norm {
+                    (worst_norm, at) = (relative, index);
+                }
+            }
+            eprintln!(
+                "{name}: {} audio embeddings, worst norm difference {:.2}% at {at}",
+                norms.len(),
+                worst_norm * 100.0
+            );
+            failures
+                .extend((worst_norm > 0.05).then(|| format!("{name}: audio embedding {at} norm")));
             let state = model
                 .start_prepared_decode_managed(&prepared, 128, &config, cache)
                 .unwrap();
@@ -215,11 +246,12 @@ fn the_published_checkpoint_matches_the_reference() {
             for (id, value) in top5.iter().zip(&values) {
                 let difference = (logits[*id] - value).abs();
                 worst = worst.max(difference);
-                assert!(
-                    difference <= 0.75,
-                    "{name}: step {step} token {id}: {} vs {value}",
-                    logits[*id]
-                );
+                if difference > 0.75 {
+                    failures.push(format!(
+                        "{name}: step {step} token {id}: {} vs {value}",
+                        logits[*id]
+                    ));
+                }
             }
             let best = logits
                 .iter()
@@ -232,11 +264,12 @@ fn the_published_checkpoint_matches_the_reference() {
                 "{name}: step {step} best {best} (reference {} lead {lead:.3})",
                 top5[0]
             );
-            assert!(
-                best == top5[0] || lead < 0.5,
-                "{name}: step {step} best {best}, reference {} leads by {lead}",
-                top5[0]
-            );
+            if best != top5[0] && lead >= 0.5 {
+                failures.push(format!(
+                    "{name}: step {step} best {best}, reference {} leads by {lead}",
+                    top5[0]
+                ));
+            }
         }
         eprintln!("{name}: worst logit difference {worst:.3}");
         let mut text = String::new();
@@ -248,4 +281,5 @@ fn the_published_checkpoint_matches_the_reference() {
         eprintln!("{name}: ours: {}", text.trim());
         eprintln!("{name}: reference: {}", case["text"].as_str().unwrap());
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

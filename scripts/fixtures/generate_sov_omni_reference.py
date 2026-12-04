@@ -45,6 +45,10 @@ def summary(tensor):
         "mean": values.mean().item(),
         "abs_mean": values.abs().mean().item(),
         "first": values[:16].tolist(),
+        # One norm per row of a matrix (per audio embedding).
+        "row_norms": tensor.detach().float().norm(dim=-1).flatten().cpu().tolist()
+        if tensor.dim() == 2
+        else None,
     }
 
 
