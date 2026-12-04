@@ -150,11 +150,16 @@ impl ModelFamily {
     /// hour) are too long for one quantum to hold the device, or its model
     /// prefills on a grid of its own (Fish Audio Drama 3: one cell a
     /// quantum, so other users' work interleaves between them;
-    /// SOV-Transcribe-1: retained rows whose spans pack across requests).
+    /// SOV-Transcribe-1: retained rows whose spans pack across requests;
+    /// SOV-Omni-1-Mini: prompts of up to 32,768 tokens, and a sliding-window
+    /// cache domain that gives pages back between spans, not within one).
     pub fn requires_prefill_spans(self) -> bool {
         matches!(
             self,
-            Self::NemotronTranscribeAsr | Self::FishDrama3Tts | Self::SovTranscribeAsr
+            Self::NemotronTranscribeAsr
+                | Self::FishDrama3Tts
+                | Self::SovTranscribeAsr
+                | Self::SovOmniChat
         )
     }
 
@@ -1743,6 +1748,8 @@ mod tests {
         );
         let variant = ModelVariant::SovOmni1Mini;
         assert_eq!(variant.family(), ModelFamily::SovOmniChat);
+        // Long prompts and the sliding-window domain: never one quantum.
+        assert!(variant.family().requires_prefill_spans());
         assert_eq!(variant.primary_task(), ModelTask::Chat);
         assert!(variant.is_chat() && variant.is_enabled() && !variant.is_asr());
         assert!(variant.accepts_audio_input() && !variant.accepts_image_input());

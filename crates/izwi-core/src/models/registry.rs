@@ -7171,6 +7171,14 @@ impl NativeChatModel {
         }
     }
 
+    /// Whether every prompt of this model prefills in resumable spans,
+    /// whatever the engine's chunked-prefill switch says
+    /// (`ModelFamily::requires_prefill_spans`).
+    pub(crate) fn requires_prefill_spans(&self) -> bool {
+        matches!(self, Self::SovOmni(_))
+            && crate::catalog::ModelFamily::SovOmniChat.requires_prefill_spans()
+    }
+
     /// Whether scheduler-authored prompt spans can be committed and resumed
     /// on the same managed decode state. Incremental decode alone does not
     /// imply this stronger prefill safe-point contract.
