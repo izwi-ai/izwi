@@ -99,11 +99,11 @@ pub fn domain_layers(
 
 /// The decoder's retained-state contract with KV stored as `kv_dtype`.
 ///
-/// With `share_prefixes` the full domain publishes its committed pages so a
-/// prompt that begins as an earlier one did can attach that work. The
-/// windowed domain never publishes: its pages are released as the window
-/// moves, and a sequence attaching a prefix rebuilds only the last window
-/// of them (`chat.rs`).
+/// With `share_prefixes` both domains publish their committed pages so a
+/// prompt that begins as an earlier one did can attach that work. The full
+/// domain attaches every page up to the shared cursor; the windowed domain
+/// attaches the pages of the one window that ends there (its table releases
+/// the pages before a window as it moves, so a sequence never holds more).
 pub(crate) fn decoder_state_contract(
     config: &OmniDecoderConfig,
     kv_dtype: StateDType,
@@ -149,7 +149,7 @@ pub(crate) fn decoder_state_contract(
                 scope: StateScope::Retained,
                 clock: StateClock::DecoderTokens,
                 placement: PlacementPolicy::BackendLocalWithHostOffload,
-                prefix: if share_prefixes && !windowed {
+                prefix: if share_prefixes {
                     PrefixPolicy::CommittedPages {
                         positions: PositionSemantics::Absolute,
                     }

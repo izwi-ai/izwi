@@ -291,6 +291,89 @@ async fn synthetic_chats_hear_their_clips_body() {
         .expect("unload");
 }
 
+/// The counter of prompt tokens served from shared prefixes.
+async fn prefix_hit_tokens(runtime: &RuntimeService) -> u64 {
+    runtime
+        .telemetry_prometheus()
+        .await
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("izwi_engine_kv_cache_prefix_hit_tokens_total ")
+                .and_then(|value| value.trim().parse::<f64>().ok())
+        })
+        .unwrap_or(0.0) as u64
+}
+
+/// With prefix sharing, a conversation's next turn attaches what the
+/// previous turn committed (every page of the full domain, and of the
+/// windowed one the window before the shared cursor) and replies exactly
+/// as it does on a server that shares nothing.
+async fn a_second_turn_attaches_the_first_turns_prefix_body() {
+    // Long enough that the history spans many pages and many windows.
+    let opening = "Tell me about rivers. ".repeat(40);
+    let second = |reply: &str| {
+        let mut messages = user(&opening);
+        messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: reply.to_string(),
+        });
+        messages.extend(user("And lakes?"));
+        messages
+    };
+
+    let plain_models = models_dir("prefix-off", true);
+    let plain = runtime_with(&plain_models, 2).await;
+    let plain_first = chat(&plain, &opening).await.expect("first turn");
+    let plain_second = chat_with(&plain, second(&plain_first.text), Vec::new())
+        .await
+        .expect("second turn");
+    assert_eq!(prefix_hit_tokens(&plain).await, 0);
+
+    let models = models_dir("prefix-on", true);
+    let runtime = RuntimeService::new(EngineConfig {
+        models_dir: models.0.clone(),
+        backend: crate::backends::BackendPreference::Cpu,
+        max_batch_size: crate::config::BatchSizePreference::Fixed(
+            std::num::NonZeroUsize::new(2).unwrap(),
+        ),
+        enable_prefix_caching: true,
+        managed_prefix_cache_salt: Some("sov-omni-test".into()),
+        ..Default::default()
+    })
+    .expect("runtime");
+    Box::pin(runtime.load_model(VARIANT))
+        .await
+        .expect("load with prefix sharing");
+    let shared_first = chat(&runtime, &opening).await.expect("first turn");
+    assert_eq!(shared_first.text, plain_first.text);
+    let before = prefix_hit_tokens(&runtime).await;
+    let shared_second = chat_with(&runtime, second(&shared_first.text), Vec::new())
+        .await
+        .expect("second turn");
+    assert_eq!(shared_second.text, plain_second.text);
+    assert_eq!(shared_second.prompt_tokens, plain_second.prompt_tokens);
+    let attached = prefix_hit_tokens(&runtime).await - before;
+    assert!(
+        attached >= 256,
+        "the second turn attached {attached} tokens of the first turn's prefix"
+    );
+    // The same first turn again attaches too, and replies the same.
+    let again = chat(&runtime, &opening).await.expect("first turn again");
+    assert_eq!(again.text, plain_first.text);
+    // A prompt that leaves the history part way attaches the shared start.
+    let branch = format!("{}And seas?", "Tell me about rivers. ".repeat(20));
+    let before = prefix_hit_tokens(&runtime).await;
+    let shared_branch = chat(&runtime, &branch).await.expect("branch");
+    let plain_branch = chat(&plain, &branch).await.expect("branch");
+    assert_eq!(shared_branch.text, plain_branch.text);
+    assert!(prefix_hit_tokens(&runtime).await > before);
+}
+
+#[test]
+fn a_second_turn_attaches_the_first_turns_prefix() {
+    crate::block_on_large_stack(4, a_second_turn_attaches_the_first_turns_prefix_body);
+}
+
 #[test]
 fn synthetic_chats_hear_their_clips() {
     crate::block_on_large_stack(4, synthetic_chats_hear_their_clips_body);

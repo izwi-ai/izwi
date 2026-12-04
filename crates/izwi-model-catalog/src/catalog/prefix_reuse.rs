@@ -284,14 +284,14 @@ impl ModelFamily {
                 "Nemotron 3.5 Transcribe rows share no useful prefix; its state contract declares every domain private",
             ),
             // SOV-Omni keeps full-attention and sliding-window layers in two
-            // paged domains. Its contract publishes the full domain's
-            // committed pages; a sequence attaching them rebuilds the
-            // sliding domain's last window. Audio slots are named by their
-            // clip, so a prefix matches only where the audio does.
+            // paged domains. Its contract publishes both domains' committed
+            // pages; a sequence attaches every page of the full domain and,
+            // of the sliding one, the window before the shared cursor. A
+            // request with audio shares nothing.
             Self::SovOmniChat => match backend {
                 BackendKind::Cuda => not_enabled(
                     PrefixReuseEvidenceLevel::ContractDeclared,
-                    "contract declares committed pages for the full-attention domain; no GPU run yet",
+                    "the contract declares committed pages for both domains; through the runtime on the synthetic checkpoint a second turn attaches the first turn's pages and replies as it does without sharing; no GPU run yet",
                 ),
                 BackendKind::Cpu | BackendKind::Metal => {
                     excluded("SOV-Omni-1-Mini serves on CUDA only")
