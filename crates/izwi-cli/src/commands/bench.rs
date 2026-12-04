@@ -6669,7 +6669,7 @@ concurrent = [1, 2]
         let text = std::fs::read_to_string(path).expect("CUDA family manifest");
         let manifest: BenchmarkManifest = toml::from_str(&text).expect("valid CUDA manifest");
         let cases = expand_manifest_cases(&manifest).expect("unique CUDA cases");
-        assert_eq!(cases.len(), 21);
+        assert_eq!(cases.len(), 22);
         assert!(cases.iter().all(|case| case.model.is_some()));
         assert!(cases
             .iter()

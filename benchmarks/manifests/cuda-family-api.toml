@@ -31,6 +31,14 @@ prompt = "Reply with one short sentence about KV caches."
 max_tokens = 16
 
 [[benchmarks]]
+name = "sov-omni-chat-cuda"
+command = "chat"
+model = "SOV-Omni-1-Mini"
+iterations = 1
+prompt = "Reply with one short sentence about KV caches."
+max_tokens = 16
+
+[[benchmarks]]
 name = "qwen3-tts-cuda"
 command = "tts"
 model = "Qwen3-TTS-12Hz-0.6B-Base"
