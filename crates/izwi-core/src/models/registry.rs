@@ -6399,6 +6399,13 @@ impl NativeChatPreparedPrompt {
         }
     }
 
+    /// Whether the prompt's tokens name the media behind them, so two
+    /// prompts share a token prefix only where they share the media: a
+    /// SOV-Omni audio slot's id is derived from its clip.
+    pub fn names_its_media(&self) -> bool {
+        matches!(self, Self::SovOmni(_))
+    }
+
     /// Phase 5a: token count of the prompt's stable history (what the next
     /// turn of the conversation shares), when the family declares one.
     pub fn managed_snapshot_boundary(&self) -> Option<usize> {

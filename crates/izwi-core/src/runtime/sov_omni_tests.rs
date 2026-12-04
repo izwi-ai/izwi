@@ -369,6 +369,86 @@ async fn a_second_turn_attaches_the_first_turns_prefix_body() {
     assert!(prefix_hit_tokens(&runtime).await > before);
 }
 
+/// A spoken turn shares like a written one: its audio slots' ids name the
+/// clip, so the next turn attaches the turn with its audio, and another
+/// clip in the same place attaches nothing past the text before it.
+async fn a_spoken_turn_shares_its_prefix_body() {
+    let lead = "Listen to this recording. ".repeat(12);
+    let spoken = format!(
+        "{lead}{CHAT_AUDIO_PLACEHOLDER}{}",
+        "What was said? ".repeat(12)
+    );
+    let second = |reply: &str| {
+        let mut messages = user(&spoken);
+        messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: reply.to_string(),
+        });
+        messages.extend(user("And after that?"));
+        messages
+    };
+    let heard = |seed: u64| vec![audio(clip(0.6, seed))];
+
+    let plain_models = models_dir("spoken-off", true);
+    let plain = runtime_with(&plain_models, 2).await;
+    let plain_first = chat_with(&plain, user(&spoken), heard(1))
+        .await
+        .expect("first turn");
+    let plain_second = chat_with(&plain, second(&plain_first.text), heard(1))
+        .await
+        .expect("second turn");
+    let plain_other = chat_with(&plain, user(&spoken), heard(2))
+        .await
+        .expect("another clip");
+
+    let models = models_dir("spoken-on", true);
+    let runtime = RuntimeService::new(EngineConfig {
+        models_dir: models.0.clone(),
+        backend: crate::backends::BackendPreference::Cpu,
+        max_batch_size: crate::config::BatchSizePreference::Fixed(
+            std::num::NonZeroUsize::new(2).unwrap(),
+        ),
+        enable_prefix_caching: true,
+        managed_prefix_cache_salt: Some("sov-omni-test".into()),
+        ..Default::default()
+    })
+    .expect("runtime");
+    Box::pin(runtime.load_model(VARIANT))
+        .await
+        .expect("load with prefix sharing");
+    let first = chat_with(&runtime, user(&spoken), heard(1))
+        .await
+        .expect("first turn");
+    assert_eq!(first.text, plain_first.text);
+    let lead_tokens = chat(&runtime, &lead).await.expect("lead").prompt_tokens as u64;
+    let before = prefix_hit_tokens(&runtime).await;
+    let next = chat_with(&runtime, second(&first.text), heard(1))
+        .await
+        .expect("second turn");
+    assert_eq!(next.text, plain_second.text);
+    let attached = prefix_hit_tokens(&runtime).await - before;
+    assert!(
+        attached > lead_tokens,
+        "the second turn attached {attached} tokens, past the clip that begins near {lead_tokens}"
+    );
+    // Another clip after the same words: only the words before it attach.
+    let before = prefix_hit_tokens(&runtime).await;
+    let other = chat_with(&runtime, user(&spoken), heard(2))
+        .await
+        .expect("another clip");
+    assert_eq!(other.text, plain_other.text);
+    let attached = prefix_hit_tokens(&runtime).await - before;
+    assert!(
+        attached <= lead_tokens,
+        "another clip attached {attached} tokens of a prompt that shares about {lead_tokens}"
+    );
+}
+
+#[test]
+fn a_spoken_turn_shares_its_prefix() {
+    crate::block_on_large_stack(4, a_spoken_turn_shares_its_prefix_body);
+}
+
 #[test]
 fn a_second_turn_attaches_the_first_turns_prefix() {
     crate::block_on_large_stack(4, a_second_turn_attaches_the_first_turns_prefix_body);

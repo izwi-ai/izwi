@@ -309,6 +309,9 @@ impl EngineCoreRequest {
         let preamble_boundary = history_boundary.and_then(|history| {
             crate::models::registry::managed_preamble_boundary(&prompt_tokens, history)
         });
+        self.prompt_names_media = prepared_chat_prompt
+            .as_ref()
+            .is_some_and(NativeChatPreparedPrompt::names_its_media);
         self.managed_snapshot_boundary = history_boundary
             .filter(|boundary| *boundary <= prompt_tokens.len())
             .and_then(|boundary| u32::try_from(boundary).ok());

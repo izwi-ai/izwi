@@ -21,8 +21,9 @@ pub(super) fn managed_prefix_namespace(
         return Ok(None);
     }
     // Pages are keyed by token ids, and an image placeholder's id says
-    // nothing of the image behind it: a request with media shares nothing.
-    if !request.chat_config.media_inputs.is_empty() {
+    // nothing of the image behind it: a request with media shares nothing,
+    // unless its prompt's tokens name the media (SOV-Omni's audio slots).
+    if !request.chat_config.media_inputs.is_empty() && !request.prompt_names_media() {
         return Ok(None);
     }
 
