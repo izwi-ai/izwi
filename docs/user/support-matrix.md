@@ -99,6 +99,26 @@ and realtime route families. Detailed preview behavior is documented in the
 
 - `SOV-Transcribe-1` runs on CUDA only, and builds for CUDA but is compile-checked only: it has not run on an NVIDIA GPU. See [SOV-Transcribe-1](#sov-transcribe-1).
 
+- `SOV-Omni-1-Mini` runs on CUDA only, and builds for CUDA but is compile-checked only: it has not run on an NVIDIA GPU. See [SOV-Omni-1-Mini](#sov-omni-1-mini).
+
+### SOV-Omni-1-Mini
+
+`SOV-Omni-1-Mini` runs on CUDA only. CPU and Metal servers list it, marked
+"CUDA only", and refuse to load or run it with a message that says so; the
+app does not offer to download it there, and `izwi pull` still can, for
+copying the files to a GPU server.
+
+| Backend | Resident weights | Activations |
+|---|---|---|
+| CPU | Not supported | — |
+| Metal | Not supported | — |
+| CUDA | About 58.5 GiB of BF16; norm gains in F32 | BF16 |
+
+It needs about 64 GiB of free GPU memory to load and serve: an 80 GB card
+such as an H100 or A100 80GB, or a 96 GB RTX PRO 6000. Each conversation
+holds whole-history attention KV only for its ten full-attention layers; the
+fifty sliding-window layers hold the last 1,024 tokens.
+
 ### SOV-Transcribe-1
 
 `SOV-Transcribe-1` runs on CUDA only. CPU and Metal servers list it, marked

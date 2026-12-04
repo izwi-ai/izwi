@@ -162,6 +162,19 @@ Whisper feature extractor in Hugging Face Transformers
 (https://github.com/huggingface/transformers). Copyright Salesforce, Inc.
 and The HuggingFace Inc. team. Apache License, Version 2.0.
 
+The SOV-Omni family (crates/izwi-core/src/models/architectures/sov_omni)
+runs Salesforce's SOV-Omni-1-Mini checkpoint
+(https://huggingface.co/salesforce-sovereign-intelligence/SOV-Omni-1-Mini),
+which izwi downloads unmodified. Salesforce licenses it under the Apache
+License, Version 2.0. Its weights derive from OpenAI's Whisper
+large-v3-turbo (MIT License) and Google's Gemma 4 31B. The family is a Rust
+port of the model's reference code in that repository (modeling, processing
+and configuration of `UltravoxModel`, after Fixie AI's Ultravox, MIT
+License), of the chat template published with the checkpoint, and of the
+Gemma 4 text model and Whisper feature extractor in Hugging Face
+Transformers (https://github.com/huggingface/transformers). Copyright
+Salesforce, Inc. and The HuggingFace Inc. team. Apache License, Version 2.0.
+
 The Rumble ASR family (crates/izwi-core/src/models/architectures/rumble)
 runs Reson8's Rumble-2-Flash checkpoint
 (https://huggingface.co/Reson8/Rumble-2-Flash), which izwi downloads

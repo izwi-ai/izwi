@@ -224,8 +224,19 @@ For built-in speaker IDs, see [Voice Presets](/models/voice-presets).
 | Qwen3.6 FP8 | `Qwen3.6-35B-A3B-FP8` (text chat) |
 | Qwen3.8 FP8 | `Qwen3.8-27B-FP8` (text chat; 28.74 GiB checkpoint payload) |
 | Inkling 2 | `Inkling-2-Mini` (text and image chat; 18.21 GiB download) |
+| SOV-Omni | `SOV-Omni-1-Mini` (text and audio chat; 58.5 GiB download; CUDA only) |
 | LFM2.5 text | `LFM2.5-1.2B-Instruct-GGUF`, `LFM2.5-1.2B-Thinking-GGUF` |
 | LFM3 text | `LFM3-1.7B-GGUF` (QAD Q4_0, default), `LFM3-1.7B-Q8_0-GGUF` |
+
+`SOV-Omni-1-Mini` is Salesforce's chat model that hears
+(`salesforce-sovereign-intelligence/SOV-Omni-1-Mini`, Apache-2.0): the Whisper
+large-v3-turbo audio encoder in front of the Gemma 4 31B language model. A
+message can carry text and audio clips (up to 64 a request, 30 minutes each);
+it answers in text, reasons when a request turns thinking on, and calls tools.
+It was trained on English speech. It runs on NVIDIA GPUs (CUDA) only and needs
+about 64 GiB of GPU memory: an 80 GB card such as an H100 or A100 80GB, or a
+96 GB RTX PRO 6000. CPU and Metal servers list it, marked "CUDA only". Its
+context is 32,768 tokens for prompt and reply.
 
 `Inkling-2-Mini` is Thinking Machines' looped sparse-expert model
 (`thinkingmachines/Inkling-2-Mini`, Apache-2.0). Its expert weights are published
@@ -301,6 +312,9 @@ izwi pull Nemotron-3.5-Transcribe-30B-A4B-FP8
 
 # Download Salesforce SOV-Transcribe-1 (53.3 GB; CUDA only, needs about 52 GiB of GPU memory)
 izwi pull SOV-Transcribe-1
+
+# Download Salesforce SOV-Omni-1-Mini (62.8 GB; CUDA only, needs about 64 GiB of GPU memory)
+izwi pull SOV-Omni-1-Mini
 
 # Download Reson8 Rumble 2 Flash (compact multilingual ASR, 1.0 GB)
 izwi pull Rumble-2-Flash
