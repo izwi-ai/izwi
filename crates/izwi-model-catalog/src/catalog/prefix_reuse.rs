@@ -289,9 +289,9 @@ impl ModelFamily {
             // of the sliding one, the window before the shared cursor. A
             // request with audio shares nothing.
             Self::SovOmniChat => match backend {
-                BackendKind::Cuda => not_enabled(
-                    PrefixReuseEvidenceLevel::ContractDeclared,
-                    "the contract declares committed pages for both domains; through the runtime on the synthetic checkpoint a second turn attaches the first turn's pages and replies as it does without sharing; no GPU run yet",
+                BackendKind::Cuda => supported(
+                    PrefixReuseEvidenceLevel::FixtureSuite,
+                    "both domains publish committed pages; on an H100 a conversation's second turn (up to 23,101 tokens, and spoken turns with their audio) and eight users sharing a system prompt attached and replied exactly as without sharing; through the runtime on the synthetic checkpoint a second turn, a spoken turn and a branching prompt attach likewise",
                 ),
                 BackendKind::Cpu | BackendKind::Metal => {
                     excluded("SOV-Omni-1-Mini serves on CUDA only")
@@ -458,6 +458,19 @@ mod tests {
             BackendKind::Cpu,
             PrefixReuseMode::Disabled
         ));
+    }
+
+    /// SOV-Omni serves on CUDA only and shares prefixes there, where its
+    /// attach ran on an H100.
+    #[test]
+    fn sov_omni_shares_prefixes_on_cuda() {
+        let variant = ModelVariant::SovOmni1Mini;
+        assert!(variant.prefix_reuse_support(BackendKind::Cuda).engages());
+        for backend in [BackendKind::Cpu, BackendKind::Metal] {
+            let cell = variant.prefix_reuse_support(backend);
+            assert!(!cell.engages(), "{backend:?}");
+            assert_eq!(cell.evidence, PrefixReuseEvidenceLevel::Excluded);
+        }
     }
 
     /// Inkling 2 shares prefixes where its attach test ran (CPU, Metal) and

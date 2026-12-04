@@ -99,7 +99,7 @@ and realtime route families. Detailed preview behavior is documented in the
 
 - `SOV-Transcribe-1` runs on CUDA only, and builds for CUDA but is compile-checked only: it has not run on an NVIDIA GPU. See [SOV-Transcribe-1](#sov-transcribe-1).
 
-- `SOV-Omni-1-Mini` runs on CUDA only, and builds for CUDA but is compile-checked only: it has not run on an NVIDIA GPU. See [SOV-Omni-1-Mini](#sov-omni-1-mini).
+- `SOV-Omni-1-Mini` runs on CUDA only and has run on an H100 80GB, matching the reference implementation. See [SOV-Omni-1-Mini](#sov-omni-1-mini).
 
 ### SOV-Omni-1-Mini
 
@@ -117,12 +117,16 @@ copying the files to a GPU server.
 It needs about 64 GiB of free GPU memory to load and serve: an 80 GB card
 such as an H100 or A100 80GB, or a 96 GB RTX PRO 6000. Each conversation
 holds whole-history attention KV only for its ten full-attention layers; the
-fifty sliding-window layers hold the last 1,024 tokens. The memory pool
-behind them is not yet sized that way: on an 80 GB card the conversations in
-flight share roughly 20,000 tokens of context between them (an estimate
-from the sizes, not a measurement; fewer than one
-conversation's 32,768-token limit), and a turn does not yet reuse the
-previous turn's work. The server logs the fitted figure at load.
+fifty sliding-window layers hold the last 1,024 tokens. On an H100 80GB the
+server fits a full 32,768-token context for the full-attention layers and
+about 14,000 tokens for the sliding-window layers of the conversations in
+flight; the server logs the fitted figures at load.
+
+On an H100 80GB one conversation decodes about 32 tokens a second, and 32
+at once about 350 to 400 tokens a second between them. A conversation's
+next turn, and users sharing a system prompt, reuse the work already done
+(prefix sharing, on by default for this model): the second turn of a 23,000-token conversation answered
+in 0.86 s instead of 5.1 s.
 
 ### SOV-Transcribe-1
 
