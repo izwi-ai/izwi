@@ -90,12 +90,12 @@ jobs:
     name: Cargo Validation (CPU)
     runs-on: ubuntu-latest
     # The full izwi-core suite, the izwi-server suite, the KV matrix and the
-    # five-minute KV soak took 30-43 minutes on main; with the CUDA ASR and
-    # TTS serving tests the core suite alone runs 21 minutes and the lane
-    # 45 (a green run at 44m53s, then a cancel at the 45-minute limit). A
+    # five-minute KV soak: green runs took 41-59 minutes in late November
+    # 2026, and on a slow runner the core suite alone takes 26 minutes, so a
+    # cold run reaches the KV matrix at 58 minutes and needs about 65. A
     # timed-out job saves no cache, so a tight limit leaves every later run
-    # cold too.
-    timeout-minutes: 60
+    # cold too (main and every branch were cut off at 60 in early December).
+    timeout-minutes: 90
 
     steps:
       - name: Checkout
@@ -119,6 +119,8 @@ jobs:
         with:
           workspaces: |
             . -> target
+          # A failing test does not spoil the build; keep it for the next run.
+          cache-on-failure: true
 
       - name: Run CPU backend validation
         run: scripts/ci/check-backend-truth.sh cargo-cpu
@@ -353,11 +355,12 @@ jobs:
     # GitHub retired its last macOS 12-14 runner (macos-14) on 2026-11-02, so
     # no hosted lane can run the CPU fallback on a real pre-15 macOS any more.
     runs-on: macos-15
-    # The Metal lane's izwi-core and izwi-server suites alone take about 40
-    # minutes on a cold cache since Fish Audio Drama 3, before the worker
-    # parity build and the KV matrix run; with the v0.1.4 models' CUDA and
-    # Metal kernels the lane passed 75 minutes while still compiling.
-    timeout-minutes: 100
+    # The last green run (main, 2026-11-29, partly warm cache) took 94
+    # minutes: 25 to build the izwi-core tests and 31 to run them, 19 for
+    # izwi-server and 10 for the worker parity build. On a cold cache the
+    # same work takes about 125 minutes, and a timed-out job saves no cache,
+    # so every run after the cache went cold was cut off at 100 too.
+    timeout-minutes: 150
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
 
@@ -376,6 +379,8 @@ jobs:
         with:
           workspaces: |
             . -> target
+          # A failing test does not spoil the build; keep it for the next run.
+          cache-on-failure: true
 
       - name: Run Metal backend validation
         run: scripts/ci/check-backend-truth.sh cargo-metal
