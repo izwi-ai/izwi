@@ -664,6 +664,7 @@ impl ManagedKvCacheManager {
         let mut arenas = HashMap::with_capacity(plan.groups.len());
         let mut coordinators = HashMap::with_capacity(plan.groups.len());
         let mut prefix_indexes = HashMap::with_capacity(plan.groups.len());
+        let mut windowed_prefix_arenas = HashSet::new();
         let mut allocation_ledger = StateAllocationLedger::new(&allocation_plan);
         for group in &plan.groups {
             let config = arena_config(contract, group)?;
@@ -708,19 +709,25 @@ impl ManagedKvCacheManager {
                 group.arena,
                 KvCacheCoordinator::new(group.arena, group.capacity_pages as usize),
             );
-            prefix_indexes.insert(
-                group.arena,
-                CoordinatedPrefixIndex::with_telemetry(
-                    prefix_index_pages(
-                        self.max_prefix_cache_pages,
-                        self.automatic_prefix_cache_pages,
-                        backend,
-                        materialize_cuda_paged_at_load,
-                        group.capacity_pages,
-                    ),
-                    self.telemetry.clone(),
+            let prefix_index = CoordinatedPrefixIndex::with_telemetry(
+                prefix_index_pages(
+                    self.max_prefix_cache_pages,
+                    self.automatic_prefix_cache_pages,
+                    backend,
+                    materialize_cuda_paged_at_load,
+                    group.capacity_pages,
                 ),
+                self.telemetry.clone(),
             );
+            // A sliding window's pages are attached one window at a time,
+            // each page found on its own.
+            let prefix_index = if shared_window_for_domain(contract, group.domain)?.is_some() {
+                windowed_prefix_arenas.insert(group.arena);
+                prefix_index.unchained()
+            } else {
+                prefix_index
+            };
+            prefix_indexes.insert(group.arena, prefix_index);
         }
         allocation_ledger.ensure_ready(&allocation_plan)?;
         if let Some(lease) = resource_lease.as_ref() {
@@ -751,8 +758,15 @@ impl ManagedKvCacheManager {
                 // The model lease is charged one budget, so the arenas share
                 // it: giving each arena the whole budget let a multi-domain
                 // model keep `arenas x budget` bytes resident on the host.
-                let per_arena_budget = split_host_offload_budget(policy.budget_bytes, arenas.len());
-                for arena in arenas.values() {
+                // A window's pages stay on the device: the host tier keeps
+                // chains from the first page, which a window does not have.
+                let offloaded = arenas
+                    .values()
+                    .filter(|arena| !windowed_prefix_arenas.contains(&arena.id()))
+                    .collect::<Vec<_>>();
+                let per_arena_budget =
+                    split_host_offload_budget(policy.budget_bytes, offloaded.len());
+                for arena in offloaded {
                     offload.arenas.insert(
                         arena.id(),
                         offload::ArenaOffload::new(

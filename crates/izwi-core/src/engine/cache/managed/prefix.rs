@@ -158,6 +158,40 @@ pub(super) fn sliding_window_for_domain(
     })
 }
 
+/// The window of a domain that both shares its committed pages and releases
+/// them as its sliding window moves. A sequence attaching at a cursor takes
+/// the pages of the one window that ends there
+/// ([`window_first_page`]); the pages before them are not kept.
+pub(super) fn shared_window_for_domain(
+    contract: &InferenceStateContract,
+    domain_id: crate::kv::CacheDomainId,
+) -> Result<Option<u32>> {
+    if !prefix_enabled_for_domain(contract, domain_id) {
+        return Ok(None);
+    }
+    sliding_window_for_domain(contract, domain_id)
+}
+
+/// Whether any domain of `contract` shares the pages of a sliding window.
+/// Such a contract attaches a prefix only at a cursor the admission probe
+/// verified in every domain: a domain's own longest match is not a cursor
+/// the others can follow.
+pub(super) fn shares_windowed_prefixes(contract: &InferenceStateContract) -> Result<bool> {
+    for domain in &contract.domains {
+        if shared_window_for_domain(contract, domain.id())?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The first page a sequence attaching at `cursor` needs of a domain with a
+/// sliding `window`: the one holding the oldest key its first query (at
+/// `cursor`) attends, `cursor + 1 - window`.
+pub(super) fn window_first_page(cursor: u32, window: u32, page_tokens: u32) -> usize {
+    (cursor.saturating_add(1).saturating_sub(window) / page_tokens.max(1)) as usize
+}
+
 pub(super) fn validate_sliding_contract(
     contract: &InferenceStateContract,
     backend: BackendKind,
@@ -290,6 +324,9 @@ pub(super) fn prefix_publications(
     reservation: &ManagedCacheDomainReservation,
     group: KvGroupId,
 ) -> Result<Vec<KvPrefixPublication>> {
+    // A table whose window has moved begins at the window's first page.
+    let first_table_page = usize::try_from(reservation.target_window_start / page_tokens.max(1))
+        .map_err(|_| Error::InvalidInput("managed prefix window exceeds usize".into()))?;
     let page_tokens_usize = usize::try_from(page_tokens)
         .map_err(|_| Error::InvalidInput("managed prefix page size exceeds usize".into()))?;
     let target = usize::try_from(target_tokens)
@@ -317,10 +354,14 @@ pub(super) fn prefix_publications(
         )
         .map_err(prefix_error)?;
         previous = Some(key.digest());
-        if page_index < first_new_page {
+        if page_index < first_new_page || page_index < first_table_page {
             continue;
         }
-        let block = table.blocks.get(page_index).copied().ok_or_else(|| {
+        let block = table
+            .blocks
+            .get(page_index - first_table_page)
+            .copied()
+            .ok_or_else(|| {
             Error::InferenceError("managed prefix publication exceeds its block table".into())
         })?;
         publications.push(KvPrefixPublication { key, block });
@@ -463,6 +504,79 @@ pub(super) fn prefix_error(error: impl fmt::Display) -> Error {
     ))
 }
 
+/// The cursor of the first domain that keeps whole chains of committed
+/// pages, with that domain's page size and whether a tensor snapshot pins the
+/// cursor. A sliding window's domain is asked after
+/// ([`CoordinatedPrefixIndex::longest_window_cursor`]).
+fn chained_prefix_cursor(
+    state: &mut ManagedKvModelState,
+    runtime: &ManagedKvModelRuntime,
+    namespace: &KvPrefixNamespace,
+    prompt_tokens: &[u32],
+    reusable: usize,
+    max_host_pages: usize,
+) -> Result<Option<(u32, u32, bool)>> {
+    for group in runtime.plan.groups.iter() {
+        if !prefix_enabled_for_domain(&state.contract, group.domain)
+            || shared_window_for_domain(&state.contract, group.domain)?.is_some()
+        {
+            continue;
+        }
+        let chain = state.host_offload.as_mut().and_then(|offload| {
+            offload
+                .arenas
+                .get_mut(&group.arena)
+                .map(|arena| &mut arena.chain)
+        });
+        let prefix_index = state.prefix_indexes.get_mut(&group.arena).ok_or_else(|| {
+            Error::InferenceError(
+                "resolved arena has no prefix index for the prefix probe".into(),
+            )
+        })?;
+        let mut matched = match chain {
+            Some(chain) => offload::lookup_longest_with_host(
+                &mut *prefix_index,
+                chain,
+                namespace,
+                &prompt_tokens[..reusable],
+                group.page_tokens,
+                max_host_pages,
+            )
+            .map_err(prefix_error)?,
+            None => prefix_index
+                .lookup_longest(namespace, &prompt_tokens[..reusable], group.page_tokens)
+                .map_err(prefix_error)?,
+        };
+        if matched.reused_tokens == 0 {
+            continue;
+        }
+        // Snapshot-sharing contracts may only start above a boundary that
+        // also carries a committed tensor snapshot; walk the matched chain
+        // back the same way prepare's reconcile does, without touching
+        // attach/truncation telemetry (no fork happens here).
+        if let Some(sharing) = state.tensor_snapshots.as_mut() {
+            if sharing.paged_arena == group.arena && sharing.policy.paged_domain == group.domain
+            {
+                while !matched.page_digests.is_empty() {
+                    let boundary = u64::from(matched.reused_tokens);
+                    let digest = matched
+                        .page_digests
+                        .last()
+                        .copied()
+                        .expect("matched chain holds complete pages");
+                    if sharing.index.lookup(digest, boundary)?.is_some() {
+                        return Ok(Some((matched.reused_tokens, group.page_tokens, true)));
+                    }
+                    matched.pop_last_page(group.page_tokens);
+                }
+                continue;
+            }
+        }
+        return Ok(Some((matched.reused_tokens, group.page_tokens, false)));
+    }
+    Ok(None)
+}
+
 impl ManagedKvCacheManager {
     #[cfg(test)]
     pub(crate) fn with_prefix_cache_salt(
@@ -568,63 +682,52 @@ impl ManagedKvCacheManager {
             .host_offload_policy
             .map(|policy| policy.max_promotion_pages)
             .unwrap_or(0);
-        for group in runtime.plan.groups.iter() {
-            if !prefix_enabled_for_domain(&state.contract, group.domain) {
-                continue;
-            }
-            let chain = state.host_offload.as_mut().and_then(|offload| {
-                offload
-                    .arenas
-                    .get_mut(&group.arena)
-                    .map(|arena| &mut arena.chain)
-            });
-            let prefix_index = state.prefix_indexes.get_mut(&group.arena).ok_or_else(|| {
-                Error::InferenceError(
-                    "resolved arena has no prefix index for the prefix probe".into(),
-                )
-            })?;
-            let mut matched = match chain {
-                Some(chain) => offload::lookup_longest_with_host(
-                    &mut *prefix_index,
-                    chain,
-                    &namespace,
-                    &prompt_tokens[..reusable],
-                    group.page_tokens,
-                    max_host_pages,
-                )
-                .map_err(prefix_error)?,
-                None => prefix_index
-                    .lookup_longest(&namespace, &prompt_tokens[..reusable], group.page_tokens)
-                    .map_err(prefix_error)?,
-            };
-            if matched.reused_tokens == 0 {
-                continue;
-            }
-            // Snapshot-sharing contracts may only start above a boundary that
-            // also carries a committed tensor snapshot; walk the matched chain
-            // back the same way prepare's reconcile does, without touching
-            // attach/truncation telemetry (no fork happens here).
-            if let Some(sharing) = state.tensor_snapshots.as_mut() {
-                if sharing.paged_arena == group.arena && sharing.policy.paged_domain == group.domain
-                {
-                    while !matched.page_digests.is_empty() {
-                        let boundary = u64::from(matched.reused_tokens);
-                        let digest = matched
-                            .page_digests
-                            .last()
-                            .copied()
-                            .expect("matched chain holds complete pages");
-                        if sharing.index.lookup(digest, boundary)?.is_some() {
-                            return Ok(Some(matched.reused_tokens));
-                        }
-                        matched.pop_last_page(group.page_tokens);
-                    }
+        let found = chained_prefix_cursor(
+            state,
+            runtime,
+            &namespace,
+            prompt_tokens,
+            reusable,
+            max_host_pages,
+        )?;
+        let Some((found, found_page_tokens, snapshot_bound)) = found else {
+            return Ok(None);
+        };
+        // A sliding-window domain follows only to a cursor whose one window
+        // of pages is still committed: walk the cursor back until every such
+        // domain has it.
+        let mut cursor = found;
+        loop {
+            let before = cursor;
+            for group in runtime.plan.groups.iter() {
+                let Some(window) = shared_window_for_domain(&state.contract, group.domain)? else {
                     continue;
-                }
+                };
+                let prefix_index = state.prefix_indexes.get(&group.arena).ok_or_else(|| {
+                    Error::InferenceError(
+                        "resolved arena has no prefix index for the prefix probe".into(),
+                    )
+                })?;
+                cursor = prefix_index
+                    .longest_window_cursor(
+                        &namespace,
+                        &prompt_tokens[..cursor as usize],
+                        group.page_tokens,
+                        window,
+                    )
+                    .map_err(prefix_error)?;
             }
-            return Ok(Some(matched.reused_tokens));
+            cursor -= cursor % found_page_tokens.max(1);
+            if cursor == before {
+                break;
+            }
         }
-        Ok(None)
+        // A cursor a tensor snapshot pinned cannot move: the snapshot is of
+        // that boundary alone.
+        if cursor == 0 || (snapshot_bound && cursor != found) {
+            return Ok(None);
+        }
+        Ok(Some(cursor))
     }
 
     /// SCH-F7: [`Self::probe_managed_prefix`] for one exact session at

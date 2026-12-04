@@ -85,8 +85,9 @@ use capacity::{
 use prefix::{
     clear_tensor_snapshots, managed_prefix_lookup, managed_prefix_namespace, on_device_thread,
     prefix_enabled_for_domain, prefix_error, prefix_publications, promote_host_tail,
-    publish_tensor_snapshot, reconcile_tensor_snapshot_attach, sliding_window_for_domain,
-    split_host_offload_budget, validate_sliding_contract, PromotedTail,
+    publish_tensor_snapshot, reconcile_tensor_snapshot_attach, shared_window_for_domain,
+    shares_windowed_prefixes, sliding_window_for_domain, split_host_offload_budget,
+    validate_sliding_contract, window_first_page, PromotedTail,
 };
 use prepare::abort_reservation;
 #[cfg(test)]
