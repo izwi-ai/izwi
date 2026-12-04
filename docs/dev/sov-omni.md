@@ -145,6 +145,27 @@ full-attention layers: 80 KiB a token in BF16, against 800 KiB a token for
 the fifty sliding-window layers, which stop growing at 1,024 tokens (about
 0.8 GiB a sequence).
 
+### Capacity today
+
+The CUDA key/value pool is fitted at load to what the card has left after
+the weights (`CudaResidentPool::OneContext`; the load logs "Fitted CUDA
+resident state rows and context"). The engine sizes every paged domain's
+arena for the same token reach, so the fit prices a token at both domains'
+cost, 880 KiB, although a sequence uses at most a window of domain 2. On an
+80 GiB card that is a reach of roughly 20,000 tokens (arithmetic, not
+measured), shared by all
+sequences in flight and below the model's 32,768-token context for one;
+requests past it queue or are refused with the engine's capacity error.
+Sizing domain 2's arena by rows times window instead would leave most of
+that memory to domain 1 (about ten times the tokens). That is engine work
+and is not done.
+
+Prompts do not share prefixes yet (`prefix_reuse` is `not_enabled` for
+CUDA): the engine attaches a shared prefix per cache domain, and a
+sliding-window domain keeps no pages to attach at a turn boundary. Every
+turn prefills its whole prompt; the audio of earlier turns is not encoded
+again (the embedding cache above).
+
 A decode step attends every row of a continuous batch at once
 (`decoder/batch.rs`); the dense work between two layers' attention runs as
 one stretch over all rows.

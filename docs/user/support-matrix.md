@@ -117,7 +117,12 @@ copying the files to a GPU server.
 It needs about 64 GiB of free GPU memory to load and serve: an 80 GB card
 such as an H100 or A100 80GB, or a 96 GB RTX PRO 6000. Each conversation
 holds whole-history attention KV only for its ten full-attention layers; the
-fifty sliding-window layers hold the last 1,024 tokens.
+fifty sliding-window layers hold the last 1,024 tokens. The memory pool
+behind them is not yet sized that way: on an 80 GB card the conversations in
+flight share roughly 20,000 tokens of context between them (an estimate
+from the sizes, not a measurement; fewer than one
+conversation's 32,768-token limit), and a turn does not yet reuse the
+previous turn's work. The server logs the fitted figure at load.
 
 ### SOV-Transcribe-1
 
