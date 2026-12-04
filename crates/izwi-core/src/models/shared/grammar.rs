@@ -150,6 +150,8 @@ impl JsonGrammarMachine {
             S::KeyString => match ch {
                 '"' => S::ObjectColon,
                 '\\' => S::KeyEscape,
+                // RFC 8259: a control character in a string is escaped.
+                ch if ch < ' ' => return Err(GrammarError),
                 _ => S::KeyString,
             },
             S::KeyEscape => match ch {
@@ -182,6 +184,7 @@ impl JsonGrammarMachine {
             S::StringBody => match ch {
                 '"' => end_value(stack, &mut self.root_seen_value),
                 '\\' => S::StringEscape,
+                ch if ch < ' ' => return Err(GrammarError),
                 _ => S::StringBody,
             },
             S::StringEscape => match ch {
@@ -485,6 +488,9 @@ mod tests {
             "[}",
             "[1]]",
             "{}}",
+            // A raw control character in a string or a key.
+            "\"a\nb\"",
+            "{\"a\tb\":1}",
         ] {
             assert!(machine_over(text).is_err(), "accepted {text}");
         }
