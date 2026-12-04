@@ -9,8 +9,8 @@ use izwi_agent::{
     ModelBackend, ModelOutput, ModelRequest, ToolCall, TurnCancel, TurnEvents,
 };
 use izwi_core::{
-    parse_chat_model_variant, ChatFinishReason, ChatMessage, ChatRequestConfig, ChatTruncation,
-    GenerationParams, ModelVariant,
+    parse_chat_model_variant, ChatFinishReason, ChatMediaInput, ChatMessage, ChatRequestConfig,
+    ChatTruncation, GenerationParams, ModelVariant,
 };
 use serde_json::Value;
 
@@ -34,6 +34,8 @@ pub(crate) struct ChatAgentBackend<'a> {
     correlation_id: String,
     /// What the first round must call; later rounds are free.
     choice: ToolChoice,
+    /// The clips the conversation's audio placeholders stand for, in order.
+    clips: Vec<ChatMediaInput>,
     usage: Mutex<ChatUsage>,
 }
 
@@ -51,6 +53,7 @@ impl<'a> ChatAgentBackend<'a> {
             state,
             correlation_id: correlation_id.into(),
             choice: ToolChoice::Auto,
+            clips: Vec::new(),
             usage: Mutex::new(ChatUsage::default()),
         }
     }
@@ -59,6 +62,15 @@ impl<'a> ChatAgentBackend<'a> {
     /// named one.
     pub(crate) fn with_tool_choice(mut self, choice: ToolChoice) -> Self {
         self.choice = choice;
+        self
+    }
+
+    /// The speech a chat model that hears is given: one clip for each audio
+    /// placeholder in the conversation's user messages, in order. Every
+    /// round of the turn reads them. Such a reply is decoded greedily, as
+    /// the model's card asks for spoken turns.
+    pub(crate) fn with_clips(mut self, clips: Vec<ChatMediaInput>) -> Self {
+        self.clips = clips;
         self
     }
 
@@ -122,10 +134,16 @@ impl ModelBackend for ChatAgentBackend<'_> {
                 messages,
                 GenerationParams {
                     max_tokens: request.max_output_tokens.clamp(1, 8_192),
+                    temperature: if self.clips.is_empty() {
+                        GenerationParams::default().temperature
+                    } else {
+                        0.0
+                    },
                     ..Default::default()
                 },
                 ChatRequestConfig {
                     enable_thinking: Some(false),
+                    media_inputs: self.clips.clone(),
                     tools,
                     response_prefix: plan
                         .as_ref()
