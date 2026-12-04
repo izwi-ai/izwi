@@ -148,6 +148,11 @@ impl SovOmniPreparedPrompt {
         self.history_boundary
     }
 
+    #[cfg(test)]
+    pub(crate) fn audio_features_for_test(&self) -> &Tensor {
+        &self.audio_features
+    }
+
     /// Audio embeddings in the prompt.
     pub fn audio_tokens(&self) -> usize {
         self.audio_features.dim(0).unwrap_or(0)

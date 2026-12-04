@@ -5,7 +5,7 @@ real-checkpoint test (`sov_omni::reference_tests`).
 Runs the published model with its own remote code (Transformers, BF16, on a
 CUDA GPU with at least 80 GB) over a few conversations and records, per
 case: the prompt ids, the audio embeddings' summary, the logits after the
-prompt's last token, the first 16 greedy tokens with their logits' top 5,
+prompt's last token, the first 16 greedy tokens with their logits' top 5 (ids and values),
 and the greedy reply.
 
 The cases: every WAV file of a directory as a single spoken user turn, the
@@ -124,6 +124,10 @@ def main():
             torch.topk(score[0].float(), 5).indices.tolist()
             for score in generated.scores[:16]
         ]
+        top5_logits = [
+            torch.topk(score[0].float(), 5).values.tolist()
+            for score in generated.scores[:16]
+        ]
         cases.append(
             {
                 "name": name,
@@ -140,6 +144,7 @@ def main():
                 "last_logits": summary(prefill.logits[0, -1]),
                 "tokens": tokens,
                 "top5": top5,
+                "top5_logits": top5_logits,
                 "text": processor.decode(tokens, skip_special_tokens=True).strip(),
             }
         )

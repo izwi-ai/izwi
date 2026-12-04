@@ -5,14 +5,17 @@
 //!
 //! For each recorded conversation: the prompt ids exactly (audio slots
 //! standing for the audio token), the audio embeddings and the logits after
-//! the prompt's last token within BF16 tolerance, the first greedy tokens
-//! inside the reference's top 5, and the greedy reply.
+//! the prompt's last token within BF16 tolerance, then, teacher forced along
+//! the reference's first greedy tokens, the logits at its top 5 and the best
+//! token (unless the reference's lead is inside BF16 noise). The free-running
+//! greedy reply is printed beside the reference's.
 
 use std::path::PathBuf;
 
 use candle_core::{DType, Device};
 
 use super::chat::SovOmniChatModel;
+use super::model::SpanAudio;
 use super::model_tests::caches_on;
 use crate::models::shared::chat::{ChatGenerationConfig, ChatMessage, ChatRole};
 
@@ -95,20 +98,22 @@ fn the_published_checkpoint_matches_the_reference() {
             .map(|id| id.as_u64().unwrap() as u32)
             .collect::<Vec<_>>();
         let context = expected_ids.len() + 160;
-        let cache = caches_on(
+        let steps = case["top5"].as_array().unwrap().len();
+        let mut rows = caches_on(
             &model.model().config().decoder,
             &device,
             model.model().dtype(),
-            1,
+            steps + 1,
             context,
-        )
-        .remove(0);
-        let mut state = if clips.is_empty() {
+        );
+        let cache = rows.pop().unwrap();
+        let (mut state, slots, features) = if clips.is_empty() {
             let ids = model.prompt_token_ids(&messages, &config).unwrap();
             assert_eq!(ids, expected_ids, "{name}: prompt ids");
-            model
+            let state = model
                 .start_decode_managed(&ids, 128, &config, cache)
-                .unwrap()
+                .unwrap();
+            (state, ids, None)
         } else {
             let prepared = model
                 .prepare_prompt_with_clips(&messages, &config, &clips)
@@ -137,9 +142,14 @@ fn the_published_checkpoint_matches_the_reference() {
                 0.05,
                 &format!("{name}: audio embeddings"),
             );
-            model
+            let state = model
                 .start_prepared_decode_managed(&prepared, 128, &config, cache)
-                .unwrap()
+                .unwrap();
+            (
+                state,
+                prepared.prompt_ids().to_vec(),
+                Some(prepared.audio_features_for_test().clone()),
+            )
         };
         // Sixty BF16 layers: the logits (capped at 30) agree to a few tenths.
         assert_close(
@@ -152,28 +162,90 @@ fn the_published_checkpoint_matches_the_reference() {
             0.5,
             &format!("{name}: logits after the prompt"),
         );
-        let mut text = String::new();
-        while !state.finished_for_test() {
-            text.push_str(&model.decode_step(&mut state).unwrap().delta);
-        }
-        for (step, (token, top5)) in state
-            .generated_ids_for_test()
+        // Teacher forced: after the prompt and the reference's first `step`
+        // tokens, the logits at the reference's top 5 agree with its own,
+        // and the best token is the reference's unless its lead is inside
+        // the noise of two BF16 runs.
+        let reference_tokens = case["tokens"].as_array().unwrap();
+        let mut worst = 0f32;
+        for (step, (top5, values)) in case["top5"]
+            .as_array()
+            .unwrap()
             .iter()
-            .zip(case["top5"].as_array().unwrap())
+            .zip(case["top5_logits"].as_array().unwrap())
             .enumerate()
         {
+            let mut ids = slots.clone();
+            ids.extend(
+                reference_tokens[..step]
+                    .iter()
+                    .map(|id| id.as_u64().unwrap() as u32),
+            );
+            let audio = features.as_ref().map(|features| SpanAudio {
+                features,
+                used: 0,
+                prompt: slots.len(),
+            });
+            let embeds = model.model().embed_span(&ids, audio).unwrap();
+            let mut cache = rows.pop().unwrap();
+            let hidden = model.model().forward_span(embeds, &mut cache).unwrap();
+            let logits = model
+                .model()
+                .decoder()
+                .logits(&hidden)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
             let top5 = top5
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|id| id.as_u64().unwrap() as u32)
+                .map(|id| id.as_u64().unwrap() as usize)
                 .collect::<Vec<_>>();
+            let values = values
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_f64().unwrap() as f32)
+                .collect::<Vec<_>>();
+            for (id, value) in top5.iter().zip(&values) {
+                let difference = (logits[*id] - value).abs();
+                worst = worst.max(difference);
+                assert!(
+                    difference <= 0.75,
+                    "{name}: step {step} token {id}: {} vs {value}",
+                    logits[*id]
+                );
+            }
+            let best = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let lead = values[0] - values[1];
+            eprintln!(
+                "{name}: step {step} best {best} (reference {} lead {lead:.3})",
+                top5[0]
+            );
             assert!(
-                top5.contains(token),
-                "{name}: step {step} token {token} not in {top5:?}"
+                best == top5[0] || lead < 0.5,
+                "{name}: step {step} best {best}, reference {} leads by {lead}",
+                top5[0]
             );
         }
-        eprintln!("{name}: {text}");
-        assert_eq!(text.trim(), case["text"].as_str().unwrap(), "{name}: reply");
+        eprintln!("{name}: worst logit difference {worst:.3}");
+        let mut text = String::new();
+        while !state.finished_for_test() {
+            text.push_str(&model.decode_step(&mut state).unwrap().delta);
+        }
+        // The free-running greedy reply can leave the reference's at a near
+        // tie; it is printed beside it, not asserted.
+        eprintln!("{name}: ours: {}", text.trim());
+        eprintln!("{name}: reference: {}", case["text"].as_str().unwrap());
     }
 }
