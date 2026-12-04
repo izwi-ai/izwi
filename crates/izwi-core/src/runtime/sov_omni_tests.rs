@@ -1,0 +1,302 @@
+//! SOV-Omni-1-Mini through the runtime on the synthetic checkpoint
+//! (`sov_omni::synthetic`): the CUDA-only gate, load admission, the two
+//! cache domains, chat requests alone and concurrently, and audio clips
+//! from the request to the prompt's slots. The CPU runs the synthetic
+//! checkpoint as the test reference; the published model loads on CUDA
+//! only.
+
+use super::*;
+use crate::config::EngineConfig;
+use crate::model::ModelVariant;
+use crate::models::architectures::sov_omni::synthetic::{test_audio, write_checkpoint};
+use crate::models::shared::chat::{
+    ChatMediaInput, ChatMediaKind, ChatMessage, ChatRequestConfig, ChatRole, CHAT_AUDIO_PLACEHOLDER,
+};
+
+const VARIANT: ModelVariant = ModelVariant::SovOmni1Mini;
+/// The synthetic model writes random tokens until a turn-ending one or its
+/// budget.
+const MAX_TOKENS: usize = 12;
+
+struct ModelsDir(std::path::PathBuf);
+
+impl Drop for ModelsDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn models_dir(tag: &str, with_checkpoint: bool) -> ModelsDir {
+    let root = std::env::temp_dir().join(format!(
+        "izwi-sov-omni-runtime-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    if with_checkpoint {
+        write_checkpoint(&root.join(VARIANT.dir_name()));
+    }
+    ModelsDir(root)
+}
+
+fn runtime_without_model(models: &ModelsDir, rows: usize) -> RuntimeService {
+    RuntimeService::new(EngineConfig {
+        models_dir: models.0.clone(),
+        backend: crate::backends::BackendPreference::Cpu,
+        max_batch_size: crate::config::BatchSizePreference::Fixed(
+            std::num::NonZeroUsize::new(rows).unwrap(),
+        ),
+        ..Default::default()
+    })
+    .expect("runtime")
+}
+
+async fn runtime_with(models: &ModelsDir, rows: usize) -> RuntimeService {
+    let runtime = runtime_without_model(models, rows);
+    Box::pin(runtime.load_model(VARIANT))
+        .await
+        .expect("load the synthetic checkpoint");
+    runtime
+}
+
+fn user(text: &str) -> Vec<ChatMessage> {
+    vec![ChatMessage {
+        role: ChatRole::User,
+        content: text.to_string(),
+    }]
+}
+
+/// `seconds` of speech-like audio at 16 kHz as a WAV data URL.
+fn clip(seconds: f32, seed: u64) -> String {
+    use base64::Engine;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+    for sample in test_audio((seconds * 16_000.0) as usize, seed) {
+        writer
+            .write_sample((sample.clamp(-1.0, 1.0) * 32_767.0) as i16)
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+    format!(
+        "data:audio/wav;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(cursor.into_inner())
+    )
+}
+
+fn audio(source: String) -> ChatMediaInput {
+    ChatMediaInput {
+        kind: ChatMediaKind::Audio,
+        source,
+    }
+}
+
+async fn chat_with(
+    runtime: &RuntimeService,
+    messages: Vec<ChatMessage>,
+    media_inputs: Vec<ChatMediaInput>,
+) -> crate::error::Result<ChatGeneration> {
+    // Greedy, so a reply can be compared with its repeat.
+    let params = crate::engine::GenerationParams {
+        temperature: 0.0,
+        max_tokens: MAX_TOKENS,
+        ..Default::default()
+    };
+    Box::pin(
+        runtime.chat_generate_with_generation_params_and_chat_config_and_correlation(
+            VARIANT,
+            messages,
+            params,
+            ChatRequestConfig {
+                media_inputs,
+                ..Default::default()
+            },
+            None,
+        ),
+    )
+    .await
+}
+
+async fn chat(runtime: &RuntimeService, text: &str) -> crate::error::Result<ChatGeneration> {
+    chat_with(runtime, user(text), Vec::new()).await
+}
+
+/// The published model on a CPU server: listed by the catalogue, and every
+/// way to use it refused with the one message, before a download or a read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_model_is_refused_on_a_backend_it_cannot_run_on() {
+    let models = models_dir("gate", false);
+    let runtime = runtime_without_model(&models, 1);
+    assert!(ModelVariant::all().contains(&VARIANT));
+    let expected = "SOV-Omni-1-Mini needs an NVIDIA GPU (CUDA); this server runs on the CPU";
+    let error = runtime
+        .ensure_model_runs_on_this_backend(VARIANT)
+        .unwrap_err();
+    assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains(expected), "{error}");
+    let error = runtime.load_model(VARIANT).await.unwrap_err();
+    assert!(error.to_string().contains(expected), "{error}");
+    let error = chat(&runtime, "Hello").await.unwrap_err();
+    assert_eq!(error.kind(), crate::error::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains(expected), "{error}");
+    assert!(runtime.loaded_model_diagnostics().await.is_empty());
+}
+
+async fn synthetic_chats_run_alone_and_concurrently_alike_body() {
+    let models = models_dir("rows", true);
+    let runtime = runtime_with(&models, 3).await;
+    let diagnostics = runtime
+        .loaded_model_diagnostics()
+        .await
+        .into_iter()
+        .find_map(|loaded| loaded.family_diagnostics)
+        .expect("the model's diagnostics");
+    assert_eq!(diagnostics["family"], "sov_omni_chat");
+
+    // Each prompt and its reply run past the synthetic decoder's 6-token
+    // sliding window, so the windowed domain's pages turn over.
+    let prompts = [
+        "Hello there",
+        "What is two plus two?",
+        "Name a colour, please.",
+    ];
+    let mut solo = Vec::new();
+    for prompt in prompts {
+        let generation = chat(&runtime, prompt).await.expect("chat");
+        assert!(generation.prompt_tokens > prompt.len());
+        assert!(generation.tokens_generated <= MAX_TOKENS);
+        solo.push((generation.text, generation.tokens_generated));
+    }
+    eprintln!("synthetic replies: {solo:?}");
+    // The prompts lead to different replies, so the model reads its input.
+    assert!(solo.iter().any(|reply| reply != &solo[0]));
+    // Greedy decoding repeats exactly.
+    let again = chat(&runtime, prompts[0]).await.expect("again");
+    assert_eq!((again.text, again.tokens_generated), solo[0]);
+    let concurrent =
+        futures::future::join_all(prompts.iter().map(|prompt| chat(&runtime, prompt))).await;
+    for (result, expected) in concurrent.into_iter().zip(&solo) {
+        let generation = result.expect("concurrent chat");
+        assert_eq!(&(generation.text, generation.tokens_generated), expected);
+    }
+    // A long prompt prefills in several spans.
+    let long = "word ".repeat(120);
+    let generation = chat(&runtime, &long).await.expect("long prompt");
+    assert!(generation.prompt_tokens > 600);
+    // A conversation's next turn.
+    let mut turns = user(prompts[0]);
+    turns.push(ChatMessage {
+        role: ChatRole::Assistant,
+        content: "Hello.".to_string(),
+    });
+    turns.extend(user("And again?"));
+    let first = chat_with(&runtime, turns.clone(), Vec::new())
+        .await
+        .expect("second turn");
+    let repeat = chat_with(&runtime, turns, Vec::new())
+        .await
+        .expect("second turn again");
+    assert_eq!(first.text, repeat.text);
+    Box::pin(runtime.unload_model(VARIANT))
+        .await
+        .expect("unload");
+    assert!(runtime.loaded_model_diagnostics().await.is_empty());
+}
+
+/// Clips reach the model through the runtime: fetched, decoded, cut into
+/// windows, encoded, and prefilled in place of their slots.
+async fn synthetic_chats_hear_their_clips_body() {
+    let models = models_dir("audio", true);
+    let runtime = runtime_with(&models, 3).await;
+    let question = "What is said here?";
+    let heard =
+        |text: &str, clips: usize| user(&format!("{}{text}", CHAT_AUDIO_PLACEHOLDER.repeat(clips)));
+
+    let plain = chat(&runtime, question).await.expect("text only");
+    let one = chat_with(&runtime, heard(question, 1), vec![audio(clip(0.4, 1))])
+        .await
+        .expect("one clip");
+    // The clip's embeddings are prompt tokens.
+    assert!(one.prompt_tokens > plain.prompt_tokens);
+    // The same clip again is the same prompt and the same reply.
+    let again = chat_with(&runtime, heard(question, 1), vec![audio(clip(0.4, 1))])
+        .await
+        .expect("one clip again");
+    assert_eq!(again.prompt_tokens, one.prompt_tokens);
+    assert_eq!(again.text, one.text);
+    // A longer clip is more windows, so more tokens.
+    let long = chat_with(&runtime, heard(question, 1), vec![audio(clip(1.5, 2))])
+        .await
+        .expect("a longer clip");
+    assert!(long.prompt_tokens > one.prompt_tokens);
+    // Two clips in one turn, with text between them, alone and beside
+    // other requests.
+    let two = || {
+        chat_with(
+            &runtime,
+            user(&format!(
+                "{CHAT_AUDIO_PLACEHOLDER}And then:{CHAT_AUDIO_PLACEHOLDER}{question}"
+            )),
+            vec![audio(clip(0.4, 1)), audio(clip(0.6, 3))],
+        )
+    };
+    let alone = two().await.expect("two clips");
+    assert!(alone.prompt_tokens > one.prompt_tokens);
+    let (beside, text, other) = futures::future::join3(
+        two(),
+        chat(&runtime, question),
+        chat_with(&runtime, heard(question, 1), vec![audio(clip(0.4, 1))]),
+    )
+    .await;
+    assert_eq!(beside.expect("two clips beside others").text, alone.text);
+    assert_eq!(text.expect("text beside clips").text, plain.text);
+    assert_eq!(other.expect("one clip beside others").text, one.text);
+
+    // What does not fit is a bad request, and the server keeps serving.
+    for (messages, media) in [
+        // A clip the text does not place.
+        (user(question), vec![audio(clip(0.4, 1))]),
+        // A place without a clip.
+        (heard(question, 2), vec![audio(clip(0.4, 1))]),
+        // Not audio.
+        (
+            heard(question, 1),
+            vec![ChatMediaInput {
+                kind: ChatMediaKind::Image,
+                source: "data:image/png;base64,AAAA".to_string(),
+            }],
+        ),
+        // Not a sound file.
+        (
+            heard(question, 1),
+            vec![audio("data:audio/wav;base64,AAAA".to_string())],
+        ),
+    ] {
+        let error = chat_with(&runtime, messages, media).await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::error::ErrorKind::InvalidInput,
+            "{error}"
+        );
+    }
+    let after = chat(&runtime, question).await.expect("after bad requests");
+    assert_eq!(after.text, plain.text);
+    Box::pin(runtime.unload_model(VARIANT))
+        .await
+        .expect("unload");
+}
+
+#[test]
+fn synthetic_chats_hear_their_clips() {
+    crate::block_on_large_stack(4, synthetic_chats_hear_their_clips_body);
+}
+
+#[test]
+fn synthetic_chats_run_alone_and_concurrently_alike() {
+    crate::block_on_large_stack(4, synthetic_chats_run_alone_and_concurrently_alike_body);
+}

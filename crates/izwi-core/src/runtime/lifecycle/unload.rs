@@ -111,7 +111,8 @@ impl ModelLifecycleController {
             | ModelFamily::Lfm2Chat
             | ModelFamily::Lfm3Chat
             | ModelFamily::Gemma3Chat
-            | ModelFamily::Inkling2Chat => {
+            | ModelFamily::Inkling2Chat
+            | ModelFamily::SovOmniChat => {
                 self.model_registry.unload_chat(variant).await;
             }
             ModelFamily::Voxtral => {

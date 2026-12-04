@@ -320,12 +320,14 @@ impl NativeExecutor {
         let stream_policy = request.stream_policy;
         let generation_config = Self::chat_generation_config(request);
         let session = scheduled.session_key();
-        // A second cache is Qwen3.8's MTP draft domain or Inkling 2's
-        // sliding-window domain.
+        // A second cache is Qwen3.8's MTP draft domain or the
+        // sliding-window domain of Inkling 2 or SOV-Omni.
         if mtp_cache.is_some()
             && !matches!(
                 model.as_ref(),
-                NativeChatModel::Qwen38(_) | NativeChatModel::Inkling2(_)
+                NativeChatModel::Qwen38(_)
+                    | NativeChatModel::Inkling2(_)
+                    | NativeChatModel::SovOmni(_)
             )
         {
             return Err(Error::InferenceError(
@@ -506,6 +508,16 @@ impl NativeExecutor {
                             max_new_tokens,
                             &generation_config,
                             cache,
+                        )
+                    })?,
+                    NativeChatModel::SovOmni(_) => Self::run_blocking(|| {
+                        model.start_sov_omni_decode_state_managed(
+                            &request.prompt_tokens,
+                            prepared_chat_prompt.and_then(|prepared| prepared.as_sov_omni()),
+                            max_new_tokens,
+                            &generation_config,
+                            cache,
+                            mtp_cache.take(),
                         )
                     })?,
                     NativeChatModel::Inkling2(_) => Self::run_blocking(|| {
@@ -1041,6 +1053,12 @@ impl NativeExecutor {
                 super::INKLING2_ATTENTION_DOMAIN,
                 super::INKLING2_WINDOWED_ATTENTION_DOMAIN,
                 "Inkling 2",
+            )
+        } else if family == Some(crate::catalog::ModelFamily::SovOmniChat) {
+            (
+                super::SOV_OMNI_ATTENTION_DOMAIN,
+                super::SOV_OMNI_WINDOWED_ATTENTION_DOMAIN,
+                "SOV-Omni",
             )
         } else {
             return Ok((views.take_only_paged()?, None));

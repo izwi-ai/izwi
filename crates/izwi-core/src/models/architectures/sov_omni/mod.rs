@@ -21,6 +21,7 @@
 //! that line.
 
 pub mod audio;
+pub mod chat;
 pub mod checkpoint;
 pub mod config;
 pub mod decoder;
@@ -35,7 +36,11 @@ pub mod reply;
 pub mod residency;
 
 #[cfg(test)]
+mod chat_tests;
+#[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod reference_tests;
 #[cfg(test)]
 pub(crate) mod synthetic;
 
@@ -43,6 +48,7 @@ pub(crate) mod synthetic;
 pub const MAX_CONTEXT_TOKENS: usize = 32_768;
 
 pub use audio::{OmniClip, MAX_CLIPS, MAX_CLIP_SECONDS};
+pub use chat::{SovOmniChatModel, SovOmniPreparedPrompt};
 pub use model::SovOmniModel;
 pub use precision::{cuda_only_message, require_serving_backend};
 

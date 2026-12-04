@@ -369,6 +369,11 @@ impl ModelVariant {
                 Provider::CandleTensor,
                 "Inkling 2's four-tap causal convolutions (keys, values, attention and MLP outputs) are composed from Candle tensor operators over a ring of the last three inputs",
             ),
+            ModelFamily::SovOmniChat => CudaOperatorCapability::source_reviewed(
+                Operator::Convolution,
+                Provider::CandleTensor,
+                "SOV-Omni's only convolutions are the two of the Whisper encoder's stem, run in F32 on Candle CUDA once per 30 s window",
+            ),
             ModelFamily::Qwen3MoeChat | ModelFamily::Qwen3Chat | ModelFamily::Gemma3Chat => {
                 CudaOperatorCapability::source_reviewed(
                     Operator::Convolution,
@@ -395,6 +400,7 @@ impl ModelVariant {
             | ModelFamily::Qwen35MoeChat
             | ModelFamily::Qwen38Chat
             | ModelFamily::Inkling2Chat
+            | ModelFamily::SovOmniChat
             | ModelFamily::Lfm2Chat
             | ModelFamily::Lfm3Chat
             | ModelFamily::Gemma3Chat
@@ -520,6 +526,10 @@ impl ModelVariant {
             ModelFamily::Inkling2Chat => CudaSupportInfo::new(
                 CudaSupportLevel::CandleCudaGeneric,
                 "Inkling 2 runs its attention, depth-residual reads and convolutions on Candle CUDA tensor kernels over paged keys and values; the packed NVFP4/MXFP8 experts run on the host from the mapped checkpoint; source review is not runtime validation",
+            ),
+            ModelFamily::SovOmniChat => CudaSupportInfo::new(
+                CudaSupportLevel::CandleCudaGeneric,
+                "SOV-Omni-1-Mini runs on CUDA only, in the checkpoint's BF16 on Candle CUDA tensor kernels: the Whisper large-v3-turbo encoder batches 30 s windows across clips, the dense Gemma 4 decoder attends over paged KV in two domains (full layers, and sliding-window layers whose old pages are released), norms compute in F32, and fused kernels for the MLP activation and the q/k norm and rotation serve after a load-time check; source review is not runtime validation",
             ),
             ModelFamily::Tokenizer => CudaSupportInfo::new(
                 CudaSupportLevel::CandleCudaGeneric,

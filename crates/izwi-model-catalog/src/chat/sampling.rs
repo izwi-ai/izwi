@@ -84,6 +84,7 @@ pub fn chat_supports_json_object(variant: ModelVariant) -> bool {
             | ModelFamily::Lfm3Chat
             | ModelFamily::Qwen35MoeChat
             | ModelFamily::Inkling2Chat
+            | ModelFamily::SovOmniChat
     )
 }
 
@@ -101,8 +102,15 @@ pub fn chat_supports_tools(variant: ModelVariant) -> bool {
 /// grammar hook yet: its forced calls are opened by the prompt alone, and
 /// `strict` tools are refused. Inkling 2 writes calls as messages of its
 /// own, which have their own grammar (`ToolCallSyntax::InklingMessage`).
+/// SOV-Omni writes calls in Gemma 4's notation (bare keys, strings between
+/// `<|"|>` tokens), which has no grammar yet: as for Qwen3.8, the prompt
+/// opens a forced call and `strict` tools are refused.
 pub fn chat_supports_tool_constraint(variant: ModelVariant) -> bool {
-    chat_supports_tools(variant) && variant.family() != ModelFamily::Qwen38Chat
+    chat_supports_tools(variant)
+        && !matches!(
+            variant.family(),
+            ModelFamily::Qwen38Chat | ModelFamily::SovOmniChat
+        )
 }
 
 /// Resolve a chat request's sampling. Each value comes from the request when
@@ -155,6 +163,16 @@ pub fn resolve_chat_sampling(
             temperature: 1.0,
             top_p: 1.0,
             top_k: 0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+        }
+    } else if variant.family() == ModelFamily::SovOmniChat {
+        // SOV-Omni-1-Mini's `generation_config.json` (Gemma 4's): temperature
+        // 1.0, top-k 64, top-p 0.95, no penalties.
+        ResolvedChatSampling {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 64,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
         }
@@ -239,6 +257,44 @@ fn lfm25_sampling_temperature(variant: ModelVariant) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sov_omni_samples_as_published_and_takes_tools_without_a_grammar() {
+        let variant = ModelVariant::SovOmni1Mini;
+        let resolved = resolve_chat_sampling(variant, None, ChatSamplingRequest::default());
+        assert_eq!(
+            resolved,
+            ResolvedChatSampling {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 64,
+                repetition_penalty: 1.0,
+                presence_penalty: 0.0,
+            }
+        );
+        // A request's own values win (voice turns send temperature 0).
+        let greedy = resolve_chat_sampling(
+            variant,
+            None,
+            ChatSamplingRequest {
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(greedy.temperature, 0.0);
+        assert_eq!(greedy.top_k, 64);
+        assert!(chat_supports_tools(variant));
+        assert!(chat_supports_json_object(variant));
+        assert!(!chat_supports_tool_constraint(variant));
+        assert_eq!(
+            crate::chat::tools::ToolDialect::of(variant),
+            Some(crate::chat::tools::ToolDialect::HermesJson)
+        );
+        assert!(!crate::chat::reasoning::reasoning_opened_in_prompt(
+            variant,
+            Some(true)
+        ));
+    }
 
     #[test]
     fn inkling2_samples_as_published_and_holds_tool_calls_and_json() {

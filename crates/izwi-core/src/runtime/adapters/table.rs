@@ -543,6 +543,9 @@ pub(crate) const CAPABILITY_TABLE: &[CapabilityRow] = {
         // Inkling 2 prefills in spans: each span commits its keys, values
         // and convolution ring together (`inkling2::chat_tests`).
         chat(F::Inkling2Chat).resumable(),
+        // SOV-Omni prefills in spans: the decoder commits each span's keys
+        // and values in both domains together.
+        chat(F::SovOmniChat).resumable(),
         // Pipelines and artifacts.
         row(
             F::SortformerDiarization,

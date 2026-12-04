@@ -51,6 +51,8 @@ mod inkling2_memory;
 mod invocation;
 #[path = "qwen36moe_memory.rs"]
 mod qwen36moe_memory;
+#[path = "sov_omni_memory.rs"]
+mod sov_omni_memory;
 #[path = "qwen38_memory.rs"]
 mod qwen38_memory;
 mod state;
@@ -483,9 +485,12 @@ fn managed_chat_capacity_policy(
         // replacement-copy peak and no CUDA context reserve (A1).
         // One context: every held token costs keys and values in all 48
         // layer applications.
-        ModelFamily::Lfm2Chat | ModelFamily::Lfm3Chat | ModelFamily::Inkling2Chat => {
-            CudaResidentPool::OneContext
-        }
+        // SOV-Omni holds 58.5 GiB of weights; a context is 60 layers of
+        // keys and values, fitted against what the device has left.
+        ModelFamily::Lfm2Chat
+        | ModelFamily::Lfm3Chat
+        | ModelFamily::Inkling2Chat
+        | ModelFamily::SovOmniChat => CudaResidentPool::OneContext,
         _ => CudaResidentPool::Disabled,
     };
     ManagedChatCapacityPolicy {

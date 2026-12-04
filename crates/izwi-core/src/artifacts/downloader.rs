@@ -522,6 +522,75 @@ fn sov_transcribe_bundle_is_complete(model_dir: &Path) -> bool {
         })
 }
 
+/// SOV-Omni-1-Mini's metadata files, and its weight shards with their exact
+/// sizes at the pinned revision (HF tree API). The reference code
+/// (`ultravox_*.py`) is not downloaded.
+const SOV_OMNI_METADATA_FILES: [&str; 8] = [
+    "config.json",
+    "preprocessor_config.json",
+    "generation_config.json",
+    "processor_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "model.safetensors.index.json",
+];
+const SOV_OMNI_WEIGHT_FILES: [(&str, u64); 14] = [
+    ("model-00001-of-00014.safetensors", 4_660_930_898),
+    ("model-00002-of-00014.safetensors", 4_789_589_938),
+    ("model-00003-of-00014.safetensors", 4_822_598_820),
+    ("model-00004-of-00014.safetensors", 4_789_556_658),
+    ("model-00005-of-00014.safetensors", 4_789_556_642),
+    ("model-00006-of-00014.safetensors", 4_789_589_962),
+    ("model-00007-of-00014.safetensors", 4_822_555_276),
+    ("model-00008-of-00014.safetensors", 4_789_556_658),
+    ("model-00009-of-00014.safetensors", 4_789_556_658),
+    ("model-00010-of-00014.safetensors", 4_789_589_938),
+    ("model-00011-of-00014.safetensors", 4_778_656_296),
+    ("model-00012-of-00014.safetensors", 4_822_793_872),
+    ("model-00013-of-00014.safetensors", 4_734_604_744),
+    ("model-00014-of-00014.safetensors", 605_588_160),
+];
+
+fn sov_omni_files() -> Vec<String> {
+    SOV_OMNI_METADATA_FILES
+        .iter()
+        .copied()
+        .chain(SOV_OMNI_WEIGHT_FILES.iter().map(|(file, _)| *file))
+        .map(str::to_string)
+        .collect()
+}
+
+fn sov_omni_file_bytes(file: &str) -> Option<u64> {
+    SOV_OMNI_WEIGHT_FILES
+        .iter()
+        .find(|(name, _)| *name == file)
+        .map(|(_, bytes)| *bytes)
+}
+
+/// Every file present, and every shard at its exact pinned size, so an
+/// interrupted 63 GB download never reads as complete.
+fn sov_omni_bundle_is_complete(model_dir: &Path) -> bool {
+    // Tests load a tiny two-shard checkpoint in the published layout
+    // through the real runtime, at its own sizes.
+    #[cfg(test)]
+    if model_dir
+        .join(crate::models::architectures::sov_omni::precision::SYNTHETIC_MARKER)
+        .is_file()
+    {
+        return ["config.json", "tokenizer.json", "model.safetensors.index.json"]
+            .iter()
+            .all(|file| model_dir.join(file).is_file());
+    }
+    SOV_OMNI_METADATA_FILES
+        .iter()
+        .all(|file| model_dir.join(file).is_file())
+        && SOV_OMNI_WEIGHT_FILES.iter().all(|(file, bytes)| {
+            std::fs::metadata(model_dir.join(file))
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == *bytes)
+        })
+}
+
 /// Inkling 2 Mini at its pinned revision. `mtp.safetensors` (the block
 /// drafter, 636 MB) is not fetched: serving it is a request
 /// (`IZWI_INKLING2_DRAFTER`), and the model loads without it.
@@ -2112,6 +2181,7 @@ impl ModelDownloader {
             ModelFamily::NemotronTranscribeAsr => nemotron_transcribe_bundle_is_complete(&path),
             ModelFamily::SovTranscribeAsr => sov_transcribe_bundle_is_complete(&path),
             ModelFamily::Inkling2Chat => inkling2_bundle_is_complete(&path),
+            ModelFamily::SovOmniChat => sov_omni_bundle_is_complete(&path),
             ModelFamily::SortformerDiarization => {
                 let nemo_file = match variant {
                     ModelVariant::DiarStreamingSortformer4SpkV21 => {
@@ -2865,6 +2935,7 @@ impl ModelDownloader {
             ModelFamily::NemotronTranscribeAsr => nemotron_transcribe_files(),
             ModelFamily::SovTranscribeAsr => sov_transcribe_files(),
             ModelFamily::Inkling2Chat => inkling2_files(),
+            ModelFamily::SovOmniChat => sov_omni_files(),
             ModelFamily::SortformerDiarization => match variant {
                 ModelVariant::Nemotron3Diarization => {
                     vec!["Nemotron-3-Diarization.nemo".to_string()]
@@ -3387,6 +3458,7 @@ impl ModelDownloader {
             || variant.family() == ModelFamily::NemotronTranscribeAsr
             || variant.family() == ModelFamily::SovTranscribeAsr
             || variant.family() == ModelFamily::Inkling2Chat
+            || variant.family() == ModelFamily::SovOmniChat
             || variant.family() == ModelFamily::FishDrama3Tts;
 
         let mut repo_tree_indexes: HashMap<(String, String), HashMap<String, u64>> = HashMap::new();
@@ -3674,6 +3746,11 @@ impl ModelDownloader {
             size
         } else if let Some(size) = (variant.family() == ModelFamily::Inkling2Chat)
             .then(|| inkling2_file_bytes(file))
+            .flatten()
+        {
+            size
+        } else if let Some(size) = (variant.family() == ModelFamily::SovOmniChat)
+            .then(|| sov_omni_file_bytes(file))
             .flatten()
         {
             size
@@ -5010,6 +5087,57 @@ mod tests {
             .map(|(_, bytes)| bytes)
             .sum::<u64>();
         assert_eq!(weights, 53_283_260_244);
+        // The catalog's size is the shards plus the small files.
+        assert!(variant.estimated_size() > weights);
+        assert!(variant.estimated_size() - weights < 40_000_000);
+        // Present but short shards are not a download.
+        let dir = downloader.model_path(variant);
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in &files {
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        assert!(!downloader.is_downloaded(variant));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn sov_omni_downloads_every_shard_at_its_pinned_size() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "izwi-sov-omni-download-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let downloader = ModelDownloader::new(temp_dir.clone()).unwrap();
+        let variant = ModelVariant::SovOmni1Mini;
+        let files = downloader.get_model_files(variant);
+        assert_eq!(files.len(), 22);
+        for file in [
+            "config.json",
+            "preprocessor_config.json",
+            "tokenizer.json",
+            "chat_template.jinja",
+            "model.safetensors.index.json",
+            "model-00001-of-00014.safetensors",
+            "model-00014-of-00014.safetensors",
+        ] {
+            assert!(files.iter().any(|f| f == file), "{file}");
+        }
+        // The reference code is not downloaded.
+        assert!(files.iter().all(|file| !file.ends_with(".py")));
+        assert_eq!(
+            SOV_OMNI_WEIGHT_FILES
+                .iter()
+                .map(|(file, _)| file.to_string())
+                .collect::<Vec<_>>(),
+            crate::models::architectures::sov_omni::checkpoint::shard_files(
+                crate::models::architectures::sov_omni::checkpoint::PUBLISHED_SHARDS
+            )
+        );
+        let weights = SOV_OMNI_WEIGHT_FILES
+            .iter()
+            .map(|(_, bytes)| bytes)
+            .sum::<u64>();
+        assert_eq!(weights, 62_774_724_520);
         // The catalog's size is the shards plus the small files.
         assert!(variant.estimated_size() > weights);
         assert!(variant.estimated_size() - weights < 40_000_000);

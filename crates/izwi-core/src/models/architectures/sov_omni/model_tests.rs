@@ -26,11 +26,34 @@ fn domain_caches(
     rows: usize,
     capacity: usize,
 ) -> Vec<PhysicalPagedKvCache> {
-    let page_tokens = 4usize;
+    domain_caches_on(
+        config,
+        &Device::Cpu,
+        DType::F32,
+        windowed,
+        rows,
+        capacity,
+        4,
+    )
+}
+
+fn domain_caches_on(
+    config: &OmniDecoderConfig,
+    device: &Device,
+    dtype: DType,
+    windowed: bool,
+    rows: usize,
+    capacity: usize,
+    page_tokens: usize,
+) -> Vec<PhysicalPagedKvCache> {
     let capacity_pages = capacity.div_ceil(page_tokens);
     let id = KvArenaId {
         model_instance: ModelInstanceId::new(4_244 + u64::from(windowed)),
-        backend: BackendKind::Cpu,
+        backend: if device.is_cuda() {
+            BackendKind::Cuda
+        } else {
+            BackendKind::Cpu
+        },
         device_ordinal: None,
         generation: 1,
     };
@@ -51,18 +74,30 @@ fn domain_caches(
         )
         .collect::<Vec<_>>();
     let bindings = layers.iter().map(|layer| layer.binding).collect::<Vec<_>>();
-    let arena: Arc<dyn KvArena> = Arc::new(
-        CpuKvArena::new(KvArenaConfig {
-            id,
-            group,
-            page_tokens: page_tokens as u32,
-            capacity_pages: (capacity_pages * rows) as u32,
-            growth: None,
-            dtype: DType::F32,
-            layers,
-        })
-        .expect("test CPU KV arena"),
-    );
+    let arena_config = KvArenaConfig {
+        id,
+        group,
+        page_tokens: page_tokens as u32,
+        capacity_pages: (capacity_pages * rows) as u32,
+        growth: None,
+        dtype,
+        layers,
+    };
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    let arena: Arc<dyn KvArena> = if device.is_cpu() {
+        Arc::new(CpuKvArena::new(arena_config).expect("test CPU KV arena"))
+    } else {
+        Arc::new(
+            crate::backends::kv::CandleAcceleratorKvArena::new_mutation_only(
+                arena_config,
+                device.clone(),
+            )
+            .expect("test device KV arena"),
+        )
+    };
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    let arena: Arc<dyn KvArena> =
+        Arc::new(CpuKvArena::new(arena_config).expect("test CPU KV arena"));
     (0..rows)
         .map(|row| {
             let blocks = (row * capacity_pages..(row + 1) * capacity_pages)
@@ -84,6 +119,23 @@ pub(crate) fn caches(config: &OmniDecoderConfig, rows: usize, capacity: usize) -
     domain_caches(config, false, rows, capacity)
         .into_iter()
         .zip(domain_caches(config, true, rows, capacity))
+        .map(|(full, windowed)| OmniCaches::new(full, windowed).unwrap())
+        .collect()
+}
+
+/// [`caches`] on `device` in `dtype`, with the serving page size: for the
+/// real-checkpoint parity test.
+pub(crate) fn caches_on(
+    config: &OmniDecoderConfig,
+    device: &Device,
+    dtype: DType,
+    rows: usize,
+    capacity: usize,
+) -> Vec<OmniCaches> {
+    let domain = |windowed| domain_caches_on(config, device, dtype, windowed, rows, capacity, 16);
+    domain(false)
+        .into_iter()
+        .zip(domain(true))
         .map(|(full, windowed)| OmniCaches::new(full, windowed).unwrap())
         .collect()
 }

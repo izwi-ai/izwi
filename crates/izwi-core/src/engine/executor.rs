@@ -141,6 +141,10 @@ const QWEN36_MOE_MTP_ATTENTION_DOMAIN: CacheDomainId = CacheDomainId::new(4);
 // the sliding-window ones at 3.
 const INKLING2_ATTENTION_DOMAIN: CacheDomainId = CacheDomainId::new(1);
 const INKLING2_WINDOWED_ATTENTION_DOMAIN: CacheDomainId = CacheDomainId::new(3);
+// SOV-Omni: the full-attention layers at 1 and the sliding-window layers at
+// 2, always (`sov_omni::decoder::state`).
+const SOV_OMNI_ATTENTION_DOMAIN: CacheDomainId = CacheDomainId::new(1);
+const SOV_OMNI_WINDOWED_ATTENTION_DOMAIN: CacheDomainId = CacheDomainId::new(2);
 // Cancellation signals are AtomicBools without a notification edge. Polling
 // at 40 Hz bounds cancelled FIFO residency without turning admission into a
 // hot loop.
@@ -445,42 +449,64 @@ fn inkling2_managed_caches_for_row(
     scheduled: &ScheduledRequest,
     reservation: &super::ManagedCacheReservation,
 ) -> Result<(PhysicalPagedKvCache, Option<PhysicalPagedKvCache>)> {
-    let runtime = request.managed_cache_runtime().ok_or_else(|| {
-        Error::InferenceError("managed Inkling 2 row has no model runtime".to_string())
-    })?;
+    windowed_managed_caches_for_row(
+        request,
+        scheduled,
+        reservation,
+        INKLING2_ATTENTION_DOMAIN,
+        INKLING2_WINDOWED_ATTENTION_DOMAIN,
+        "Inkling 2",
+    )
+}
+
+/// SOV-Omni's caches for a row: the full-attention domain's and the
+/// sliding-window domain's.
+fn sov_omni_managed_caches_for_row(
+    request: &EngineCoreRequest,
+    scheduled: &ScheduledRequest,
+    reservation: &super::ManagedCacheReservation,
+) -> Result<(PhysicalPagedKvCache, Option<PhysicalPagedKvCache>)> {
+    windowed_managed_caches_for_row(
+        request,
+        scheduled,
+        reservation,
+        SOV_OMNI_ATTENTION_DOMAIN,
+        SOV_OMNI_WINDOWED_ATTENTION_DOMAIN,
+        "SOV-Omni",
+    )
+}
+
+/// The caches of a row whose family keeps its sliding-window layers in a
+/// domain of their own: the main one and, when the contract has it, the
+/// windowed one.
+fn windowed_managed_caches_for_row(
+    request: &EngineCoreRequest,
+    scheduled: &ScheduledRequest,
+    reservation: &super::ManagedCacheReservation,
+    main_domain: CacheDomainId,
+    windowed_domain: CacheDomainId,
+    name: &str,
+) -> Result<(PhysicalPagedKvCache, Option<PhysicalPagedKvCache>)> {
+    let runtime = request
+        .managed_cache_runtime()
+        .ok_or_else(|| Error::InferenceError(format!("managed {name} row has no model runtime")))?;
     let groups = runtime
         .plan()
         .groups
         .iter()
         .map(|group| (group.domain, group.id, group.arena))
         .collect::<Vec<_>>();
-    let main_group =
-        exact_managed_group_for_domain(&groups, reservation, INKLING2_ATTENTION_DOMAIN, true)?
-            .ok_or_else(|| {
-                Error::InferenceError("managed Inkling 2 attention domain did not resolve".into())
-            })?;
-    let windowed_group = exact_managed_group_for_domain(
-        &groups,
-        reservation,
-        INKLING2_WINDOWED_ATTENTION_DOMAIN,
-        false,
-    )?;
-    let main = physical_paged_cache_for_row(
-        request,
-        scheduled,
-        reservation,
-        INKLING2_ATTENTION_DOMAIN,
-        main_group,
-    )?;
+    let main_group = exact_managed_group_for_domain(&groups, reservation, main_domain, true)?
+        .ok_or_else(|| {
+            Error::InferenceError(format!("managed {name} attention domain did not resolve"))
+        })?;
+    let windowed_group =
+        exact_managed_group_for_domain(&groups, reservation, windowed_domain, false)?;
+    let main =
+        physical_paged_cache_for_row(request, scheduled, reservation, main_domain, main_group)?;
     let windowed = windowed_group
         .map(|group| {
-            physical_paged_cache_for_row(
-                request,
-                scheduled,
-                reservation,
-                INKLING2_WINDOWED_ATTENTION_DOMAIN,
-                group,
-            )
+            physical_paged_cache_for_row(request, scheduled, reservation, windowed_domain, group)
         })
         .transpose()?;
     Ok((main, windowed))
@@ -3425,6 +3451,18 @@ impl ModelExecutor for NativeExecutor {
                 _ => "f32",
             }
             .into();
+        } else if variant.family() == crate::catalog::ModelFamily::SovOmniChat {
+            // SOV-Omni computes and stores its paged KV in one dtype per
+            // backend (`sov_omni::decoder::state::kv_state_dtype`).
+            let dtype = match crate::models::architectures::sov_omni::decoder::state::kv_state_dtype(
+                self.config.backend,
+            ) {
+                crate::kv::v2::StateDType::F16 => "f16",
+                crate::kv::v2::StateDType::Bf16 => "bf16",
+                _ => "f32",
+            };
+            profile.compute_dtype = dtype.into();
+            profile.kv_dtype = dtype.into();
         } else {
             profile.compute_dtype = self.config.dtype.clone();
             profile.kv_dtype = self.config.kv_cache_dtype.clone();
@@ -6187,6 +6225,7 @@ mod tests {
             ModelFamily::Lfm2Chat,
             ModelFamily::Lfm3Chat,
             ModelFamily::Inkling2Chat,
+            ModelFamily::SovOmniChat,
             ModelFamily::Qwen3Asr,
             ModelFamily::VibeVoiceAsr,
             ModelFamily::ParakeetAsr,

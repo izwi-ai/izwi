@@ -371,6 +371,11 @@ impl ChatSampler {
         self.config.logprobs
     }
 
+    /// Whether a grammar holds this reply.
+    pub fn is_constrained(&self) -> bool {
+        self.grammar.is_some()
+    }
+
     pub fn is_configured_stop(&self, token: u32) -> bool {
         self.config.stop_token_ids.contains(&token)
     }

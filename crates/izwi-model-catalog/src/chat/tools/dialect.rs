@@ -34,6 +34,10 @@ impl ToolDialect {
             // parser hands them to the server as Hermes blocks, and its
             // prompt renderer reads past calls back from that form.
             ModelFamily::Inkling2Chat => Some(Self::HermesJson),
+            // SOV-Omni writes calls in Gemma 4's own notation; like Inkling
+            // 2, its reply parser and prompt renderer speak Hermes blocks
+            // to the server.
+            ModelFamily::SovOmniChat => Some(Self::HermesJson),
             ModelFamily::Qwen35Chat | ModelFamily::Qwen35MoeChat | ModelFamily::Qwen38Chat => {
                 Some(Self::QwenXml)
             }
