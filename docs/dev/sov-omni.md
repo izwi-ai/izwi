@@ -172,15 +172,18 @@ one stretch over all rows.
 
 ## CUDA fast paths
 
-Each is checked against the composed form at load and has a kill switch;
-`runtime_diagnostics` reports what serves.
+Each is checked against the composed form at load and has a switch;
+`runtime_diagnostics` reports what serves. The decode graphs are off unless
+their switch is on: on an H100 each captured width held about 2 GiB of GPU
+memory beside the KV pool, a third width could not allocate, and a token
+took 30.3 ms with them against 29.8 ms without.
 
 | Path | Switch | What |
 | --- | --- | --- |
 | Fused tanh-GELU gate | `IZWI_SOV_OMNI_FUSED_GATE` | `kernels::gelu_gate`: the MLP's `gelu(gate) * up` in one pass |
 | Fused q/k norm and rotation | `IZWI_SOV_OMNI_FUSED_QK` | `kernels::qk_norm_rope` |
 | Encoder graphs | `IZWI_SOV_OMNI_ENCODER_GRAPHS` | A CUDA graph per encoder batch size |
-| Decode graphs | `IZWI_SOV_OMNI_DECODE_GRAPHS` | A CUDA graph per stretch between two layers' attention, widths 1 to 32 |
+| Decode graphs (opt-in) | `IZWI_SOV_OMNI_DECODE_GRAPHS=1` | A CUDA graph per stretch between two layers' attention, widths 1 to 32 |
 
 `IZWI_SOV_OMNI_PROFILE` synchronizes around each phase and logs its time.
 

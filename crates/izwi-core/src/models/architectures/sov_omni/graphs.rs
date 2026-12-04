@@ -8,7 +8,10 @@
 //! * **Decode** (`kernels::cuda::stretch_graphs`): a decode step's work
 //!   between two layers' paged attention (the output projection, norms, the
 //!   dense MLP, and the next layer's projections, norms and rotation) is one
-//!   stretch per layer, captured per row count.
+//!   stretch per layer, captured per row count. Off unless asked for: on an
+//!   H100 each captured width held about 2 GiB of GPU memory that the KV
+//!   pool's fit does not price, the third width could not allocate, and a
+//!   decode step was no faster with them (30.3 ms a token against 29.8).
 //!
 //! Any graph failure turns that set of graphs off for the process and the
 //! work runs eagerly; `encoder_graphs` and `decode_graphs` in the
@@ -23,8 +26,8 @@ use crate::kernels::cuda::stretch_graphs::StretchGraphs;
 /// Kill switch for the encoder graphs (`0`, `off`, `false`; read at load).
 pub const ENCODER_GRAPHS_ENV: &str = "IZWI_SOV_OMNI_ENCODER_GRAPHS";
 
-/// Kill switch for the decode-step graphs (`0`, `off`, `false`; read at
-/// load). The global `IZWI_CUDA_DECODE_GRAPHS=off` turns them off too.
+/// Opt-in switch for the decode-step graphs (`1`, `on`, `true`; read at
+/// load). The global `IZWI_CUDA_DECODE_GRAPHS=off` keeps them off.
 pub const DECODE_GRAPHS_ENV: &str = "IZWI_SOV_OMNI_DECODE_GRAPHS";
 
 const MIB: u64 = 1 << 20;
@@ -82,6 +85,9 @@ fn graphed_decode_width(rows: usize) -> bool {
 /// The decode step's graphs for `stretches` stretches on `device`, or why
 /// it has none.
 pub fn resolve_decode(device: &Device, stretches: usize) -> Result<StretchGraphs, String> {
+    if !crate::env::flag_or(DECODE_GRAPHS_ENV, false) {
+        return Err(format!("{DECODE_GRAPHS_ENV} is not on"));
+    }
     Ok(
         StretchGraphs::resolve("SOV-Omni decoder", DECODE_GRAPHS_ENV, device, stretches)?
             .with_widths(graphed_decode_width),
