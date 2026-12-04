@@ -3708,6 +3708,12 @@ pub(crate) fn cuda_ptx_snake() -> &'static str {
     cuda_ptx::SNAKE
 }
 
+/// The PTX of `kernels/cuda/gelu_gate.cu` (`kernels::gelu_gate`).
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_ptx_gelu_gate() -> &'static str {
+    cuda_ptx::GELU_GATE
+}
+
 /// The PTX of `kernels/cuda/swiglu.cu` (`kernels::swiglu`).
 #[cfg(feature = "cuda")]
 pub(crate) fn cuda_ptx_swiglu() -> &'static str {

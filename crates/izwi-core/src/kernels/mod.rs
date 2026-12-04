@@ -18,6 +18,7 @@ pub mod cpu_rows_linear;
 pub mod cuda;
 pub mod depthwise_conv;
 pub mod f16_weight_linear;
+pub mod gelu_gate;
 pub mod greedy;
 pub mod grouped_gemm;
 pub mod inkling2_rows;
