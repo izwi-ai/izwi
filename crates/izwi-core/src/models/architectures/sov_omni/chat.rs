@@ -376,6 +376,11 @@ pub struct SovOmniChatModel {
     /// reads a token by its text, and a control token has none, so it
     /// would pass anywhere; this reply prints control tokens.
     control_ban: Tensor,
+    /// Added while a JSON reply's value is not whole, `[vocab]`: minus
+    /// infinity at the ends of a turn. Asked for JSON, the model's first
+    /// choice is a code fence the grammar refuses; without this its next
+    /// was to end the turn with nothing written.
+    end_ban: Tensor,
     max_context_tokens: usize,
     /// Whether prompts share committed prefixes (set at load from the
     /// catalog's prefix-reuse cell and the operator's setting).
@@ -484,6 +489,16 @@ impl SovOmniChatModel {
             })
             .collect::<Vec<_>>();
         let control_ban = Tensor::from_vec(ban, config.decoder.vocab, model.device())?;
+        let ends = (0..config.decoder.vocab as u32)
+            .map(|id| {
+                if id == reply_tokens.turn_end || reply_tokens.eos.contains(&id) {
+                    f32::NEG_INFINITY
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
+        let end_ban = Tensor::from_vec(ends, config.decoder.vocab, model.device())?;
         Ok(Self {
             variant,
             device,
@@ -492,6 +507,7 @@ impl SovOmniChatModel {
             reply_tokens,
             vocab,
             control_ban,
+            end_ban,
             max_context_tokens,
             prefix_caching: false,
             model,
@@ -1112,7 +1128,13 @@ impl SovOmniChatModel {
                 .map(|(row, state)| {
                     let logits = logits.get(row)?;
                     if state.sampler.is_constrained() {
-                        logits.broadcast_add(&self.control_ban.to_dtype(logits.dtype())?)
+                        let logits =
+                            logits.broadcast_add(&self.control_ban.to_dtype(logits.dtype())?)?;
+                        if state.sampler.json_value_open() {
+                            logits.broadcast_add(&self.end_ban.to_dtype(logits.dtype())?)
+                        } else {
+                            Ok(logits)
+                        }
                     } else {
                         Ok(logits)
                     }

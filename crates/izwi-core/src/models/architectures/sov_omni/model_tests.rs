@@ -54,7 +54,7 @@ fn domain_caches_on(
         } else {
             BackendKind::Cpu
         },
-        device_ordinal: None,
+        device_ordinal: device.is_cuda().then_some(0),
         generation: 1,
     };
     let group = KvGroupId::new(1 + u32::from(windowed));
