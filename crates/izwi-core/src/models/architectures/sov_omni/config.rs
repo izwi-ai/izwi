@@ -227,7 +227,10 @@ impl SovOmniConfig {
             stack_factor: usize_of(config, "stack_factor")?,
             hidden: usize_of(config, "hidden_size")?,
         };
-        if projector.stack_factor == 0 || projector.hidden == 0 || projector.hidden % 2 != 0 {
+        if projector.stack_factor == 0
+            || projector.hidden == 0
+            || !projector.hidden.is_multiple_of(2)
+        {
             return Err(invalid("the projector's stacking or width is inconsistent"));
         }
         if encoder.n_mels != frontend.n_mels {

@@ -990,7 +990,7 @@ mod tests {
     fn windowed_index(tokens: &[u32], missing: &[usize]) -> CoordinatedPrefixIndex {
         let mut index = CoordinatedPrefixIndex::new(16).unchained();
         let mut previous = None;
-        for (page, ids) in tokens.chunks_exact(2).enumerate() {
+        for (page, ids) in tokens.as_chunks::<2>().0.iter().enumerate() {
             let key =
                 KvPrefixPageKey::new(&namespace(9), previous, page as u64 * 2, ids.to_vec())
                     .unwrap();

@@ -302,7 +302,11 @@ fn audio_is_refused_where_it_does_not_fit() {
     let clip = model.prepare_clip(&audio).unwrap();
     // One clip for two places, and two clips for one.
     assert!(model
-        .prepare_prompt_with_clips(&clip_message("Hm?", 2), &config, &[clip.clone()])
+        .prepare_prompt_with_clips(
+            &clip_message("Hm?", 2),
+            &config,
+            std::slice::from_ref(&clip)
+        )
         .is_err());
     assert!(model
         .prepare_prompt_with_clips(
@@ -380,8 +384,10 @@ fn the_reply_starts_where_the_prompt_leaves_the_turn() {
         "<tool_call>\n{\"name\": \"weather\", \"arguments\": ".to_string();
     let mut any = named.clone();
     any.request.response_prefix = "<tool_call>\n{\"name\": \"".to_string();
-    let mut json_object = ChatGenerationConfig::default();
-    json_object.constrain_json_object = true;
+    let json_object = ChatGenerationConfig {
+        constrain_json_object: true,
+        ..Default::default()
+    };
 
     let asked = user("What is the weather in Harare?");
     let answered = vec![
@@ -418,8 +424,10 @@ fn the_reply_starts_where_the_prompt_leaves_the_turn() {
 #[test]
 fn a_json_reply_is_held_to_an_object() {
     let (_dir, model) = load();
-    let mut config = ChatGenerationConfig::default();
-    config.constrain_json_object = true;
+    let config = ChatGenerationConfig {
+        constrain_json_object: true,
+        ..Default::default()
+    };
     let ids = model
         .prompt_token_ids(&user("Give me a JSON object."), &config)
         .unwrap();
@@ -474,14 +482,18 @@ fn bad_requests_are_refused_at_the_start() {
         .begin_resumable_prefill_managed(&[], 4, &config, cache(&model))
         .is_err());
     // Sampling settings outside their ranges.
-    let mut bad = ChatGenerationConfig::default();
-    bad.repetition_penalty = 0.5;
+    let bad = ChatGenerationConfig {
+        repetition_penalty: 0.5,
+        ..Default::default()
+    };
     assert!(model
         .begin_resumable_prefill_managed(&ids, 4, &bad, cache(&model))
         .is_err());
     // A stop id outside the vocabulary.
-    let mut bad = ChatGenerationConfig::default();
-    bad.stop_token_ids = vec![VOCAB as u32];
+    let bad = ChatGenerationConfig {
+        stop_token_ids: vec![VOCAB as u32],
+        ..Default::default()
+    };
     assert!(model
         .begin_resumable_prefill_managed(&ids, 4, &bad, cache(&model))
         .is_err());
@@ -497,8 +509,10 @@ fn bad_requests_are_refused_at_the_start() {
         .unwrap();
     model.decode_step(&mut probe).unwrap();
     let first = probe.generated_ids_for_test()[0];
-    let mut stopping = ChatGenerationConfig::default();
-    stopping.stop_token_ids = vec![first];
+    let stopping = ChatGenerationConfig {
+        stop_token_ids: vec![first],
+        ..Default::default()
+    };
     let mut state = model
         .start_decode_managed(&ids, 4, &stopping, cache(&model))
         .unwrap();
