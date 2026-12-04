@@ -194,13 +194,19 @@ pub fn variant_accepts_image_input(variant: ModelVariant) -> bool {
     variant.accepts_image_input()
 }
 
+/// Whether the chat runtime accepts audio clips for this model.
+pub fn variant_accepts_audio_input(variant: ModelVariant) -> bool {
+    variant.accepts_audio_input()
+}
+
 /// Whether `variant` takes chat media of `kind`: images, for the models that
-/// see them (video parts are refused later, by name).
-/// No chat model hears audio clips; older threads may still carry them.
+/// see them (video parts are refused later, by name), and audio clips, for
+/// the models that hear them. A thread may carry media from a turn another
+/// model answered.
 pub fn variant_accepts_media(variant: ModelVariant, kind: ChatMediaKind) -> bool {
     match kind {
         ChatMediaKind::Image | ChatMediaKind::Video => variant_accepts_image_input(variant),
-        ChatMediaKind::Audio => false,
+        ChatMediaKind::Audio => variant_accepts_audio_input(variant),
     }
 }
 
@@ -211,13 +217,21 @@ pub fn validate_media_inputs_for_variant(
     if media_inputs.is_empty() {
         return Ok(());
     }
-    if media_inputs
-        .iter()
-        .any(|input| input.kind == ChatMediaKind::Audio)
-    {
+    let has = |kind| media_inputs.iter().any(|input| input.kind == kind);
+    if variant_accepts_audio_input(variant) {
+        // A model that hears takes audio clips and nothing else.
+        if has(ChatMediaKind::Image) || has(ChatMediaKind::Video) {
+            return Err(format!(
+                "{} takes text and audio clips; it does not take images or video",
+                variant.dir_name()
+            ));
+        }
+        return Ok(());
+    }
+    if has(ChatMediaKind::Audio) {
         return Err(format!(
-            "Chat models do not hear audio clips, and {} is no exception; for spoken \
-             conversations use the realtime voice API",
+            "{} does not hear audio clips; use a chat model that takes audio input, or \
+             the realtime voice API for spoken conversations",
             variant.dir_name()
         ));
     }
@@ -416,6 +430,31 @@ mod tests {
             validate_media_inputs_for_variant(variant, &image).expect("an image");
         }
         assert!(!variant_accepts_image_input(ModelVariant::Qwen3827BFp8));
+    }
+
+    #[test]
+    fn audio_clips_are_accepted_by_the_models_that_hear_them() {
+        let clip = [ChatMediaInput {
+            kind: ChatMediaKind::Audio,
+            source: "data:audio/wav;base64,AAAA".to_string(),
+        }];
+        let image = [ChatMediaInput {
+            kind: ChatMediaKind::Image,
+            source: "https://example.com/cat.png".to_string(),
+        }];
+        let hears = ModelVariant::SovOmni1Mini;
+        assert!(variant_accepts_audio_input(hears));
+        assert!(variant_accepts_media(hears, ChatMediaKind::Audio));
+        assert!(!variant_accepts_media(hears, ChatMediaKind::Image));
+        validate_media_inputs_for_variant(hears, &clip).expect("an audio clip");
+        validate_media_inputs_for_variant(hears, &[clip[0].clone(), clip[0].clone()])
+            .expect("several clips");
+        let err = validate_media_inputs_for_variant(hears, &image).expect_err("an image");
+        assert!(err.contains("does not take images"), "{err}");
+        for variant in [ModelVariant::Qwen354BGguf, ModelVariant::Inkling2Mini] {
+            let err = validate_media_inputs_for_variant(variant, &clip).expect_err("a clip");
+            assert!(err.contains("does not hear audio clips"), "{err}");
+        }
     }
 
     #[test]

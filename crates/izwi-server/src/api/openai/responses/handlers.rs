@@ -1393,8 +1393,9 @@ mod tests {
         assert!(media_inputs.is_empty());
     }
 
-    /// No chat model hears audio: a user item's `input_audio` part is
-    /// refused rather than dropped, and other roles cannot carry audio.
+    /// A model that does not hear refuses a user item's `input_audio` part
+    /// rather than dropping it; a model that hears takes it. No other role
+    /// carries audio.
     #[test]
     fn audio_input_items_are_refused() {
         let input: ResponseInput = serde_json::from_value(json!([{
@@ -1409,7 +1410,9 @@ mod tests {
             build_input_messages(ModelVariant::Qwen354BGguf, None, Some(input), &[]).unwrap();
         let error = validate_media_inputs_for_variant(ModelVariant::Qwen354BGguf, &media_inputs)
             .unwrap_err();
-        assert!(error.contains("do not hear audio clips"), "{error}");
+        assert!(error.contains("does not hear audio clips"), "{error}");
+        validate_media_inputs_for_variant(ModelVariant::SovOmni1Mini, &media_inputs).unwrap();
+        assert_eq!(media_inputs.len(), 1);
 
         let assistant: ResponseInput = serde_json::from_value(json!([
             {"role": "user", "content": "Hi"},

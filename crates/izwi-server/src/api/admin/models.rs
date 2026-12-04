@@ -668,6 +668,9 @@ fn model_modalities(variant: ModelVariant) -> Vec<String> {
     if crate::app::chat_content::variant_accepts_image_input(variant) {
         push("image_input");
     }
+    if crate::app::chat_content::variant_accepts_audio_input(variant) {
+        push("audio_input");
+    }
     if variant.speech_capabilities().is_some() {
         push("text_input");
         push("audio_output");
