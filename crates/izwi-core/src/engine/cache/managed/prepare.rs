@@ -560,7 +560,9 @@ impl ManagedKvCacheManager {
                                 .prefix_indexes
                                 .get_mut(&group.arena)
                                 .expect("resolved arena has a prefix index");
-                            let matched = prefix_index
+                            // Counted once, by the domain that keeps whole
+                            // chains: both attach the same prompt tokens.
+                            prefix_index
                                 .lookup_window(
                                     namespace,
                                     &request
@@ -569,12 +571,7 @@ impl ManagedKvCacheManager {
                                     group.page_tokens,
                                     window_first_page(cursor, window, group.page_tokens),
                                 )
-                                .map_err(prefix_error)?;
-                            self.telemetry.record_prefix_lookup(
-                                u64::from(cursor),
-                                u64::from(matched.reused_tokens),
-                            );
-                            matched
+                                .map_err(prefix_error)?
                         }
                         _ => Default::default(),
                     }
