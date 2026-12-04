@@ -386,6 +386,11 @@ pub struct SovOmniChatModel {
     /// choice is a code fence the grammar refuses; without this its next
     /// was to end the turn with nothing written.
     end_ban: Tensor,
+    /// Added to a JSON reply's first token, `[vocab]`: minus infinity at
+    /// every token that does not open an object. The shared grammar takes
+    /// any JSON value, and refused its code fence the model wrote the fence
+    /// inside a string. Built by the first such reply.
+    object_ban: std::sync::OnceLock<Tensor>,
     max_context_tokens: usize,
     /// Whether prompts share committed prefixes (set at load from the
     /// catalog's prefix-reuse cell and the operator's setting).
@@ -513,6 +518,7 @@ impl SovOmniChatModel {
             vocab,
             control_ban,
             end_ban,
+            object_ban: std::sync::OnceLock::new(),
             max_context_tokens,
             prefix_caching: false,
             model,
@@ -1116,6 +1122,31 @@ impl SovOmniChatModel {
         self.decode_step(state)
     }
 
+    /// [`Self::object_ban`]'s tensor: zero where a token's text, after any
+    /// leading space, starts an object.
+    fn object_ban(&self) -> candle_core::Result<&Tensor> {
+        if let Some(ban) = self.object_ban.get() {
+            return Ok(ban);
+        }
+        let width = self.control_ban.dim(0)?;
+        let ban = (0..width as u32)
+            .map(|id| {
+                let opens = (id as usize) < self.vocab
+                    && self
+                        .tokenizer
+                        .decode(&[id])
+                        .is_ok_and(|text| text.trim_start().starts_with('{'));
+                if opens {
+                    0.0
+                } else {
+                    f32::NEG_INFINITY
+                }
+            })
+            .collect::<Vec<f32>>();
+        let ban = Tensor::from_vec(ban, width, self.model.device())?;
+        Ok(self.object_ban.get_or_init(|| ban))
+    }
+
     /// Samples every row's next token from `logits` (`[rows, vocab]`) in
     /// one readback, each with its own sampler, and advances its reply;
     /// `committed` input tokens were run to get them.
@@ -1136,7 +1167,13 @@ impl SovOmniChatModel {
                         let logits =
                             logits.broadcast_add(&self.control_ban.to_dtype(logits.dtype())?)?;
                         if state.sampler.json_value_open() {
-                            logits.broadcast_add(&self.end_ban.to_dtype(logits.dtype())?)
+                            let logits =
+                                logits.broadcast_add(&self.end_ban.to_dtype(logits.dtype())?)?;
+                            if state.generated_ids.is_empty() {
+                                logits.broadcast_add(&self.object_ban()?.to_dtype(logits.dtype())?)
+                            } else {
+                                Ok(logits)
+                            }
                         } else {
                             Ok(logits)
                         }

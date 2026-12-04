@@ -432,9 +432,16 @@ fn a_json_reply_is_held_to_an_object() {
     }
     // One JSON value and nothing else: no control token passes as text.
     // Random weights can write a value longer than the budget.
-    assert!(!text.contains('<'), "{text:?}");
-    // The turn cannot end before the value is whole.
-    assert!(!text.trim().is_empty());
+    let ids = state.generated_ids_for_test();
+    let written = &ids[..ids.len() - 1];
+    assert!(
+        written
+            .iter()
+            .all(|id| !model.tokenizer_for_test().skips_special_token(*id)),
+        "{text:?}"
+    );
+    // The value is an object, and the turn cannot end before it is whole.
+    assert!(text.trim_start().starts_with('{'), "{text:?}");
     if let Err(error) = serde_json::from_str::<serde_json::Value>(&text) {
         assert!(error.is_eof(), "{text:?}: {error}");
         assert_eq!(state.generated_ids_for_test().len(), 24);
