@@ -4,7 +4,8 @@ real-checkpoint test (`sov_omni::reference_tests`).
 
 Runs the published model with its own remote code (Transformers, BF16, on a
 CUDA GPU with at least 80 GB) over a few conversations and records, per
-case: the prompt ids, the audio embeddings' summary, the logits after the
+case: the prompt ids, the audio embeddings' summary (as the model runs them,
+in BF16, and with the encoder and projector in F32), the logits after the
 prompt's last token, the first 16 greedy tokens with their logits' top 5 (ids and values),
 and the greedy reply.
 
@@ -104,16 +105,23 @@ def main():
             messages, add_generation_prompt=True, return_tensors="pt"
         ).to(model.device, dtype=model.dtype)
         with torch.no_grad():
-            embeddings = None
+            embeddings = exact = None
             if used:
-                embeddings = torch.cat(
-                    model._encode_audio(
-                        audio_values=inputs["audio_values"],
-                        audio_lens=inputs["audio_lens"],
-                        audio_token_len=inputs["audio_token_len"],
-                    ),
-                    dim=0,
-                )
+                audio = {
+                    "audio_values": inputs["audio_values"],
+                    "audio_lens": inputs["audio_lens"],
+                    "audio_token_len": inputs["audio_token_len"],
+                }
+                embeddings = torch.cat(model._encode_audio(**audio), dim=0)
+                # The same encoder and projector in F32: BF16 moves some
+                # embeddings by several percent, and this is the measure of
+                # how far a correct BF16 run may sit from another.
+                model.audio_tower.float()
+                model.multi_modal_projector.float()
+                audio["audio_values"] = audio["audio_values"].float()
+                exact = torch.cat(model._encode_audio(**audio), dim=0)
+                model.audio_tower.to(torch.bfloat16)
+                model.multi_modal_projector.to(torch.bfloat16)
             prefill = model(**inputs)
             generated = model.generate(
                 **inputs,
@@ -145,6 +153,7 @@ def main():
                 ),
                 "prompt_ids": inputs["input_ids"][0].tolist(),
                 "audio_embeddings": None if embeddings is None else summary(embeddings),
+                "audio_embeddings_f32": None if exact is None else summary(exact),
                 "last_logits": summary(prefill.logits[0, -1]),
                 "tokens": tokens,
                 "top5": top5,
