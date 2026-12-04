@@ -1,0 +1,12 @@
+{
+  "processor_class": "UltravoxProcessor",
+  "auto_map": {
+    "AutoProcessor": "ultravox_processing.UltravoxProcessor"
+  },
+  "audio_padding": "longest",
+  "encoder_ds_factor": 2,
+  "stack_factor": 8,
+  "audio_placeholder": "<|audio|>",
+  "audio_context_size": 3000,
+  "audio_token_index": 258881
+}
