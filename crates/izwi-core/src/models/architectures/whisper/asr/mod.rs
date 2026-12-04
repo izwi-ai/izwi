@@ -68,12 +68,18 @@ const DEFAULT_SILENCE_TRIM_MARGIN_MS: usize = 120;
 const DEFAULT_SILENCE_TRIM_MIN_LEADING_MS: usize = 500;
 const DEFAULT_SILENCE_TRIM_MIN_TRAILING_MS: usize = 160;
 const DEFAULT_SILENCE_TRIM_MIN_CLIP_SECS: f32 = 0.8;
-const DEFAULT_INITIAL_PROMPT_MAX_TOKENS: usize = 224;
+/// OpenAI Whisper keeps the last `n_text_ctx / 2 - 1` prompt tokens.
+const DEFAULT_INITIAL_PROMPT_MAX_TOKENS: usize = 223;
 const DEFAULT_LOGPROB_THRESHOLD: f32 = -1.0;
 const DEFAULT_NO_SPEECH_THRESHOLD: f32 = 0.6;
 const REPETITION_GUARD_MIN_SPAN_TOKENS: usize = 8;
 const REPETITION_GUARD_MAX_SPAN_TOKENS: usize = 96;
 const REPETITION_GUARD_MIN_TOTAL_TOKENS: usize = 20;
+/// Back-to-back copies of a span that count as a decode loop. Two copies
+/// are ordinary speech (a repeated sentence, a chorus, a counted list) and
+/// stopping there dropped the second copy and the rest of the window; a
+/// stuck decoder goes on to a third.
+const REPETITION_GUARD_MIN_REPEATS: usize = 3;
 static NEXT_WHISPER_PREPARATION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WHISPER_DECODE_STATE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1837,7 +1843,9 @@ impl WhisperTurboAsrModel {
             attempt_generation: 1,
             max_steps,
             finished: false,
-            rng: rand::make_rng::<ChaCha12Rng>(),
+            // A fallback attempt samples. Seeded from the window's audio, a
+            // retry of the same audio draws the same tokens every time.
+            rng: ChaCha12Rng::from_seed(prepared.source_identity),
             language,
             attempts: Vec::new(),
             published_attempt: None,
@@ -3130,7 +3138,10 @@ impl WhisperTurboAsrModel {
         else {
             return Ok(Vec::new());
         };
-        self.tokenizer.encode(prompt)
+        // As OpenAI Whisper and Hugging Face encode a prompt:
+        // `" " + prompt.strip()`. Previous text is space-led in training, and
+        // the first word tokenizes differently without the space.
+        self.tokenizer.encode(&format!(" {prompt}"))
     }
 
     fn decode_temperatures(&self) -> Vec<f32> {
@@ -4749,7 +4760,8 @@ fn find_suffix_token_repetition(ids: &[u32]) -> Option<(usize, usize)> {
         return None;
     }
 
-    let max_span = (ids.len() / 2).min(REPETITION_GUARD_MAX_SPAN_TOKENS);
+    let max_span =
+        (ids.len() / REPETITION_GUARD_MIN_REPEATS).min(REPETITION_GUARD_MAX_SPAN_TOKENS);
     if max_span < REPETITION_GUARD_MIN_SPAN_TOKENS {
         return None;
     }
@@ -4769,7 +4781,7 @@ fn find_suffix_token_repetition(ids: &[u32]) -> Option<(usize, usize)> {
             }
         }
 
-        if repeats >= 2 {
+        if repeats >= REPETITION_GUARD_MIN_REPEATS {
             return Some((span, repeats));
         }
     }
@@ -5422,8 +5434,18 @@ mod tests {
         let mut ids = Vec::new();
         ids.extend(1u32..=12);
         ids.extend(1u32..=12);
+        ids.extend(1u32..=12);
         let repetition = find_suffix_token_repetition(&ids);
-        assert_eq!(repetition, Some((12, 2)));
+        assert_eq!(repetition, Some((12, 3)));
+    }
+
+    /// A phrase said twice is speech, not a loop: the decode goes on.
+    #[test]
+    fn a_span_repeated_once_is_not_a_decode_loop() {
+        let mut ids = vec![90u32, 91, 92];
+        ids.extend(1u32..=12);
+        ids.extend(1u32..=12);
+        assert_eq!(find_suffix_token_repetition(&ids), None);
     }
 
     #[test]

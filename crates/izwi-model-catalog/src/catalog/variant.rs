@@ -174,9 +174,26 @@ impl ModelFamily {
     /// Whether one ASR invocation may fill the model's audio window to its
     /// last sample, with no planning margin: the window is a fixed feature
     /// window the model checks itself, and a full one always fits the
-    /// model's own sequence. Rumble's 30 s window is such a window.
+    /// model's own sequence. Rumble's 30 s window is such a window, and so is
+    /// Whisper's 30 s mel window.
     pub fn asr_single_pass_fills_invocation_window(self) -> bool {
-        matches!(self, Self::RumbleAsr)
+        matches!(self, Self::RumbleAsr | Self::WhisperAsr)
+    }
+
+    /// Whether long-form chunks should fill the model's audio window too.
+    /// A fixed-window encoder costs one full pass per chunk however much audio
+    /// the chunk holds, so a chunk cut short of the window buys nothing and
+    /// adds passes. Whisper's long-form plan packs its 30 s window.
+    pub fn asr_long_form_chunks_fill_invocation_window(self) -> bool {
+        matches!(self, Self::WhisperAsr)
+    }
+
+    /// Whether a long file with no requested language takes the language its
+    /// first chunk detects for every later chunk, as OpenAI Whisper detects
+    /// once on the first window. Whisper detects per invocation, so without
+    /// this each chunk of a file would choose its own language.
+    pub fn asr_long_form_reuses_detected_language(self) -> bool {
+        matches!(self, Self::WhisperAsr)
     }
 
     /// Whether the chunked ASR route can stream this family's text token by

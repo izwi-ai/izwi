@@ -268,7 +268,17 @@ pub(crate) struct AsrRouteCapabilities {
     /// does not narrow it. Audio up to it runs in one pass; longer audio is
     /// chunked under the usual margin.
     pub(crate) whole_window_single_pass_secs: Option<f32>,
+    /// The model's own window, when long-form chunks may fill it as well
+    /// (`asr_long_form_chunks_fill_invocation_window`). The chunk planner then
+    /// cuts at this length instead of under the usual margin, and aims its
+    /// cuts close to it.
+    pub(crate) whole_window_chunk_secs: Option<f32>,
 }
+
+/// How far short of a filled window the planner aims a long-form cut. The cut
+/// lands on the quietest point within the silence search of the aim, so the
+/// aim leaves that search some room below the window.
+const WHOLE_WINDOW_CHUNK_TARGET_MARGIN_SECS: f32 = 2.0;
 
 impl AsrRouteCapabilities {
     pub(crate) fn for_family(family: ModelFamily, invocation_limit_secs: Option<f32>) -> Self {
@@ -285,7 +295,25 @@ impl AsrRouteCapabilities {
             chunk_config: NativeExecutor::asr_long_form_config(),
             single_pass_only: false,
             whole_window_single_pass_secs: None,
+            whole_window_chunk_secs: None,
         }
+    }
+
+    /// Let long-form chunks fill `window_secs`, the model's own window: cut
+    /// at it, and aim the cuts just under it. Overrides of the chunk plan
+    /// (`IZWI_ASR_CHUNK_*`) that already ask for longer chunks are kept.
+    pub(crate) fn with_whole_window_chunks(mut self, window_secs: f32) -> Self {
+        if !(window_secs.is_finite() && window_secs > 0.0) {
+            return self;
+        }
+        self.whole_window_chunk_secs = Some(window_secs);
+        let config = &mut self.chunk_config;
+        let hard_max = config.hard_max_chunk_secs.min(window_secs);
+        config.target_chunk_secs = config
+            .target_chunk_secs
+            .max(hard_max - WHOLE_WINDOW_CHUNK_TARGET_MARGIN_SECS)
+            .min(hard_max);
+        self
     }
 
     /// These capabilities for `request`: a long-form chunk row runs in one
@@ -321,6 +349,14 @@ impl AsrRouteCapabilities {
                 .max_audio_seconds
                 .filter(|window| limit.is_some_and(|limit| limit >= *window));
         }
+        if variant
+            .family()
+            .asr_long_form_chunks_fill_invocation_window()
+        {
+            if let Some(window) = capabilities.whole_window_single_pass_secs {
+                capabilities = capabilities.with_whole_window_chunks(window);
+            }
+        }
         Ok(capabilities)
     }
 
@@ -338,7 +374,8 @@ impl AsrRouteCapabilities {
 
     /// Cap the chunk planner applies on top of `config`'s own chunk length.
     fn tuned_chunk_limit_secs(&self, config: &AsrLongFormConfig) -> Option<f32> {
-        self.fit_limit_secs()
+        self.whole_window_chunk_secs
+            .or_else(|| self.fit_limit_secs())
             .map(|v| v.max(config.min_chunk_secs.max(1.0)))
     }
 
@@ -1312,6 +1349,9 @@ impl ChunkedAsrRun {
                 chunk_result.diagnostics,
             ));
         let committed_len = self.assembler.text().len();
+        // Less than `committed_len` when the merge replaced words the
+        // earlier chunk's end had cut.
+        let mut kept_len = committed_len;
         let provisional = partials.settled.as_ref().map(|overlap| {
             self.assembler
                 .provisional_chunk_text(&partials.text, overlap)
@@ -1335,11 +1375,23 @@ impl ChunkedAsrRun {
                         self.assembler.push_settled_chunk_text(&chunk_text, overlap);
                     }
                     None => {
-                        self.assembler
-                            .push_chunk_text_with_overlap(&chunk_text, seams.overlap_secs);
+                        // Words a stream has carried stay; the rest of the
+                        // earlier chunk's tail may give way to this chunk.
+                        let final_len = match stream_holdback {
+                            Some(_) => self.cursor.emitted,
+                            None => 0,
+                        };
+                        kept_len = self.assembler.push_chunk_text_mending_seam(
+                            &chunk_text,
+                            seams.overlap_secs,
+                            final_len,
+                        );
                     }
                 }
             }
+        }
+        if kept_len < committed_len {
+            self.retract_committed_text(committed_len - kept_len);
         }
         if provisional.is_some_and(|provisional| {
             !self.assembler.text()[committed_len..].starts_with(&provisional)
@@ -1358,7 +1410,7 @@ impl ChunkedAsrRun {
         {
             entry.insert(
                 "committed_text".to_string(),
-                json!(self.assembler.text()[committed_len..].trim_start()),
+                json!(self.assembler.text()[kept_len..].trim_start()),
             );
         }
         self.cursor.align(self.assembler.text(), "");
@@ -1379,6 +1431,33 @@ impl ChunkedAsrRun {
             self.cursor
                 .advance(self.assembler.text(), "", holdback_chars, is_last_chunk);
         (!stable_delta.is_empty()).then_some(stable_delta)
+    }
+
+    /// Take the last `removed` bytes of transcript back out of the earlier
+    /// chunks' `committed_text`, so the chunk texts still concatenate to the
+    /// transcript after a seam replaced a chunk's cut last words.
+    fn retract_committed_text(&mut self, mut removed: usize) {
+        let earlier = self.chunk_diagnostics.len().saturating_sub(1);
+        for entry in self.chunk_diagnostics[..earlier].iter_mut().rev() {
+            if removed == 0 {
+                break;
+            }
+            let Some(text) = entry
+                .get("committed_text")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let mut keep = text.len().saturating_sub(removed);
+            while !text.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            removed -= text.len() - keep;
+            let kept = text[..keep].trim_end().to_string();
+            // The space that joined this chunk's text to the one before it.
+            removed = removed.saturating_sub(usize::from(keep == 0 && removed > 0));
+            entry["committed_text"] = json!(kept);
+        }
     }
 
     /// The transcript a stream has not carried yet: all of it past the
@@ -1813,6 +1892,44 @@ mod tests {
         assert!(plan.requires_chunk_path());
     }
 
+    /// A model whose long-form chunks may fill its window cuts at the window
+    /// and aims its cuts close to it, so a long file takes fewer passes.
+    #[test]
+    fn whole_window_chunks_fill_the_model_window() {
+        let sr = 1_000u32;
+        let samples = vec![0.0f32; 600 * sr as usize];
+        let mut margined = caps(ModelFamily::WhisperAsr, Some(30.0));
+        margined.prefers_vad_planner = false;
+        let mut whole = caps(ModelFamily::WhisperAsr, Some(30.0)).with_whole_window_chunks(30.0);
+        whole.prefers_vad_planner = false;
+        whole.whole_window_single_pass_secs = Some(30.0);
+        assert_eq!(whole.chunk_config.target_chunk_secs, 28.0);
+        assert_eq!(whole.single_pass_limit_secs(), Some(30.0));
+
+        let before = NativeExecutor::asr_route_plan(&samples, sr, &margined, false);
+        let after = NativeExecutor::asr_route_plan(&samples, sr, &whole, false);
+        assert!(after.chunks.len() < before.chunks.len());
+        assert!(after.chunks.len() <= 25, "{} chunks", after.chunks.len());
+        let mut covered = 0usize;
+        for chunk in &after.chunks {
+            assert!(chunk.len_samples() as f32 / sr as f32 <= 30.0 + 1e-3);
+            assert!(chunk.start_sample <= covered, "gap before {chunk:?}");
+            covered = covered.max(chunk.end_sample);
+        }
+        assert_eq!(covered, samples.len());
+
+        // A plan that already asks for longer chunks keeps its own target.
+        let mut custom = caps(ModelFamily::WhisperAsr, Some(30.0));
+        custom.chunk_config.target_chunk_secs = 29.5;
+        assert_eq!(
+            custom
+                .with_whole_window_chunks(30.0)
+                .chunk_config
+                .target_chunk_secs,
+            29.5
+        );
+    }
+
     #[test]
     fn single_pass_limit_agrees_with_the_chunk_planner() {
         let sr = 1_000u32;
@@ -2101,6 +2218,70 @@ mod tests {
             .collect();
         assert_eq!(chunked.text, "one two three four five");
         assert_eq!(committed, ["one two three", "four", "five"]);
+    }
+
+    #[test]
+    fn a_seam_replaces_the_word_the_earlier_chunk_end_cut() {
+        let sr = 10u32;
+        let samples = vec![0.0f32; 900];
+        // Three seconds of shared audio at each seam.
+        let chunk_plan = vec![
+            AudioChunk {
+                start_sample: 0,
+                end_sample: 300,
+            },
+            AudioChunk {
+                start_sample: 270,
+                end_sample: 600,
+            },
+            AudioChunk {
+                start_sample: 570,
+                end_sample: 900,
+            },
+        ];
+        let texts = [
+            "He did not want to talk about his business financials. He was kind of scaredy.",
+            "talk about his business financials. He was kind of scared that they were too messed up for me to buy this bus",
+            "they were too messed up for me to buy this business. And so he was getting heightened.",
+        ];
+        let mut sequence = 0usize;
+        let mut idx = 0usize;
+        let chunked = NativeExecutor::transcribe_with_chunk_plan_with_details(
+            "req-seam",
+            &|| false,
+            None,
+            EngineStreamPolicy::FailOnFull,
+            &mut sequence,
+            &samples,
+            sr,
+            &chunk_plan,
+            &NativeExecutor::asr_long_form_config(),
+            |_chunk_audio, _sr| {
+                idx += 1;
+                Ok(AsrChunkTranscription {
+                    text: texts[idx - 1].to_string(),
+                    diagnostics: None,
+                })
+            },
+        )
+        .expect("chunk plan should complete");
+
+        let committed: Vec<&str> = chunked
+            .chunk_diagnostics
+            .iter()
+            .map(|entry| entry["committed_text"].as_str().expect("committed text"))
+            .collect();
+        assert_eq!(
+            chunked.text,
+            "He did not want to talk about his business financials. He was kind of scared that \
+             they were too messed up for me to buy this business. And so he was getting heightened."
+        );
+        // The chunk texts still concatenate to the transcript.
+        assert_eq!(committed.join(" "), chunked.text);
+        assert_eq!(
+            committed[0],
+            "He did not want to talk about his business financials. He was kind of"
+        );
     }
 
     #[test]

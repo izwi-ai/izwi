@@ -1298,11 +1298,10 @@ impl WhisperEncoderBatcher {
         }
         let key = WhisperEncoderQueueKey {
             binding: binding.key_for_stage(stage.id)?,
-            mel_frame_bucket: pending
-                .geometry
-                .useful_mel_frames
-                .checked_next_power_of_two()
-                .ok_or_else(|| Error::Overloaded("Whisper mel-frame bucket overflow".into()))?,
+            // Every row is padded to the model's fixed window, so rows of
+            // any audio length share one encoder shape and one queue. The
+            // window's encoder positions name it.
+            mel_frame_bucket: pending.geometry.cross_memory_tokens,
         };
         let max_width = stage.max_batch_size.max(1);
         let cancellation = pending.cancellation.clone();

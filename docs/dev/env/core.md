@@ -504,7 +504,7 @@ Booleans (`flag`) accept `true`, `1`, `yes`, `on` or `false`, `0`, `no`, `off`, 
 | `IZWI_WHISPER_MAX_NEW_TOKENS_BUFFER` | integer | `8` | model load | Adds buffer tokens to the Whisper adaptive decode budget. |
 | `IZWI_WHISPER_MAX_NEW_TOKENS_CAP` | integer | `448` | model load | Caps Whisper max new tokens per decode window. |
 | `IZWI_WHISPER_MAX_NEW_TOKENS_PER_SECOND` | number | `12.0` | model load | Sets tokens per audio second for the Whisper adaptive decode budget. |
-| `IZWI_WHISPER_METAL_SDPA` | flag | `false` | first use | Allows the Metal SDPA kernel for Whisper dense attention. |
+| `IZWI_WHISPER_METAL_SDPA` | flag | `true` | first use | Runs Whisper dense attention in the fused Metal kernel; 0 returns to the blocked path. |
 | `IZWI_WHISPER_MIN_NEW_TOKENS` | integer | `32` | model load | Sets the floor of the Whisper adaptive decode budget. |
 | `IZWI_WHISPER_NO_FALLBACK` | flag | `false` | model load | Disables Whisper temperature fallback retries. |
 | `IZWI_WHISPER_PROFILE_SYNC` | flag | `false` | model load | Synchronizes the device around Whisper decode profiling for accurate stage timings. |

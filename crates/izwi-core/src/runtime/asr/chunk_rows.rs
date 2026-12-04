@@ -168,6 +168,35 @@ impl ChunkRow {
     }
 }
 
+/// The language a finished row reports in its diagnostics.
+fn detected_language(diagnostics: Option<&serde_json::Value>) -> Option<String> {
+    let language = diagnostics?.get("language")?.as_str()?.trim();
+    (!language.is_empty()).then(|| language.to_string())
+}
+
+/// The first chunk's answer to the rows waiting for the file's language.
+/// Dropped without an answer (the chunk failed or was cancelled), it tells
+/// them there is none, so each detects its own.
+struct FirstChunkLanguage<'a> {
+    tx: Option<&'a tokio::sync::watch::Sender<Option<Option<String>>>>,
+}
+
+impl FirstChunkLanguage<'_> {
+    fn send(mut self, language: Option<String>) {
+        if let Some(tx) = self.tx.take() {
+            tx.send_replace(Some(language));
+        }
+    }
+}
+
+impl Drop for FirstChunkLanguage<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            tx.send_replace(Some(None));
+        }
+    }
+}
+
 /// A chunk plan run as rows: its transcript, each row's engine work, and
 /// when the first chunk committed (milliseconds since `started`).
 struct ChunkRowsRun {
@@ -465,10 +494,36 @@ impl RuntimeService {
             .await?;
         let samples: Arc<[f32]> = samples.into();
         let parent_id = parent.id.as_str();
-        let submit = |_index: usize, chunk: AudioChunk| {
+        // A file is transcribed in one language. With none requested, the
+        // first chunk detects it and the others wait for that answer, where
+        // each would otherwise detect its own and a noisy stretch could come
+        // back in another language.
+        let reuse_language =
+            language.is_none() && variant.family().asr_long_form_reuses_detected_language();
+        let (language_tx, language_rx) = tokio::sync::watch::channel(None::<Option<String>>);
+        let language_tx = &language_tx;
+        let submit = |index: usize, chunk: AudioChunk| {
             let samples = samples.clone();
             let task = task.clone();
+            let mut language_rx = language_rx.clone();
             async move {
+                let detected = if reuse_language && index > 0 {
+                    // A closed channel means the first chunk is gone; this
+                    // row then detects for itself.
+                    language_rx
+                        .wait_for(Option::is_some)
+                        .await
+                        .ok()
+                        .and_then(|answer| answer.clone().flatten())
+                } else {
+                    None
+                };
+                let language = detected.as_deref().or(language);
+                // Whatever happens to the first chunk, the others must not
+                // wait for it for ever.
+                let announce = FirstChunkLanguage {
+                    tx: (reuse_language && index == 0).then_some(language_tx),
+                };
                 let permit = self.asr_chunk_row_permits.clone().acquire_owned();
                 let _permit = match runtime_context.deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline.into(), permit)
@@ -501,6 +556,7 @@ impl RuntimeService {
                 let output = self
                     .run_admitted_request(admitted.into_asr_chunk_row())
                     .await?;
+                announce.send(detected_language(output.asr_diagnostics.as_ref()));
                 Ok(ChunkRow::from_output(
                     output,
                     submitted_ms,

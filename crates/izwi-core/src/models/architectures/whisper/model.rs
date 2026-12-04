@@ -7,7 +7,6 @@ use std::sync::Arc;
 use candle_core::{DType, Device, Tensor, D};
 use candle_nn::{embedding, Conv1d, Conv1dConfig, Embedding, LayerNorm, Module, VarBuilder};
 use candle_transformers::models::whisper::Config;
-use candle_transformers::models::with_tracing::{linear, linear_no_bias, Linear};
 
 use crate::backends::state::{StaticAttentionLayerValue, StaticAttentionRaggedRow};
 use crate::backends::BackendKind;
@@ -16,6 +15,7 @@ use crate::engine::{
     RetainedStaticAttentionSequenceId,
 };
 use crate::error::{Error, Result};
+use crate::kernels::cpu_rows_linear::few_rows_product;
 use crate::kernels::cuda::decode_step::graph_width;
 use crate::kernels::cuda::shape_graphs::{ShapeGraphLimits, ShapeGraphs};
 use crate::kernels::cuda::stretch_graphs::decode_graphs_switched_off;
@@ -29,6 +29,48 @@ use crate::models::shared::memory::accounting::deep_copy_tensor_storage;
 use crate::models::shared::memory::exact::exact_zeros;
 
 use super::physical::WHISPER_CROSS_STATE_DOMAIN;
+
+/// A linear layer. On the CPU a call of a few rows (a decoder step) runs as
+/// threaded dot products over the weight where it is stored
+/// ([`few_rows_product`]): Candle's CPU matmul gives a one-row product one
+/// thread, which read the decoder's F32 weights at one core's memory
+/// bandwidth on every token. Any other call is Candle's linear layer.
+#[derive(Debug, Clone)]
+struct Linear {
+    inner: candle_nn::Linear,
+}
+
+impl Linear {
+    fn from_weights(weight: Tensor, bias: Option<Tensor>) -> Self {
+        Self {
+            inner: candle_nn::Linear::new(weight, bias),
+        }
+    }
+}
+
+impl Module for Linear {
+    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        if let Some(product) = few_rows_product(self.inner.weight(), x)? {
+            return match self.inner.bias() {
+                Some(bias) => product.broadcast_add(bias),
+                None => Ok(product),
+            };
+        }
+        self.inner.forward(x)
+    }
+}
+
+fn linear(in_features: usize, out_features: usize, vb: VarBuilder) -> Result<Linear> {
+    Ok(Linear {
+        inner: candle_nn::linear(in_features, out_features, vb)?,
+    })
+}
+
+fn linear_no_bias(in_features: usize, out_features: usize, vb: VarBuilder) -> Result<Linear> {
+    Ok(Linear {
+        inner: candle_nn::linear_no_bias(in_features, out_features, vb)?,
+    })
+}
 
 fn conv1d(
     in_channels: usize,
@@ -63,9 +105,13 @@ fn to_add_dtype(tensor: Tensor, dtype: DType) -> Result<Tensor> {
 /// only its own scores, so blocks of rows compute the same values.
 const DENSE_ATTENTION_QUERY_BLOCK: usize = 256;
 
+/// Whether dense attention on Metal runs in the fused kernel. It scores and
+/// normalizes in F32 whatever the model dtype, as the blocked path below
+/// does, and takes a third of that path's time on a 30 s encoder window.
+/// `IZWI_WHISPER_METAL_SDPA=0` returns to the blocked path.
 fn whisper_metal_sdpa_enabled() -> bool {
     static ENABLED: crate::env::ReadOnce<bool> =
-        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_WHISPER_METAL_SDPA", false));
+        crate::env::ReadOnce::new(|| crate::env::flag_or("IZWI_WHISPER_METAL_SDPA", true));
     ENABLED.get()
 }
 
@@ -1288,15 +1334,32 @@ impl TextDecoder {
     }
 
     /// Logits in F32 whatever the model dtype, as OpenAI Whisper's
-    /// `.float()`: the matmul accumulates in F32 on every backend, and the
-    /// sampler, the suppression masks and the log-probabilities read F32.
+    /// `.float()`: the product runs in the model dtype and is cast after it,
+    /// and the sampler, the suppression masks and the log-probabilities read
+    /// F32.
     pub fn final_linear(&self, x: &Tensor) -> Result<Tensor> {
-        let b_size = x.dim(0)?;
-        let w = self.token_embedding.embeddings().broadcast_left(b_size)?;
-        let logits = {
-            let _enter = self.span_final.enter();
-            x.matmul(&w.t()?)?
-        };
+        let _enter = self.span_final.enter();
+        let embeddings = self.token_embedding.embeddings();
+        if x.device().is_cpu() {
+            // A decoder step is a few rows: threaded dot products over the
+            // table where it is stored.
+            if let Some(logits) = few_rows_product(embeddings, x)? {
+                return Ok(logits);
+            }
+            if x.rank() == 3 {
+                // `x · Eᵀ` asks the CPU matmul for a contiguous `Eᵀ`, which
+                // copies the whole 51,866 x 1,280 table on every call.
+                // `E · xᵀ` reads the table as stored and transposes only the
+                // small sides.
+                let (batch, tokens, width) = x.dims3()?;
+                let rows = x.reshape((batch * tokens, width))?;
+                let logits = embeddings.matmul(&rows.t()?.contiguous()?)?;
+                let logits = logits.t()?.contiguous()?.reshape((batch, tokens, ()))?;
+                return Ok(logits.to_dtype(DType::F32)?);
+            }
+        }
+        let w = embeddings.broadcast_left(x.dim(0)?)?;
+        let logits = x.matmul(&w.t()?)?;
         Ok(logits.to_dtype(DType::F32)?)
     }
 }
@@ -1534,14 +1597,14 @@ mod tests {
     }
 
     #[test]
-    fn whisper_metal_sdpa_is_opt_in() {
+    fn whisper_metal_sdpa_is_on_unless_switched_off() {
         let _guard = crate::env_test_lock().lock().expect("env lock");
         for (value, expected) in [
             ("1", true),
             ("true", true),
             ("YES", true),
             (" on ", true),
-            ("", false),
+            ("", true),
             ("0", false),
             ("off", false),
         ] {
@@ -1549,7 +1612,7 @@ mod tests {
             assert_eq!(whisper_metal_sdpa_enabled(), expected, "{value:?}");
         }
         std::env::remove_var("IZWI_WHISPER_METAL_SDPA");
-        assert!(!whisper_metal_sdpa_enabled());
+        assert!(whisper_metal_sdpa_enabled());
     }
 
     /// The tiny model at `dtype` on `device`, and its probe on the shared
@@ -1959,5 +2022,129 @@ mod tests {
             [[1., 2.], [3., 4.], [0., 0.]]
         );
         assert_eq!(pad_rows(&rows, 2).unwrap().dims(), [2, 2]);
+    }
+
+    /// Where a 30 s encoder window spends its time on Metal: each op of one
+    /// Large v3 Turbo encoder layer at its real shape, synchronized, in the
+    /// model dtype. Run it by hand when tuning the encoder:
+    /// `cargo test -p izwi-core --lib --features metal -- --ignored --nocapture metal_encoder_layer_op_timings`
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "a timing probe, not an assertion"]
+    fn metal_encoder_layer_op_timings() {
+        use super::{
+            AttentionProjections, Linear, MultiHeadAttention, DENSE_ATTENTION_QUERY_BLOCK,
+        };
+        use candle_nn::Module;
+        use std::time::Instant;
+        let Some((device, _lease)) =
+            crate::backends::metal_test_device_or_skip("metal_encoder_layer_op_timings")
+        else {
+            return;
+        };
+        let dtype = DType::F16;
+        let (frames, width, heads) = (1500usize, 1280usize, 20usize);
+        let head_dim = width / heads;
+        let rand = |shape: &[usize]| {
+            Tensor::randn(0f32, 0.2, shape, &device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let lin =
+            |inp: usize, out: usize| Linear::from_weights(rand(&[out, inp]), Some(rand(&[out])));
+        let x = rand(&[1, frames, width]);
+        let wide = rand(&[1, frames, width * 4]);
+        let fc1 = lin(width, width * 4);
+        let fc2 = lin(width * 4, width);
+        let qkv = lin(width, width * 3);
+        let out = lin(width, width);
+        let ln = candle_nn::LayerNorm::new(rand(&[width]), rand(&[width]), 1e-5);
+        let q = rand(&[1, heads, frames, head_dim]);
+        let k = rand(&[1, heads, frames, head_dim]);
+        let v = rand(&[1, heads, frames, head_dim]);
+        let kt = k.transpose(2, 3).unwrap().contiguous().unwrap();
+        let q_block = q
+            .narrow(2, 0, DENSE_ATTENTION_QUERY_BLOCK)
+            .unwrap()
+            .contiguous()
+            .unwrap();
+        let scores = q_block.matmul(&kt).unwrap();
+        let scores_f32 = scores.to_dtype(DType::F32).unwrap();
+        let weights = candle_nn::ops::softmax_last_dim(&scores_f32)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        let attention = MultiHeadAttention {
+            projections: AttentionProjections::SelfQkv(qkv.clone()),
+            out: out.clone(),
+            n_head: heads,
+            span: tracing::span!(tracing::Level::TRACE, "probe"),
+            softmax_span: tracing::span!(tracing::Level::TRACE, "probe"),
+            matmul_span: tracing::span!(tracing::Level::TRACE, "probe"),
+        };
+        device.synchronize().unwrap();
+
+        let mut total = 0.0f64;
+        let mut time = |name: &str, per_layer: f64, op: &dyn Fn() -> Tensor| {
+            for _ in 0..2 {
+                drop(op());
+            }
+            device.synchronize().unwrap();
+            let runs = 8;
+            let started = Instant::now();
+            for _ in 0..runs {
+                drop(op());
+            }
+            device.synchronize().unwrap();
+            let ms = started.elapsed().as_secs_f64() * 1e3 / runs as f64;
+            total += ms * per_layer;
+            println!(
+                "{name:<46} {ms:8.3} ms  x{per_layer:<3} = {:8.2} ms per layer",
+                ms * per_layer
+            );
+        };
+        time("layer norm [1500,1280]", 2.0, &|| ln.forward(&x).unwrap());
+        time("qkv linear 1280 -> 3840", 1.0, &|| qkv.forward(&x).unwrap());
+        time("q * scale (and k)", 2.0, &|| (&q * 0.35).unwrap());
+        time("scores block: q[256] . k^T", 6.0, &|| {
+            q_block.matmul(&kt).unwrap()
+        });
+        time("scores block to F32", 6.0, &|| {
+            scores.to_dtype(DType::F32).unwrap()
+        });
+        time("softmax block (F32)", 6.0, &|| {
+            candle_nn::ops::softmax_last_dim(&scores_f32).unwrap()
+        });
+        time("weights block to F16", 6.0, &|| {
+            candle_nn::ops::softmax_last_dim(&scores_f32)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        });
+        time("weights . v block (+ transpose, flatten)", 6.0, &|| {
+            weights
+                .matmul(&v)
+                .unwrap()
+                .transpose(1, 2)
+                .unwrap()
+                .flatten_from(2)
+                .unwrap()
+                .contiguous()
+                .unwrap()
+        });
+        time(
+            "whole dense attention (as the encoder runs it)",
+            1.0,
+            &|| attention.dense_attention(&q, &k, &v).unwrap(),
+        );
+        time("attention out linear 1280 -> 1280", 1.0, &|| {
+            out.forward(&x).unwrap()
+        });
+        time("residual add", 2.0, &|| (&x + &x).unwrap());
+        time("mlp fc1 1280 -> 5120", 1.0, &|| fc1.forward(&x).unwrap());
+        time("exact GELU [1500,5120]", 1.0, &|| gelu(&wide).unwrap());
+        time("mlp fc2 5120 -> 1280", 1.0, &|| fc2.forward(&wide).unwrap());
+        println!("sum of the listed ops (attention parts counted twice): {total:.1} ms per layer");
     }
 }
