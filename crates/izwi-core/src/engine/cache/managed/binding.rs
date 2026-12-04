@@ -709,16 +709,16 @@ impl ManagedKvCacheManager {
                 group.arena,
                 KvCacheCoordinator::new(group.arena, group.capacity_pages as usize),
             );
-            let prefix_index = CoordinatedPrefixIndex::with_telemetry(
-                prefix_index_pages(
-                    self.max_prefix_cache_pages,
-                    self.automatic_prefix_cache_pages,
-                    backend,
-                    materialize_cuda_paged_at_load,
-                    group.capacity_pages,
-                ),
-                self.telemetry.clone(),
+            let prefix_pages = prefix_index_pages(
+                self.max_prefix_cache_pages,
+                self.automatic_prefix_cache_pages,
+                backend,
+                materialize_cuda_paged_at_load,
+                group.capacity_pages,
+                windowed.is_some(),
             );
+            let prefix_index =
+                CoordinatedPrefixIndex::with_telemetry(prefix_pages, self.telemetry.clone());
             // A sliding window's pages are attached one window at a time,
             // each page found on its own.
             let prefix_index = if shared_window_for_domain(contract, group.domain)?.is_some() {

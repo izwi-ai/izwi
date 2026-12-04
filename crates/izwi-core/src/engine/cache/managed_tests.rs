@@ -271,18 +271,39 @@ fn automatic_prefix_budget_takes_a_quarter_of_a_cuda_arena_allocated_at_load() {
     use BackendKind::{Cpu, Cuda, Metal};
 
     // Qwen3.8 on an H100: 9,769 pages keep 2,442 (156,288 tokens).
-    assert_eq!(prefix_index_pages(DEFAULT, true, Cuda, true, 9_769), 2_442);
-    assert_eq!(prefix_index_pages(DEFAULT, true, Cuda, true, 400), DEFAULT);
-    assert_eq!(prefix_index_pages(DEFAULT, true, Cuda, true, 100), 100);
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, true, 9_769, false),
+        2_442
+    );
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, true, 400, false),
+        DEFAULT
+    );
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, true, 100, false),
+        100
+    );
+    // A windowed-context pool keeps its whole arena: SOV-Omni's 512-page
+    // full arena is one 32,768-token context.
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, true, 512, true),
+        512
+    );
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, false, 512, true),
+        DEFAULT
+    );
+    assert_eq!(prefix_index_pages(64, false, Cuda, true, 512, true), 64);
+    assert_eq!(prefix_index_pages(0, true, Cuda, true, 512, true), 0);
     // A CUDA arena that grows on demand, and CPU and Metal arenas.
     assert_eq!(
-        prefix_index_pages(DEFAULT, true, Cuda, false, 9_769),
+        prefix_index_pages(DEFAULT, true, Cuda, false, 9_769, false),
         DEFAULT
     );
     for backend in [Cpu, Metal] {
         for materialized in [false, true] {
             assert_eq!(
-                prefix_index_pages(DEFAULT, true, backend, materialized, 9_769),
+                prefix_index_pages(DEFAULT, true, backend, materialized, 9_769, false),
                 DEFAULT,
                 "{backend:?}"
             );
@@ -291,17 +312,17 @@ fn automatic_prefix_budget_takes_a_quarter_of_a_cuda_arena_allocated_at_load() {
     for backend in [Cpu, Metal, Cuda] {
         for pages in [0, 64, 4_096] {
             assert_eq!(
-                prefix_index_pages(pages, false, backend, true, 9_769),
+                prefix_index_pages(pages, false, backend, true, 9_769, false),
                 pages,
                 "{backend:?}"
             );
         }
         assert_eq!(
-            prefix_index_pages(4_096, false, backend, true, 1_000),
+            prefix_index_pages(4_096, false, backend, true, 1_000, false),
             1_000
         );
         // Disabled reuse stays disabled.
-        assert_eq!(prefix_index_pages(0, true, backend, true, 9_769), 0);
+        assert_eq!(prefix_index_pages(0, true, backend, true, 9_769, false), 0);
     }
 
     // CPU binding keeps the resolved budget when it is automatic.

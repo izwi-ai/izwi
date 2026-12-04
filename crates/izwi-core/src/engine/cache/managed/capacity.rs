@@ -212,16 +212,24 @@ pub(super) const AUTOMATIC_PREFIX_ARENA_SHARE: usize = 4;
 /// the larger budget only keeps more chat history reusable: a quarter of
 /// Qwen3.8's ~9,700-page arena on an H100 is ~2,400 pages, over 150k
 /// tokens. A budget never exceeds its arena.
+///
+/// A windowed-context pool (`one_context`) backs a single context, so a
+/// quarter of it cannot keep one long conversation: publishing a chain past
+/// the budget evicts the chain's own first page and with it the chain. Its
+/// automatic budget is the whole arena.
 pub(super) fn prefix_index_pages(
     budget: usize,
     automatic: bool,
     backend: BackendKind,
     materialized_at_load: bool,
     arena_pages: u32,
+    one_context: bool,
 ) -> usize {
     let arena_pages = usize::try_from(arena_pages).unwrap_or(usize::MAX);
     let scales = automatic && backend == BackendKind::Cuda && materialized_at_load;
-    let budget = if budget > 0 && scales {
+    let budget = if budget > 0 && scales && one_context {
+        arena_pages
+    } else if budget > 0 && scales {
         budget.max(arena_pages / AUTOMATIC_PREFIX_ARENA_SHARE)
     } else {
         budget
