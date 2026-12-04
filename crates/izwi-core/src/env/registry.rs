@@ -3142,6 +3142,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Host megabytes of audio embeddings SOV-Omni-1-Mini keeps, keyed by a hash of each clip's samples, so a clip a conversation sends again with its next turn is not encoded again. 0 keeps none.",
     ),
     CoreEnvVar::new(
+        "IZWI_SOV_OMNI_AUDIO_DIR",
+        Path,
+        "unset (test fails)",
+        TestHarness,
+        "Directory of the WAV clips generate_sov_omni_reference.py ran, for the ignored SOV-Omni-1-Mini parity test.",
+    ),
+    CoreEnvVar::new(
         "IZWI_SOV_OMNI_DECODE_GRAPHS",
         Flag,
         "true",
@@ -3177,11 +3184,25 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Kill switch for SOV-Omni-1-Mini's fused query/key norm and rotation kernel. It serves only after it agrees with the composed chain on a probe at load; any false value keeps the composed chain. `fused_qk` in the diagnostics reports the check.",
     ),
     CoreEnvVar::new(
+        "IZWI_SOV_OMNI_MODEL_DIR",
+        Path,
+        "unset (test fails)",
+        TestHarness,
+        "Checkpoint directory of salesforce-sovereign-intelligence/SOV-Omni-1-Mini for the ignored real-checkpoint parity test (CUDA only).",
+    ),
+    CoreEnvVar::new(
         "IZWI_SOV_OMNI_PROFILE",
         Flag,
         "false",
         Startup,
         "Logs where a SOV-Omni-1-Mini decoder pass spends its time, by stage. For profiling; it synchronizes the device after each stage, so it slows serving.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_SOV_OMNI_REFERENCE",
+        Path,
+        "tests/fixtures/sov_omni/reference.json",
+        TestHarness,
+        "The reference JSON generate_sov_omni_reference.py wrote, for the SOV-Omni-1-Mini parity test.",
     ),
     CoreEnvVar::new(
         "IZWI_SOV_TRANSCRIBE_AUDIO_DIR",
