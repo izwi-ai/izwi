@@ -1,0 +1,984 @@
+[
+ {
+  "name": "one_user_turn",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello there"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>user\nHello there<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "user_turn_is_trimmed",
+  "messages": [
+   {
+    "role": "user",
+    "content": "  Hello there \n"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>user\nHello there<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "thinking_on",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Why is the sky blue?"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": true,
+  "rendered": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nWhy is the sky blue?<turn|>\n<|turn>model\n"
+ },
+ {
+  "name": "system_and_user",
+  "messages": [
+   {
+    "role": "system",
+    "content": " Be brief. "
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "system_thinking_on",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": true,
+  "rendered": "<bos><|turn>system\n<|think|>\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n"
+ },
+ {
+  "name": "multi_turn",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello!"
+   },
+   {
+    "role": "user",
+    "content": "Name a planet"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nName a planet<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "past_reasoning_is_dropped",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nGreet back.\n</think>\n\nHello!"
+   },
+   {
+    "role": "user",
+    "content": "Name a planet"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": true,
+  "rendered": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nName a planet<turn|>\n<|turn>model\n"
+ },
+ {
+  "name": "one_clip",
+  "messages": [
+   {
+    "role": "user",
+    "content": "<|audio|>"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>user\n<|audio|><turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "text_then_clip",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Transcribe this: <|audio|>"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>user\nTranscribe this:<|audio|><turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "clip_then_text",
+  "messages": [
+   {
+    "role": "user",
+    "content": "<|audio|>\nWhat language is this?"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>user\n<|audio|>What language is this?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "clips_between_text",
+  "messages": [
+   {
+    "role": "user",
+    "content": "First <|audio|> then <|audio|><|audio|> which is louder?"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>user\nFirst<|audio|>then<|audio|><|audio|>which is louder?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "clips_across_turns",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You hear audio."
+   },
+   {
+    "role": "user",
+    "content": "<|audio|>"
+   },
+   {
+    "role": "assistant",
+    "content": "A dog barking."
+   },
+   {
+    "role": "user",
+    "content": "And this? <|audio|>"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\nYou hear audio.<turn|>\n<|turn>user\n<|audio|><turn|>\n<|turn>model\nA dog barking.<turn|>\n<|turn>user\nAnd this?<|audio|><turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "tools_no_system",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Harare?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Harare?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "tools_and_system",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Use tools."
+   },
+   {
+    "role": "user",
+    "content": "Weather?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "description": "Check the service."
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\nUse tools.<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:ping{description:<|\"|>Check the service.<|\"|>}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "tools_thinking_on",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Use tools."
+   },
+   {
+    "role": "user",
+    "content": "Weather?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "rendered": "<bos><|turn>system\n<|think|>\nUse tools.<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n"
+ },
+ {
+  "name": "nested_tool_schema",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Find rain"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "search",
+     "description": "Search the notes.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "Limit": {
+        "type": "integer",
+        "description": "How many results."
+       },
+       "tags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        },
+        "description": "Tags."
+       },
+       "filters": {
+        "type": "object",
+        "properties": {
+         "after": {
+          "type": "string",
+          "nullable": true
+         },
+         "scores": {
+          "type": "array",
+          "items": {
+           "type": "number"
+          }
+         }
+        },
+        "required": [
+         "after"
+        ]
+       },
+       "people": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "name": {
+           "type": "string"
+          },
+          "age": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "name"
+         ]
+        }
+       },
+       "options": {
+        "type": "object",
+        "description": "Free-form.",
+        "additionalProperties": true
+       },
+       "exact": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "query",
+       "Limit"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now",
+     "description": "The time.",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:search{description:<|\"|>Search the notes.<|\"|>,parameters:{properties:{exact:{type:<|\"|>BOOLEAN<|\"|>},filters:{properties:{after:{nullable:true,type:<|\"|>STRING<|\"|>},scores:{items:{type:<|\"|>NUMBER<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>after<|\"|>],type:<|\"|>OBJECT<|\"|>},Limit:{description:<|\"|>How many results.<|\"|>,type:<|\"|>INTEGER<|\"|>},options:{description:<|\"|>Free-form.<|\"|>,properties:{additionalProperties:{type:<|\"|><|\"|>}},type:<|\"|>OBJECT<|\"|>},people:{items:{properties:{age:{type:<|\"|>INTEGER<|\"|>},name:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>name<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},query:{type:<|\"|>STRING<|\"|>},tags:{description:<|\"|>Tags.<|\"|>,items:{enum:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>query<|\"|>,<|\"|>Limit<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:now{description:<|\"|>The time.<|\"|>,parameters:{type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nFind rain<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "tool_call_awaiting_result",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Harare?"
+   },
+   {
+    "role": "assistant",
+    "content": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Harare\", \"unit\": \"c\"}}\n</tool_call>"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Harare?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Harare<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|><|tool_response>"
+ },
+ {
+  "name": "tool_call_and_result",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Harare?"
+   },
+   {
+    "role": "assistant",
+    "content": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Harare\", \"unit\": \"c\"}}\n</tool_call>"
+   },
+   {
+    "role": "tool",
+    "content": "{\"temp\": 24, \"sky\": \"clear\"}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Harare?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Harare<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 24, \"sky\": \"clear\"}<|\"|>}<tool_response|>"
+ },
+ {
+  "name": "tool_result_thinking_on",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Harare?"
+   },
+   {
+    "role": "assistant",
+    "content": "<think>\nI need the weather.\n</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Harare\", \"unit\": \"c\"}}\n</tool_call>"
+   },
+   {
+    "role": "tool",
+    "content": "24 C and clear"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": true,
+  "rendered": "<bos><|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Harare?<turn|>\n<|turn>model\n<|channel>thought\nI need the weather.\n<channel|><|tool_call>call:get_weather{city:<|\"|>Harare<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>24 C and clear<|\"|>}<tool_response|><|channel>thought\n"
+ },
+ {
+  "name": "tool_loop_finished",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Harare?"
+   },
+   {
+    "role": "assistant",
+    "content": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Harare\", \"unit\": \"c\"}}\n</tool_call>"
+   },
+   {
+    "role": "tool",
+    "content": "24 C and clear"
+   },
+   {
+    "role": "assistant",
+    "content": "It is 24 C and clear."
+   },
+   {
+    "role": "user",
+    "content": "Thanks. And Bulawayo?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Harare?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Harare<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>24 C and clear<|\"|>}<tool_response|>It is 24 C and clear.<turn|>\n<|turn>user\nThanks. And Bulawayo?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "text_before_call",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather?"
+   },
+   {
+    "role": "assistant",
+    "content": "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Harare\", \"unit\": \"c\"}}\n</tool_call>"
+   },
+   {
+    "role": "tool",
+    "content": "24 C"
+   },
+   {
+    "role": "user",
+    "content": "ok"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Harare<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>24 C<|\"|>}<tool_response|>Let me check.<turn|>\n<|turn>user\nok<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "two_calls_two_results",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather and notes?"
+   },
+   {
+    "role": "assistant",
+    "content": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Harare\", \"unit\": \"c\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"search\", \"arguments\": {\"query\": \"rain\", \"Limit\": 3, \"exact\": true, \"tags\": [\"a\", \"b\"], \"filters\": {\"after\": null, \"scores\": [0.5, 2, 1.0, 1e-07, 12345678901234567890.0]}, \"options\": {}}}\n</tool_call>"
+   },
+   {
+    "role": "tool",
+    "content": "24 C"
+   },
+   {
+    "role": "tool",
+    "content": "no notes"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "search",
+     "description": "Search the notes.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "Limit": {
+        "type": "integer",
+        "description": "How many results."
+       },
+       "tags": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "a",
+          "b"
+         ]
+        },
+        "description": "Tags."
+       },
+       "filters": {
+        "type": "object",
+        "properties": {
+         "after": {
+          "type": "string",
+          "nullable": true
+         },
+         "scores": {
+          "type": "array",
+          "items": {
+           "type": "number"
+          }
+         }
+        },
+        "required": [
+         "after"
+        ]
+       },
+       "people": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "name": {
+           "type": "string"
+          },
+          "age": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "name"
+         ]
+        }
+       },
+       "options": {
+        "type": "object",
+        "description": "Free-form.",
+        "additionalProperties": true
+       },
+       "exact": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "query",
+       "Limit"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:search{description:<|\"|>Search the notes.<|\"|>,parameters:{properties:{exact:{type:<|\"|>BOOLEAN<|\"|>},filters:{properties:{after:{nullable:true,type:<|\"|>STRING<|\"|>},scores:{items:{type:<|\"|>NUMBER<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>after<|\"|>],type:<|\"|>OBJECT<|\"|>},Limit:{description:<|\"|>How many results.<|\"|>,type:<|\"|>INTEGER<|\"|>},options:{description:<|\"|>Free-form.<|\"|>,properties:{additionalProperties:{type:<|\"|><|\"|>}},type:<|\"|>OBJECT<|\"|>},people:{items:{properties:{age:{type:<|\"|>INTEGER<|\"|>},name:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>name<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},query:{type:<|\"|>STRING<|\"|>},tags:{description:<|\"|>Tags.<|\"|>,items:{enum:[<|\"|>a<|\"|>,<|\"|>b<|\"|>],type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>query<|\"|>,<|\"|>Limit<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather and notes?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Harare<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|><|tool_call>call:search{exact:true,filters:{after:null,scores:[0.5,2,1.0,1e-07,1.2345678901234567e+19]},Limit:3,options:{},query:<|\"|>rain<|\"|>,tags:[<|\"|>a<|\"|>,<|\"|>b<|\"|>]}<tool_call|><|tool_response>response:get_weather{value:<|\"|>24 C<|\"|>}<tool_response|><|tool_response>response:search{value:<|\"|>no notes<|\"|>}<tool_response|>"
+ },
+ {
+  "name": "two_tool_rounds",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in two cities?"
+   },
+   {
+    "role": "assistant",
+    "content": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Harare\", \"unit\": \"c\"}}\n</tool_call>"
+   },
+   {
+    "role": "tool",
+    "content": "24 C"
+   },
+   {
+    "role": "assistant",
+    "content": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Bulawayo\", \"unit\": \"c\"}}\n</tool_call>"
+   },
+   {
+    "role": "tool",
+    "content": "27 C"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in two cities?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Harare<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>24 C<|\"|>}<tool_response|><|tool_call>call:get_weather{city:<|\"|>Bulawayo<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>27 C<|\"|>}<tool_response|>"
+ },
+ {
+  "name": "tool_result_then_user",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather?"
+   },
+   {
+    "role": "assistant",
+    "content": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Harare\", \"unit\": \"c\"}}\n</tool_call>"
+   },
+   {
+    "role": "tool",
+    "content": "24 C"
+   },
+   {
+    "role": "user",
+    "content": "Never mind."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "The city's name."
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ]
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>The city's name.<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>c<|\"|>,<|\"|>f<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Harare<|\"|>,unit:<|\"|>c<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>24 C<|\"|>}<tool_response|><turn|>\n<|turn>user\nNever mind.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "call_with_no_arguments",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Ping"
+   },
+   {
+    "role": "assistant",
+    "content": "<tool_call>\n{\"name\": \"ping\", \"arguments\": {}}\n</tool_call>"
+   },
+   {
+    "role": "tool",
+    "content": "pong"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "description": "Check the service."
+    }
+   }
+  ],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>system\n<|tool>declaration:ping{description:<|\"|>Check the service.<|\"|>}<tool|><turn|>\n<|turn>user\nPing<turn|>\n<|turn>model\n<|tool_call>call:ping{}<tool_call|><|tool_response>response:ping{value:<|\"|>pong<|\"|>}<tool_response|>"
+ },
+ {
+  "name": "assistant_last",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello!"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "two_assistant_messages",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello!"
+   },
+   {
+    "role": "assistant",
+    "content": "Again."
+   },
+   {
+    "role": "user",
+    "content": "ok"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>user\nHi<turn|>\n<|turn>model\nHello!Again.<turn|>\n<|turn>user\nok<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ },
+ {
+  "name": "system_only_later",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Go on"
+   }
+  ],
+  "tools": [],
+  "enable_thinking": false,
+  "rendered": "<bos><|turn>user\nHi<turn|>\n<|turn>system\nBe brief.<turn|>\n<|turn>user\nGo on<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+ }
+]

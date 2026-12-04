@@ -190,25 +190,42 @@ impl SovOmniModel {
         self.tower.resident_bytes() + self.decoder.resident_bytes()
     }
 
+    /// Whether a prompt id is an audio slot. A prompt names each slot by an
+    /// id past the vocabulary derived from its clip (`chat::slot_ids`), so
+    /// two prompts share a token prefix only where they share the audio.
+    pub fn is_audio_slot(&self, id: u32) -> bool {
+        id as usize >= self.config.decoder.vocab
+    }
+
     /// Audio slots among `ids`.
     pub fn audio_slots(&self, ids: &[u32]) -> usize {
-        let slot = self.config.audio_token_id;
-        ids.iter().filter(|id| **id == slot).count()
+        ids.iter().filter(|id| self.is_audio_slot(**id)).count()
     }
 
     /// The decoder inputs of `ids`, `[ids, hidden]` in the compute dtype:
     /// scaled text embeddings, with each audio slot of the prompt part
-    /// taking the next row of `audio.features` (unscaled).
+    /// taking the next row of `audio.features` (unscaled). An id past the
+    /// vocabulary anywhere else is an error.
     pub fn embed_span(&self, ids: &[u32], audio: Option<SpanAudio<'_>>) -> Result<Tensor> {
-        let text = self.decoder.embed_text(ids)?.to_dtype(self.dtype)?;
-        let slot = self.config.audio_token_id;
-        let Some(audio) = audio else {
-            return Ok(text);
+        let prompt = audio
+            .as_ref()
+            .map_or(0, |audio| audio.prompt.min(ids.len()));
+        let slot = |index: usize| index < prompt && self.is_audio_slot(ids[index]);
+        let Some(audio) = audio.filter(|_| (0..prompt).any(slot)) else {
+            return Ok(self.decoder.embed_text(ids)?.to_dtype(self.dtype)?);
         };
-        let prompt = audio.prompt.min(ids.len());
-        if !ids[..prompt].contains(&slot) {
-            return Ok(text);
-        }
+        // A slot's own id has no embedding row; the audio token's stands in
+        // until the clip's embedding replaces it.
+        let text_ids = (0..ids.len())
+            .map(|index| {
+                if slot(index) {
+                    self.config.audio_token_id
+                } else {
+                    ids[index]
+                }
+            })
+            .collect::<Vec<_>>();
+        let text = self.decoder.embed_text(&text_ids)?.to_dtype(self.dtype)?;
         let needed = self.audio_slots(&ids[..prompt]);
         let (available, hidden) = audio.features.dims2()?;
         if audio.used + needed > available || hidden != self.config.decoder.hidden {
@@ -228,9 +245,9 @@ impl SovOmniModel {
         let mut taken = 0usize;
         let mut start = 0usize;
         while start < ids.len() {
-            let is_slot = start < prompt && ids[start] == slot;
+            let is_slot = slot(start);
             let mut end = start + 1;
-            while end < ids.len() && (end < prompt && ids[end] == slot) == is_slot {
+            while end < ids.len() && slot(end) == is_slot {
                 end += 1;
             }
             if is_slot {

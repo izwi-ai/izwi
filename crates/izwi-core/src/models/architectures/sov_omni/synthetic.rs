@@ -1,6 +1,6 @@
 //! A tiny checkpoint in the published layout, for tests: every real tensor
 //! name (all BF16), two shards behind an index, configs that pass the same
-//! validation, and a word-level tokenizer with the chat, tool and audio
+//! validation, and a byte-level tokenizer with the chat, tool and audio
 //! control tokens.
 //!
 //! Geometry: an 8-bin, 24-frame window (12 encoder positions, padded to 16
@@ -23,17 +23,20 @@ use super::config::SovOmniConfig;
 use crate::kernels::numeric_check::xorshift_values;
 
 pub const HIDDEN: usize = 32;
-pub const VOCAB: usize = 128;
-pub const EOS: u32 = 1;
-pub const BOS: u32 = 2;
-pub const TURN_START: u32 = 5;
-pub const TURN_END: u32 = 6;
-pub const AUDIO_TOKEN: u32 = 10;
-pub const TOOL_RESPONSE: u32 = 12;
+/// Byte ids, then the control tokens.
+pub const BYTES: u32 = 128;
+pub const VOCAB: usize = 160;
+pub const PAD: u32 = BYTES;
+pub const EOS: u32 = BYTES + 1;
+pub const BOS: u32 = BYTES + 2;
+pub const TURN_START: u32 = BYTES + 5;
+pub const TURN_END: u32 = BYTES + 6;
+pub const AUDIO_TOKEN: u32 = BYTES + 10;
+pub const TOOL_RESPONSE: u32 = BYTES + 12;
 pub const SHARDS: usize = 2;
 pub const WINDOW_SAMPLES: usize = 3_840;
 pub const TOKENS_PER_WINDOW: usize = 2;
-/// The first plain word id.
+/// The first printable byte id; tests draw plain tokens from here up.
 pub const FIRST_WORD: u32 = 32;
 /// Encoder positions of the tiny window.
 pub const POSITIONS: usize = 12;
@@ -47,7 +50,7 @@ pub fn config_json() -> serde_json::Value {
         "stack_factor": 8,
         "hidden_size": 24,
         "audio_token_index": AUDIO_TOKEN,
-        "pad_token_id": 0,
+        "pad_token_id": PAD,
         "audio_config": {
             "model_type": "whisper",
             "activation_function": "gelu",
@@ -126,7 +129,7 @@ pub fn processor_json() -> serde_json::Value {
 pub fn generation_json() -> serde_json::Value {
     json!({
         "eos_token_id": [EOS, TURN_END, TOOL_RESPONSE],
-        "pad_token_id": 0,
+        "pad_token_id": PAD,
         "do_sample": true,
         "temperature": 1.0,
         "top_k": 64,
@@ -134,63 +137,61 @@ pub fn generation_json() -> serde_json::Value {
     })
 }
 
-/// Control tokens at fixed ids, in the published tokenizer's spelling.
-pub const SPECIALS: [(u32, &str); 20] = [
-    (0, "<pad>"),
-    (EOS, "<eos>"),
-    (BOS, "<bos>"),
-    (3, "<unk>"),
-    (4, "<mask>"),
-    (TURN_START, "<|turn>"),
-    (TURN_END, "<turn|>"),
-    (7, "<|channel>"),
-    (8, "<channel|>"),
-    (9, "<|audio>"),
-    (AUDIO_TOKEN, "<|audio|>"),
-    (11, "<audio|>"),
-    (TOOL_RESPONSE, "<|tool_response>"),
-    (13, "<tool_response|>"),
-    (14, "<|tool>"),
-    (15, "<tool|>"),
-    (16, "<|tool_call>"),
-    (17, "<tool_call|>"),
-    (18, "<|\"|>"),
-    (19, "<|think|>"),
+/// Control tokens in id order from [`BYTES`], in the published tokenizer's
+/// spelling.
+pub const SPECIALS: [&str; 20] = [
+    "<pad>",
+    "<eos>",
+    "<bos>",
+    "<unk>",
+    "<mask>",
+    "<|turn>",
+    "<turn|>",
+    "<|channel>",
+    "<channel|>",
+    "<|audio>",
+    "<|audio|>",
+    "<audio|>",
+    "<|tool_response>",
+    "<tool_response|>",
+    "<|tool>",
+    "<tool|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|\"|>",
+    "<|think|>",
 ];
 
-/// Plain words the template and the tests use.
-pub const WORDS: [(u32, &str); 12] = [
-    (20, "user"),
-    (21, "model"),
-    (22, "system"),
-    (23, "thought"),
-    (24, "call"),
-    (25, ":"),
-    (26, "{"),
-    (27, "}"),
-    (28, ","),
-    (29, "response"),
-    (30, "city"),
-    (31, "weather"),
-];
+/// The byte-level BPE alphabet (GPT-2's `bytes_to_unicode`).
+fn byte_level_char(byte: u8) -> char {
+    let printable = |b: u8| (b'!'..=b'~').contains(&b) || (0xA1..=0xAC).contains(&b) || b >= 0xAE;
+    if printable(byte) {
+        char::from_u32(byte as u32).unwrap()
+    } else {
+        let shifted = (0u32..256)
+            .filter(|b| !printable(*b as u8))
+            .position(|b| b == byte as u32)
+            .unwrap() as u32;
+        char::from_u32(256 + shifted).unwrap()
+    }
+}
 
-/// The word-level tokenizer: control tokens at fixed ids, words after.
-/// Newlines are whitespace here (the published BPE keeps them as tokens).
+/// A byte-level tokenizer: ids `0..BYTES` are ASCII bytes, then the control
+/// tokens. Text round-trips exactly, so replies and tool calls decode as
+/// the published tokenizer would decode them.
 pub fn tokenizer_json() -> serde_json::Value {
     let mut vocab = serde_json::Map::new();
+    for byte in 0..BYTES {
+        vocab.insert(byte_level_char(byte as u8).to_string(), json!(byte));
+    }
     let mut added = Vec::new();
-    for (id, content) in SPECIALS {
+    for (index, content) in SPECIALS.iter().enumerate() {
+        let id = BYTES + index as u32;
         vocab.insert(content.to_string(), json!(id));
         added.push(
             json!({"id": id, "content": content, "single_word": false, "lstrip": false,
             "rstrip": false, "normalized": false, "special": true}),
         );
-    }
-    for (id, word) in WORDS {
-        vocab.insert(word.to_string(), json!(id));
-    }
-    for id in FIRST_WORD..VOCAB as u32 {
-        vocab.insert(format!("w{id}"), json!(id));
     }
     json!({
         "version": "1.0",
@@ -198,10 +199,12 @@ pub fn tokenizer_json() -> serde_json::Value {
         "padding": null,
         "added_tokens": added,
         "normalizer": null,
-        "pre_tokenizer": {"type": "Whitespace"},
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
         "post_processor": null,
-        "decoder": null,
-        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+                  "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false,
+                  "ignore_merges": false, "vocab": vocab, "merges": []}
     })
 }
 

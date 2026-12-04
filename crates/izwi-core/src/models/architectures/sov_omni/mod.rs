@@ -30,6 +30,8 @@ pub mod graphs;
 pub mod model;
 pub mod precision;
 pub mod projector;
+pub mod prompt;
+pub mod reply;
 pub mod residency;
 
 #[cfg(test)]

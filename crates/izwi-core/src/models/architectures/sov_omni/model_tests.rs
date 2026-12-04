@@ -12,7 +12,7 @@ use super::decoder::state::{domain_layers, OmniCaches};
 use super::decoder::SpanRow;
 use super::model::{SovOmniModel, SpanAudio};
 use super::synthetic::{
-    temp_checkpoint, test_audio, AUDIO_TOKEN, FIRST_WORD, HIDDEN, TOKENS_PER_WINDOW, WINDOW_SAMPLES,
+    temp_checkpoint, test_audio, FIRST_WORD, HIDDEN, TOKENS_PER_WINDOW, VOCAB, WINDOW_SAMPLES,
 };
 use crate::backends::kv::{CpuKvArena, KvArena, KvArenaConfig, KvLayerConfig};
 use crate::backends::BackendKind;
@@ -379,12 +379,14 @@ fn audio_slots_take_the_clip_embeddings_in_order() {
         .unwrap();
     let features = model.tower().embed(&[&clip]).unwrap().remove(0);
     assert_eq!(features.dim(0).unwrap(), 3);
+    // Slots are ids past the vocabulary, whatever their value.
+    let slot = VOCAB as u32;
     let ids = [
         FIRST_WORD,
-        AUDIO_TOKEN,
-        AUDIO_TOKEN,
+        slot + 7,
+        slot + 900_000,
         FIRST_WORD + 1,
-        AUDIO_TOKEN,
+        slot,
         FIRST_WORD + 2,
     ];
     let audio = |used, prompt| {
@@ -395,19 +397,22 @@ fn audio_slots_take_the_clip_embeddings_in_order() {
         })
     };
     let embeds = model.embed_span(&ids, audio(0, ids.len())).unwrap();
-    let text = model.embed_span(&ids, None).unwrap();
+    let plain = [FIRST_WORD, FIRST_WORD + 1, FIRST_WORD + 2];
+    let text = model.embed_span(&plain, None).unwrap();
     let rows = |tensor: &Tensor, row: usize| values(&tensor.get(row).unwrap());
     assert_eq!(rows(&embeds, 0), rows(&text, 0));
     assert_eq!(rows(&embeds, 1), rows(&features, 0));
     assert_eq!(rows(&embeds, 2), rows(&features, 1));
-    assert_eq!(rows(&embeds, 3), rows(&text, 3));
+    assert_eq!(rows(&embeds, 3), rows(&text, 1));
     assert_eq!(rows(&embeds, 4), rows(&features, 2));
+    assert_eq!(rows(&embeds, 5), rows(&text, 2));
     // A later span starts at the slots the earlier ones used.
     let tail = model.embed_span(&ids[3..], audio(2, 3)).unwrap();
     assert_eq!(rows(&tail, 1), rows(&features, 2));
-    // Past the prompt part an audio id is an ordinary token.
-    let generated = model.embed_span(&ids[4..], audio(3, 0)).unwrap();
-    assert_eq!(rows(&generated, 0), rows(&text, 4));
+    // Past the prompt part nothing is a slot: an id outside the vocabulary
+    // is refused, as it is without audio.
+    assert!(model.embed_span(&ids[4..], audio(3, 0)).is_err());
+    assert!(model.embed_span(&ids, None).is_err());
     // More slots than embeddings is an error.
     assert!(model.embed_span(&ids, audio(1, ids.len())).is_err());
 }
