@@ -1022,8 +1022,9 @@ fn chat_finish_reason(generation: &ChatGeneration) -> Option<String> {
 }
 
 /// Placeholders for a past media turn when the target model does not hear
-/// its media and the turn has no text of its own. No chat model hears audio,
-/// but threads stored before LFM3-Audio left chat may still carry clips.
+/// its media and the turn has no text of its own: a thread with clips (from
+/// a model that hears, or stored before LFM3-Audio left chat) continues on
+/// a text model.
 const OMITTED_IMAGE_TEXT: &str = "[Image attachment]";
 const OMITTED_AUDIO_TEXT: &str = "[Audio attachment]";
 
@@ -1501,6 +1502,35 @@ mod tests {
         assert!(messages
             .iter()
             .all(|message| !message.content.contains(izwi_core::CHAT_AUDIO_PLACEHOLDER)));
+    }
+
+    /// A thread on a model that hears keeps its clips: every past turn's
+    /// audio is sent again with the next message, in order.
+    #[test]
+    fn stored_audio_turns_reach_a_model_that_hears_as_audio() {
+        let text_next = FlattenedMultimodalContent {
+            display_text: "And then?".to_string(),
+            runtime_text: "And then?".to_string(),
+            media_inputs: Vec::new(),
+        };
+        let accepts = |kind| variant_accepts_media(izwi_core::ModelVariant::SovOmni1Mini, kind);
+        let (messages, media_inputs) = build_runtime_messages(
+            &[audio_turn("What is said here?"), reply("A fox.")],
+            &text_next,
+            None,
+            accepts,
+        )
+        .expect("runtime messages");
+        assert_eq!(media_inputs.len(), 1);
+        assert_eq!(media_inputs[0].kind, izwi_core::ChatMediaKind::Audio);
+        assert_eq!(
+            messages[0]
+                .content
+                .matches(izwi_core::CHAT_AUDIO_PLACEHOLDER)
+                .count(),
+            1
+        );
+        assert!(messages[0].content.contains("What is said here?"));
     }
 
     #[test]
