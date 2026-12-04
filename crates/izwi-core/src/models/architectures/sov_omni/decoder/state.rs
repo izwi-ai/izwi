@@ -352,13 +352,12 @@ mod tests {
             .domains
             .iter()
             .all(|d| d.header().prefix == PrefixPolicy::Disabled));
-        // Shared prefixes publish the full domain's pages only.
+        // Shared prefixes publish both domains' pages.
         let shared = decoder_state_contract(&config.decoder, StateDType::Bf16, 16, true).unwrap();
-        assert!(matches!(
-            shared.domains[0].header().prefix,
+        assert!(shared.domains.iter().all(|domain| matches!(
+            domain.header().prefix,
             PrefixPolicy::CommittedPages { .. }
-        ));
-        assert_eq!(shared.domains[1].header().prefix, PrefixPolicy::Disabled);
+        )));
     }
 
     #[test]
