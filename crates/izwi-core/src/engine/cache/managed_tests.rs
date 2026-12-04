@@ -2074,6 +2074,7 @@ fn cuda_admission_fit_with_snapshots(
         64,
         rows,
         prefix_snapshot_rows,
+        &[],
     )
 }
 
@@ -6452,4 +6453,130 @@ fn pooled_arena_admits_concurrent_contexts_but_not_an_oversized_request() {
         ensure_capacity_claim(state, &session, &oversized),
         Err(Error::Overloaded(message)) if message.contains("one sequence holds at most 32")
     ));
+}
+
+/// SOV-Omni on an H100: ten full-attention layers at 80 KiB a token and
+/// fifty sliding-window layers at 800 KiB a token. Backed alike, 13.6 GiB
+/// holds 15,872 tokens of both; split, the full domain holds the whole
+/// 32,768-token context and the windowed domain what is left.
+#[test]
+fn a_windowed_pool_backs_the_full_domain_for_the_whole_context() {
+    const KIB: u64 = 1024;
+    let paged = [
+        CudaContiguousPagedGeometry {
+            page_tokens: 16,
+            bytes_per_page: 16 * 80 * KIB,
+        },
+        CudaContiguousPagedGeometry {
+            page_tokens: 16,
+            bytes_per_page: 16 * 800 * KIB,
+        },
+    ];
+    let windows = [None, Some(1_024)];
+    let budget = 15_872 * 880 * KIB;
+    let equal = fit_cuda_resident_token_reach(32_768, 16, &paged, 0, budget).unwrap();
+    assert_eq!(equal, 15_872);
+    let (full, windowed) = fit_windowed_split(32_768, 16, &paged, &windows, 0, budget, equal)
+        .unwrap()
+        .expect("a split");
+    assert_eq!(full, 32_768);
+    assert!((14_000..15_872).contains(&windowed), "{windowed}");
+    let bytes = cuda_resident_required_bytes(full, &paged[..1], 0).unwrap()
+        + cuda_resident_required_bytes(windowed, &paged[1..], 0).unwrap();
+    assert!(bytes <= budget);
+    // One more page of the windowed domain would not fit.
+    assert!(bytes + paged[1].bytes_per_page > budget);
+
+    // A budget too small for a whole context of the full domain beside two
+    // windows of the other still raises the reach, and keeps the two windows.
+    let small = 4_096 * 880 * KIB;
+    let equal = fit_cuda_resident_token_reach(32_768, 16, &paged, 0, small).unwrap();
+    let (full, windowed) = fit_windowed_split(32_768, 16, &paged, &windows, 0, small, equal)
+        .unwrap()
+        .expect("a split");
+    assert!(full > equal && windowed >= 2_048, "{full} {windowed}");
+    assert!(
+        cuda_resident_required_bytes(full, &paged[..1], 0).unwrap()
+            + cuda_resident_required_bytes(windowed, &paged[1..], 0).unwrap()
+            <= small
+    );
+
+    // No split without a windowed domain, without a full one, or when it
+    // would not raise the reach.
+    for windows in [[None, None], [Some(1_024), Some(1_024)]] {
+        assert_eq!(
+            fit_windowed_split(32_768, 16, &paged, &windows, 0, budget, 15_872).unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        fit_windowed_split(32_768, 16, &paged, &windows, 0, budget, 32_768).unwrap(),
+        None
+    );
+    assert_eq!(
+        fit_windowed_split(32_768, 16, &paged, &[], 0, budget, 15_872).unwrap(),
+        None
+    );
+}
+
+/// The allocation plan gives a window-bounded domain its own reach and every
+/// other domain the logical one; without the split nothing changes.
+#[test]
+fn a_windowed_reach_sizes_only_the_windowed_domain() {
+    use crate::models::architectures::sov_omni::{
+        config::tests::published, decoder::state::decoder_state_contract,
+    };
+    let contract =
+        decoder_state_contract(&published().decoder, StateDType::Bf16, 16, false).unwrap();
+    let state_plan = negotiate_state_plan(
+        &contract,
+        &StateBackendPlanRequest {
+            backend: BackendKind::Cpu,
+            device_ordinal: None,
+            page_tokens_hint: Some(16),
+            storage_dtype_hint: None,
+        },
+    )
+    .unwrap();
+    let request = ManagedStateCapacityRequest {
+        total_paged_pages: u32::MAX,
+        logical_token_reach: Some(32_768),
+        retained_sequence_rows: 64,
+        staged_transaction_rows: 32,
+    };
+    let windowed = ManagedKvCacheManager::windowed_reach(&contract, 14_000).unwrap();
+    assert_eq!(windowed.domains.len(), 1);
+    let pages = |windowed: Option<&WindowedReach>| {
+        let (allocation, _) = plan_managed_state_capacity_with_policy(
+            &state_plan,
+            ModelInstanceId::new(7),
+            request,
+            false,
+            0,
+            windowed,
+        )
+        .unwrap();
+        state_plan
+            .paged_attention
+            .iter()
+            .map(|group| {
+                (
+                    sliding_window_for_domain(&contract, group.domain)
+                        .unwrap()
+                        .is_some(),
+                    allocation
+                        .group_capacity(group.group, group.domain)
+                        .unwrap()
+                        .strategy
+                        .maximum_blocks(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut alike = pages(None);
+    alike.sort_unstable();
+    assert_eq!(alike, [(false, 2_048), (true, 2_048)]);
+    let mut split = pages(Some(&windowed));
+    split.sort_unstable();
+    assert_eq!(split, [(false, 2_048), (true, 875)]);
 }

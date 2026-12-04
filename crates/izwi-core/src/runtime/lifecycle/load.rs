@@ -489,8 +489,11 @@ fn managed_chat_capacity_policy(
         // keys and values, fitted against what the device has left.
         ModelFamily::Lfm2Chat
         | ModelFamily::Lfm3Chat
-        | ModelFamily::Inkling2Chat
-        | ModelFamily::SovOmniChat => CudaResidentPool::OneContext,
+        | ModelFamily::Inkling2Chat => CudaResidentPool::OneContext,
+        // SOV-Omni's fifty sliding-window layers cost ten times its ten
+        // full-attention layers per token and hold at most a window of a
+        // sequence, so the two domains are backed apart.
+        ModelFamily::SovOmniChat => CudaResidentPool::WindowedContext,
         _ => CudaResidentPool::Disabled,
     };
     ManagedChatCapacityPolicy {

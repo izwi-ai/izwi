@@ -142,6 +142,7 @@ impl EngineCore {
                 Error::InvalidInput("managed state transaction limit exceeds u32".into())
             })?,
         );
+        let mut windowed = None;
         let (logical_token_reach, retained_sequence_rows, staged_transaction_rows) =
             if fit_cuda_resident_context {
                 let context = logical_context_tokens.ok_or_else(|| {
@@ -177,7 +178,16 @@ impl EngineCore {
                             automatic_state_budget_fraction: automatic_rows
                                 .then_some(self.config.cuda_state_budget_fraction),
                         },
+                        cuda_resident_pool == CudaResidentPool::WindowedContext,
                     )?;
+                windowed = fit
+                    .windowed_token_reach
+                    .map(|tokens| {
+                        crate::engine::cache::managed::ManagedKvCacheManager::windowed_reach(
+                            contract, tokens,
+                        )
+                    })
+                    .transpose()?;
                 info!(
                     ?model_instance,
                     automatic_rows,
@@ -187,6 +197,7 @@ impl EngineCore {
                     per_sequence_state_bytes = fit.per_sequence_state_bytes,
                     resident_state_bytes = fit.resident_state_bytes,
                     logical_token_reach = fit.logical_token_reach,
+                    windowed_token_reach = fit.windowed_token_reach,
                     context_reserve_bytes,
                     decode_workspace_reserve_bytes,
                     "Fitted CUDA resident state rows and context"
@@ -248,6 +259,7 @@ impl EngineCore {
                 self.config.block_size,
                 capability,
                 fit_cuda_resident_context,
+                windowed,
             )?
             .ok_or_else(|| {
                 Error::InferenceError(

@@ -451,6 +451,12 @@ pub(crate) enum CudaResidentPool {
     /// Like [`Self::OneContext`], but with incremental CUDA chat the pool may
     /// cover every retained row's context, up to device headroom.
     RetainedRows,
+    /// Like [`Self::OneContext`], for a model whose expensive paged domains
+    /// rotate inside a sliding window: when the device cannot back every
+    /// domain for a whole context, the full-attention domains are backed for
+    /// one and the windowed domains for what is left
+    /// (`fit_windowed_split`).
+    WindowedContext,
 }
 
 fn merge_optional_phase_ms(target: &mut Option<f64>, value: Option<f64>) {

@@ -482,6 +482,7 @@ impl ManagedKvCacheManager {
             page_tokens_hint,
             capability,
             false,
+            None,
         )
     }
 
@@ -493,6 +494,7 @@ impl ManagedKvCacheManager {
         page_tokens_hint: usize,
         capability: &InferenceStateCapability,
         materialize_cuda_paged_at_load: bool,
+        windowed: Option<WindowedReach>,
     ) -> Result<Option<Arc<ManagedKvModelRuntime>>> {
         let Some(contract) = capability.managed_contract() else {
             return Ok(None);
@@ -504,6 +506,7 @@ impl ManagedKvCacheManager {
             page_tokens_hint,
             contract,
             materialize_cuda_paged_at_load,
+            windowed,
         )
         .map(Some)
     }
@@ -523,6 +526,7 @@ impl ManagedKvCacheManager {
             page_tokens_hint,
             contract,
             false,
+            None,
         )
     }
 
@@ -557,6 +561,7 @@ impl ManagedKvCacheManager {
         page_tokens_hint: usize,
         contract: &InferenceStateContract,
         materialize_cuda_paged_at_load: bool,
+        windowed: Option<WindowedReach>,
     ) -> Result<Arc<ManagedKvModelRuntime>> {
         validate_sliding_contract(contract, backend)?;
         if let Some(runtime) = self.bound_runtime(model_instance, backend, contract)? {
@@ -593,6 +598,7 @@ impl ManagedKvCacheManager {
             capacity,
             materialize_cuda_paged_at_load,
             self.prefix_snapshot_rows_for(contract),
+            windowed.as_ref(),
         )?;
         let plan = ResolvedKvPlan::from_runtime_allocation(
             first_arena_generation,
@@ -818,6 +824,7 @@ impl ManagedKvCacheManager {
             tensor_state,
             non_paged_physical_bytes,
             maximum_sequence_tokens: AtomicU64::new(0),
+            window_bounded_domains: windowed.map(|windowed| windowed.domains).unwrap_or_default(),
         });
         self.models.insert(
             model_instance,

@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// Paged domains whose tables rotate inside a sliding window, backed for
+/// `tokens` instead of the plan's logical reach. A sequence holds at most its
+/// window (and the span being written) in such a domain however long it is,
+/// so the expensive windowed arena can be smaller than the full-attention
+/// one. Admission already claims pages per arena with the window in mind
+/// (`ensure_*_capacity_claim`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowedReach {
+    pub(crate) tokens: u64,
+    pub(crate) domains: Vec<crate::kv::CacheDomainId>,
+}
+
 /// `prefix_snapshot_rows` adds committed prefix snapshots to the lazily
 /// materialized tensor envelope (see
 /// [`ManagedKvCacheManager::prefix_snapshot_rows_for`]), so the allocation
@@ -13,6 +25,7 @@ pub(super) fn plan_managed_state_capacity_with_policy(
     request: ManagedStateCapacityRequest,
     materialize_cuda_paged_at_load: bool,
     prefix_snapshot_rows: u32,
+    windowed: Option<&WindowedReach>,
 ) -> Result<(StateRuntimeAllocationPlan, Option<TensorStateCapacity>)> {
     if request.total_paged_pages == 0
         || request.retained_sequence_rows == 0
@@ -80,7 +93,14 @@ pub(super) fn plan_managed_state_capacity_with_policy(
         Vec::with_capacity(state_plan.paged_attention.len() + state_plan.non_paged.len());
     let mut paged_sequence_capacity = u32::MAX;
     for group in &state_plan.paged_attention {
-        let blocks = u32::try_from(token_reach.div_ceil(u64::from(group.page_tokens)))
+        // A window-bounded domain is backed for its own, smaller reach.
+        let group_reach = match windowed {
+            Some(windowed) if windowed.domains.contains(&group.domain) => {
+                token_reach.min(windowed.tokens)
+            }
+            _ => token_reach,
+        };
+        let blocks = u32::try_from(group_reach.div_ceil(u64::from(group.page_tokens)))
             .map_err(|_| Error::InvalidInput("managed KV group capacity exceeds u32".into()))?;
         // One retained sequence needs at least one page in every paged group,
         // but a page is not a sequence slot. In particular, the thousands of
@@ -314,6 +334,7 @@ pub(super) fn fit_resident_rows_and_reach(
     page_tokens_hint: u32,
     rows: CudaResidentRowRequest,
     prefix_snapshot_rows: u32,
+    windows: &[Option<u32>],
 ) -> Result<CudaResidentFit> {
     let budget_bytes = headroom_bytes.saturating_sub(safety_reserve_bytes);
     let geometry = |retained_sequence_rows: u32| {
@@ -398,20 +419,94 @@ pub(super) fn fit_resident_rows_and_reach(
             bytes_per_page: paged.bytes_per_page,
         })
         .collect::<Vec<_>>();
-    Ok(CudaResidentFit {
-        logical_token_reach: fit_cuda_resident_token_reach(
+    let equal_reach = fit_cuda_resident_token_reach(
+        chosen.maximum_tokens,
+        page_tokens_hint,
+        &paged,
+        chosen.resident_state_bytes,
+        budget_bytes,
+    )?;
+    let split = if equal_reach < chosen.maximum_tokens {
+        fit_windowed_split(
             chosen.maximum_tokens,
             page_tokens_hint,
             &paged,
+            windows,
             chosen.resident_state_bytes,
             budget_bytes,
-        )?,
+            equal_reach,
+        )?
+    } else {
+        None
+    };
+    Ok(CudaResidentFit {
+        logical_token_reach: split.map_or(equal_reach, |(full, _)| full),
+        windowed_token_reach: split.map(|(_, windowed)| windowed),
         retained_sequence_rows: chosen.retained_sequence_rows,
         staged_transaction_rows: chosen.staged_transaction_rows,
         prefix_snapshot_rows: chosen.prefix_snapshot_rows,
         per_sequence_state_bytes: chosen.per_sequence_state_bytes,
         resident_state_bytes: chosen.resident_state_bytes,
     })
+}
+
+/// Split a budget that cannot back every paged domain for
+/// `maximum_tokens`: the full-attention domains take as much of it as they
+/// can use (they hold every token of every sequence), and the domains that
+/// rotate inside a sliding window (`windows`, aligned with `paged`) take what
+/// is left, never less than two windows, which is one sequence's window and a
+/// window-sized span being written. `None` when the plan has no such split
+/// or it would not raise the reach above `equal_reach`, the reach with every
+/// domain backed alike; otherwise `(full, windowed)` token reaches.
+pub(super) fn fit_windowed_split(
+    maximum_tokens: u64,
+    page_tokens_hint: u32,
+    paged: &[CudaContiguousPagedGeometry],
+    windows: &[Option<u32>],
+    fixed_state_bytes: u64,
+    budget_bytes: u64,
+    equal_reach: u64,
+) -> Result<Option<(u64, u64)>> {
+    if windows.len() != paged.len() {
+        return Ok(None);
+    }
+    let pick = |windowed: bool| {
+        paged
+            .iter()
+            .zip(windows)
+            .filter(|(_, window)| window.is_some() == windowed)
+            .map(|(geometry, _)| *geometry)
+            .collect::<Vec<_>>()
+    };
+    let (full, rotating) = (pick(false), pick(true));
+    let Some(window) = windows.iter().flatten().max() else {
+        return Ok(None);
+    };
+    if full.is_empty() {
+        return Ok(None);
+    }
+    let floor = (2 * u64::from(*window)).min(equal_reach);
+    let floor_bytes = cuda_resident_required_bytes(floor, &rotating, fixed_state_bytes)?;
+    let full_reach = fit_cuda_resident_token_reach(
+        maximum_tokens,
+        page_tokens_hint,
+        &full,
+        floor_bytes,
+        budget_bytes,
+    )?;
+    let full_bytes = cuda_resident_required_bytes(full_reach, &full, fixed_state_bytes)?;
+    let windowed_reach = fit_cuda_resident_token_reach(
+        full_reach,
+        page_tokens_hint,
+        &rotating,
+        full_bytes,
+        budget_bytes,
+    )?;
+    let fits = cuda_resident_required_bytes(windowed_reach, &rotating, full_bytes)? <= budget_bytes;
+    Ok(
+        (fits && windowed_reach >= floor && full_reach > equal_reach)
+            .then_some((full_reach, windowed_reach)),
+    )
 }
 
 /// Fixed state and minimum resident footprint of one candidate row count.
@@ -466,6 +561,7 @@ pub(super) fn cuda_resident_geometry(
         },
         false,
         prefix_snapshot_rows,
+        None,
     )?;
     let paged = state_plan
         .paged_attention
@@ -742,6 +838,7 @@ impl ManagedKvCacheManager {
             },
             false,
             prefix_snapshot_rows,
+            None,
         )?;
         let resources = managed_state_resources(
             self.worker_backend,
@@ -956,9 +1053,11 @@ impl ManagedKvCacheManager {
         safety_reserve_bytes: u64,
         page_tokens_hint: usize,
         rows: CudaResidentRowRequest,
+        windowed_pool: bool,
     ) -> Result<CudaResidentFit> {
         let requested = |logical_token_reach| CudaResidentFit {
             logical_token_reach,
+            windowed_token_reach: None,
             retained_sequence_rows: rows.retained_sequence_rows,
             staged_transaction_rows: rows.staged_transaction_rows,
             prefix_snapshot_rows: 0,
@@ -992,6 +1091,15 @@ impl ManagedKvCacheManager {
                 storage_dtype_hint: None,
             },
         )?;
+        let windows = if windowed_pool {
+            state_plan
+                .paged_attention
+                .iter()
+                .map(|paged| sliding_window_for_domain(contract, paged.domain))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         fit_resident_rows_and_reach(
             &state_plan,
             model_instance,
@@ -1001,7 +1109,23 @@ impl ManagedKvCacheManager {
             page_tokens_hint,
             rows,
             self.prefix_snapshot_rows_for(contract),
+            &windows,
         )
+    }
+
+    /// `tokens` as the reach of every domain of `contract` that rotates
+    /// inside a sliding window.
+    pub(crate) fn windowed_reach(
+        contract: &InferenceStateContract,
+        tokens: u64,
+    ) -> Result<WindowedReach> {
+        let mut domains = Vec::new();
+        for domain in &contract.domains {
+            if sliding_window_for_domain(contract, domain.id())?.is_some() {
+                domains.push(domain.id());
+            }
+        }
+        Ok(WindowedReach { tokens, domains })
     }
 
     /// Device memory the worker's resource authority reports in total.
@@ -1071,6 +1195,7 @@ impl ManagedKvCacheManager {
                 },
                 false,
                 prefix_snapshot_rows,
+                None,
             )?;
             let plan = ResolvedKvPlan::from_runtime_allocation(
                 self.next_arena_generation,

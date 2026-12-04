@@ -75,6 +75,9 @@ use capacity::{
     fit_cuda_contiguous_token_reach, fit_cuda_resident_token_reach, fit_pool_sequences,
     fit_resident_rows_and_reach, managed_paged_capacity_strategy, CudaContiguousPagedGeometry,
 };
+pub(crate) use capacity::WindowedReach;
+#[cfg(test)]
+use capacity::fit_windowed_split;
 use capacity::{
     cuda_managed_state_peak_authorization, managed_state_resources,
     plan_managed_state_capacity_with_policy, prefix_index_pages, tensor_state_resources,
@@ -255,6 +258,9 @@ pub(crate) struct ManagedKvModelRuntime {
     tensor_state: Option<Arc<TensorStateArena>>,
     non_paged_physical_bytes: u64,
     maximum_sequence_tokens: AtomicU64,
+    /// Domains backed for a windowed reach of their own
+    /// ([`WindowedReach`]); they do not bound the logical reach.
+    window_bounded_domains: Vec<crate::kv::CacheDomainId>,
 }
 
 impl fmt::Debug for ManagedKvModelRuntime {
@@ -284,12 +290,15 @@ impl ManagedKvModelRuntime {
     }
 
     pub(crate) fn logical_token_reach(&self) -> u64 {
-        self.plan
-            .groups
-            .iter()
-            .map(|group| u64::from(group.capacity_pages) * u64::from(group.page_tokens))
-            .min()
-            .unwrap_or(0)
+        let reach = |bounded: bool| {
+            self.plan
+                .groups
+                .iter()
+                .filter(|group| bounded || !self.window_bounded_domains.contains(&group.domain))
+                .map(|group| u64::from(group.capacity_pages) * u64::from(group.page_tokens))
+                .min()
+        };
+        reach(false).or_else(|| reach(true)).unwrap_or(0)
     }
 
     /// Model context and aggregate page capacity are independent controls.
@@ -685,7 +694,7 @@ pub(crate) fn plan_managed_state_capacity(
     model_instance: ModelInstanceId,
     request: ManagedStateCapacityRequest,
 ) -> Result<(StateRuntimeAllocationPlan, Option<TensorStateCapacity>)> {
-    plan_managed_state_capacity_with_policy(state_plan, model_instance, request, false, 0)
+    plan_managed_state_capacity_with_policy(state_plan, model_instance, request, false, 0, None)
 }
 
 /// Operator guidance shared by the pre-load and resident CUDA state checks.
@@ -706,6 +715,9 @@ pub(crate) struct CudaResidentRowRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CudaResidentFit {
     pub(crate) logical_token_reach: u64,
+    /// The smaller reach of the domains that rotate inside a sliding window,
+    /// when the pool is split ([`WindowedReach`]).
+    pub(crate) windowed_token_reach: Option<u64>,
     pub(crate) retained_sequence_rows: u32,
     pub(crate) staged_transaction_rows: u32,
     /// Committed prefix snapshots reserved beside the rows.
