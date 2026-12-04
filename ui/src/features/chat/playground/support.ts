@@ -6,6 +6,7 @@ import type {
   ChatThreadMessageRecord,
   ModelInfo,
 } from "@/api";
+import { AUDIO_FILE_ACCEPT } from "@/shared/audioFileAccept";
 import { API_BASE_URL } from "@/shared/config/runtime";
 
 export interface ModelOption {
@@ -34,6 +35,8 @@ export interface ChatPlaygroundProps {
   ) => ChatModelCapabilities | null | undefined;
   /** Catalog lookup for image input (`image_input` modality); undefined when unknown. */
   modelSupportsImages?: (variant: string) => boolean | undefined;
+  /** Catalog lookup for audio input (`audio_input` modality); undefined when unknown. */
+  modelSupportsAudio?: (variant: string) => boolean | undefined;
   onSelectModel: (variant: string) => void;
   onOpenModelManager: () => void;
   onModelRequired: () => void;
@@ -91,6 +94,21 @@ export interface PendingImageAttachment {
   id: string;
   source: string;
   label: string;
+  previewUrl?: string;
+}
+
+/** An audio clip waiting in the composer. */
+export interface PendingAudioAttachment {
+  id: string;
+  label: string;
+  /** The clip's bytes, base64. */
+  data: string;
+  /** `input_audio.format`: wav, mp3, m4a, aac, flac or ogg. */
+  format: string;
+  /** Size of the clip's file, before base64. */
+  byteLength: number;
+  /** Null when the browser could not read the clip's length. */
+  durationSecs: number | null;
   previewUrl?: string;
 }
 
@@ -403,6 +421,27 @@ export function threadHasImageAttachments(
   );
 }
 
+/** Whether any user turn in the thread carries an audio clip. */
+export function threadHasAudioAttachments(
+  messages: ChatThreadMessageRecord[],
+): boolean {
+  return messages.some((message) =>
+    parseUserMessageDisplayFromContentParts(message)?.attachments.some(
+      (attachment) => attachment.kind === "audio",
+    ),
+  );
+}
+
+/** Name-based fallback for models missing from the catalog. */
+export function supportsAudioAttachmentsForModel(
+  variant: string | null,
+): boolean {
+  if (!variant) {
+    return false;
+  }
+  return variant.trim().toLowerCase().startsWith("sov-omni-");
+}
+
 /** Name-based fallback for models missing from the catalog. */
 export function supportsImageAttachmentsForModel(
   variant: string | null,
@@ -460,18 +499,32 @@ export function systemPromptForModel(supportsThinking: boolean): string {
 export function buildChatThreadMessagePayload(options: {
   text: string;
   images: PendingImageAttachment[];
+  audioClips?: PendingAudioAttachment[];
 }): {
   content: string;
   contentParts?: ChatThreadContentPart[];
 } {
   const trimmedText = options.text.trim();
-  if (options.images.length === 0) {
+  const audioClips = options.audioClips ?? [];
+  if (options.images.length === 0 && audioClips.length === 0) {
     return {
       content: trimmedText,
     };
   }
 
   const contentParts: ChatThreadContentPart[] = [];
+  // Clips come before the text that asks about them.
+  for (const clip of audioClips) {
+    contentParts.push({
+      type: "input_audio",
+      input_audio: {
+        data: clip.data,
+        format: clip.format,
+        name: clip.label,
+      },
+    });
+  }
+
   if (trimmedText) {
     contentParts.push({
       type: "text",
@@ -491,7 +544,9 @@ export function buildChatThreadMessagePayload(options: {
 
   return {
     content:
-      trimmedText || summarizePendingImages(options.images.length, options.images),
+      trimmedText ||
+      summarizePendingImages(options.images.length, options.images) ||
+      summarizePendingAudioClips(audioClips),
     contentParts,
   };
 }
@@ -502,6 +557,134 @@ export const CHAT_IMAGE_ACCEPT =
 
 export function isChatImageFile(file: File): boolean {
   return CHAT_IMAGE_ACCEPT.split(",").includes(file.type);
+}
+
+/** Audio formats the server decodes. */
+export const CHAT_AUDIO_ACCEPT = AUDIO_FILE_ACCEPT;
+
+/** The most clips one message carries. */
+export const MAX_CHAT_AUDIO_CLIPS = 64;
+/** The longest clip a model that hears takes. */
+export const MAX_CHAT_AUDIO_CLIP_SECS = 30 * 60;
+/**
+ * The most audio one message carries, as file bytes. A chat request is capped
+ * at 64 MiB and base64 adds a third.
+ */
+export const MAX_CHAT_AUDIO_BYTES = 45 * 1024 * 1024;
+
+const CHAT_RECORDING_SAMPLE_RATE = 16_000;
+/** Recording stops here: the longest 16 kHz mono 16-bit WAV that fits. */
+export const MAX_CHAT_RECORDING_SECS = Math.min(
+  MAX_CHAT_AUDIO_CLIP_SECS,
+  Math.floor((MAX_CHAT_AUDIO_BYTES - 44) / (CHAT_RECORDING_SAMPLE_RATE * 2)),
+);
+
+const CHAT_AUDIO_FORMATS_BY_MIME: Record<string, string> = {
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/wave": "wav",
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/mp4": "m4a",
+  "audio/x-m4a": "m4a",
+  "audio/m4a": "m4a",
+  "audio/aac": "aac",
+  "audio/flac": "flac",
+  "audio/x-flac": "flac",
+  "audio/ogg": "ogg",
+};
+const CHAT_AUDIO_FORMATS = ["wav", "mp3", "m4a", "aac", "flac", "ogg"];
+
+/**
+ * The `input_audio.format` of an attached file, by its extension and then its
+ * type; null for a format the server does not decode.
+ */
+export function chatAudioFormat(file: File): string | null {
+  const extension = file.name.trim().toLowerCase().split(".").pop() ?? "";
+  if (file.name.includes(".") && CHAT_AUDIO_FORMATS.includes(extension)) {
+    return extension;
+  }
+  const mimeType = file.type.trim().toLowerCase().split(";")[0];
+  return CHAT_AUDIO_FORMATS_BY_MIME[mimeType] ?? null;
+}
+
+/** A clip's length as m:ss, or h:mm:ss from an hour. */
+export function formatClipDuration(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = String(total % 60).padStart(2, "0");
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${secs}`
+    : `${minutes}:${secs}`;
+}
+
+/**
+ * Why these clips cannot join the ones already pending, as a message for the
+ * user; null when they fit.
+ */
+export function chatAudioLimitError(
+  pending: Pick<PendingAudioAttachment, "byteLength">[],
+  added: Pick<PendingAudioAttachment, "label" | "byteLength" | "durationSecs">[],
+): string | null {
+  if (pending.length + added.length > MAX_CHAT_AUDIO_CLIPS) {
+    return `A message takes at most ${MAX_CHAT_AUDIO_CLIPS} audio clips.`;
+  }
+  const tooLong = added.find(
+    (clip) =>
+      clip.durationSecs !== null && clip.durationSecs > MAX_CHAT_AUDIO_CLIP_SECS,
+  );
+  if (tooLong) {
+    return `${tooLong.label} is longer than 30 minutes. Attach a shorter clip.`;
+  }
+  const totalBytes = [...pending, ...added].reduce(
+    (sum, clip) => sum + clip.byteLength,
+    0,
+  );
+  if (totalBytes > MAX_CHAT_AUDIO_BYTES) {
+    return "A message's audio clips can total at most 45 MiB. Use a compressed format such as MP3, or a shorter clip.";
+  }
+  return null;
+}
+
+/** A pending clip as a URL an `<audio>` element plays. */
+export function pendingAudioSource(clip: PendingAudioAttachment): string {
+  return clip.previewUrl ?? audioDataUrl(clip.data, clip.format);
+}
+
+// A browser that never reports a clip's length must not hold the attach up.
+const AUDIO_DURATION_TIMEOUT_MS = 10_000;
+
+/**
+ * The length of the audio at `url`, read from its header by the browser; null
+ * when the browser cannot tell.
+ */
+export function readAudioDurationSecs(url: string): Promise<number | null> {
+  if (typeof Audio !== "function") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const audio = new Audio();
+    const timeout = setTimeout(() => finish(null), AUDIO_DURATION_TIMEOUT_MS);
+    const finish = (duration: number | null) => {
+      clearTimeout(timeout);
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      resolve(duration);
+    };
+    audio.preload = "metadata";
+    audio.onloadedmetadata = () => {
+      finish(Number.isFinite(audio.duration) ? audio.duration : null);
+    };
+    audio.onerror = () => finish(null);
+    audio.src = url;
+  });
+}
+
+/** A file's bytes as base64, without a `data:` prefix. */
+export async function readFileAsBase64(file: Blob): Promise<string> {
+  const dataUrl = await readImageFileAsDataUrl(file);
+  return dataUrl.slice(dataUrl.indexOf(",") + 1);
 }
 
 // Vision models read at most about 0.7 megapixels, so a longer edge only
@@ -567,7 +750,7 @@ export function stoppedReplyContent(
     : content;
 }
 
-export async function readImageFileAsDataUrl(file: File): Promise<string> {
+export async function readImageFileAsDataUrl(file: Blob): Promise<string> {
   const mimeType = file.type?.trim() || "application/octet-stream";
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
@@ -592,6 +775,16 @@ function summarizePendingImages(
     return `Attached image: ${images[0]?.label || "image"}`;
   }
   return `Attached ${imageCount} images`;
+}
+
+function summarizePendingAudioClips(clips: PendingAudioAttachment[]): string {
+  if (clips.length === 0) {
+    return "";
+  }
+  if (clips.length === 1) {
+    return `Attached audio: ${clips[0].label || "audio clip"}`;
+  }
+  return `Attached ${clips.length} audio clips`;
 }
 
 function extractMarkdownImageSource(value: string): string | null {
@@ -737,7 +930,9 @@ function audioDataUrl(data: string, format: string): string {
   const mime =
     normalized === "mp3" || normalized === "mpeg"
       ? "audio/mpeg"
-      : `audio/${normalized}`;
+      : normalized === "m4a"
+        ? "audio/mp4"
+        : `audio/${normalized}`;
   return `data:${mime};base64,${data}`;
 }
 

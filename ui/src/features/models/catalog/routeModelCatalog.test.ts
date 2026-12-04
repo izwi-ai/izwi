@@ -229,6 +229,15 @@ describe("route model catalog", () => {
     expect(MODEL_DETAILS[sov]?.category).toBe("asr");
   });
 
+  it("lists SOV-Omni-1-Mini as a Salesforce chat model without making it a default", () => {
+    const omni = "SOV-Omni-1-Mini";
+    // CUDA only and about 64 GB of GPU memory: offered, never preselected.
+    expect(CHAT_PREFERRED_MODELS).not.toContain(omni);
+    expect(getChatRouteModelLabel(omni)).toBe("SOV-Omni-1-Mini");
+    expect(getModelProviderLabel(omni)).toBe("Salesforce");
+    expect(MODEL_DETAILS[omni]?.category).toBe("chat");
+  });
+
   it("offers Nemotron 3.5 Transcribe for speaker attribution without making it a default", () => {
     const transcribe = "Nemotron-3.5-Transcribe-30B-A4B-FP8";
     // About 32 GB of memory: never a default transcription pick, and the

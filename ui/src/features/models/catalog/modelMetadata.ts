@@ -98,6 +98,7 @@ export function getModelProviderLabel(variant: string): string {
   }
   if (
     variant.startsWith("SOV-Transcribe-") ||
+    variant.startsWith("SOV-Omni-") ||
     variant.startsWith("salesforce-sovereign-intelligence/")
   ) {
     return "Salesforce";
@@ -449,6 +450,21 @@ export const MODEL_DETAILS: Record<string, ModelDetail> = {
       "NVFP4",
     ],
     size: "18.21 GiB",
+  },
+  "SOV-Omni-1-Mini": {
+    shortName: "SOV-Omni-1-Mini",
+    fullName: "Salesforce SOV-Omni-1-Mini",
+    description:
+      "Large Salesforce chat model for NVIDIA GPUs (CUDA) only, needing about 64 GB of GPU memory, that takes text and audio clips and answers in text",
+    category: "chat",
+    capabilities: [
+      "Text Chat",
+      "Audio Input",
+      "Thinking",
+      "Tool Calling",
+      "CUDA only",
+    ],
+    size: "58.5 GiB",
   },
   "LFM2.5-1.2B-Instruct-GGUF": {
     shortName: "LFM2.5 1.2B Instruct",

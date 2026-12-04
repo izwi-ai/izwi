@@ -3,20 +3,28 @@ import {
   isSameCalendarDay,
   messageDayLabel,
   buildChatThreadMessagePayload,
+  chatAudioFormat,
+  chatAudioLimitError,
   DEFAULT_THREAD_TITLE,
   defaultThinkingEnabledForModel,
   displayThreadTitle,
+  formatClipDuration,
   isQwen35ThinkingModel,
   isQwen38ThinkingModel,
+  MAX_CHAT_AUDIO_BYTES,
+  MAX_CHAT_RECORDING_SECS,
   parseAssistantContent,
   parseUserMessageDisplayFromContentParts,
+  pendingAudioSource,
   readChatImage,
   stoppedReplyContent,
   summarizeChatStats,
+  supportsAudioAttachmentsForModel,
   supportsImageAttachmentsForModel,
   stripMarkdown,
   supportsImplicitOpenThinkTagParsing,
   systemPromptForModel,
+  threadHasAudioAttachments,
   threadPreviewFromContent,
 } from "./support";
 
@@ -92,6 +100,152 @@ describe("chat playground support", () => {
     expect(supportsImageAttachmentsForModel("Qwen3.5-4B")).toBe(true);
     expect(supportsImageAttachmentsForModel("Inkling-2-Mini")).toBe(true);
     expect(supportsImageAttachmentsForModel("Qwen3-14B-GGUF")).toBe(false);
+  });
+
+  it("recognizes the chat family that hears, with thinking off by default", () => {
+    expect(supportsAudioAttachmentsForModel("SOV-Omni-1-Mini")).toBe(true);
+    expect(supportsAudioAttachmentsForModel("sov-omni-1-mini")).toBe(true);
+    expect(supportsAudioAttachmentsForModel("SOV-Transcribe-1")).toBe(false);
+    expect(supportsAudioAttachmentsForModel("Qwen3.5-4B")).toBe(false);
+    expect(supportsAudioAttachmentsForModel(null)).toBe(false);
+    // It hears; it does not see.
+    expect(supportsImageAttachmentsForModel("SOV-Omni-1-Mini")).toBe(false);
+    expect(defaultThinkingEnabledForModel("SOV-Omni-1-Mini")).toBe(false);
+    expect(supportsImplicitOpenThinkTagParsing("SOV-Omni-1-Mini")).toBe(false);
+  });
+
+  it("puts audio clips before the text as input_audio parts", () => {
+    const clip = {
+      id: "audio-1",
+      label: "call.mp3",
+      data: "QUJD",
+      format: "mp3",
+      byteLength: 3,
+      durationSecs: 12,
+    };
+    const payload = buildChatThreadMessagePayload({
+      text: " What is said here? ",
+      images: [],
+      audioClips: [clip, { ...clip, id: "audio-2", label: "memo.wav", format: "wav" }],
+    });
+    expect(payload).toEqual({
+      content: "What is said here?",
+      contentParts: [
+        {
+          type: "input_audio",
+          input_audio: { data: "QUJD", format: "mp3", name: "call.mp3" },
+        },
+        {
+          type: "input_audio",
+          input_audio: { data: "QUJD", format: "wav", name: "memo.wav" },
+        },
+        { type: "text", text: "What is said here?" },
+      ],
+    });
+
+    // The message as sent shows its clips, playable.
+    const message = {
+      id: "tmp-user-1",
+      thread_id: "t",
+      role: "user" as const,
+      content: payload.content,
+      content_parts: payload.contentParts,
+      created_at: 1,
+      tokens_generated: null,
+      generation_time_ms: null,
+    };
+    expect(parseUserMessageDisplayFromContentParts(message)).toEqual({
+      text: "What is said here?",
+      attachments: [
+        { kind: "audio", source: "data:audio/mpeg;base64,QUJD", label: "call.mp3" },
+        { kind: "audio", source: "data:audio/wav;base64,QUJD", label: "memo.wav" },
+      ],
+    });
+    expect(threadHasAudioAttachments([message])).toBe(true);
+    expect(threadHasAudioAttachments([{ ...message, content_parts: null }])).toBe(
+      false,
+    );
+
+    expect(
+      buildChatThreadMessagePayload({ text: "", images: [], audioClips: [clip] })
+        .content,
+    ).toBe("Attached audio: call.mp3");
+    expect(
+      buildChatThreadMessagePayload({
+        text: "",
+        images: [],
+        audioClips: [clip, clip],
+      }).content,
+    ).toBe("Attached 2 audio clips");
+  });
+
+  it("names the format of the audio files the server decodes", () => {
+    const file = (name: string, type = "") => new File(["a"], name, { type });
+    expect(chatAudioFormat(file("a.WAV", "audio/wav"))).toBe("wav");
+    expect(chatAudioFormat(file("a.mp3", "audio/mpeg"))).toBe("mp3");
+    expect(chatAudioFormat(file("a.m4a", "audio/mp4"))).toBe("m4a");
+    expect(chatAudioFormat(file("a.aac"))).toBe("aac");
+    expect(chatAudioFormat(file("a.flac"))).toBe("flac");
+    expect(chatAudioFormat(file("a.ogg"))).toBe("ogg");
+    expect(chatAudioFormat(file("voice", "audio/mpeg"))).toBe("mp3");
+    expect(chatAudioFormat(file("a.opus", "audio/opus"))).toBeNull();
+    expect(chatAudioFormat(file("a.webm", "audio/webm"))).toBeNull();
+    expect(chatAudioFormat(file("a.png", "image/png"))).toBeNull();
+  });
+
+  it("enforces the audio clip limits with a message for each", () => {
+    const clip = (overrides: Partial<{ byteLength: number; durationSecs: number | null }> = {}) => ({
+      label: "clip.mp3",
+      byteLength: 1024,
+      durationSecs: 60 as number | null,
+      ...overrides,
+    });
+    expect(chatAudioLimitError([], [clip()])).toBeNull();
+    expect(chatAudioLimitError(Array(63).fill(clip()), [clip()])).toBeNull();
+    expect(chatAudioLimitError(Array(63).fill(clip()), [clip(), clip()])).toBe(
+      "A message takes at most 64 audio clips.",
+    );
+
+    expect(chatAudioLimitError([], [clip({ durationSecs: 30 * 60 })])).toBeNull();
+    expect(chatAudioLimitError([], [clip({ durationSecs: 30 * 60 + 1 })])).toBe(
+      "clip.mp3 is longer than 30 minutes. Attach a shorter clip.",
+    );
+    // A length the browser could not read is left to the server.
+    expect(chatAudioLimitError([], [clip({ durationSecs: null })])).toBeNull();
+
+    expect(
+      chatAudioLimitError([], [clip({ byteLength: MAX_CHAT_AUDIO_BYTES })]),
+    ).toBeNull();
+    expect(
+      chatAudioLimitError(
+        [clip({ byteLength: MAX_CHAT_AUDIO_BYTES })],
+        [clip({ byteLength: 1 })],
+      ),
+    ).toBe(
+      "A message's audio clips can total at most 45 MiB. Use a compressed format such as MP3, or a shorter clip.",
+    );
+    // A recording stopped at its limit still fits as 16 kHz mono WAV.
+    expect(44 + MAX_CHAT_RECORDING_SECS * 32_000).toBeLessThanOrEqual(
+      MAX_CHAT_AUDIO_BYTES,
+    );
+  });
+
+  it("formats clip lengths and plays a pending clip from its bytes", () => {
+    expect(formatClipDuration(0)).toBe("0:00");
+    expect(formatClipDuration(65.4)).toBe("1:05");
+    expect(formatClipDuration(3725)).toBe("1:02:05");
+    const clip = {
+      id: "audio-1",
+      label: "memo.m4a",
+      data: "QUJD",
+      format: "m4a",
+      byteLength: 3,
+      durationSecs: null,
+    };
+    expect(pendingAudioSource(clip)).toBe("data:audio/mp4;base64,QUJD");
+    expect(pendingAudioSource({ ...clip, previewUrl: "blob:clip" })).toBe(
+      "blob:clip",
+    );
   });
 
   it("builds multimodal request content with image parts", () => {

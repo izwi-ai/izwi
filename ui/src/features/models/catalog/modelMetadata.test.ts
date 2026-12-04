@@ -63,6 +63,36 @@ describe("model display metadata", () => {
     expect(detail.size).toBe("18.21 GiB");
   });
 
+  it("lists SOV-Omni-1-Mini as a Salesforce chat model that hears", () => {
+    expect(getModelDisplayName("SOV-Omni-1-Mini", "SOV-Omni-1-Mini")).toBe(
+      "SOV-Omni-1-Mini",
+    );
+    expect(getModelProviderLabel("SOV-Omni-1-Mini")).toBe("Salesforce");
+    expect(
+      getModelProviderLabel("salesforce-sovereign-intelligence/SOV-Omni-1-Mini"),
+    ).toBe("Salesforce");
+    const detail = resolveModelDetail({
+      variant: "SOV-Omni-1-Mini",
+      display_name: "SOV-Omni-1-Mini",
+      task: "chat",
+    });
+    expect(detail.fullName).toBe("Salesforce SOV-Omni-1-Mini");
+    expect(detail.category).toBe("chat");
+    expect(detail.capabilities).toEqual(
+      expect.arrayContaining([
+        "Text Chat",
+        "Audio Input",
+        "Thinking",
+        "Tool Calling",
+      ]),
+    );
+    expect(detail.capabilities).not.toContain("Reasoning Effort");
+    expect(detail.description).toMatch(/NVIDIA GPUs \(CUDA\) only/);
+    expect(detail.description).toMatch(/64 GB of GPU memory/);
+    expect(detail.description).not.toMatch(/experimental|beta|preview/i);
+    expect(detail.size).toBe("58.5 GiB");
+  });
+
   it("lists both LFM3 Audio variants as Liquid AI speech models", () => {
     expect(getModelDisplayName("LFM3-Audio-2B-GGUF", "LFM3 Audio 2B GGUF")).toBe(
       "LFM3 Audio 2B",
