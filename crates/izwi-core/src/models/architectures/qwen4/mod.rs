@@ -44,6 +44,8 @@ pub mod residual;
 pub mod rope;
 pub mod state;
 #[cfg(test)]
+mod reference_tests;
+#[cfg(test)]
 pub(crate) mod synthetic;
 #[cfg(test)]
 pub(crate) mod tests;

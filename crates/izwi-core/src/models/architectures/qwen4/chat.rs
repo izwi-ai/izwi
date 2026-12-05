@@ -353,6 +353,30 @@ impl ChatDecodeState {
     }
 }
 
+#[cfg(test)]
+impl Qwen4ChatModel {
+    /// The logits the next sample reads, running the pending token first
+    /// (the next decode step then samples them without running it again).
+    pub(crate) fn next_logits_for_test(&self, state: &mut ChatDecodeState) -> Result<Vec<f32>> {
+        if let Some(token) = state.pending_token.take() {
+            state.unconsumed_logits = self.forward_span(&[token], state, true)?;
+        }
+        state
+            .unconsumed_logits
+            .as_ref()
+            .ok_or_else(|| chat_error("the decode state has no logits"))?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()
+            .map_err(Into::into)
+    }
+
+    /// `ids` as text, the markup the server parses kept.
+    pub(crate) fn decode_text_for_test(&self, ids: &[u32]) -> String {
+        self.tokenizer.decode(ids).unwrap_or_default()
+    }
+}
+
 pub struct Qwen4ChatModel {
     variant: ModelVariant,
     device: DeviceProfile,

@@ -2946,6 +2946,20 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Sets the context Qwen4 serves, in tokens, up to the checkpoint's 1,048,576 positions (0 or invalid ignored). Longer contexts hold more paged keys, values and index keys per conversation.",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_MODEL_DIR",
+        Path,
+        "unset (test fails)",
+        TestHarness,
+        "The Qwen/Qwen4-35B-A3B-FP8 checkpoint at 4d35041f for the ignored Qwen4 reference parity test (64 GB of memory).",
+    ),
+    CoreEnvVar::new(
+        "IZWI_QWEN4_REFERENCE",
+        Path,
+        "tests/fixtures/qwen4/reference.json",
+        TestHarness,
+        "The reference JSON generate_qwen4_reference.py wrote, for the Qwen4 parity test.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN4_TOKENIZER_DIR",
         Path,
         "unset (tests skipped)",

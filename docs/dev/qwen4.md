@@ -122,4 +122,23 @@ in `tests.rs` (goldens from `scripts/fixtures/generate_qwen4_golden.py`).
 `IZWI_QWEN4_TOKENIZER_DIR` names the published tokenizer folder for the
 tests that encode the protocol goldens with it.
 
+### Real-checkpoint parity
+
+`scripts/fixtures/generate_qwen4_reference.py` runs the published checkpoint
+with Transformers on a GPU that holds it (80 GB) and writes
+`tests/fixtures/qwen4/reference.json`: per conversation the prompt ids from
+the published encoder, the logits after the prompt and the first 16 greedy
+steps' top 5, and the greedy reply. The cases cover the default effort,
+thinking off, a second turn, and a prompt of about 3,000 tokens, past the
+point where QSA attention turns sparse. Then, on a machine with 64 GB of
+memory:
+
+```bash
+IZWI_QWEN4_MODEL_DIR=/models/Qwen4-35B-A3B-FP8 cargo test -p izwi-core --release --lib qwen4::reference_tests -- --ignored --nocapture
+```
+
+It checks the prompt ids exactly, and the best token and the top 5 logits
+after the prompt and along the reply while ours follows the reference
+(a lead under 0.75 logits counts as noise between a BF16 and a Q8_0 run).
+
 Nothing here has run on the published weights or on a GPU.
