@@ -15,7 +15,7 @@
 use super::checkpoint::Qwen4Checkpoint;
 use super::config::Qwen4Config;
 use super::linear::{KernelPhase, Qwen4Linear, WeightForm};
-use super::math::{rms_norm_groups, sigmoid, silu, zero_centred};
+use super::math::{for_each_row, rms_norm_groups, sigmoid, silu, zero_centred};
 use crate::error::Result;
 
 pub struct GatedResidual {
@@ -92,8 +92,7 @@ impl GatedResidual {
         low.iter_mut().for_each(|v| *v = silu(*v * inv_streams));
         let mix = self.up.forward(&low, n, phase)?;
         let mut input = vec![0f32; n * h];
-        for row in 0..n {
-            let out = &mut input[row * h..(row + 1) * h];
+        for_each_row(&mut input, h, |row, out| {
             for stream in 0..s {
                 let at = row * s * h + stream * h;
                 for ((o, m), xn) in out
@@ -105,7 +104,7 @@ impl GatedResidual {
                 }
             }
             out.iter_mut().for_each(|v| *v *= inv_streams);
-        }
+        });
         let inject = match &self.inject {
             Some(proj) => {
                 let mut weights = proj.forward(&normed, n, phase)?;
@@ -122,15 +121,14 @@ impl GatedResidual {
     /// `x_s += inject_s * out` for the `n` rows.
     pub fn combine(&self, x: &mut [f32], out: &[f32], inject: &[f32], n: usize) {
         let (s, h) = (self.streams, self.hidden);
-        for row in 0..n {
+        for_each_row(&mut x[..n * s * h], s * h, |row, streams| {
             let o = &out[row * h..(row + 1) * h];
-            for stream in 0..s {
+            for (stream, values) in streams.chunks_exact_mut(h).enumerate() {
                 let weight = inject[row * s + stream];
-                let at = row * s * h + stream * h;
-                for (value, v) in x[at..at + h].iter_mut().zip(o) {
+                for (value, v) in values.iter_mut().zip(o) {
                     *value += weight * v;
                 }
             }
-        }
+        });
     }
 }

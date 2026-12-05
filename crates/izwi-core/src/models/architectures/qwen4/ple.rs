@@ -18,7 +18,7 @@
 use super::checkpoint::{layer_prefix, NgramTable, Qwen4Checkpoint};
 use super::config::Qwen4Config;
 use super::linear::{KernelPhase, Qwen4Linear, WeightForm};
-use super::math::{rms_norm_groups, sigmoid, sign, silu, zero_centred};
+use super::math::{for_each_row, rms_norm_groups, sigmoid, sign, silu, zero_centred};
 use super::ngram::{NgramContext, NgramHasher};
 use crate::error::{Error, Result};
 
@@ -149,9 +149,9 @@ impl Ple {
         let query = rms_norm_groups(x, &self.norm_query, h, self.eps);
         let scale = 1.0 / (h as f32).sqrt();
         let mut gated = vec![0f32; n * width];
-        for row in 0..n {
+        for_each_row(&mut gated, width, |row, streams| {
             let v = &value[row * h..(row + 1) * h];
-            for stream in 0..s {
+            for (stream, out) in streams.chunks_exact_mut(h).enumerate() {
                 let at = row * width + stream * h;
                 let g = key[at..at + h]
                     .iter()
@@ -161,11 +161,11 @@ impl Ple {
                     * scale;
                 let g = sign(g) * g.abs().max(1e-6).sqrt();
                 let gate = sigmoid(g);
-                for (out, value) in gated[at..at + h].iter_mut().zip(v) {
+                for (out, value) in out.iter_mut().zip(v) {
                     *out = gate * value;
                 }
             }
-        }
+        });
         let normed = rms_norm_groups(&gated, &self.norm_conv, h, self.eps);
         // Causal dilated depthwise conv over [history ++ normed].
         let past = self.history_len();
@@ -174,8 +174,7 @@ impl Ple {
         padded.extend_from_slice(&normed);
         let k = self.kernel;
         let mut out = gated;
-        for t in 0..n {
-            let row = &mut out[t * width..(t + 1) * width];
+        for_each_row(&mut out, width, |t, row| {
             for (c, value) in row.iter_mut().enumerate() {
                 let w = &self.conv[c * k..(c + 1) * k];
                 let mut sum = 0f32;
@@ -186,7 +185,7 @@ impl Ple {
                 }
                 *value += silu(sum);
             }
-        }
+        });
         history.clear();
         history.extend_from_slice(&padded[n * width..]);
         Ok(out)
