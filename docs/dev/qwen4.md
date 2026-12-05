@@ -1,6 +1,6 @@
 # Qwen4
 
-izwi serves Qwen's Qwen4 35B-A3B as a text chat model. It is its own model
+izwi serves Qwen's Qwen4 35B-A3B as a chat model that reads text and images. It is its own model
 family (`qwen4`, `ModelFamily::Qwen4Chat`) and imports no other family;
 `the_family_imports_no_other_architecture` holds that line.
 
@@ -48,8 +48,11 @@ The reference is `qwen4_moe` in Hugging Face Transformers.
   512 best blocks plus its unfinished block. Up to 2,051 tokens this is dense
   attention. The index keys are a third lane of the paged attention domain,
   beside keys and values.
-- **Not loaded.** The vision tower and the MTP head are in the checkpoint;
-  the text trunk does not hold them.
+- **Vision tower.** A ViT over 16x16 patches (27 blocks, 2-D axial rotary
+  positions, no deepstack features) whose merger folds each 2x2 block of
+  patches into one 2048-wide token. See [Image input](#image-input).
+- **Not loaded.** The MTP head is in the checkpoint; the trunk does not hold
+  it.
 
 ## Chat protocol
 
@@ -105,13 +108,16 @@ hold each price equal to what its trunk holds.
 | DeltaNet `a`/`b`, PLE projections | F32 | 16-bit |
 | Norms, gates, routers, residual mixers | F32 | F32 |
 | Token embeddings, n-gram table | mapped from the files | mapped from the files |
-| Vision tower, MTP head | not loaded | not loaded |
+| Vision tower | F32, on the first image | 16-bit matrices, F32 norms and biases, on the first image |
+| MTP head | not loaded | not loaded |
 
 The host trunk requantizes each projection class to Q8_0 at load behind a
 precision check of sampled rows against the original bytes; a class that
 fails stays F32 and the diagnostics count it. The published model holds
 about 34 GiB on the host trunk and 35 GiB on the device trunk; both map the
-20 GiB of tables and embeddings.
+20 GiB of tables and embeddings. The vision tower adds 0.8 GiB in 16 bits
+(1.6 GiB in F32): `vision_bytes`, charged with the weights from the start
+though the tower loads on the first image.
 
 ## Serving
 
@@ -129,14 +135,50 @@ about 34 GiB on the host trunk and 35 GiB on the device trunk; both map the
   conversation's next turn attaches the previous one. Verified on the CPU
   (`a_second_turn_attaches_the_first_turns_prefix`); not enabled on Metal or
   CUDA until a device parity run.
-- **Admission** charges the host trunk's weights to host memory and the
-  device trunk's to the device (unified memory on Metal), with the largest
-  tensor in flight at load on top; the engine prices state per token and per
-  sequence.
+- **Admission** charges the host trunk's weights (and the vision tower) to
+  host memory and the device trunk's to the device (unified memory on
+  Metal), with the largest tensor in flight at load on top; the engine
+  prices state per token and per sequence. A request with images is charged
+  its media's host bytes and 1 GiB of tower workspace while it is prepared.
 - **Context.** 262,144 tokens by default; `IZWI_QWEN4_MAX_CONTEXT_TOKENS`
   sets it, up to the checkpoint's 1,048,576.
 
 The device trunk's CUDA path is type-checked, not run on a GPU.
+
+## Image input
+
+`vision.rs` holds the tower and the processor's preprocessing:
+
+- **Preprocessing.** An image with alpha is composited onto white, resized
+  to multiples of 32 pixels within the processor's bounds (at least 65,536
+  pixels; at most 1,600 tokens, lower than the processor's 16,384 so the
+  tower's attention stays bounded), scaled to [0, 1] and normalised with
+  mean and std 0.5; the frame fills both temporal patch slots. The resize is
+  the `image` crate's Catmull-Rom, close to (not equal to) the processor's
+  bicubic.
+- **Tower.** Patches run in merge-block order; the learned 48x48 position
+  grid is resampled bilinearly (corners aligned) to the image's grid;
+  attention is full within the frame, with axial rotary positions over the
+  whole head; the merger is a LayerNorm and an exact-GELU MLP to the
+  trunk's width. Weights compute in the trunk's dtype, the residual stream,
+  norms and softmax in F32.
+- **Prompt.** A placeholder renders as `<|vision_start|><|image_pad|>
+  <|vision_end|>`; `chat.rs` repeats the pad once per image token
+  (`t * h * w / 4`). Positions follow the reference's `get_rope_index`: an
+  image's tokens sit at `(start + t, start + row, start + column)`, the text
+  after it advances by `max(h, w) / 2`, and the text after the last image is
+  shifted to continue from there (`rope::PositionPlan`).
+- **Serving.** `Qwen4ChatModel::prepare_prompt` fetches, decodes and encodes
+  the images on the request's preparation thread and seals the tokens with
+  the features (on the host) and the position plan
+  (`Qwen4PreparedPrompt`). A prefill or replay span that holds pads runs on
+  embeddings with the pads' rows replaced; generated tokens are never
+  replaced. The tower loads once, on the first image, beside the trunk
+  (`Qwen4Text::vision_placement`). A prompt with images shares no prefix
+  (its pads say nothing of the image) and attaches none.
+
+Video is not read yet: Izwi has no video decoder, and a video part is
+refused before it reaches the family.
 
 ## Tests
 
@@ -144,9 +186,13 @@ The device trunk's CUDA path is type-checked, not run on a GPU.
 checkpoint in the published layout (`synthetic.rs`, eight layers, random
 weights), through the runtime: download check, load admission, state
 allocation, chats alone and concurrently, prefill spans and prefix
-sharing; `chat_tests.rs` covers batched rows, staged quanta with a rollback,
-and replay after release. Logit parity against the reference on a tiny model is
-in `tests.rs` (goldens from `scripts/fixtures/generate_qwen4_golden.py`).
+sharing, and chats with images (counted, read, concurrent, refused when
+they do not pair off, never sharing a prefix); `chat_tests.rs` covers
+batched rows, staged quanta with a rollback, replay after release, and an
+image prompt split across spans and replayed. Logit parity against the
+reference on a tiny model is in `tests.rs` (goldens from
+`scripts/fixtures/generate_qwen4_golden.py`); `vision.rs` holds the tower's
+features and an image prompt's positions and logits to the same goldens.
 
 `device/tests.rs` holds the device trunk to the host trunk: exactly in F32
 on the CPU, through the fallbacks (the golden checkpoint) and through the
@@ -154,7 +200,8 @@ fused kernels' references (a checkpoint with the published head sizes and
 FP8 block shape, built from the census), and bitwise row-invariant for
 batched steps. With the `metal` feature the same checks run on Metal
 (within F16 rounding through the fused kernels, exactly in F32 through the
-fallbacks), along with a chat on the device trunk:
+fallbacks), along with the tower and chats with and without an image on the
+device trunk:
 
 ```bash
 cargo test -p izwi-core --features metal --lib qwen4

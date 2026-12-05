@@ -1931,7 +1931,7 @@ Send-message request fields:
 |-------|-------|
 | `model` | Optional chat model. |
 | `content` | User text. |
-| `content_parts` | Multimodal content parts in OpenAI-like shape: images for Qwen3.5 and Inkling 2, audio clips for SOV-Omni-1-Mini. A thread can switch models: earlier turns keep their media for a model that hears it and otherwise reach the model as their text, or as `[Image attachment]` when a turn has none. A new message carrying audio for a model that does not hear is a `400`; audio clips of earlier turns still play back and reach such a model as their text, or as `[Audio attachment]`. |
+| `content_parts` | Multimodal content parts in OpenAI-like shape: images for Qwen3.5, Inkling 2 and Qwen4, audio clips for SOV-Omni-1-Mini. A thread can switch models: earlier turns keep their media for a model that hears it and otherwise reach the model as their text, or as `[Image attachment]` when a turn has none. A new message carrying audio for a model that does not hear is a `400`; audio clips of earlier turns still play back and reach such a model as their text, or as `[Audio attachment]`. |
 | `max_tokens` | Optional output limit. |
 | `stream` | `true` emits SSE events. |
 | `system_prompt` | Optional per-request system prompt. |

@@ -223,7 +223,7 @@ For built-in speaker IDs, see [Voice Presets](/models/voice-presets).
 | Qwen3.5 GGUF | `Qwen3.5-0.8B`, `Qwen3.5-2B`, `Qwen3.5-4B`, `Qwen3.5-9B` |
 | Qwen3.6 FP8 | `Qwen3.6-35B-A3B-FP8` (text chat) |
 | Qwen3.8 FP8 | `Qwen3.8-27B-FP8` (text chat; 28.74 GiB checkpoint payload) |
-| Qwen4 FP8 | `Qwen4-35B-A3B-FP8` (text chat; 56.05 GiB download) |
+| Qwen4 FP8 | `Qwen4-35B-A3B-FP8` (text and image chat; 56.05 GiB download) |
 | Inkling 2 | `Inkling-2-Mini` (text and image chat; 18.21 GiB download) |
 | SOV-Omni | `SOV-Omni-1-Mini` (text and audio chat; 58.5 GiB download; CUDA only) |
 | LFM2.5 text | `LFM2.5-1.2B-Instruct-GGUF`, `LFM2.5-1.2B-Thinking-GGUF` |
@@ -259,8 +259,13 @@ hashed n-gram memory (a 19.1 GiB table) and sparse attention that reads the
 about 35 GiB of weights (on the GPU on Metal and recent NVIDIA GPUs, in
 memory on the CPU) and reads the n-gram table and the token embeddings from
 the downloaded files as it needs them, so plan for 64 GB of memory and keep
-the model on a fast disk. It answers in text, thinks by
-default (effort `high`) and calls tools. A conversation can hold 262,144
+the model on a fast disk. It reads text and images and answers in text, thinks
+by default (effort `high`) and calls tools. An image takes one token per
+32 x 32 pixels after it is resized: a small image is enlarged to at least
+65,536 pixels (64 tokens), a large one is scaled down to at most 1,600 tokens
+(about 1,280 x 1,280 pixels), and a request can carry up to four images. The
+vision tower (0.8 GiB, counted in the memory above) loads with the first image.
+A conversation can hold 262,144
 tokens; `IZWI_QWEN4_MAX_CONTEXT_TOKENS` raises that up to the checkpoint's
 1,048,576, at the cost of more state per conversation.
 
