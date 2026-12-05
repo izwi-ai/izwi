@@ -32,6 +32,9 @@ use crate::app::chat_content::validate_media_inputs_for_variant;
 use crate::error::ApiError;
 use crate::gateway::{GatewayAdmissionGuard, GatewayChat, GatewayState, PreAdmittedTenantWork};
 use crate::ids::new_prefixed_id;
+use izwi_model_catalog::chat::tools::{
+    orders_tool_results_by_call, tool_result_order, ToolOrderItem,
+};
 use izwi_model_catalog::{
     chat_supports_json_object, ChatGeneration, ChatMediaInput, ChatMediaKind, ChatMessage,
     ChatRole, ModelVariant,
@@ -53,6 +56,9 @@ fn to_core_messages_with_media(
     mut messages: Vec<OpenAiInboundMessage>,
     tools: &[serde_json::Value],
 ) -> Result<(Vec<ChatMessage>, Vec<ChatMediaInput>), ApiError> {
+    if orders_tool_results_by_call(variant) {
+        messages = in_call_order(messages);
+    }
     let mut core = Vec::with_capacity(messages.len());
     let mut media_inputs = Vec::new();
     // The ids of the latest assistant turn's tool calls, which the tool
@@ -197,6 +203,36 @@ fn to_core_messages_with_media(
     }
 
     Ok((core, media_inputs))
+}
+
+/// The messages with each run of tool results in the order of the calls
+/// they answer (by `tool_call_id`), for a model whose template reads them
+/// so; the ids are gone once the messages reach the model.
+fn in_call_order(messages: Vec<OpenAiInboundMessage>) -> Vec<OpenAiInboundMessage> {
+    let order = tool_result_order(
+        &messages
+            .iter()
+            .map(|message| match parse_role(&message.role) {
+                Ok(InboundMessageRole::Assistant) => ToolOrderItem::Calls(
+                    message
+                        .tool_calls
+                        .iter()
+                        .flatten()
+                        .map(|call| call.get("id").and_then(serde_json::Value::as_str))
+                        .collect(),
+                ),
+                Ok(InboundMessageRole::Tool) => {
+                    ToolOrderItem::Result(message.tool_call_id.as_deref())
+                }
+                _ => ToolOrderItem::Other,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut slots = messages.into_iter().map(Some).collect::<Vec<_>>();
+    order
+        .into_iter()
+        .filter_map(|index| slots[index].take())
+        .collect()
 }
 
 fn parse_role(raw: &str) -> Result<InboundMessageRole, ApiError> {

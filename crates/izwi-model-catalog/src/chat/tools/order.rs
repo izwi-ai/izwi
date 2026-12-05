@@ -3,6 +3,15 @@
 //! reach a family, so the server orders the messages before it hands them
 //! over.
 
+use crate::catalog::{ModelFamily, ModelVariant};
+
+/// Whether `variant`'s template reads tool results in the order of the
+/// calls they answer, so the server sorts each run of results with
+/// [`tool_result_order`] before rendering (Qwen4).
+pub fn orders_tool_results_by_call(variant: ModelVariant) -> bool {
+    variant.family() == ModelFamily::Qwen4Chat
+}
+
 /// What a message is to [`tool_result_order`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolOrderItem<'a> {
@@ -60,6 +69,14 @@ pub fn tool_result_order(items: &[ToolOrderItem<'_>]) -> Vec<usize> {
 mod tests {
     use super::ToolOrderItem::{Calls, Other, Result};
     use super::*;
+
+    #[test]
+    fn only_qwen4_sorts_its_results() {
+        assert!(orders_tool_results_by_call(ModelVariant::Qwen4Moe35BA3BFp8));
+        assert!(!orders_tool_results_by_call(
+            ModelVariant::Qwen36Moe35BA3BFp8
+        ));
+    }
 
     #[test]
     fn results_follow_their_calls() {

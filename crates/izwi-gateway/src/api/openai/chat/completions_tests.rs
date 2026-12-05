@@ -288,6 +288,49 @@ fn tool_results_must_answer_a_call_of_the_preceding_turn() {
     assert!(error.message.contains("call_b"), "{}", error.message);
 }
 
+/// Qwen4's template reads tool results in the order of the calls they
+/// answer, and the ids never reach the model: the server sorts them.
+#[test]
+fn qwen4_tool_results_follow_their_calls() {
+    let message =
+        |role: &str, content: &str, tool_calls, tool_call_id: Option<&str>| OpenAiInboundMessage {
+            role: role.to_string(),
+            content: Some(InboundContent::Text(content.to_string())),
+            tool_calls,
+            tool_call_id: tool_call_id.map(str::to_owned),
+            reasoning_content: None,
+            additional_tools: None,
+        };
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}});
+    let messages = vec![
+        message("user", "go", None, None),
+        message(
+            "assistant",
+            "",
+            Some(vec![call("call_a"), call("call_b")]),
+            None,
+        ),
+        message("tool", "result b", None, Some("call_b")),
+        message("tool", "result a", None, Some("call_a")),
+    ];
+    let results = |variant| {
+        let (core, _) = to_core_messages_with_media(variant, messages.clone(), &[]).unwrap();
+        core.iter()
+            .filter(|message| message.role == ChatRole::Tool)
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        results(ModelVariant::Qwen4Moe35BA3BFp8),
+        ["result a", "result b"]
+    );
+    // Other templates keep the order the client sent.
+    assert_eq!(
+        results(ModelVariant::Qwen36Moe35BA3BFp8),
+        ["result b", "result a"]
+    );
+}
+
 #[test]
 fn lfm25_tool_turns_use_the_lfm_wire_format() {
     let text = |role: &str, content: &str| OpenAiInboundMessage {

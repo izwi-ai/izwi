@@ -33,6 +33,7 @@ use crate::error::{ApiError, ApiJson, ErrorScope};
 use crate::ids::new_prefixed_id;
 use crate::state::{AppState, StoredFunctionCall, StoredResponseInputItem, StoredResponseRecord};
 use izwi_core::chat_reasoning::{reasoning_opened_in_prompt, PromptOpener};
+use izwi_core::chat_tools::{orders_tool_results_by_call, tool_result_order, ToolOrderItem};
 use izwi_core::{
     parse_chat_model_variant, ChatGeneration, ChatMediaInput, ChatMessage, ChatRole, ModelVariant,
 };
@@ -949,6 +950,11 @@ pub(crate) fn build_input_messages(
         Some(ResponseInput::One(item)) => vec![*item],
         Some(ResponseInput::Many(items)) => items,
     };
+    let items = if orders_tool_results_by_call(model_variant) {
+        in_call_order(items)
+    } else {
+        items
+    };
 
     // Consecutive `function_call` items are one assistant turn, written
     // after the text of an assistant message right before them.
@@ -1164,6 +1170,44 @@ fn function_call_input(item: &super::dto::ResponseInputItem) -> Result<(Value, V
             "arguments": arguments,
         }),
     ))
+}
+
+/// The items with each run of tool results in the order of the calls they
+/// answer (by `call_id`), for a model whose template reads them so; the ids
+/// are gone once the items reach the model. A run of `function_call` items
+/// is one assistant turn.
+fn in_call_order(items: Vec<super::dto::ResponseInputItem>) -> Vec<super::dto::ResponseInputItem> {
+    let is_call =
+        |item: &super::dto::ResponseInputItem| item.item_type.as_deref() == Some("function_call");
+    let order = tool_result_order(
+        &items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                if is_call(item) {
+                    if index > 0 && is_call(&items[index - 1]) {
+                        return ToolOrderItem::Other;
+                    }
+                    ToolOrderItem::Calls(
+                        items[index..]
+                            .iter()
+                            .take_while(|item| is_call(item))
+                            .map(|call| call.call_id.as_deref())
+                            .collect(),
+                    )
+                } else if is_tool_result_item(item) {
+                    ToolOrderItem::Result(item.call_id.as_deref())
+                } else {
+                    ToolOrderItem::Other
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut slots = items.into_iter().map(Some).collect::<Vec<_>>();
+    order
+        .into_iter()
+        .filter_map(|index| slots[index].take())
+        .collect()
 }
 
 /// Whether an input item is a tool result: a `function_call_output`, or a
@@ -1869,6 +1913,30 @@ mod tests {
         assert_eq!(stored.len(), 6);
         assert_eq!(stored[2].item.as_ref().unwrap()["type"], "function_call");
         assert_eq!(stored[4].item.as_ref().unwrap()["call_id"], "call_1");
+
+        // Qwen4's template reads results in the order of their calls.
+        let input = serde_json::from_value::<ResponseInput>(json!([
+            {"role": "user", "content": "Weather in Paris and Rome?"},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather",
+             "arguments": "{\"city\":\"Paris\"}"},
+            {"type": "function_call", "call_id": "call_2", "name": "get_weather",
+             "arguments": "{\"city\":\"Rome\"}"},
+            {"type": "function_call_output", "call_id": "call_2", "output": "25C"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "21C"},
+        ]))
+        .unwrap();
+        let results = |variant| {
+            let (messages, _, _) =
+                build_input_messages(variant, None, Some(input.clone()), &[]).unwrap();
+            messages
+                .into_iter()
+                .filter(|message| message.role == ChatRole::Tool)
+                .map(|message| message.content)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(results(ModelVariant::Qwen4Moe35BA3BFp8), ["21C", "25C"]);
+        assert_eq!(results(ModelVariant::Qwen359BGguf).len(), 2);
+        assert!(results(ModelVariant::Qwen359BGguf)[0].contains("25C"));
 
         // Calls with no message before them are a turn of their own.
         let input = serde_json::from_value::<ResponseInput>(json!([
