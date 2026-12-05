@@ -5,7 +5,10 @@
 //! (`kernels::cuda::gdn`): the causal conv step and the recurrent step (decay,
 //! sigmoid beta, q/k L2 norms, the delta rule and the gated RMSNorm in one
 //! launch), token by token, or as one span launch where the backend has one
-//! (Metal). The state stays F32 on the device.
+//! (Metal). On CUDA a span of [`CHUNKED_MIN_ROWS`] rows or more runs the
+//! causal conv over the span and the chunked delta rule instead (FLA's chunk
+//! rule, `kernels::cuda`), once a load's device check has passed them. The
+//! state stays F32 on the device.
 //!
 //! The kernels gate the norm with SiLU(z); Qwen4 gates it with sigmoid(z).
 //! They run with z = 1 and the norm gain divided by SiLU(1), which leaves the
@@ -14,11 +17,13 @@
 //! A geometry the kernels do not take (head widths other than 128: the test
 //! fixtures) runs the host's maths on the sequence's rows.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use candle_core::{DType, Device, Tensor};
 
 use super::super::checkpoint::{layer_prefix, Qwen4Checkpoint};
 use super::super::config::{DeltaNetGeometry, OutputGate, Qwen4Config};
-use super::super::deltanet::{DeltaNetCore, DeltaNetState};
+use super::super::deltanet::{DeltaNetCore, DeltaNetState, L2_NORM_EPS};
 use super::super::linear::KernelPhase;
 use super::super::state::StateBuffer;
 use super::linear::DeviceLinear;
@@ -28,6 +33,32 @@ use crate::kernels::cuda::gdn::{self, GdnDecodeSpec};
 
 /// SiLU(1): the kernels' gate at z = 1.
 const SILU_ONE: f32 = 0.731_058_6;
+
+/// Spans of this many rows or more run the chunked kernels where a load has
+/// switched them on; shorter ones gain nothing over the per-token kernels.
+pub const CHUNKED_MIN_ROWS: usize = 32;
+
+/// The sequence kernels a chunked span runs: the causal conv over the span
+/// (`[1, n, channels]` F32 rows, `[channels, kernel]` weight, `[channels,
+/// kernel - 1]` history oldest first → SiLU(conv) rows and the next history)
+/// and the chunked delta rule (q and k L2-normed, unscaled, per value head;
+/// log decay; post-sigmoid beta; state `[1, heads, key_dim, value_dim]`).
+/// Each returns `None` for inputs it does not take.
+#[derive(Clone, Copy)]
+pub struct SequenceKernels {
+    pub conv: fn(&Tensor, &Tensor, &Tensor) -> Option<(Tensor, Tensor)>,
+    #[allow(clippy::type_complexity)]
+    pub delta_rule:
+        fn(&Tensor, &Tensor, &Tensor, &Tensor, &Tensor, &Tensor) -> Option<(Tensor, Tensor)>,
+}
+
+impl SequenceKernels {
+    /// CUDA's kernels.
+    pub const CUDA: Self = Self {
+        conv: crate::kernels::cuda::try_qwen35_causal_conv_sequence,
+        delta_rule: crate::kernels::cuda::try_chunked_deltanet_recurrence,
+    };
+}
 
 struct Fused {
     /// `[channels, kernel]` F32.
@@ -46,6 +77,9 @@ pub struct DeviceDeltaNet {
     in_proj: DeviceLinear,
     out_proj: DeviceLinear,
     fused: Option<Fused>,
+    /// The kernels long spans run, once a load has checked them.
+    chunked: Option<SequenceKernels>,
+    chunked_spans: AtomicU64,
     /// The host maths, for geometries the kernels do not take.
     core: Option<DeltaNetCore>,
     geo: DeltaNetGeometry,
@@ -118,6 +152,8 @@ impl DeviceDeltaNet {
             in_proj,
             out_proj,
             fused,
+            chunked: None,
+            chunked_spans: AtomicU64::new(0),
             core,
             geo,
             dtype,
@@ -126,6 +162,17 @@ impl DeviceDeltaNet {
 
     pub fn is_fused(&self) -> bool {
         self.fused.is_some()
+    }
+
+    /// Long spans of a fused layer run `kernels` (`None`: the per-token or
+    /// span kernels).
+    pub fn set_chunked(&mut self, kernels: Option<SequenceKernels>) {
+        self.chunked = kernels.filter(|_| self.fused.is_some());
+    }
+
+    /// Spans the chunked kernels have run.
+    pub fn chunked_spans(&self) -> u64 {
+        self.chunked_spans.load(Ordering::Relaxed)
     }
 
     /// Device bytes held (the host maths of an unfused layer are not).
@@ -165,9 +212,21 @@ impl DeviceDeltaNet {
                 part(c + vw, hv)?,
                 part(c + vw + hv, hv)?,
             );
-            let y = match (&self.fused, &self.core) {
-                (Some(fused), _) => self.fused_rows(fused, &mixed, &z, &b, &a, state)?,
-                (None, Some(core)) => {
+            let chunked = match (&self.fused, self.chunked) {
+                (Some(fused), Some(kernels))
+                    if phase == KernelPhase::Span && span.len() >= CHUNKED_MIN_ROWS =>
+                {
+                    self.chunked_rows(fused, kernels, &mixed, &z, &b, &a, state)?
+                }
+                _ => None,
+            };
+            let y = match (chunked, &self.fused, &self.core) {
+                (Some(y), _, _) => {
+                    self.chunked_spans.fetch_add(1, Ordering::Relaxed);
+                    y
+                }
+                (None, Some(fused), _) => self.fused_rows(fused, &mixed, &z, &b, &a, state)?,
+                (None, None, Some(core)) => {
                     let host = |t: &Tensor| -> Result<Vec<f32>> {
                         Ok(t.to_dtype(DType::F32)?
                             .flatten_all()?
@@ -188,7 +247,7 @@ impl DeviceDeltaNet {
                         .to_dtype(self.dtype)?
                         .to_device(input.device())?
                 }
-                (None, None) => {
+                (None, None, None) => {
                     return Err(Error::InferenceError(
                         "a DeltaNet layer has no kernels".into(),
                     ))
@@ -202,6 +261,93 @@ impl DeviceDeltaNet {
             Tensor::cat(&outputs, 0)?
         };
         self.out_proj.forward(&gated, phase, self.dtype)
+    }
+
+    /// One sequence's span through `kernels`: `[n, value_width]`, or `None`
+    /// (the state untouched) when they do not take its tensors.
+    #[allow(clippy::too_many_arguments)]
+    fn chunked_rows(
+        &self,
+        fused: &Fused,
+        kernels: SequenceKernels,
+        mixed: &Tensor,
+        z: &Tensor,
+        b: &Tensor,
+        a: &Tensor,
+        state: &mut DeltaNetState,
+    ) -> Result<Option<Tensor>> {
+        let geo = &self.geo;
+        let (c, hk, hv, dk, dv) = (
+            geo.conv_channels(),
+            geo.key_heads,
+            geo.value_heads,
+            geo.key_dim,
+            geo.value_dim,
+        );
+        let kw = hk * dk;
+        let n = mixed.dim(0)?;
+        let device = mixed.device();
+        let history = state
+            .conv
+            .tensor(device)?
+            .reshape((geo.conv_kernel - 1, c))?
+            .t()?
+            .contiguous()?;
+        let input = mixed
+            .to_dtype(DType::F32)?
+            .contiguous()?
+            .reshape((1, n, c))?;
+        let Some((conv, next_history)) = (kernels.conv)(&input, &fused.conv, &history) else {
+            return Ok(None);
+        };
+        let conv = conv.reshape((n, c))?;
+        let l2 = |t: Tensor| -> Result<Tensor> {
+            let norm = (t.sqr()?.sum_keepdim(2)? + f64::from(L2_NORM_EPS))?.sqrt()?;
+            Ok(t.broadcast_div(&norm)?)
+        };
+        // Value head j reads key head j / (value_heads / key_heads).
+        let expand = |t: Tensor| -> Result<Tensor> {
+            Ok(t.unsqueeze(2)?
+                .broadcast_as((n, hk, hv / hk, dk))?
+                .reshape((1, n, hv, dk))?
+                .contiguous()?)
+        };
+        let heads = |at: usize| -> Result<Tensor> {
+            expand(l2(conv
+                .narrow(1, at, kw)?
+                .contiguous()?
+                .reshape((n, hk, dk))?)?)
+        };
+        let (q, k) = (heads(0)?, heads(kw)?);
+        let v = conv
+            .narrow(1, 2 * kw, hv * dv)?
+            .contiguous()?
+            .reshape((1, n, hv, dv))?;
+        // g = -exp(A_log) * softplus(a + dt_bias), softplus without overflow;
+        // beta = sigmoid(b).
+        let gate_in = a.to_dtype(DType::F32)?.broadcast_add(&fused.dt_bias)?;
+        let softplus = (gate_in.relu()? + (gate_in.abs()?.neg()?.exp()? + 1.0)?.log()?)?;
+        let g = softplus
+            .broadcast_mul(&fused.neg_a)?
+            .contiguous()?
+            .reshape((1, n, hv))?;
+        let beta = sigmoid(&b.to_dtype(DType::F32)?)?
+            .contiguous()?
+            .reshape((1, n, hv))?;
+        let initial = state.recurrent.tensor(device)?.reshape((1, hv, dk, dv))?;
+        let Some((out, next)) = (kernels.delta_rule)(&q, &k, &v, &g, &beta, &initial) else {
+            return Ok(None);
+        };
+        let out = out.contiguous()?.reshape((n * hv, dv))?;
+        let normed = (candle_nn::ops::rms_norm(&out, &fused.norm, fused.spec.norm_eps)?
+            * f64::from(SILU_ONE))?;
+        let gate = sigmoid(&z.to_dtype(DType::F32)?)?.reshape((n * hv, dv))?;
+        let gated = (normed * gate)?.reshape((n, hv * dv))?;
+        // Copied out of the kernels' packed outputs, so the span's outputs
+        // are not kept alive with the state.
+        state.conv = StateBuffer::Device(next_history.t()?.contiguous()?.flatten_all()?.copy()?);
+        state.recurrent = StateBuffer::Device(next.flatten_all()?.copy()?);
+        Ok(Some(gated.to_dtype(self.dtype)?))
     }
 
     /// One sequence's rows through the fused kernels: `[n, value_width]`.

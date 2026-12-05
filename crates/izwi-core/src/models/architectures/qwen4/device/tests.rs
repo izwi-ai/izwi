@@ -220,22 +220,28 @@ fn device_run(
     prompt: usize,
 ) -> Run {
     let (config, trunk) = load_device(dir, device, forms);
+    run_trunk(&config, &trunk, tokens, prompt)
+}
+
+/// The prompt as one span, then each later token as a step.
+fn run_trunk(config: &Qwen4Config, trunk: &DeviceTrunk, tokens: &[u32], prompt: usize) -> Run {
+    let device = trunk.device();
     let kv = if device.is_cpu() {
         DType::F32
     } else {
-        forms.dtype
+        trunk.forms().dtype
     };
-    let mut cache = test_caches_on(&config, tokens.len() + 8, 1, device, kv).remove(0);
-    let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
+    let mut cache = test_caches_on(config, tokens.len() + 8, 1, device, kv).remove(0);
+    let mut state = Qwen4SequenceState::new(config, PositionPlan::text());
     let mut out = vec![device_forward(
-        &trunk,
+        trunk,
         &tokens[..prompt],
         &mut state,
         &mut cache,
     )];
     for t in prompt..tokens.len() {
         out.push(device_forward(
-            &trunk,
+            trunk,
             &tokens[t..t + 1],
             &mut state,
             &mut cache,
@@ -426,4 +432,94 @@ fn the_census_prices_what_the_device_trunk_holds() {
     assert_eq!(trunk.fused_moe_layers(), config.layer_count());
     let footprint = super::super::memory::Qwen4Footprint::on_device(&config).unwrap();
     assert_eq!(footprint.resident_bytes, trunk.bytes() as u64);
+}
+
+/// The CUDA causal conv over a span, on the CPU.
+fn reference_conv(input: &Tensor, weight: &Tensor, history: &Tensor) -> Option<(Tensor, Tensor)> {
+    let run = || -> candle_core::Result<(Tensor, Tensor)> {
+        let (_, n, c) = input.dims3()?;
+        let taps = weight.dim(1)?;
+        let padded = Tensor::cat(&[history.t()?, input.reshape((n, c))?], 0)?;
+        let mut sum = Tensor::zeros((n, c), DType::F32, input.device())?;
+        for tap in 0..taps {
+            let w = weight.narrow(1, tap, 1)?.t()?;
+            sum = (sum + padded.narrow(0, tap, n)?.broadcast_mul(&w)?)?;
+        }
+        let next = padded.narrow(0, n, taps - 1)?.t()?.contiguous()?;
+        Ok((sum.silu()?.reshape((1, n, c))?, next))
+    };
+    Some(run().unwrap())
+}
+
+/// The CUDA chunked delta rule's result, token by token on the CPU.
+fn reference_delta_rule(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    initial: &Tensor,
+) -> Option<(Tensor, Tensor)> {
+    let run = || -> candle_core::Result<(Tensor, Tensor)> {
+        let (_, n, heads, dk) = q.dims4()?;
+        let dv = v.dim(3)?;
+        let flat = |t: &Tensor| t.flatten_all()?.to_vec1::<f32>();
+        let (q, k, v, g, beta) = (flat(q)?, flat(k)?, flat(v)?, flat(g)?, flat(beta)?);
+        let mut state = flat(initial)?;
+        let mut out = vec![0f32; n * heads * dv];
+        let scale = 1.0 / (dk as f32).sqrt();
+        for t in 0..n {
+            for head in 0..heads {
+                let th = t * heads + head;
+                let s = &mut state[head * dk * dv..(head + 1) * dk * dv];
+                let decay = g[th].exp();
+                s.iter_mut().for_each(|x| *x *= decay);
+                for j in 0..dv {
+                    let recalled = (0..dk).map(|i| k[th * dk + i] * s[i * dv + j]).sum::<f32>();
+                    let delta = (v[th * dv + j] - recalled) * beta[th];
+                    for i in 0..dk {
+                        s[i * dv + j] += k[th * dk + i] * delta;
+                    }
+                    out[th * dv + j] = (0..dk)
+                        .map(|i| q[th * dk + i] * scale * s[i * dv + j])
+                        .sum::<f32>();
+                }
+            }
+        }
+        Ok((
+            Tensor::from_vec(out, (1, n, heads, dv), &Device::Cpu)?,
+            Tensor::from_vec(state, (1, heads, dk, dv), &Device::Cpu)?,
+        ))
+    };
+    Some(run().unwrap())
+}
+
+/// A long span through the chunked path (CUDA's sequence kernels, here
+/// their CPU references) leaves the trunk where the host trunk is: the
+/// conv history's layout, the heads' grouping, the decay and the gates.
+#[test]
+fn chunked_spans_match_the_host_trunk() {
+    let dir = kernel_checkpoint();
+    let config = Qwen4Config::load(&dir.0).unwrap();
+    let tokens = tokens(super::deltanet::CHUNKED_MIN_ROWS + 9, config.vocab);
+    let prompt = super::deltanet::CHUNKED_MIN_ROWS + 4;
+    let host = host_run(&dir.0, &tokens, prompt);
+    let (config, mut trunk) = load_device(&dir.0, &Device::Cpu, DeviceForms::exact());
+    let kernels = super::deltanet::SequenceKernels {
+        conv: reference_conv,
+        delta_rule: reference_delta_rule,
+    };
+    for layer in &mut trunk.layers {
+        if let super::DeviceMixer::DeltaNet { net, .. } = &mut layer.mixer {
+            net.set_chunked(Some(kernels));
+        }
+    }
+    let ours = run_trunk(&config, &trunk, &tokens, prompt);
+    // The prompt ran chunked in every DeltaNet layer; the steps did not.
+    assert_eq!(
+        trunk.chunked_deltanet_spans(),
+        config.deltanet_layer_count() as u64
+    );
+    let error = worst(&ours, &host);
+    assert!(error < 1e-4, "relative logit error {error}");
 }

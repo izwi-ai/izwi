@@ -21,7 +21,7 @@ use super::super::linear::KernelPhase;
 use super::linear::DeviceLinear;
 use super::residual::sigmoid;
 use crate::error::{Error, Result};
-use crate::kernels::cuda::moe::{self as fused, RouteSpec, SharedSlot};
+use crate::kernels::cuda::moe::{self as fused, GroupedKernel, RouteSpec, SharedSlot};
 use crate::kernels::swiglu::swiglu;
 
 enum Experts {
@@ -45,6 +45,8 @@ pub struct DeviceMoe {
     /// `[1, hidden]` F32.
     shared_gate: DeviceLinear,
     spec: RouteSpec,
+    /// Which CUDA kernels a grouped span runs: the load's verdict.
+    grouped: GroupedKernel,
     hidden: usize,
     width: usize,
     dtype: DType,
@@ -176,6 +178,7 @@ impl DeviceMoe {
                 shared_slot_id: 0,
                 norm_topk: config.norm_topk_prob,
             },
+            grouped: GroupedKernel::Warp,
             hidden: h,
             width: i,
             dtype,
@@ -184,6 +187,17 @@ impl DeviceMoe {
 
     pub fn is_fused(&self) -> bool {
         matches!(self.experts, Experts::Fp8 { .. })
+    }
+
+    /// Whether a long span runs the grouped expert kernels.
+    pub fn groups_spans(&self) -> bool {
+        self.is_fused() && fused::grouped_supported(self.hidden, self.width, self.spec.num_experts)
+    }
+
+    /// The CUDA kernels grouped spans run (the warp kernels until a load's
+    /// check has passed the tensor-core tiles at this layer's widths).
+    pub fn set_grouped_kernel(&mut self, kernel: GroupedKernel) {
+        self.grouped = kernel;
     }
 
     pub fn bytes(&self) -> usize {
@@ -231,9 +245,18 @@ impl DeviceMoe {
             Experts::Fp8 { w13, s13, w2, s2 } => {
                 let grouped = phase == KernelPhase::Span
                     && n >= fused::GROUPED_MIN_TOKENS
-                    && fused::grouped_supported(self.hidden, self.width, self.spec.num_experts);
+                    && self.groups_spans();
                 if grouped {
-                    fused::fp8_moe_grouped(&x, &routing, slots, w13, s13, w2, s2)?
+                    fused::fp8_moe_grouped_with(
+                        &x,
+                        &routing,
+                        slots,
+                        w13,
+                        s13,
+                        w2,
+                        s2,
+                        self.grouped,
+                    )?
                 } else {
                     let act = fused::fp8_gate_up(&x, &routing, slots, w13, s13)?;
                     fused::fp8_down(&act, &routing, slots, w2, s2)?

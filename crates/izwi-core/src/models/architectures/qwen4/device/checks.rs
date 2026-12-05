@@ -1,0 +1,92 @@
+//! A CUDA load's kernel checks. Each compares a fast kernel with its
+//! reference on the device, at the trunk's geometry, before any request
+//! uses it; a kernel that fails (or does not take the geometry) stays off and
+//! the slower path it replaces serves, so a failed check costs speed, never
+//! correctness.
+//!
+//! * **Row-invariant multi-row GEMV** (`kernels::cuda::row_gemv`): off, decode
+//!   steps project one row at a time.
+//! * **Chunked DeltaNet prefill** (`kernels::cuda::verify_chunked_deltanet`)
+//!   against the sequential kernel: off, long spans run the per-token kernels.
+//! * **Tensor-core grouped experts** (`kernels::cuda::moe::verify_grouped_mma`)
+//!   against the warp kernels at the trunk's widths, kept by this load (the
+//!   process-wide switch other families read is left alone): off, grouped
+//!   spans run the warp kernels.
+
+use candle_core::Device;
+use serde::Serialize;
+
+use super::super::config::Qwen4Config;
+use super::deltanet::SequenceKernels;
+use super::{DeviceMixer, DeviceTrunk};
+use crate::kernels::cuda::moe::{self, GroupedKernel};
+
+/// What each check found: `verified`, or why the kernel is off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct KernelChecks {
+    pub row_gemv: String,
+    pub chunked_deltanet: String,
+    pub grouped_moe: String,
+}
+
+impl KernelChecks {
+    /// Runs every check on `device` (CUDA) for `config`'s geometry.
+    pub fn run(device: &Device, config: &Qwen4Config) -> Self {
+        let off = |what: &str, err: String| {
+            tracing::warn!("Qwen4 on CUDA: {what} failed its device check ({err}); it stays off");
+            format!("off: {err}")
+        };
+        let row_gemv = match crate::kernels::cuda::row_gemv::verify_and_enable(device) {
+            Ok(()) => "verified".to_string(),
+            Err(err) => off("the row-invariant GEMV", err.to_string()),
+        };
+        let geo = config.deltanet;
+        let chunked_deltanet =
+            if !crate::kernels::cuda::chunked_deltanet_supported(geo.key_dim, geo.value_dim) {
+                format!(
+                    "off: heads of {} / {} are outside the chunked kernels",
+                    geo.key_dim, geo.value_dim
+                )
+            } else {
+                match crate::kernels::cuda::verify_chunked_deltanet(
+                    device,
+                    geo.value_heads,
+                    geo.key_dim,
+                    geo.value_dim,
+                ) {
+                    Ok(()) => "verified".to_string(),
+                    Err(err) => off("the chunked DeltaNet prefill", err),
+                }
+            };
+        let (hidden, width) = (config.hidden, config.expert_width);
+        let grouped_moe = if !moe::grouped_supported(hidden, width, config.experts) {
+            format!("off: widths {hidden} / {width} are outside the grouped kernels")
+        } else {
+            match moe::verify_grouped_mma(device, hidden, width) {
+                Ok(()) => "verified".to_string(),
+                Err(err) => off("the tensor-core grouped experts", err.to_string()),
+            }
+        };
+        Self {
+            row_gemv,
+            chunked_deltanet,
+            grouped_moe,
+        }
+    }
+
+    /// Switches the verified kernels on in `trunk`.
+    pub(super) fn apply(&self, trunk: &mut DeviceTrunk) {
+        let chunked = (self.chunked_deltanet == "verified").then_some(SequenceKernels::CUDA);
+        let grouped = if self.grouped_moe == "verified" {
+            GroupedKernel::TensorCore
+        } else {
+            GroupedKernel::Warp
+        };
+        for layer in &mut trunk.layers {
+            layer.moe.set_grouped_kernel(grouped);
+            if let DeviceMixer::DeltaNet { net, .. } = &mut layer.mixer {
+                net.set_chunked(chunked);
+            }
+        }
+    }
+}

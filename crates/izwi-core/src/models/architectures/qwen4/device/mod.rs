@@ -15,6 +15,7 @@
 //! segment. A decode step's row-local kernels are row-invariant (see
 //! `linear`), so a row does not depend on its batch.
 
+mod checks;
 mod deltanet;
 mod forms;
 mod linear;
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use candle_core::{DType, Device, Tensor};
 use serde_json::json;
 
+pub use checks::KernelChecks;
 pub use forms::{DeviceForms, DEVICE_TRUNK_ENV};
 
 use self::deltanet::DeviceDeltaNet;
@@ -92,6 +94,8 @@ pub struct DeviceTrunk {
     lm_head: DeviceLinear,
     rope: Qwen4Rope,
     counters: Counters,
+    /// A CUDA load's kernel checks (empty elsewhere).
+    checks: KernelChecks,
 }
 
 impl std::fmt::Debug for DeviceTrunk {
@@ -110,12 +114,6 @@ impl DeviceTrunk {
         device: &Device,
         forms: DeviceForms,
     ) -> Result<Self> {
-        #[cfg(feature = "cuda")]
-        if device.is_cuda() {
-            if let Err(err) = crate::kernels::cuda::row_gemv::verify_and_enable(device) {
-                tracing::warn!("Qwen4 decode steps project row by row: {err}");
-            }
-        }
         let dtype = forms.dtype;
         let mut deltanet_slots = 0;
         let mut qsa_count = 0;
@@ -173,7 +171,7 @@ impl DeviceTrunk {
             })
             .collect::<Result<Vec<_>>>()?;
         let h = config.hidden;
-        let trunk = Self {
+        let mut trunk = Self {
             config: config.clone(),
             forms,
             device: device.clone(),
@@ -199,7 +197,13 @@ impl DeviceTrunk {
             )?,
             rope: Qwen4Rope::new(config),
             counters: Counters::default(),
+            checks: KernelChecks::default(),
         };
+        if device.is_cuda() {
+            let checks = KernelChecks::run(device, config);
+            checks.apply(&mut trunk);
+            trunk.checks = checks;
+        }
         tracing::info!(
             "Loaded the Qwen4 trunk on {:?} in {:?}: {:.2} GiB of weights ({} of {} DeltaNet and {} of {} MoE layers on fused kernels)",
             device,
@@ -238,6 +242,17 @@ impl DeviceTrunk {
             .count()
     }
 
+    /// Spans the chunked DeltaNet kernels have run, over every layer.
+    pub fn chunked_deltanet_spans(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                DeviceMixer::DeltaNet { net, .. } => net.chunked_spans(),
+                DeviceMixer::Qsa(_) => 0,
+            })
+            .sum()
+    }
+
     fn fused_moe_layers(&self) -> usize {
         self.layers
             .iter()
@@ -271,6 +286,8 @@ impl DeviceTrunk {
             "weight_bytes": self.bytes(),
             "fused_deltanet_layers": self.fused_deltanet_layers(),
             "fused_moe_layers": self.fused_moe_layers(),
+            "chunked_deltanet_spans": self.chunked_deltanet_spans(),
+            "kernel_checks": self.checks,
             "forwards": self.counters.forwards.load(Ordering::Relaxed),
             "rows": self.counters.rows.load(Ordering::Relaxed),
         })
