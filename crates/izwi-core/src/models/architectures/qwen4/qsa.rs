@@ -22,6 +22,7 @@
 //! prefix sharing keep KV and index keys in step with nothing else to track.
 
 use candle_core::{DType, Device, Tensor};
+use rayon::prelude::*;
 
 use super::checkpoint::Qwen4Checkpoint;
 use super::config::{QsaGeometry, Qwen4Config};
@@ -51,7 +52,10 @@ pub fn select_tokens(i: usize, block: usize, selected: usize, scores: &[f32]) ->
     debug_assert!(scores.len() >= candidates);
     let mut blocks = (0..candidates).collect::<Vec<_>>();
     if candidates > selected {
-        blocks.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+        // A total order (score descending, then block ascending), so the
+        // partial selection picks the same blocks as a stable sort would.
+        let order = |a: &usize, b: &usize| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b));
+        blocks.select_nth_unstable_by(selected - 1, order);
         blocks.truncate(selected);
         blocks.sort_unstable();
     }
@@ -301,38 +305,40 @@ impl QsaLayer {
             let selected = g.selected_blocks();
             let index_scale = 1.0 / (d as f32).sqrt();
             let mut out = vec![0f32; n * heads * hd];
-            for t in 0..n {
-                let i = start + t;
-                let candidates = candidate_blocks(i, block);
-                let tokens = if candidates <= selected {
-                    (0..=i).collect::<Vec<_>>()
-                } else {
-                    let q = &index_q[t * ih * d..(t + 1) * ih * d];
-                    let scores = (0..candidates)
-                        .map(|b| {
-                            let key = &block_keys[b * d..(b + 1) * d];
-                            q.chunks_exact(d)
-                                .map(|qh| {
-                                    qh.iter().zip(key).map(|(a, b)| a * b).sum::<f32>().max(0.0)
-                                })
-                                .sum::<f32>()
-                                * index_scale
-                        })
-                        .collect::<Vec<_>>();
-                    select_tokens(i, block, selected, &scores)
-                };
-                attend_rows(
-                    &queries[t * heads * hd..(t + 1) * heads * hd],
-                    &k,
-                    &v,
-                    &tokens,
-                    heads,
-                    kv_heads,
-                    hd,
-                    scale,
-                    &mut out[t * heads * hd..(t + 1) * heads * hd],
-                );
-            }
+            out.par_chunks_mut(heads * hd)
+                .enumerate()
+                .for_each(|(t, out)| {
+                    let i = start + t;
+                    let candidates = candidate_blocks(i, block);
+                    let tokens = if candidates <= selected {
+                        (0..=i).collect::<Vec<_>>()
+                    } else {
+                        let q = &index_q[t * ih * d..(t + 1) * ih * d];
+                        let scores = (0..candidates)
+                            .map(|b| {
+                                let key = &block_keys[b * d..(b + 1) * d];
+                                q.chunks_exact(d)
+                                    .map(|qh| {
+                                        qh.iter().zip(key).map(|(a, b)| a * b).sum::<f32>().max(0.0)
+                                    })
+                                    .sum::<f32>()
+                                    * index_scale
+                            })
+                            .collect::<Vec<_>>();
+                        select_tokens(i, block, selected, &scores)
+                    };
+                    attend_rows(
+                        &queries[t * heads * hd..(t + 1) * heads * hd],
+                        &k,
+                        &v,
+                        &tokens,
+                        heads,
+                        kv_heads,
+                        hd,
+                        scale,
+                        out,
+                    );
+                });
             out
         };
         if attended.len() != gate.len() {

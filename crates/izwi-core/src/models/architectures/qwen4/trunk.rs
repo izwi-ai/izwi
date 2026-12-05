@@ -35,7 +35,7 @@ use super::residual::GatedResidual;
 use super::rope::Qwen4Rope;
 use super::state::Qwen4SequenceState;
 use crate::error::{Error, Result};
-use crate::models::shared::attention::physical::PhysicalPagedKvCache;
+use crate::models::shared::attention::physical::{PhysicalPagedKvCache, PreparedPhysicalPagedStep};
 
 /// How a CPU load stores the large projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,6 +102,20 @@ pub struct Segment<'a> {
     pub embeds: Option<&'a [f32]>,
     pub state: &'a mut Qwen4SequenceState,
     pub cache: &'a mut PhysicalPagedKvCache,
+}
+
+/// What one forward's layers read and advance.
+struct LayerPass<'p, 's> {
+    /// The residual `[rows, streams * hidden]`.
+    x: &'p mut Vec<f32>,
+    rows: usize,
+    /// Each segment's rows.
+    spans: &'p [std::ops::Range<usize>],
+    segments: &'p [Segment<'s>],
+    /// Each segment's state, advancing.
+    next: &'p mut [Qwen4SequenceState],
+    prepared: &'p mut [PreparedPhysicalPagedStep],
+    phase: KernelPhase,
 }
 
 #[derive(Debug, Default)]
@@ -384,12 +398,12 @@ impl Qwen4Trunk {
     fn forward_prepared(
         &self,
         segments: &[Segment<'_>],
-        prepared: &mut [crate::models::shared::attention::physical::PreparedPhysicalPagedStep],
+        prepared: &mut [PreparedPhysicalPagedStep],
         phase: KernelPhase,
         mut trace: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(Vec<f32>, Vec<Qwen4SequenceState>)> {
         let c = &self.config;
-        let (h, width) = (c.hidden, c.stream_width());
+        let width = c.stream_width();
         let mut next = segments.iter().map(|s| s.state.clone()).collect::<Vec<_>>();
         let spans = segments
             .iter()
@@ -411,69 +425,41 @@ impl Qwen4Trunk {
                 }
             }
         }
-        // N-gram embeddings of every PLE layer, per segment, read up front.
-        let ple_embeddings = self
+        // The n-gram rows of every PLE layer are gathered (from the mapped
+        // table, faulting pages in on first touch) while the layers before
+        // the first PLE layer run.
+        let first_ple = self
             .layers
             .iter()
-            .filter_map(|layer| layer.ple.as_ref())
-            .map(|(_, ple)| {
-                segments
-                    .iter()
-                    .zip(&next)
-                    .map(|(segment, state)| ple.embeddings(&ple.rows(&state.ngram, segment.tokens)))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        for layer in &self.layers {
-            if let Some((slot, ple)) = &layer.ple {
-                for (index, span) in spans.iter().enumerate() {
-                    let n = span.len();
-                    let rows = &mut x[span.start * width..span.end * width];
-                    let out = ple.forward(
-                        rows,
-                        &ple_embeddings[*slot][index],
-                        n,
-                        &mut next[index].ple[*slot],
-                        phase,
-                    )?;
-                    rows.iter_mut().zip(&out).for_each(|(v, o)| *v += o);
-                }
-            }
-            let mixed = layer.attn_residual.mix(&x, rows, phase)?;
-            let mut out = vec![0f32; rows * h];
-            for (index, span) in spans.iter().enumerate() {
-                let n = span.len();
-                let input = &mixed.input[span.start * h..span.end * h];
-                let state = &mut next[index];
-                let y = match &layer.mixer {
-                    Mixer::DeltaNet { slot, net } => {
-                        net.forward(input, n, &mut state.deltanet[*slot], phase)?
+            .position(|layer| layer.ple.is_some())
+            .unwrap_or(self.layers.len());
+        let mut pass = LayerPass {
+            x: &mut x,
+            rows,
+            spans: &spans,
+            segments,
+            next: &mut next,
+            prepared,
+            phase,
+        };
+        let (ple_embeddings, early) = rayon::join(
+            || self.ple_embeddings(segments),
+            || -> Result<()> {
+                for layer in &self.layers[..first_ple] {
+                    self.run_layer(layer, &mut pass, &[])?;
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.push(pass.x.clone());
                     }
-                    Mixer::Qsa(qsa) => qsa.forward(
-                        input,
-                        n,
-                        state.position,
-                        &state.positions,
-                        &self.rope,
-                        segments[index].cache,
-                        &mut prepared[index],
-                        &self.device,
-                        phase,
-                    )?,
-                };
-                out[span.start * h..span.end * h].copy_from_slice(&y);
-            }
-            layer
-                .attn_residual
-                .combine(&mut x, &out, &mixed.inject, rows);
-            let mixed = layer.mlp_residual.mix(&x, rows, phase)?;
-            let out = layer.moe.forward(&mixed.input, rows, phase)?;
-            layer
-                .mlp_residual
-                .combine(&mut x, &out, &mixed.inject, rows);
+                }
+                Ok(())
+            },
+        );
+        early?;
+        let ple_embeddings = ple_embeddings?;
+        for layer in &self.layers[first_ple..] {
+            self.run_layer(layer, &mut pass, &ple_embeddings)?;
             if let Some(trace) = trace.as_deref_mut() {
-                trace.push(x.clone());
+                trace.push(pass.x.clone());
             }
         }
         let hidden = self.final_mixer.mix(&x, rows, phase)?.input;
@@ -484,6 +470,80 @@ impl Qwen4Trunk {
             state.position += segment.tokens.len();
         }
         Ok((hidden, next))
+    }
+
+    /// The n-gram embeddings of every PLE layer (by PLE slot), per segment.
+    /// A forward reads each segment's n-gram context before it advances.
+    fn ple_embeddings(&self, segments: &[Segment<'_>]) -> Result<Vec<Vec<Vec<f32>>>> {
+        self.layers
+            .iter()
+            .filter_map(|layer| layer.ple.as_ref())
+            .map(|(_, ple)| {
+                segments
+                    .iter()
+                    .map(|segment| ple.embeddings(&ple.rows(&segment.state.ngram, segment.tokens)))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect()
+    }
+
+    /// One decoder layer over every row of the pass.
+    fn run_layer(
+        &self,
+        layer: &Layer,
+        pass: &mut LayerPass<'_, '_>,
+        ple_embeddings: &[Vec<Vec<f32>>],
+    ) -> Result<()> {
+        let h = self.config.hidden;
+        let width = self.config.stream_width();
+        let (rows, phase) = (pass.rows, pass.phase);
+        if let Some((slot, ple)) = &layer.ple {
+            for (index, span) in pass.spans.iter().enumerate() {
+                let n = span.len();
+                let x = &mut pass.x[span.start * width..span.end * width];
+                let out = ple.forward(
+                    x,
+                    &ple_embeddings[*slot][index],
+                    n,
+                    &mut pass.next[index].ple[*slot],
+                    phase,
+                )?;
+                x.iter_mut().zip(&out).for_each(|(v, o)| *v += o);
+            }
+        }
+        let mixed = layer.attn_residual.mix(pass.x, rows, phase)?;
+        let mut out = vec![0f32; rows * h];
+        for (index, span) in pass.spans.iter().enumerate() {
+            let n = span.len();
+            let input = &mixed.input[span.start * h..span.end * h];
+            let state = &mut pass.next[index];
+            let y = match &layer.mixer {
+                Mixer::DeltaNet { slot, net } => {
+                    net.forward(input, n, &mut state.deltanet[*slot], phase)?
+                }
+                Mixer::Qsa(qsa) => qsa.forward(
+                    input,
+                    n,
+                    state.position,
+                    &state.positions,
+                    &self.rope,
+                    pass.segments[index].cache,
+                    &mut pass.prepared[index],
+                    &self.device,
+                    phase,
+                )?,
+            };
+            out[span.start * h..span.end * h].copy_from_slice(&y);
+        }
+        layer
+            .attn_residual
+            .combine(pass.x, &out, &mixed.inject, rows);
+        let mixed = layer.mlp_residual.mix(pass.x, rows, phase)?;
+        let out = layer.moe.forward(&mixed.input, rows, phase)?;
+        layer
+            .mlp_residual
+            .combine(pass.x, &out, &mixed.inject, rows);
+        Ok(())
     }
 
     /// Logits `[m, vocab]` of `m` hidden rows.

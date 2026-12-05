@@ -717,12 +717,24 @@ impl NgramTable {
                 "n-gram gather output has the wrong length".into(),
             ));
         }
-        for (&row, out) in rows.iter().zip(out.chunks_exact_mut(self.dim)) {
+        let decode = |(&row, out): (&u64, &mut [f32])| -> Result<()> {
             for (value, &code) in out.iter_mut().zip(self.row_codes(row)?) {
                 *value = decode_e4m3fn(code) * self.scale;
             }
+            Ok(())
+        };
+        // A row not yet in the page cache faults on first touch; a prefill's
+        // thousands of rows fault in parallel.
+        if rows.len() >= PARALLEL_GATHER_ROWS {
+            use rayon::prelude::*;
+            rows.par_iter()
+                .zip(out.par_chunks_exact_mut(self.dim))
+                .try_for_each(decode)
+        } else {
+            rows.iter()
+                .zip(out.chunks_exact_mut(self.dim))
+                .try_for_each(decode)
         }
-        Ok(())
     }
 
     /// Asks the kernel to read the table ahead (a hint; the table works without it).
@@ -738,6 +750,9 @@ impl NgramTable {
         (self.rows() * self.dim) as u64
     }
 }
+
+/// Gathers of at least this many n-gram rows run on the thread pool.
+const PARALLEL_GATHER_ROWS: usize = 64;
 
 /// A BF16 matrix read row by row from the mapping (the token embeddings).
 #[derive(Clone)]
