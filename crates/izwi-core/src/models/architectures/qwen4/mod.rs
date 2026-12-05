@@ -36,6 +36,7 @@ pub mod moe;
 pub mod ngram;
 pub mod ple;
 pub mod precision;
+pub mod prompt;
 pub mod qsa;
 pub mod residual;
 pub mod rope;
