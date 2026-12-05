@@ -29,6 +29,7 @@ use super::deltanet::DeltaNet;
 use super::linear::{KernelPhase, Qwen4Linear, WeightForm};
 use super::moe::Moe;
 use super::ple::Ple;
+use super::precision::{decide_cpu_forms, PrecisionReport, ProjectionClass, Q8_0_TOLERANCE};
 use super::qsa::{QsaLayer, QsaSlots};
 use super::residual::GatedResidual;
 use super::rope::Qwen4Rope;
@@ -117,6 +118,7 @@ pub struct Qwen4Trunk {
     lm_head: Qwen4Linear,
     rope: Qwen4Rope,
     precision: Qwen4CpuPrecision,
+    report: PrecisionReport,
     device: Device,
     counters: Counters,
 }
@@ -136,7 +138,8 @@ impl Qwen4Trunk {
         config: &Qwen4Config,
         precision: Qwen4CpuPrecision,
     ) -> Result<Self> {
-        let form = precision.form();
+        let report = decide_cpu_forms(checkpoint, config, precision.form(), Q8_0_TOLERANCE)?;
+        let form = |class| report.forms.form(class);
         let h = config.hidden;
         let mut deltanet_slots = 0;
         let mut qsa_count = 0;
@@ -152,7 +155,13 @@ impl Qwen4Trunk {
                         deltanet_slots += 1;
                         Mixer::DeltaNet {
                             slot: deltanet_slots - 1,
-                            net: DeltaNet::load(checkpoint, config, layer, form, form)?,
+                            net: DeltaNet::load(
+                                checkpoint,
+                                config,
+                                layer,
+                                form(ProjectionClass::DeltaNet),
+                                form(ProjectionClass::DeltaNet),
+                            )?,
                         }
                     }
                     Qwen4LayerKind::Qsa => {
@@ -163,8 +172,8 @@ impl Qwen4Trunk {
                             config,
                             &l,
                             qsa_slots(config, slot),
-                            form,
-                            form,
+                            form(ProjectionClass::Attention),
+                            form(ProjectionClass::Attention),
                         )?)
                     }
                 };
@@ -192,7 +201,13 @@ impl Qwen4Trunk {
                         true,
                     )?,
                     mixer,
-                    moe: Moe::load(checkpoint, config, &l, form, form)?,
+                    moe: Moe::load(
+                        checkpoint,
+                        config,
+                        &l,
+                        form(ProjectionClass::RoutedExperts),
+                        form(ProjectionClass::SharedExperts),
+                    )?,
                     ple,
                 })
             })
@@ -201,7 +216,7 @@ impl Qwen4Trunk {
             checkpoint.host_f32(LM_HEAD, &[config.vocab, h])?,
             config.vocab,
             h,
-            form,
+            form(ProjectionClass::LmHead),
         )?;
         let trunk = Self {
             config: config.clone(),
@@ -220,6 +235,7 @@ impl Qwen4Trunk {
             lm_head,
             rope: Qwen4Rope::new(config),
             precision,
+            report,
             device: Device::Cpu,
             counters: Counters::default(),
         };
@@ -241,6 +257,11 @@ impl Qwen4Trunk {
 
     pub fn precision(&self) -> Qwen4CpuPrecision {
         self.precision
+    }
+
+    /// What the Q8_0 self-check decided at load.
+    pub fn precision_report(&self) -> &PrecisionReport {
+        &self.report
     }
 
     pub fn resident_bytes(&self) -> usize {
@@ -268,6 +289,7 @@ impl Qwen4Trunk {
         json!({
             "resident_bytes": self.resident_bytes(),
             "precision": format!("{:?}", self.precision),
+            "precision_check": self.report.diagnostics(),
             "forwards": self.counters.forwards.load(Ordering::Relaxed),
             "rows": self.counters.rows.load(Ordering::Relaxed),
         })
