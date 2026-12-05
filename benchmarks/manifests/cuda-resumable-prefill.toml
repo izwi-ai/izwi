@@ -36,4 +36,5 @@ model = [
   "LFM2.5-1.2B-Instruct-GGUF",
   "LFM3-1.7B-GGUF",
   "Inkling-2-Mini",
+  "Qwen4-35B-A3B-FP8",
 ]
