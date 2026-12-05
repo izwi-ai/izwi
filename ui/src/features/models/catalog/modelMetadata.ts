@@ -435,6 +435,22 @@ export const MODEL_DETAILS: Record<string, ModelDetail> = {
     capabilities: ["Text Chat", "Thinking", "MoE", "FP8"],
     size: "34.89 GiB",
   },
+  "Qwen4-35B-A3B-FP8": {
+    shortName: "Qwen4 35B-A3B",
+    fullName: "Qwen4 35B-A3B (Block FP8 MoE)",
+    description:
+      "Sparse-expert Qwen4 chat model with n-gram memory and sparse attention for long contexts, served from its block-scaled FP8 weights",
+    category: "chat",
+    capabilities: [
+      "Text Chat",
+      "Thinking",
+      "Reasoning Effort",
+      "Tool Calling",
+      "MoE",
+      "FP8",
+    ],
+    size: "56.05 GiB",
+  },
   "Inkling-2-Mini": {
     shortName: "Inkling 2 Mini",
     fullName: "Inkling 2 Mini (NVFP4 MoE)",

@@ -188,6 +188,9 @@ export function getChatRouteModelLabel(variant: string): string {
   if (variant === "Qwen3.6-35B-A3B-FP8") {
     return "Qwen3.6 35B-A3B (FP8 MoE)";
   }
+  if (variant === "Qwen4-35B-A3B-FP8") {
+    return "Qwen4 35B-A3B (FP8 MoE)";
+  }
   if (variant === "Inkling-2-Mini") {
     return "Inkling 2 Mini (NVFP4 MoE)";
   }
