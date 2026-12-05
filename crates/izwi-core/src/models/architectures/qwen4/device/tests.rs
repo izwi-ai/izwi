@@ -12,12 +12,13 @@ use serde_json::{json, Value};
 use super::super::checkpoint::{expected_census, Qwen4Checkpoint, Stored};
 use super::super::config::Qwen4Config;
 use super::super::linear::KernelPhase;
+use super::super::mtp::{mtp_kv_layers, MtpSegment, Qwen4MtpHead};
 use super::super::rope::PositionPlan;
 use super::super::state::{Qwen4SequenceState, StateBuffer};
 use super::super::synthetic::TempDir;
-use super::super::tests::{golden_dir, test_caches_on};
+use super::super::tests::{golden_dir, test_caches_on, test_caches_with};
 use super::super::trunk::{Qwen4CpuPrecision, Qwen4Trunk, Segment};
-use super::{DeviceForms, DeviceTrunk};
+use super::{DeviceForms, DeviceMtpHead, DeviceMtpSegment, DeviceTrunk};
 use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 
 struct Rng(u64);
@@ -410,6 +411,37 @@ mod metal {
     }
 
     #[test]
+    fn metal_mtp_head_tracks_the_host_head() {
+        let Some((device, _lease)) =
+            crate::backends::metal_test_device_or_skip("metal_mtp_head_tracks_the_host_head")
+        else {
+            return;
+        };
+        let golden = golden_dir();
+        let config = Qwen4Config::load(&golden).unwrap();
+        let (tokens, following) = mtp_inputs(config.vocab);
+        let host = host_mtp_run(&golden, &tokens, &following, 9);
+        let ours = device_mtp_run(
+            &golden,
+            &device,
+            DeviceForms::exact(),
+            &tokens,
+            &following,
+            9,
+        );
+        let error = worst(&ours, &host);
+        assert!(error < 1e-4, "Metal F32 relative MTP logit error {error}");
+
+        let dir = kernel_checkpoint();
+        let host = host_mtp_run(&dir.0, &tokens, &following, 9);
+        let forms = DeviceForms::for_device(&device).unwrap();
+        let ours = device_mtp_run(&dir.0, &device, forms, &tokens, &following, 9);
+        let error = worst(&ours, &host);
+        eprintln!("Metal F16 relative MTP logit error {error}");
+        assert!(error < 3e-2, "Metal F16 relative MTP logit error {error}");
+    }
+
+    #[test]
     fn batched_metal_steps_are_row_invariant() {
         let Some((device, _lease)) =
             crate::backends::metal_test_device_or_skip("batched_metal_steps_are_row_invariant")
@@ -419,6 +451,163 @@ mod metal {
         let dir = kernel_checkpoint();
         let forms = DeviceForms::for_device(&device).unwrap();
         batched_steps_are_row_invariant(&dir.0, &device, forms);
+    }
+}
+
+/// The MTP head's draft logits for a 23-token prompt (every row, the
+/// sparse path past 11 tokens), then for one chained draft from its own
+/// streams: `[n + 1][vocab]`.
+fn host_mtp_run(dir: &Path, tokens: &[u32], following: &[u32], chain: u32) -> Run {
+    let config = Qwen4Config::load(dir).unwrap();
+    let checkpoint = Qwen4Checkpoint::open(dir, &config).unwrap();
+    let trunk = Qwen4Trunk::load(&checkpoint, &config, Qwen4CpuPrecision::F32).unwrap();
+    let head = Qwen4MtpHead::load(&checkpoint, &config, &trunk.precision_report().forms).unwrap();
+    let n = tokens.len();
+    let mut cache = test_caches_on(&config, n + 8, 1, &Device::Cpu, DType::F32).remove(0);
+    let mut heads =
+        test_caches_with(&mtp_kv_layers(&config), n + 8, 1, &Device::Cpu, DType::F32).remove(0);
+    let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
+    let positions = PositionPlan::text();
+    let (_, streams) = trunk
+        .forward_streams(
+            &mut [Segment {
+                tokens,
+                embeds: None,
+                state: &mut state,
+                cache: &mut cache,
+            }],
+            KernelPhase::Span,
+            None,
+        )
+        .unwrap();
+    let rows = head
+        .forward(
+            &mut [MtpSegment {
+                streams: &streams,
+                embeds: &trunk.embed_rows(following).unwrap(),
+                positions: &positions,
+                cache: &mut heads,
+            }],
+            trunk.rope(),
+            KernelPhase::Span,
+        )
+        .unwrap();
+    let logits = trunk.logits(&rows.hidden, n, KernelPhase::Span).unwrap();
+    let width = config.stream_width();
+    let chained = head
+        .forward(
+            &mut [MtpSegment {
+                streams: &rows.streams[(n - 1) * width..],
+                embeds: &trunk.embed_rows(&[chain]).unwrap(),
+                positions: &positions,
+                cache: &mut heads,
+            }],
+            trunk.rope(),
+            KernelPhase::Step,
+        )
+        .unwrap();
+    let mut out = logits
+        .chunks_exact(config.vocab)
+        .map(<[f32]>::to_vec)
+        .collect::<Vec<_>>();
+    out.push(trunk.logits(&chained.hidden, 1, KernelPhase::Step).unwrap());
+    out
+}
+
+fn device_mtp_run(
+    dir: &Path,
+    device: &Device,
+    forms: DeviceForms,
+    tokens: &[u32],
+    following: &[u32],
+    chain: u32,
+) -> Run {
+    let (config, trunk) = load_device(dir, device, forms);
+    let checkpoint = Qwen4Checkpoint::open(dir, &config).unwrap();
+    let head = DeviceMtpHead::load(&checkpoint, &trunk).unwrap();
+    let kv = if device.is_cpu() {
+        DType::F32
+    } else {
+        forms.dtype
+    };
+    let n = tokens.len();
+    let mut cache = test_caches_on(&config, n + 8, 1, device, kv).remove(0);
+    let mut heads = test_caches_with(&mtp_kv_layers(&config), n + 8, 1, device, kv).remove(0);
+    let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
+    let positions = PositionPlan::text();
+    let (_, streams) = trunk
+        .forward_streams(
+            &mut [Segment {
+                tokens,
+                embeds: None,
+                state: &mut state,
+                cache: &mut cache,
+            }],
+            KernelPhase::Span,
+        )
+        .unwrap();
+    let rope = super::super::rope::Qwen4Rope::new(&config);
+    let rows = head
+        .forward(
+            &streams,
+            &trunk.embed_rows(following).unwrap(),
+            &mut [DeviceMtpSegment {
+                rows: n,
+                positions: &positions,
+                cache: &mut heads,
+            }],
+            &rope,
+            KernelPhase::Span,
+        )
+        .unwrap();
+    let logits = host_values(&trunk.logits(&rows.hidden, KernelPhase::Span).unwrap());
+    let chained = head
+        .forward(
+            &rows.streams.narrow(0, n - 1, 1).unwrap(),
+            &trunk.embed_rows(&[chain]).unwrap(),
+            &mut [DeviceMtpSegment {
+                rows: 1,
+                positions: &positions,
+                cache: &mut heads,
+            }],
+            &rope,
+            KernelPhase::Step,
+        )
+        .unwrap();
+    assert_eq!(heads.context_len(), n + 1);
+    let mut out = logits
+        .chunks_exact(config.vocab)
+        .map(<[f32]>::to_vec)
+        .collect::<Vec<_>>();
+    out.push(host_values(
+        &trunk.logits(&chained.hidden, KernelPhase::Step).unwrap(),
+    ));
+    out
+}
+
+fn mtp_inputs(vocab: usize) -> (Vec<u32>, Vec<u32>) {
+    let tokens = tokens(23, vocab);
+    let mut following = tokens[1..].to_vec();
+    following.push(5);
+    (tokens, following)
+}
+
+#[test]
+fn the_device_mtp_head_matches_the_host_head() {
+    for dir in [golden_dir(), kernel_checkpoint().0.clone()] {
+        let config = Qwen4Config::load(&dir).unwrap();
+        let (tokens, following) = mtp_inputs(config.vocab);
+        let host = host_mtp_run(&dir, &tokens, &following, 9);
+        let ours = device_mtp_run(
+            &dir,
+            &Device::Cpu,
+            DeviceForms::exact(),
+            &tokens,
+            &following,
+            9,
+        );
+        let error = worst(&ours, &host);
+        assert!(error < 1e-4, "relative MTP logit error {error}");
     }
 }
 

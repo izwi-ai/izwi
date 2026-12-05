@@ -28,7 +28,7 @@ pub fn sigmoid(x: &Tensor) -> Result<Tensor> {
 }
 
 /// A zero-centred gain `1 + w` of `{name}` (`[width]`) as `[width / group, group]` F32.
-fn gain(
+pub(super) fn gain(
     checkpoint: &Qwen4Checkpoint,
     name: &str,
     width: usize,

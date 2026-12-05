@@ -20,6 +20,7 @@ mod deltanet;
 mod forms;
 mod linear;
 mod moe;
+mod mtp;
 mod qsa;
 mod residual;
 
@@ -30,6 +31,7 @@ use serde_json::json;
 
 pub use checks::KernelChecks;
 pub use forms::{DeviceForms, DEVICE_TRUNK_ENV};
+pub use mtp::{DeviceMtpHead, DeviceMtpRows, DeviceMtpSegment};
 
 use self::deltanet::DeviceDeltaNet;
 use self::linear::DeviceLinear;
@@ -301,13 +303,34 @@ impl DeviceTrunk {
     /// Runs `segments` and returns the final hidden rows `[total_rows,
     /// hidden]` F32 on the device, in segment order.
     pub fn forward(&self, segments: &mut [Segment<'_>], phase: KernelPhase) -> Result<Tensor> {
+        Ok(self.forward_streams(segments, phase)?.0)
+    }
+
+    /// [`Self::forward`], also returning the residual streams before the
+    /// final mixer (`[total_rows, streams * hidden]` F32 on the device),
+    /// which the MTP head drafts from.
+    pub fn forward_streams(
+        &self,
+        segments: &mut [Segment<'_>],
+        phase: KernelPhase,
+    ) -> Result<(Tensor, Tensor)> {
         let mut prepared = prepare_segments(&self.config, segments)?;
         let result = self.forward_prepared(segments, &mut prepared, phase);
-        let hidden = settle(segments, prepared, result)?;
+        let out = settle(segments, prepared, result)?;
         let rows = segments.iter().map(|s| s.tokens.len()).sum::<usize>();
         self.counters.forwards.fetch_add(1, Ordering::Relaxed);
         self.counters.rows.fetch_add(rows as u64, Ordering::Relaxed);
-        Ok(hidden)
+        Ok(out)
+    }
+
+    /// The grouped expert kernels the load's checks chose (the warp kernels
+    /// when no layer is fused).
+    fn grouped_kernel(&self) -> crate::kernels::cuda::moe::GroupedKernel {
+        if self.checks.grouped_moe == "verified" {
+            crate::kernels::cuda::moe::GroupedKernel::TensorCore
+        } else {
+            crate::kernels::cuda::moe::GroupedKernel::Warp
+        }
     }
 
     /// Logits `[m, vocab]` F32 on the device of `m` hidden rows.
@@ -380,7 +403,7 @@ impl DeviceTrunk {
         segments: &[Segment<'_>],
         prepared: &mut [PreparedPhysicalPagedStep],
         phase: KernelPhase,
-    ) -> Result<(Tensor, Vec<Qwen4SequenceState>)> {
+    ) -> Result<((Tensor, Tensor), Vec<Qwen4SequenceState>)> {
         let mut next = segments.iter().map(|s| s.state.clone()).collect::<Vec<_>>();
         let spans = segments
             .iter()
@@ -424,7 +447,7 @@ impl DeviceTrunk {
         }
         let hidden = self.final_mixer.mix(&x, phase)?.input;
         advance(segments, &mut next);
-        Ok((hidden, next))
+        Ok(((hidden, x), next))
     }
 
     /// One decoder layer over every row of the pass.
