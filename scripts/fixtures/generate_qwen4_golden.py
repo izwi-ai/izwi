@@ -24,7 +24,8 @@ transformers' reading, not ours.
 The tiny geometry exercises every mechanism: 8 layers (3 DeltaNet + 1 QSA,
 twice), the PLE at layer index 1 with 4 hashed heads, the 4-stream gated
 residual with rank 16, an indexer budget of 8 tokens (2 blocks of 4) so the
-sparse selection acts from 12 tokens on, an `<|endoftext|>`-like token inside
+sparse selection acts from 12 tokens on (with top-k ties broken by block
+index, see `select_topk_indices` below), an `<|endoftext|>`-like token inside
 the sequence so the n-gram context resets, partial interleaved M-RoPE, a
 2-block ViT and an image prompt.
 
@@ -52,8 +53,19 @@ from pathlib import Path
 import numpy as np
 import torch
 
+import transformers.models.qwen4_moe.modeling_qwen4_moe as qwen4_modeling
 from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
 from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextDecoderLayer
+
+# QSA block selection uses `topk`, whose order among equal scores is up to the
+# platform's kernel. Equal scores are real: a block whose index score clips to
+# zero in every head ties with every other such block. The fixture uses the
+# reference's deterministic mode (a stable sort: ties go to the lower block),
+# which is the rule the Rust selection implements.
+_select_topk_indices = qwen4_modeling.select_topk_indices
+qwen4_modeling.select_topk_indices = lambda scores, budget, deterministic=False: _select_topk_indices(
+    scores, budget, deterministic=True
+)
 
 SEED = 20261205
 VOCAB = 320
