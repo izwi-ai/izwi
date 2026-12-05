@@ -316,6 +316,16 @@ impl DeviceTrunk {
             .forward(&hidden.to_dtype(self.forms.dtype)?, phase, DType::F32)
     }
 
+    /// The token embeddings of `tokens`, `[n, hidden]` F32 on the host.
+    pub fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let h = self.config.hidden;
+        let mut out = vec![0f32; tokens.len() * h];
+        for (token, row) in tokens.iter().zip(out.chunks_exact_mut(h)) {
+            self.embed.row(*token as usize, row)?;
+        }
+        Ok(out)
+    }
+
     /// The residual rows of the segments' inputs, `[rows, streams * hidden]` F32.
     fn embeddings(&self, segments: &[Segment<'_>], rows: usize) -> Result<Tensor> {
         let (h, s) = (self.config.hidden, self.config.residual.streams);

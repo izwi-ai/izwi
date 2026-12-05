@@ -2,7 +2,7 @@
 //! SM80+ ([`DeviceForms::for_device`]), the host trunk everywhere else or
 //! when the device trunk is turned off.
 
-use candle_core::{Device, Tensor};
+use candle_core::{DType, Device, Tensor};
 
 use super::checkpoint::Qwen4Checkpoint;
 use super::config::Qwen4Config;
@@ -51,6 +51,23 @@ impl Qwen4Text {
         match self {
             Self::Host(trunk) => trunk.vocab(),
             Self::Device(trunk) => trunk.vocab(),
+        }
+    }
+
+    /// The token embeddings of `tokens`, `[n, hidden]` F32 on the host.
+    pub fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        match self {
+            Self::Host(trunk) => trunk.embed_rows(tokens),
+            Self::Device(trunk) => trunk.embed_rows(tokens),
+        }
+    }
+
+    /// Where a vision tower beside this trunk runs and its dtype: on the
+    /// device trunk's GPU in its 16-bit dtype, on the host in F32.
+    pub fn vision_placement(&self) -> (Device, DType) {
+        match self {
+            Self::Host(_) => (Device::Cpu, DType::F32),
+            Self::Device(trunk) => (trunk.device().clone(), trunk.forms().dtype),
         }
     }
 

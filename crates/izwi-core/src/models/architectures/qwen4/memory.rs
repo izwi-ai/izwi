@@ -6,7 +6,8 @@
 //! | Routed and shared experts, DeltaNet and QSA projections, LM head | the trunk's form for its class (Q8_0 served, F32 exact) |
 //! | Norms, gates, routers, residual mixers, PLE projections | F32 |
 //! | Token embeddings, n-gram tables | mapped from the files (page cache, not resident) |
-//! | Vision tower, MTP head | not loaded by the text trunk |
+//! | Vision tower | loaded on the first image, priced from the start ([`Qwen4Footprint::vision_bytes`]) |
+//! | MTP head | not loaded by the text trunk |
 //!
 //! The load's transient is one dense tensor read whole as F32 before it is
 //! requantized (the experts are requantized row by row from the mapped
@@ -120,6 +121,26 @@ pub struct Qwen4Footprint {
     pub mapped_bytes: u64,
     /// The largest dense tensor read whole as F32 at load.
     pub transient_bytes: u64,
+    /// The vision tower, which loads on the first image (zero for a
+    /// checkpoint without one): its weights in the trunk's dtype (F32 on the
+    /// host trunk), biases, norms and the position grid F32.
+    pub vision_bytes: u64,
+}
+
+/// Bytes of the vision tower held with its weight matrices `width` bytes a
+/// value (`Qwen4Vision::bytes`).
+fn vision_bytes(config: &Qwen4Config, width: u64) -> Result<u64> {
+    let prefix = format!("{}.", super::checkpoint::VISION_PREFIX);
+    Ok(expected_census(config)?
+        .iter()
+        .filter(|entry| entry.name.starts_with(&prefix))
+        .map(|entry| {
+            let matrix = entry.name.ends_with(".weight")
+                && entry.shape.len() >= 2
+                && !entry.name.contains(".pos_embed.");
+            values(entry) * if matrix { width } else { 4 }
+        })
+        .sum())
 }
 
 impl Qwen4Footprint {
@@ -134,6 +155,7 @@ impl Qwen4Footprint {
             resident_bytes: 0,
             mapped_bytes: 0,
             transient_bytes: 0,
+            vision_bytes: vision_bytes(config, 4)?,
         };
         for entry in expected_census(config)? {
             match placement(&entry) {
@@ -170,6 +192,7 @@ impl Qwen4Footprint {
             resident_bytes: ones as u64,
             mapped_bytes: 0,
             transient_bytes: 0,
+            vision_bytes: vision_bytes(config, 2)?,
         };
         // One layer's stacked expert codes (the scales are 1/16384 of them).
         footprint.transient_bytes =
@@ -210,9 +233,14 @@ impl Qwen4Footprint {
         Ok(footprint)
     }
 
-    /// The load's peak: the resident weights and one tensor in flight.
+    /// What serving holds: the trunk's weights and the vision tower.
+    pub fn served_bytes(&self) -> u64 {
+        self.resident_bytes + self.vision_bytes
+    }
+
+    /// The load's peak: what serving holds and one tensor in flight.
     pub fn load_peak_bytes(&self) -> u64 {
-        self.resident_bytes + self.transient_bytes
+        self.served_bytes() + self.transient_bytes
     }
 }
 
@@ -239,6 +267,33 @@ mod tests {
             );
             assert!(footprint.mapped_bytes > 0);
             assert!(footprint.transient_bytes > 0);
+        }
+    }
+
+    /// The census prices the vision tower as it loads: F32 on the host
+    /// trunk, 16-bit matrices on the device trunk.
+    #[test]
+    fn the_census_prices_the_vision_tower() {
+        use candle_core::{DType, Device};
+        let dir = golden_dir();
+        let config = Qwen4Config::load(&dir).unwrap();
+        let checkpoint = Qwen4Checkpoint::open(&dir, &config).unwrap();
+        let vision = config.vision.clone().unwrap();
+        for (dtype, footprint) in [
+            (
+                DType::F32,
+                Qwen4Footprint::of(&config, Qwen4CpuPrecision::Q8_0).unwrap(),
+            ),
+            (DType::F16, Qwen4Footprint::on_device(&config).unwrap()),
+        ] {
+            let tower =
+                super::super::vision::Qwen4Vision::load(&checkpoint, &vision, &Device::Cpu, dtype)
+                    .unwrap();
+            assert_eq!(footprint.vision_bytes, tower.bytes() as u64, "{dtype:?}");
+            assert_eq!(
+                footprint.served_bytes(),
+                footprint.resident_bytes + footprint.vision_bytes
+            );
         }
     }
 
@@ -273,6 +328,9 @@ mod tests {
             gib(footprint.transient_bytes)
         );
         assert!((30.0..40.0).contains(&resident), "{resident:.2} GiB");
+        // The vision tower's 0.4 B parameters in 16 bits.
+        let vision = gib(footprint.vision_bytes);
+        assert!((0.7..0.9).contains(&vision), "{vision:.2} GiB");
         let host = Qwen4Footprint::of(&config, Qwen4CpuPrecision::Q8_0).unwrap();
         assert_eq!(footprint.mapped_bytes, host.mapped_bytes);
     }

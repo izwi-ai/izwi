@@ -407,6 +407,16 @@ impl Qwen4Trunk {
         validate_cache(&self.config, cache)
     }
 
+    /// The token embeddings of `tokens`, `[n, hidden]` F32.
+    pub fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let h = self.config.hidden;
+        let mut out = vec![0f32; tokens.len() * h];
+        for (token, row) in tokens.iter().zip(out.chunks_exact_mut(h)) {
+            self.embed.row(*token as usize, row)?;
+        }
+        Ok(out)
+    }
+
     /// The embedding of `token`, repeated over the streams, appended to `out`.
     fn embed_into(&self, token: u32, out: &mut Vec<f32>) -> Result<()> {
         let h = self.config.hidden;

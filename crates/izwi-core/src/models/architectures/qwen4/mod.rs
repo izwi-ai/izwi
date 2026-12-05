@@ -52,6 +52,7 @@ pub(crate) mod synthetic;
 pub(crate) mod tests;
 pub mod text;
 pub mod trunk;
+pub mod vision;
 
 pub use chat::{ChatDecodeState as Qwen4ChatDecodeState, Qwen4ChatModel};
 pub use checkpoint::Qwen4Checkpoint;

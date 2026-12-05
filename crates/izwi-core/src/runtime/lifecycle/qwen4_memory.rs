@@ -6,9 +6,10 @@
 //! trunk runs on the host: its weights are host memory (unified memory on
 //! Metal). On Metal and CUDA SM80+ the device trunk holds them on the device
 //! (unified memory on Metal), staging each tensor through host memory while
-//! it loads. The
-//! token embeddings and n-gram tables are read from the mapped files, and
-//! the engine's state (paged keys, values and index keys; recurrent and
+//! it loads. The vision tower sits with the trunk's weights and is charged
+//! with them from the start, though it loads on the first image. The token
+//! embeddings and n-gram tables are read from the mapped files, and the
+//! engine's state (paged keys, values and index keys; recurrent and
 //! convolution tensors) lives on the backend's device, priced by the engine
 //! per token and per sequence.
 
@@ -41,7 +42,7 @@ pub(super) fn resource_plan(
 fn device_plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<ModelResourcePlan> {
     tracing::info!(
         backend = ?backend,
-        device_bytes = footprint.resident_bytes,
+        device_bytes = footprint.served_bytes(),
         mapped_bytes = footprint.mapped_bytes,
         staging_bytes = footprint.transient_bytes,
         "Priced the Qwen4 device trunk from its tensor census"
@@ -50,17 +51,17 @@ fn device_plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<Mo
         backend,
         ModelMemoryEstimate {
             load_peak_bytes: footprint.load_peak_bytes(),
-            resident_bytes: footprint.resident_bytes,
+            resident_bytes: footprint.served_bytes(),
         },
     );
     if backend == BackendKind::Cuda {
         plan.load_authorization = ResourceVector {
-            device_bytes: ResourceAmount::Known(footprint.resident_bytes),
+            device_bytes: ResourceAmount::Known(footprint.served_bytes()),
             host_bytes: ResourceAmount::Known(footprint.transient_bytes),
             ..ResourceVector::zero()
         };
         plan.resident_authorization = ResourceVector {
-            device_bytes: ResourceAmount::Known(footprint.resident_bytes),
+            device_bytes: ResourceAmount::Known(footprint.served_bytes()),
             ..ResourceVector::zero()
         };
     }
@@ -75,7 +76,7 @@ pub(super) fn per_sequence_state_bytes(model_path: &Path) -> Result<u64> {
 fn plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<ModelResourcePlan> {
     tracing::info!(
         backend = ?backend,
-        resident_bytes = footprint.resident_bytes,
+        resident_bytes = footprint.served_bytes(),
         mapped_bytes = footprint.mapped_bytes,
         load_peak_bytes = footprint.load_peak_bytes(),
         "Priced Qwen4 from its tensor census"
@@ -84,7 +85,7 @@ fn plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<ModelReso
         backend,
         ModelMemoryEstimate {
             load_peak_bytes: footprint.load_peak_bytes(),
-            resident_bytes: footprint.resident_bytes,
+            resident_bytes: footprint.served_bytes(),
         },
     );
     if backend == BackendKind::Cuda {
@@ -95,7 +96,7 @@ fn plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<ModelReso
             ..ResourceVector::zero()
         };
         plan.resident_authorization = ResourceVector {
-            host_bytes: ResourceAmount::Known(footprint.resident_bytes),
+            host_bytes: ResourceAmount::Known(footprint.served_bytes()),
             ..ResourceVector::zero()
         };
     }
@@ -114,38 +115,40 @@ mod tests {
     }
 
     #[test]
-    fn the_weights_are_charged_to_host_memory_on_every_backend() {
+    fn the_weights_and_the_tower_are_charged_to_host_memory_on_every_backend() {
         let footprint = Qwen4Footprint {
             resident_bytes: 1_000,
             mapped_bytes: 500,
             transient_bytes: 100,
+            vision_bytes: 200,
         };
         let cpu = plan_for(footprint, BackendKind::Cpu).unwrap();
-        assert_eq!(known(cpu.resident_authorization.host_bytes), 1_000);
-        assert_eq!(known(cpu.load_authorization.host_bytes), 1_100);
+        assert_eq!(known(cpu.resident_authorization.host_bytes), 1_200);
+        assert_eq!(known(cpu.load_authorization.host_bytes), 1_300);
         let metal = plan_for(footprint, BackendKind::Metal).unwrap();
-        assert_eq!(known(metal.resident_authorization.unified_bytes), 1_000);
-        assert_eq!(known(metal.load_authorization.unified_bytes), 1_100);
+        assert_eq!(known(metal.resident_authorization.unified_bytes), 1_200);
+        assert_eq!(known(metal.load_authorization.unified_bytes), 1_300);
         let cuda = plan_for(footprint, BackendKind::Cuda).unwrap();
-        assert_eq!(known(cuda.resident_authorization.host_bytes), 1_000);
-        assert_eq!(known(cuda.load_authorization.host_bytes), 1_100);
+        assert_eq!(known(cuda.resident_authorization.host_bytes), 1_200);
+        assert_eq!(known(cuda.load_authorization.host_bytes), 1_300);
         assert_eq!(known(cuda.resident_authorization.device_bytes), 0);
     }
 
     #[test]
-    fn the_device_trunk_is_charged_to_the_device() {
+    fn the_device_trunk_and_the_tower_are_charged_to_the_device() {
         let footprint = Qwen4Footprint {
             resident_bytes: 1_000,
             mapped_bytes: 500,
             transient_bytes: 100,
+            vision_bytes: 200,
         };
         let cuda = device_plan_for(footprint, BackendKind::Cuda).unwrap();
-        assert_eq!(known(cuda.resident_authorization.device_bytes), 1_000);
+        assert_eq!(known(cuda.resident_authorization.device_bytes), 1_200);
         assert_eq!(known(cuda.resident_authorization.host_bytes), 0);
-        assert_eq!(known(cuda.load_authorization.device_bytes), 1_000);
+        assert_eq!(known(cuda.load_authorization.device_bytes), 1_200);
         assert_eq!(known(cuda.load_authorization.host_bytes), 100);
         let metal = device_plan_for(footprint, BackendKind::Metal).unwrap();
-        assert_eq!(known(metal.resident_authorization.unified_bytes), 1_000);
+        assert_eq!(known(metal.resident_authorization.unified_bytes), 1_200);
     }
 
     #[test]
