@@ -36,6 +36,7 @@ pub mod linear;
 pub(crate) mod math;
 pub mod memory;
 pub mod moe;
+pub mod mtp;
 pub mod ngram;
 pub mod ple;
 pub mod precision;

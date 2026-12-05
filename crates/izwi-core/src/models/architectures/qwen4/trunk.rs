@@ -447,14 +447,26 @@ impl Qwen4Trunk {
         phase: KernelPhase,
         trace: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<Vec<f32>> {
+        Ok(self.forward_streams(segments, phase, trace)?.0)
+    }
+
+    /// [`Self::forward`], also returning the residual streams before the
+    /// final mixer (`[total_rows, streams * hidden]`), which the MTP head
+    /// drafts from.
+    pub fn forward_streams(
+        &self,
+        segments: &mut [Segment<'_>],
+        phase: KernelPhase,
+        trace: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let mut prepared = prepare_segments(&self.config, segments)?;
         let result = self.forward_prepared(segments, &mut prepared, phase, trace);
-        let hidden = settle(segments, prepared, result)?;
+        let (hidden, streams) = settle(segments, prepared, result)?;
         let rows = segments.iter().map(|s| s.tokens.len()).sum::<usize>();
         self.counters.forwards.fetch_add(1, Ordering::Relaxed);
         self.counters.rows.fetch_add(rows as u64, Ordering::Relaxed);
         debug_assert_eq!(hidden.len(), rows * self.config.hidden);
-        Ok(hidden)
+        Ok((hidden, streams))
     }
 
     #[allow(clippy::type_complexity)]
@@ -464,7 +476,7 @@ impl Qwen4Trunk {
         prepared: &mut [PreparedPhysicalPagedStep],
         phase: KernelPhase,
         mut trace: Option<&mut Vec<Vec<f32>>>,
-    ) -> Result<(Vec<f32>, Vec<Qwen4SequenceState>)> {
+    ) -> Result<((Vec<f32>, Vec<f32>), Vec<Qwen4SequenceState>)> {
         let c = &self.config;
         let width = c.stream_width();
         let mut next = segments.iter().map(|s| s.state.clone()).collect::<Vec<_>>();
@@ -527,7 +539,7 @@ impl Qwen4Trunk {
         }
         let hidden = self.final_mixer.mix(&x, rows, phase)?.input;
         advance(segments, &mut next);
-        Ok((hidden, next))
+        Ok(((hidden, x), next))
     }
 
     /// The n-gram embeddings of every PLE layer (by PLE slot), per segment.

@@ -32,8 +32,13 @@ pub(crate) struct Golden {
 
 impl Golden {
     pub(crate) fn load() -> Self {
+        Self::load_file("golden.safetensors")
+    }
+
+    /// Another golden file of the fixture (`golden_mtp.safetensors`).
+    pub(crate) fn load_file(name: &str) -> Self {
         Self {
-            bytes: std::fs::read(golden_dir().join("golden.safetensors")).unwrap(),
+            bytes: std::fs::read(golden_dir().join(name)).unwrap(),
         }
     }
 
@@ -94,6 +99,18 @@ pub(crate) fn test_caches_on(
     device: &candle_core::Device,
     dtype: candle_core::DType,
 ) -> Vec<PhysicalPagedKvCache> {
+    test_caches_with(&kv_layers(config), capacity, rows, device, dtype)
+}
+
+/// [`test_caches_on`] binding `layers` (`(model_layer, kv_heads, key_dim,
+/// value_dim)`, as [`kv_layers`] lists them).
+pub(crate) fn test_caches_with(
+    layers: &[(u32, usize, usize, usize)],
+    capacity: usize,
+    rows: usize,
+    device: &candle_core::Device,
+    dtype: candle_core::DType,
+) -> Vec<PhysicalPagedKvCache> {
     let page_tokens = 8usize;
     let pages = capacity.div_ceil(page_tokens);
     let id = KvArenaId {
@@ -107,7 +124,6 @@ pub(crate) fn test_caches_on(
         generation: 1,
     };
     let group = KvGroupId::new(1);
-    let layers = kv_layers(config);
     let bindings = layers
         .iter()
         .enumerate()
@@ -125,7 +141,7 @@ pub(crate) fn test_caches_on(
         dtype,
         layers: bindings
             .iter()
-            .zip(&layers)
+            .zip(layers)
             .map(|(&binding, &(_, heads, key, value))| KvLayerConfig {
                 binding,
                 num_kv_heads: heads as u32,
@@ -178,7 +194,7 @@ pub(crate) fn tiny_in(precision: Qwen4CpuPrecision) -> (Qwen4Config, Qwen4Trunk)
 }
 
 /// Worst absolute difference relative to the reference's largest magnitude.
-fn relative_max(ours: &[f32], reference: &[f32]) -> f32 {
+pub(crate) fn relative_max(ours: &[f32], reference: &[f32]) -> f32 {
     assert_eq!(ours.len(), reference.len());
     let scale = reference.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
     ours.iter()

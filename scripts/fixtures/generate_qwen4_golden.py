@@ -37,9 +37,27 @@ Outputs in `golden.safetensors`:
   image.input_ids, image.pixel_values, image.grid_thw, image.position_ids,
   image.features, image.logits.
 
+With `--mtp` the script rebuilds the same model, checks that the checkpoint
+in the folder is byte for byte the one it would write, and records the MTP
+head's outputs in `golden_mtp.safetensors`. transformers does not wire the
+head, so the reference composes it as the published engines do: the input of
+position `i` is the main model's 4-stream residual before the final mixer at
+`i` (one zero-centred RMSNorm over all four streams, then `fc_hidden` per
+stream) plus `fc_embedding` of the normed embedding of token `i + 1`; one
+indexed-attention + MoE layer with its gated residuals (no PLE) and the head's
+mixer feed the shared LM head. A chained draft takes the head's own residual
+before its mixer as the hidden input.
+
+  mtp.next_token   the main model's greedy token after the text
+  mtp.logits       the head's logits at every position of the text (position
+                   `i` predicts token `i + 2`; the last uses mtp.next_token)
+  mtp.chain_token  the head's greedy draft at the last position
+  mtp.chain_logits the chained draft's logits (position = text length)
+
 Usage (needs torch and transformers at the pinned commit):
 
     python3 scripts/fixtures/generate_qwen4_golden.py crates/izwi-core/tests/fixtures/qwen4_golden
+    python3 scripts/fixtures/generate_qwen4_golden.py --mtp crates/izwi-core/tests/fixtures/qwen4_golden
 
 The Rust tests are in `qwen4::tests`.
 """
@@ -48,6 +66,7 @@ import copy
 import json
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -55,6 +74,7 @@ import torch
 
 import transformers.models.qwen4_moe.modeling_qwen4_moe as qwen4_modeling
 from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
+from transformers.masking_utils import create_compression_mask
 from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextDecoderLayer
 
 # QSA block selection uses `topk`, whose order among equal scores is up to the
@@ -414,9 +434,8 @@ def f32(x: torch.Tensor) -> tuple[str, np.ndarray]:
     return "F32", x.detach().to(torch.float32).contiguous().numpy()
 
 
-def main() -> None:
-    out = Path(sys.argv[1])
-    out.mkdir(parents=True, exist_ok=True)
+def build():
+    """The seeded model and MTP head, rounded to the values the checkpoint stores, and their writer."""
     torch.manual_seed(SEED)
     generator = torch.Generator().manual_seed(SEED)
 
@@ -431,6 +450,105 @@ def main() -> None:
 
     writer = Writer()
     quantize_and_write(model, mtp, writer)
+    # The grouped expert matmul has no F64 kernel; the per-expert loop is the reference.
+    configs = [model.config, model.config.text_config, model.config.vision_config]
+    configs += [m.config for m in mtp.modules() if hasattr(m, "config")]
+    for config in configs:
+        config._experts_implementation = "eager"
+    return config_dict, model, mtp, writer
+
+
+def text_ids() -> list[int]:
+    rng = np.random.default_rng(SEED)
+    ids = rng.integers(0, 300, size=TOTAL_TOKENS).tolist()
+    ids[17] = EOS
+    return ids
+
+
+def zero_centred_rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * (1.0 + weight)
+
+
+def mtp_golden(out: Path) -> None:
+    """The MTP head's outputs for the checkpoint in `out` (see the module docstring)."""
+    config_dict, model, mtp, writer = build()
+    with tempfile.TemporaryDirectory() as scratch:
+        writer.write(Path(scratch))
+        for name in sorted(p.name for p in Path(scratch).iterdir()):
+            if (Path(scratch) / name).read_bytes() != (out / name).read_bytes():
+                raise SystemExit(f"{name} in {out} is not the checkpoint this script writes")
+    print("the checkpoint in", out, "is the seeded model")
+
+    text = model.model.language_model
+    cfg = text.config
+    head_cfg = copy.deepcopy(cfg)
+    head_cfg.layer_types = ["indexed_attention"]
+    head_cfg.ple_layer_ids = []
+    head_cfg.num_hidden_layers = 1
+    hidden = cfg.hidden_size
+    ids = text_ids()
+    recorded = {}
+    handle = text.layers[-1].register_forward_hook(lambda _m, _i, output: recorded.__setitem__("streams", output))
+    with torch.no_grad():
+        main_out = model(input_ids=torch.tensor([ids]), use_cache=False)
+    handle.remove()
+    streams = recorded["streams"]
+    next_token = int(main_out.logits[0, -1].argmax())
+
+    def fuse(h: torch.Tensor, tokens: list[int]) -> torch.Tensor:
+        e = text.embed_tokens(torch.tensor([tokens]))
+        en = zero_centred_rms(e, mtp.pre_fc_norm_embedding.weight, cfg.rms_norm_eps)
+        hn = zero_centred_rms(h, mtp.pre_fc_norm_hidden.weight, cfg.rms_norm_eps)
+        n = h.shape[1]
+        r = mtp.fc_embedding(en).unsqueeze(-2) + mtp.fc_hidden(hn.view(1, n, HC, hidden))
+        return r.flatten(-2)
+
+    def run(r: torch.Tensor):
+        n = r.shape[1]
+        position_ids = torch.arange(n).view(1, 1, -1).expand(3, 1, -1)
+        position_embeddings = text.rotary_emb(r, position_ids)
+        mask = create_compression_mask(config=head_cfg, inputs_embeds=r, attention_mask=None, cache=None)
+        x = mtp.layer(r, position_embeddings=position_embeddings, attention_mask=mask)
+        return x, model.lm_head(mtp.hyper_connection_mixer(x))
+
+    with torch.no_grad():
+        fused = fuse(streams, ids[1:] + [next_token])
+        x, logits = run(fused)
+        chain_token = int(logits[0, -1].argmax())
+        _, chained = run(torch.cat([fused, fuse(x[:, -1:], [chain_token])], dim=1))
+        # The chain adds a position; the positions before it are unchanged.
+        assert float((chained[0, :-1] - logits[0]).abs().max()) < 1e-9
+
+    golden = {
+        "mtp.next_token": ("I64", np.array([next_token], dtype=np.int64)),
+        "mtp.logits": f32(logits[0]),
+        "mtp.chain_token": ("I64", np.array([chain_token], dtype=np.int64)),
+        "mtp.chain_logits": f32(chained[0, -1:]),
+    }
+    write_golden(out / "golden_mtp.safetensors", golden)
+    print("wrote", out / "golden_mtp.safetensors", "next", next_token, "draft", chain_token)
+
+
+def write_golden(path: Path, golden: dict[str, tuple[str, np.ndarray]]) -> None:
+    entries, blobs, offset = {"__metadata__": {"seed": str(SEED), "transformers": "fbdb715c41eba47b8e507e3688f55a375be27b0e"}}, [], 0
+    for key in sorted(golden):
+        dtype, array = golden[key]
+        blob = np.ascontiguousarray(array).tobytes()
+        entries[key] = {"dtype": dtype, "shape": list(array.shape), "data_offsets": [offset, offset + len(blob)]}
+        blobs.append(blob)
+        offset += len(blob)
+    head = json.dumps(entries, separators=(",", ":")).encode()
+    head += b" " * (-len(head) % 8)
+    path.write_bytes(struct.pack("<Q", len(head)) + head + b"".join(blobs))
+
+
+def main() -> None:
+    if sys.argv[1] == "--mtp":
+        mtp_golden(Path(sys.argv[2]))
+        return
+    out = Path(sys.argv[1])
+    out.mkdir(parents=True, exist_ok=True)
+    config_dict, model, mtp, writer = build()
     writer.write(out)
     (out / "config.json").write_text(json.dumps(config_dict, indent=2) + "\n")
     print("checkpoint written:", sorted(p.name for p in out.iterdir()))
@@ -443,9 +561,6 @@ def main() -> None:
         dtype=torch.float64,
         quantization_config=FineGrainedFP8Config(weight_block_size=(BLOCK, BLOCK), dequantize=True),
     ).eval()
-    # The grouped expert matmul has no F64 kernel; the per-expert loop is the reference.
-    for config in (model.config, model.config.text_config, model.config.vision_config):
-        config._experts_implementation = "eager"
     reference_state = model.state_dict()
     loaded_state = loaded.state_dict()
 
@@ -472,6 +587,7 @@ def main() -> None:
     rng = np.random.default_rng(SEED)
     ids = rng.integers(0, 300, size=TOTAL_TOKENS).tolist()
     ids[17] = EOS
+    assert ids == text_ids()
     input_ids = torch.tensor([ids])
     with torch.no_grad():
         full = model(input_ids=input_ids, output_hidden_states=True, use_cache=False)
@@ -553,16 +669,7 @@ def main() -> None:
     golden["image.features"] = f32(features)
     golden["image.logits"] = f32(image_out.logits[0])
 
-    entries, blobs, offset = {"__metadata__": {"seed": str(SEED), "transformers": "fbdb715c41eba47b8e507e3688f55a375be27b0e"}}, [], 0
-    for key in sorted(golden):
-        dtype, array = golden[key]
-        blob = np.ascontiguousarray(array).tobytes()
-        entries[key] = {"dtype": dtype, "shape": list(array.shape), "data_offsets": [offset, offset + len(blob)]}
-        blobs.append(blob)
-        offset += len(blob)
-    head = json.dumps(entries, separators=(",", ":")).encode()
-    head += b" " * (-len(head) % 8)
-    (out / "golden.safetensors").write_bytes(struct.pack("<Q", len(head)) + head + b"".join(blobs))
+    write_golden(out / "golden.safetensors", golden)
     print("wrote", out / "golden.safetensors", "logit range", float(logits.min()), float(logits.max()))
 
 
