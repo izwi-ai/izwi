@@ -28,10 +28,26 @@
 
 pub mod checkpoint;
 pub mod config;
+pub mod deltanet;
+pub mod linear;
+pub(crate) mod math;
+pub mod moe;
 pub mod ngram;
+pub mod ple;
+pub mod qsa;
+pub mod residual;
+pub mod rope;
+pub mod state;
+#[cfg(test)]
+pub(crate) mod tests;
+pub mod trunk;
 
 pub use checkpoint::Qwen4Checkpoint;
 pub use config::{Qwen4Config, Qwen4GenerationConfig, Qwen4LayerKind};
+pub use linear::KernelPhase as Qwen4KernelPhase;
+pub use rope::{Position3 as Qwen4Position, PositionPlan as Qwen4PositionPlan};
+pub use state::Qwen4SequenceState;
+pub use trunk::{Qwen4CpuPrecision, Qwen4Trunk, Segment as Qwen4Segment};
 
 #[cfg(test)]
 mod isolation_tests {
