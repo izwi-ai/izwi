@@ -106,15 +106,23 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_effort_accepts_only_pinned_qwen_values() {
+    fn reasoning_effort_accepts_only_pinned_values() {
         let kwargs: ChatTemplateKwargs =
             serde_json::from_str(r#"{"reasoning_effort":"xhigh","preserve_thinking":true}"#)
                 .expect("supported effort");
         assert_eq!(kwargs.reasoning_effort, Some(ChatReasoningEffort::Xhigh));
         assert_eq!(kwargs.preserve_thinking, Some(true));
+        for (text, effort) in [
+            ("high", ChatReasoningEffort::High),
+            ("off", ChatReasoningEffort::Off),
+        ] {
+            let kwargs: ChatTemplateKwargs =
+                serde_json::from_str(&format!(r#"{{"reasoning_effort":"{text}"}}"#)).unwrap();
+            assert_eq!(kwargs.reasoning_effort, Some(effort));
+        }
 
         assert!(
-            serde_json::from_str::<ChatTemplateKwargs>(r#"{"reasoning_effort":"high"}"#).is_err()
+            serde_json::from_str::<ChatTemplateKwargs>(r#"{"reasoning_effort":"max"}"#).is_err()
         );
     }
 }

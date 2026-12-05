@@ -2524,8 +2524,10 @@ pub struct ChatCompletionRequest {
 #[serde(rename_all = "lowercase")]
 pub enum ChatReasoningEffort {
     Xhigh,
+    High,
     Medium,
     Low,
+    Off,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

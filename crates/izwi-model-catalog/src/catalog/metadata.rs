@@ -10,8 +10,12 @@ use super::{CudaQuantizationInfo, CudaSupportInfo};
 pub enum ChatReasoningEffort {
     #[default]
     Xhigh,
+    High,
     Medium,
     Low,
+    /// No reasoning: request resolution turns it into `enable_thinking`
+    /// false, so families read it there.
+    Off,
 }
 
 /// Revision-pinned model limits used when converted artifacts omit otherwise

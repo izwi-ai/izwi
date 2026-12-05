@@ -446,8 +446,10 @@ impl From<ChatModelCapabilities> for AdminChatModelCapabilities {
 const fn reasoning_effort_as_str(effort: ChatReasoningEffort) -> &'static str {
     match effort {
         ChatReasoningEffort::Xhigh => "xhigh",
+        ChatReasoningEffort::High => "high",
         ChatReasoningEffort::Medium => "medium",
         ChatReasoningEffort::Low => "low",
+        ChatReasoningEffort::Off => "off",
     }
 }
 
