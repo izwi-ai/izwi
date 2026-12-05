@@ -2016,6 +2016,8 @@ mod tests {
             assert_eq!(parsed.family(), ModelFamily::Qwen4Chat);
             assert_eq!(parsed.primary_task(), ModelTask::Chat);
         }
+        let variant = ModelVariant::Qwen4Moe35BA3BFp8;
+        assert!(variant.accepts_image_input() && !variant.accepts_audio_input());
     }
 
     #[test]

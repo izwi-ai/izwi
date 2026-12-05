@@ -457,7 +457,11 @@ export function supportsImageAttachmentsForModel(
     return false;
   }
   const name = variant.trim().toLowerCase();
-  return name.startsWith("qwen3.5-") || name.startsWith("inkling-2-");
+  return (
+    name.startsWith("qwen3.5-") ||
+    name.startsWith("inkling-2-") ||
+    name.startsWith("qwen4-")
+  );
 }
 
 export function isLfm25ThinkingModel(variant: string | null): boolean {

@@ -101,6 +101,7 @@ describe("chat playground support", () => {
   it("recognizes the image-capable chat families", () => {
     expect(supportsImageAttachmentsForModel("Qwen3.5-4B")).toBe(true);
     expect(supportsImageAttachmentsForModel("Inkling-2-Mini")).toBe(true);
+    expect(supportsImageAttachmentsForModel("Qwen4-35B-A3B-FP8")).toBe(true);
     expect(supportsImageAttachmentsForModel("Qwen3-14B-GGUF")).toBe(false);
   });
 

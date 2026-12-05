@@ -439,10 +439,11 @@ export const MODEL_DETAILS: Record<string, ModelDetail> = {
     shortName: "Qwen4 35B-A3B",
     fullName: "Qwen4 35B-A3B (Block FP8 MoE)",
     description:
-      "Sparse-expert Qwen4 chat model with n-gram memory and sparse attention for long contexts, served from its block-scaled FP8 weights",
+      "Sparse-expert Qwen4 chat model with n-gram memory and sparse attention for long contexts, served from its block-scaled FP8 weights; reads text and images",
     category: "chat",
     capabilities: [
       "Text Chat",
+      "Image Input",
       "Thinking",
       "Reasoning Effort",
       "Tool Calling",

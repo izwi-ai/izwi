@@ -1,13 +1,16 @@
 //! A tiny Qwen4 checkpoint to serve in tests: the golden fixture's random
-//! weights (`tests/fixtures/qwen4_golden`), a byte-level tokenizer whose
-//! control tokens follow its 256 byte tokens, and a generation config that
-//! stops on them.
+//! weights (`tests/fixtures/qwen4_golden`, vision tower included), a
+//! byte-level tokenizer whose control tokens follow its 256 byte tokens (the
+//! config's vision token ids rewritten to them), and a generation config
+//! that stops on them.
 
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use super::prompt::{CONTROL_TOKENS, END_OF_TEXT, IM_END};
+use super::prompt::{
+    CONTROL_TOKENS, END_OF_TEXT, IMAGE_PAD, IM_END, VIDEO_PAD, VISION_END, VISION_START,
+};
 use super::tests::golden_dir;
 
 /// Marks a synthetic checkpoint, which the downloader reads as complete at
@@ -85,6 +88,18 @@ pub(crate) fn write_checkpoint(dir: &Path) {
     for file in WEIGHT_FILES {
         std::fs::copy(golden.join(file), dir.join(file)).unwrap();
     }
+    // The golden config names the reference tokenizer's vision tokens.
+    let config_path = dir.join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    for (key, token) in [
+        ("vision_start_token_id", VISION_START),
+        ("vision_end_token_id", VISION_END),
+        ("image_token_id", IMAGE_PAD),
+        ("video_token_id", VIDEO_PAD),
+    ] {
+        config[key] = json!(control_id(token));
+    }
+    std::fs::write(&config_path, config.to_string()).unwrap();
     let tokenizer = dir.join(super::chat::TOKENIZER_DIR);
     std::fs::create_dir_all(&tokenizer).unwrap();
     std::fs::write(

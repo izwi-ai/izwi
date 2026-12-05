@@ -841,6 +841,9 @@ pub(crate) fn chat_media_resource_estimate(
         ModelFamily::SovOmniChat => {
             crate::models::architectures::sov_omni::chat::media_resource_estimate(media_inputs)
         }
+        ModelFamily::Qwen4Chat => {
+            crate::models::architectures::qwen4::chat::media_resource_estimate(media_inputs)
+        }
         _ => Err(Error::InvalidInput(format!(
             "Chat model {variant} does not take image input"
         ))),

@@ -35,10 +35,10 @@ pub const THINK_CLOSE: &str = "</think>";
 pub const TOOL_CALL_OPEN: &str = "<tool_call>";
 pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
 pub const END_OF_TEXT: &str = "<|endoftext|>";
-const VISION_START: &str = "<|vision_start|>";
-const VISION_END: &str = "<|vision_end|>";
-const IMAGE_PAD: &str = "<|image_pad|>";
-const VIDEO_PAD: &str = "<|video_pad|>";
+pub(super) const VISION_START: &str = "<|vision_start|>";
+pub(super) const VISION_END: &str = "<|vision_end|>";
+pub(super) const IMAGE_PAD: &str = "<|image_pad|>";
+pub(super) const VIDEO_PAD: &str = "<|video_pad|>";
 /// Where a message's text holds a video, as the server writes it.
 const VIDEO_PLACEHOLDER: &str = "<|vision_start|><|video_pad|><|vision_end|>";
 

@@ -54,7 +54,7 @@ pub mod text;
 pub mod trunk;
 pub mod vision;
 
-pub use chat::{ChatDecodeState as Qwen4ChatDecodeState, Qwen4ChatModel};
+pub use chat::{ChatDecodeState as Qwen4ChatDecodeState, Qwen4ChatModel, Qwen4PreparedPrompt};
 pub use checkpoint::Qwen4Checkpoint;
 pub use config::{Qwen4Config, Qwen4GenerationConfig, Qwen4LayerKind};
 pub use linear::KernelPhase as Qwen4KernelPhase;

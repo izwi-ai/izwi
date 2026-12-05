@@ -345,6 +345,155 @@ fn replies_keep_the_markup_the_server_parses() {
     assert!(reply.ended);
 }
 
+/// A test picture whose pixels follow `seed`.
+fn picture(width: u32, height: u32, seed: u32) -> image::DynamicImage {
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(width, height, |x, y| {
+        let value = |k: u32| ((x * 7 + y * 13 + seed * 31 + k * 17) % 251) as u8;
+        image::Rgb([value(0), value(1), value(2)])
+    }))
+}
+
+/// `image` as a PNG data URL, as a client sends it.
+fn data_url(image: &image::DynamicImage) -> String {
+    use base64::Engine;
+    let mut bytes = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+fn with_image(text: &str) -> Vec<ChatMessage> {
+    user(&format!(
+        "{} {text}",
+        crate::models::shared::chat::CHAT_IMAGE_PLACEHOLDER
+    ))
+}
+
+/// A prompt with an image: the placeholder becomes the image's pads (counted
+/// alike without running the tower), the image sits on its grid, spans that
+/// split the image prefill as one span does, a replay after release resumes
+/// exactly, and another image changes the logits.
+#[test]
+fn a_prompt_with_an_image_prefills_in_spans_and_replays_exactly() {
+    let (model, _dir) = model();
+    let model = endless(model);
+    assert!(model.accepts_images());
+    let messages = with_image("What is this?");
+    let image = picture(300, 200, 1);
+    let prepared = model
+        .prepare_prompt_with_images(&messages, &greedy(), std::slice::from_ref(&image))
+        .unwrap();
+    let prompt = prepared.prompt_ids().to_vec();
+    // 300x200 px is below the processor's 65,536 pixels: it grows to
+    // 320x224, ten by seven 32-pixel tokens, which advance the text by ten.
+    assert_eq!(prepared.image_tokens(), 70);
+    let pad = control_id(super::super::prompt::IMAGE_PAD);
+    let first = prompt.iter().position(|id| *id == pad).unwrap();
+    assert!(prompt[first..first + 70].iter().all(|id| *id == pad));
+    assert_eq!(prompt.iter().filter(|id| **id == pad).count(), 70);
+    assert_eq!(
+        prompt[first - 1],
+        control_id(super::super::prompt::VISION_START)
+    );
+    assert_eq!(
+        prompt[first + 70],
+        control_id(super::super::prompt::VISION_END)
+    );
+    assert_eq!(prepared.media.positions.text_shift(), 10 - 70);
+
+    let mut config = greedy();
+    config.request.media_inputs = vec![ChatMediaInput {
+        kind: crate::models::shared::chat::ChatMediaKind::Image,
+        source: data_url(&image),
+    }];
+    assert_eq!(model.prompt_token_ids(&messages, &config).unwrap(), prompt);
+
+    let fresh = || test_caches(model.config(), 256, 1).remove(0);
+    let mut whole = model
+        .start_prepared_decode_managed(&prepared, 8, &greedy(), fresh())
+        .unwrap();
+    generate(&model, &mut whole, 8);
+
+    let mut spans = model
+        .begin_prepared_prefill_managed(&prepared, 8, &greedy(), fresh())
+        .unwrap();
+    let cuts = [0, first + 9, first + 41, prompt.len()];
+    for pair in cuts.windows(2) {
+        model
+            .continue_resumable_prefill(&mut spans, &prompt, pair[0], pair[1])
+            .unwrap();
+    }
+    generate(&model, &mut spans, 8);
+    assert_eq!(
+        spans.generated_ids_for_test(),
+        whole.generated_ids_for_test()
+    );
+
+    let mut released = model
+        .start_prepared_decode_managed(&prepared, 8, &greedy(), fresh())
+        .unwrap();
+    generate(&model, &mut released, 3);
+    let saved = released.replay_checkpoint().unwrap();
+    drop(released);
+    let mut replay = model.begin_replay_managed(&saved, fresh()).unwrap();
+    let end = saved.replay_tokens();
+    let mut start = 0;
+    while start < end {
+        let stop = (start + 23).min(end);
+        model
+            .continue_replay(&mut replay, &prompt, start, stop)
+            .unwrap();
+        start = stop;
+    }
+    generate(&model, &mut replay, 5);
+    assert_eq!(
+        replay.generated_ids_for_test(),
+        whole.generated_ids_for_test()
+    );
+
+    let logits = |prepared: &Qwen4PreparedPrompt| {
+        let mut state = model
+            .start_prepared_decode_managed(prepared, 1, &greedy(), fresh())
+            .unwrap();
+        model.next_logits_for_test(&mut state).unwrap()
+    };
+    let other = model
+        .prepare_prompt_with_images(&messages, &greedy(), &[picture(300, 200, 2)])
+        .unwrap();
+    assert_eq!(other.prompt_ids(), prompt.as_slice());
+    assert_ne!(logits(&other), logits(&prepared));
+}
+
+/// Image pads need their image: a text prompt that places one, or a pad
+/// count that is not the images', is refused.
+#[test]
+fn image_pads_without_their_images_are_refused() {
+    let (model, _dir) = model();
+    let messages = with_image("What is this?");
+    assert!(model.prompt_token_ids(&messages, &greedy()).is_err());
+    let prepared = model
+        .prepare_prompt_with_images(&messages, &greedy(), &[picture(64, 64, 3)])
+        .unwrap();
+    let cache = test_caches(model.config(), 256, 1).remove(0);
+    assert!(model
+        .begin_resumable_prefill_managed(prepared.prompt_ids(), 4, &greedy(), cache)
+        .is_err());
+    let two = [picture(64, 64, 3), picture(64, 64, 4)];
+    assert!(model
+        .prepare_prompt_with_images(&messages, &greedy(), &two)
+        .is_err());
+    assert!(model
+        .prepare_prompt_with_images(&user("No image here"), &greedy(), &two[..1])
+        .is_err());
+}
+
 #[cfg(feature = "metal")]
 mod metal {
     use super::super::super::tests::test_caches_on;
@@ -419,5 +568,43 @@ mod metal {
         let arena = tensor_arena_on(&model, 1, BackendKind::Metal, &device);
         staged_quanta_continue_exactly(&model, &arena, || caches(&model, 1).remove(0));
         batched_rows_match_alone(model, caches);
+    }
+
+    /// A prompt with an image on the device trunk: the tower runs on Metal
+    /// in F16 and the logits track the CPU's.
+    #[test]
+    fn metal_chat_reads_images() {
+        let Some((device, _lease)) =
+            crate::backends::metal_test_device_or_skip("metal_chat_reads_images")
+        else {
+            return;
+        };
+        let (model, _dir) = metal_model(&device);
+        let (cpu, _cpu_dir) = super::model();
+        let messages = with_image("What is this?");
+        let image = [picture(300, 200, 5)];
+        let logits = |model: &Qwen4ChatModel, cache: PhysicalPagedKvCache| {
+            let prepared = model
+                .prepare_prompt_with_images(&messages, &greedy(), &image)
+                .unwrap();
+            let mut state = model
+                .start_prepared_decode_managed(&prepared, 1, &greedy(), cache)
+                .unwrap();
+            (
+                prepared.prompt_ids().to_vec(),
+                model.next_logits_for_test(&mut state).unwrap(),
+            )
+        };
+        let (prompt, reference) = logits(&cpu, test_caches(cpu.config(), 256, 1).remove(0));
+        let (ours_prompt, ours) = logits(&model, caches(&model, 1).remove(0));
+        assert_eq!(ours_prompt, prompt);
+        let scale = reference.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let error = ours
+            .iter()
+            .zip(&reference)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max)
+            / scale;
+        assert!(error < 0.1, "relative logit error {error}");
     }
 }

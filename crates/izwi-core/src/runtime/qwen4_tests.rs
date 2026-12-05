@@ -2,7 +2,7 @@
 //! (`qwen4::synthetic`): download check, load admission from the census,
 //! state allocation (paged keys, values and index keys plus recurrent and
 //! convolution tensors), chat requests alone and concurrently, prefills in
-//! spans, and prefix sharing across a conversation's turns.
+//! spans, prefix sharing across a conversation's turns, and images.
 
 use super::*;
 use crate::config::EngineConfig;
@@ -187,6 +187,132 @@ async fn a_second_turn_attaches_the_first_turns_prefix_body() {
     // The same first turn again attaches too, and replies the same.
     let again = chat(&runtime, &opening).await.expect("first turn again");
     assert_eq!(again.text, plain_first.text);
+}
+
+/// `width` x `height` pixels as a PNG data URL, as a client sends an image.
+fn png_data_url(width: u32, height: u32, seed: u8) -> String {
+    use base64::Engine;
+    let image = image::RgbaImage::from_fn(width, height, |x, y| {
+        let value = (x * 37 + y * 101) as u8 ^ seed;
+        image::Rgba([
+            value,
+            value.wrapping_mul(3),
+            value.wrapping_add(90),
+            if (x + y) % 2 == 0 { 255 } else { 128 },
+        ])
+    });
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+async fn chat_with_images(
+    runtime: &RuntimeService,
+    text: &str,
+    images: &[String],
+) -> crate::error::Result<ChatGeneration> {
+    let params = crate::engine::GenerationParams {
+        temperature: 0.0,
+        max_tokens: MAX_TOKENS,
+        ..Default::default()
+    };
+    let chat_config = crate::models::shared::chat::ChatRequestConfig {
+        media_inputs: images
+            .iter()
+            .map(|source| crate::models::shared::chat::ChatMediaInput {
+                kind: crate::models::shared::chat::ChatMediaKind::Image,
+                source: source.clone(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    Box::pin(
+        runtime.chat_generate_with_generation_params_and_chat_config_and_correlation(
+            VARIANT,
+            user(text),
+            params,
+            chat_config,
+            None,
+        ),
+    )
+    .await
+}
+
+/// Images reach the model through the runtime: fetched, decoded, encoded by
+/// the tower (loaded on the first image) and prefilled in place of their
+/// pads. A prompt with images shares no prefix, even with sharing on.
+async fn synthetic_chats_see_their_images_body() {
+    use crate::models::shared::chat::CHAT_IMAGE_PLACEHOLDER as IMAGE;
+    let models = models_dir("images");
+    let runtime = runtime_with(&models, 2, true).await;
+    // 30 x 20 pixels grow to the processor's 65,536-pixel floor: 320 x 224,
+    // ten by seven tokens.
+    let first = png_data_url(30, 20, 0);
+    let second = png_data_url(30, 20, 0x5a);
+    let ask = format!("What is in {IMAGE}?");
+    let plain = chat(&runtime, "What is in ?").await.expect("text chat");
+    let hits = prefix_hit_tokens(&runtime).await;
+    let seen = chat_with_images(&runtime, &ask, std::slice::from_ref(&first))
+        .await
+        .expect("image chat");
+    // The vision start and end tokens and 70 pads.
+    assert_eq!(seen.prompt_tokens, plain.prompt_tokens + 72);
+    let again = chat_with_images(&runtime, &ask, std::slice::from_ref(&first))
+        .await
+        .expect("image chat again");
+    assert_eq!(again.text, seen.text);
+    assert_eq!(prefix_hit_tokens(&runtime).await, hits);
+    // Another image under the same tokens is another reply: the pixels are
+    // read, not only counted.
+    let other = chat_with_images(&runtime, &ask, std::slice::from_ref(&second))
+        .await
+        .expect("second image");
+    assert_eq!(other.prompt_tokens, seen.prompt_tokens);
+    assert_ne!(other.text, seen.text);
+    // Two requests with images at once reply as they do alone.
+    let both = futures::future::join_all([
+        chat_with_images(&runtime, &ask, std::slice::from_ref(&first)),
+        chat_with_images(&runtime, &ask, std::slice::from_ref(&second)),
+    ])
+    .await;
+    assert_eq!(both[0].as_ref().expect("concurrent").text, seen.text);
+    assert_eq!(both[1].as_ref().expect("concurrent").text, other.text);
+    // Two images in one message.
+    let two = format!("Compare {IMAGE} and {IMAGE}.");
+    let compared = chat_with_images(&runtime, &two, &[first.clone(), second.clone()])
+        .await
+        .expect("two images");
+    assert!(compared.prompt_tokens > seen.prompt_tokens + 70);
+    // Images and placeholders that do not pair off, and bytes that are not
+    // an image, fail the request and leave the model serving.
+    assert!(
+        chat_with_images(&runtime, &two, std::slice::from_ref(&first))
+            .await
+            .is_err()
+    );
+    let broken = "data:image/png;base64,AAAA".to_string();
+    assert!(chat_with_images(&runtime, &ask, &[broken]).await.is_err());
+    let after = chat_with_images(&runtime, &ask, std::slice::from_ref(&first))
+        .await
+        .expect("after failures");
+    assert_eq!(after.text, seen.text);
+    assert_eq!(prefix_hit_tokens(&runtime).await, hits);
+    Box::pin(runtime.unload_model(VARIANT))
+        .await
+        .expect("unload");
+}
+
+#[test]
+fn synthetic_chats_see_their_images() {
+    crate::block_on_large_stack(4, synthetic_chats_see_their_images_body);
 }
 
 #[test]

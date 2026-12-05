@@ -131,7 +131,9 @@ use crate::models::architectures::qwen38::chat::{
     ChatDecodeState as Qwen38ChatDecodeState, Qwen38ChatModel, Qwen38PreparedPrompt,
     Qwen38SharedStepCheckpoint,
 };
-use crate::models::architectures::qwen4::{Qwen4ChatDecodeState, Qwen4ChatModel};
+use crate::models::architectures::qwen4::{
+    Qwen4ChatDecodeState, Qwen4ChatModel, Qwen4PreparedPrompt,
+};
 use crate::models::architectures::sortformer::diarization::{
     SortformerDiarizerModel, SortformerPhysicalStateSpec, SortformerStream,
     SortformerWorkspaceEstimate, SortformerWorkspaceEvent,
@@ -6397,6 +6399,8 @@ pub enum NativeChatPreparedPrompt {
     Inkling2(Inkling2PreparedPrompt),
     /// A prompt with audio; a text prompt has no artifact.
     SovOmni(SovOmniPreparedPrompt),
+    /// A prompt with images; a text prompt has no artifact.
+    Qwen4(Qwen4PreparedPrompt),
 }
 
 /// The end of a prompt's first turn (the system turn, with any tools, when
@@ -6420,6 +6424,7 @@ impl NativeChatPreparedPrompt {
             Self::Qwen38(prepared) => prepared.prompt_ids(),
             Self::Inkling2(prepared) => prepared.prompt_ids(),
             Self::SovOmni(prepared) => prepared.prompt_ids(),
+            Self::Qwen4(prepared) => prepared.prompt_ids(),
         }
     }
 
@@ -6430,6 +6435,7 @@ impl NativeChatPreparedPrompt {
             Self::Qwen38(_) => ModelFamily::Qwen38Chat,
             Self::Inkling2(_) => ModelFamily::Inkling2Chat,
             Self::SovOmni(_) => ModelFamily::SovOmniChat,
+            Self::Qwen4(_) => ModelFamily::Qwen4Chat,
         }
     }
 
@@ -6448,7 +6454,7 @@ impl NativeChatPreparedPrompt {
             Self::Qwen36Moe(prepared) => prepared.history_boundary(),
             Self::Qwen38(prepared) => prepared.history_boundary(),
             // Prompts with images share no prefix.
-            Self::Inkling2(_) => None,
+            Self::Inkling2(_) | Self::Qwen4(_) => None,
             // A prompt with audio names its audio in its tokens, so it
             // shares a prefix like a text prompt.
             Self::SovOmni(prepared) => prepared.history_boundary(),
@@ -6467,7 +6473,11 @@ impl NativeChatPreparedPrompt {
     pub(crate) fn as_qwen35(&self) -> Option<&Qwen35PreparedPrompt> {
         match self {
             Self::Qwen35(prepared) => Some(prepared),
-            Self::Qwen36Moe(_) | Self::Qwen38(_) | Self::Inkling2(_) | Self::SovOmni(_) => None,
+            Self::Qwen36Moe(_)
+            | Self::Qwen38(_)
+            | Self::Inkling2(_)
+            | Self::SovOmni(_)
+            | Self::Qwen4(_) => None,
         }
     }
 
@@ -6485,17 +6495,32 @@ impl NativeChatPreparedPrompt {
         }
     }
 
+    pub(crate) fn as_qwen4(&self) -> Option<&Qwen4PreparedPrompt> {
+        match self {
+            Self::Qwen4(prepared) => Some(prepared),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_qwen36_moe(&self) -> Option<&Qwen36PreparedPrompt> {
         match self {
             Self::Qwen36Moe(prepared) => Some(prepared),
-            Self::Qwen35(_) | Self::Qwen38(_) | Self::Inkling2(_) | Self::SovOmni(_) => None,
+            Self::Qwen35(_)
+            | Self::Qwen38(_)
+            | Self::Inkling2(_)
+            | Self::SovOmni(_)
+            | Self::Qwen4(_) => None,
         }
     }
 
     pub(crate) fn as_qwen38(&self) -> Option<&Qwen38PreparedPrompt> {
         match self {
             Self::Qwen38(prepared) => Some(prepared),
-            Self::Qwen35(_) | Self::Qwen36Moe(_) | Self::Inkling2(_) | Self::SovOmni(_) => None,
+            Self::Qwen35(_)
+            | Self::Qwen36Moe(_)
+            | Self::Inkling2(_)
+            | Self::SovOmni(_)
+            | Self::Qwen4(_) => None,
         }
     }
 }
@@ -6913,6 +6938,13 @@ impl NativeChatModel {
                 Ok((
                     prepared.prompt_ids().to_vec(),
                     Some(NativeChatPreparedPrompt::SovOmni(prepared)),
+                ))
+            }
+            Self::Qwen4(model) if !config.request.media_inputs.is_empty() => {
+                let prepared = model.prepare_prompt(messages, config)?;
+                Ok((
+                    prepared.prompt_ids().to_vec(),
+                    Some(NativeChatPreparedPrompt::Qwen4(prepared)),
                 ))
             }
             _ => Ok((self.prompt_token_ids_with_config(messages, config)?, None)),
@@ -7732,6 +7764,24 @@ impl NativeChatModel {
                     target_cache,
                 )?),
             ),
+            Self::Qwen4(model) if mtp_cache.is_none() => {
+                let prepared = prepared
+                    .and_then(NativeChatPreparedPrompt::as_qwen4)
+                    .filter(|prepared| prepared.prompt_ids() == prompt_ids)
+                    .ok_or_else(|| {
+                        Error::InvalidInput(
+                            "Qwen4 prefill was given another prompt's prepared artifact".into(),
+                        )
+                    })?;
+                Ok(NativeChatDecodeState::Qwen4(
+                    model.begin_prepared_prefill_managed(
+                        prepared,
+                        max_new_tokens,
+                        config,
+                        target_cache,
+                    )?,
+                ))
+            }
             Self::SovOmni(model) => {
                 let prepared = prepared
                     .and_then(NativeChatPreparedPrompt::as_sov_omni)
@@ -7886,7 +7936,15 @@ impl NativeChatModel {
                     .continue_resumable_prefill_managed(state, prompt_ids, span_start, span_end)?;
                 (complete, state.prefill_progress())
             }
-            (Self::Qwen4(model), NativeChatDecodeState::Qwen4(state)) if prepared.is_none() => {
+            // A prompt with images: the state took them when it began, so
+            // the artifact only has to be this prompt's.
+            (Self::Qwen4(model), NativeChatDecodeState::Qwen4(state))
+                if prepared.is_none_or(|prepared| {
+                    prepared
+                        .as_qwen4()
+                        .is_some_and(|prepared| prepared.prompt_ids() == prompt_ids)
+                }) =>
+            {
                 let complete =
                     model.continue_resumable_prefill(state, prompt_ids, span_start, span_end)?;
                 (complete, state.prefill_progress())
@@ -7990,17 +8048,23 @@ impl NativeChatModel {
     pub(crate) fn start_qwen4_decode_state_managed(
         &self,
         prompt_ids: &[u32],
+        prepared: Option<&Qwen4PreparedPrompt>,
         max_new_tokens: usize,
         config: &ChatGenerationConfig,
         cache: PhysicalPagedKvCache,
     ) -> Result<NativeChatDecodeState> {
-        match self {
-            Self::Qwen4(model) => Ok(NativeChatDecodeState::Qwen4(model.start_decode_managed(
-                prompt_ids,
-                max_new_tokens,
-                config,
-                cache,
-            )?)),
+        match (self, prepared) {
+            (Self::Qwen4(model), Some(prepared)) if prepared.prompt_ids() == prompt_ids => {
+                Ok(NativeChatDecodeState::Qwen4(
+                    model.start_prepared_decode_managed(prepared, max_new_tokens, config, cache)?,
+                ))
+            }
+            (Self::Qwen4(_), Some(_)) => Err(Error::InvalidInput(
+                "Qwen4 was given another prompt's prepared artifact".into(),
+            )),
+            (Self::Qwen4(model), None) => Ok(NativeChatDecodeState::Qwen4(
+                model.start_decode_managed(prompt_ids, max_new_tokens, config, cache)?,
+            )),
             _ => Err(Error::InvalidInput(
                 "managed Qwen4 state was routed to another model family".into(),
             )),

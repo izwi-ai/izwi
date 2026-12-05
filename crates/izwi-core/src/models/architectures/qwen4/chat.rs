@@ -13,9 +13,19 @@
 //! On Metal and CUDA (SM80+) the device trunk serves, its weights, activations
 //! and state on the GPU; elsewhere the host trunk does (`text`). The paged
 //! keys and values live on the worker's device.
+//!
+//! A prompt with images is prepared before it is scheduled
+//! ([`Qwen4PreparedPrompt`]): each image is preprocessed and encoded by the
+//! vision tower (loaded on the first image, beside the trunk, in its dtype),
+//! its placeholder becomes one image pad token per image token, and the
+//! prompt's positions place each image on its grid. A prefill or replay span
+//! that holds pads runs on embeddings with the pads' rows replaced by the
+//! image features. Such a prompt shares no prefix: a pad's id says nothing
+//! of the image behind it.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use candle_core::{DType, Device, Tensor};
 
@@ -23,11 +33,14 @@ use super::cache::state_contract;
 use super::checkpoint::Qwen4Checkpoint;
 use super::config::{Qwen4Config, Qwen4GenerationConfig};
 use super::linear::KernelPhase;
-use super::prompt::{render_segments, Qwen4PromptEncoder, END_OF_TEXT, IM_END, IM_START};
+use super::prompt::{
+    render_segments, Qwen4PromptEncoder, END_OF_TEXT, IMAGE_PAD, IM_END, IM_START,
+};
 use super::rope::PositionPlan;
 use super::state::{Qwen4SequenceState, StateHome};
 use super::text::{Logits, Qwen4Text};
 use super::trunk::{Qwen4CpuPrecision, Segment};
+use super::vision::{self, Qwen4Vision};
 use crate::backends::kv::KvWriteBatchCompletion;
 use crate::backends::state::{
     PhysicalStateSequenceId, PhysicalStateTransactionId, TensorStateArena,
@@ -38,7 +51,12 @@ use crate::kv::{InferenceStateCapability, InferenceStateContractProvider};
 use crate::model::ModelVariant;
 use crate::models::shared::attention::paged::default_kv_page_size;
 use crate::models::shared::attention::physical::PhysicalPagedKvCache;
-use crate::models::shared::chat::{replay_journal_span, ChatGenerationConfig, ChatMessage};
+use crate::models::shared::chat::{
+    replay_journal_span, ChatGenerationConfig, ChatMediaInput, ChatMessage,
+};
+use crate::models::shared::media::{
+    decode_image, fetch_media_bytes, image_media_host_bytes, MediaResourceEstimate,
+};
 use crate::models::shared::sampling::{
     resolve_token_logprob, sample_chat_rows, ChatSampler, RawTokenLogprobs,
 };
@@ -54,6 +72,107 @@ pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 262_144;
 pub const MAX_CONTEXT_ENV: &str = "IZWI_QWEN4_MAX_CONTEXT_TOKENS";
 /// The checkpoint's Hugging Face tokenizer folder.
 pub const TOKENIZER_DIR: &str = "tokenizer-compat";
+
+/// Device bytes the vision tower works in for one image: an attention score
+/// block, its softmax and product, and the widest activations (an image is
+/// at most [`vision::MAX_IMAGE_TOKENS`] tokens, four patches each).
+const VISION_WORKSPACE_BYTES: u64 = 1 << 30;
+
+/// Host and device bytes a request's images need while its prompt is
+/// prepared. Rejects more than four media, anything that is not an image and
+/// an empty source.
+pub fn media_resource_estimate(media_inputs: &[ChatMediaInput]) -> Result<MediaResourceEstimate> {
+    let host_bytes = image_media_host_bytes(media_inputs, NAME)?;
+    Ok(MediaResourceEstimate {
+        host_bytes,
+        backend_tensor_bytes: if media_inputs.is_empty() {
+            0
+        } else {
+            VISION_WORKSPACE_BYTES
+        },
+    })
+}
+
+/// A prompt that carries images: its tokens (each image a run of image pad
+/// tokens) and what the images add to them.
+#[derive(Debug, Clone)]
+pub struct Qwen4PreparedPrompt {
+    prompt_ids: Vec<u32>,
+    media: Arc<Qwen4PromptMedia>,
+}
+
+impl Qwen4PreparedPrompt {
+    pub fn prompt_ids(&self) -> &[u32] {
+        &self.prompt_ids
+    }
+
+    /// Image tokens in the prompt.
+    pub fn image_tokens(&self) -> usize {
+        self.media.pads.len()
+    }
+}
+
+/// What a prompt's images add to its tokens: their positions and the
+/// features that take the pads' place. The features stay on the host, so a
+/// suspended session holds no device memory for them.
+#[derive(Debug)]
+pub(crate) struct Qwen4PromptMedia {
+    positions: PositionPlan,
+    /// The prompt index of each image pad, ascending.
+    pads: Vec<usize>,
+    /// `[pads, hidden]` F32, in pad order.
+    features: Vec<f32>,
+}
+
+impl Qwen4PromptMedia {
+    /// The input embeddings of the journal tokens `tokens` starting at
+    /// `start` when they hold image pads (each pad's row its feature), or
+    /// `None` when they hold none.
+    fn span_embeds(
+        &self,
+        text: &Qwen4Text,
+        tokens: &[u32],
+        start: usize,
+        hidden: usize,
+    ) -> Result<Option<Vec<f32>>> {
+        let first = self.pads.partition_point(|pad| *pad < start);
+        let last = self.pads.partition_point(|pad| *pad < start + tokens.len());
+        if first == last {
+            return Ok(None);
+        }
+        let mut embeds = text.embed_rows(tokens)?;
+        for (feature, pad) in (first..last).zip(&self.pads[first..last]) {
+            let row = pad - start;
+            embeds[row * hidden..(row + 1) * hidden]
+                .copy_from_slice(&self.features[feature * hidden..(feature + 1) * hidden]);
+        }
+        Ok(Some(embeds))
+    }
+}
+
+/// `ids` with its `i`-th image pad repeated `counts[i]` times.
+fn expand_image_pads(ids: &[u32], pad: u32, counts: &[usize]) -> Result<Vec<u32>> {
+    let found = ids.iter().filter(|id| **id == pad).count();
+    if found != counts.len() {
+        return Err(Error::InvalidInput(format!(
+            "the conversation places {found} images for {} image inputs",
+            counts.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(ids.len() + counts.iter().sum::<usize>());
+    let mut counts = counts.iter();
+    for &id in ids {
+        if id == pad {
+            out.extend(std::iter::repeat_n(
+                pad,
+                counts.next().copied().unwrap_or(1),
+            ));
+        } else {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
 
 fn chat_error(message: impl std::fmt::Display) -> Error {
     Error::InferenceError(format!("{NAME}: {message}"))
@@ -146,6 +265,8 @@ pub struct ChatDecodeState {
     prefill_progress: usize,
     /// Cache length a capacity replay is rebuilding.
     replay_end: Option<usize>,
+    /// The prompt's images, when it has any.
+    media: Option<Arc<Qwen4PromptMedia>>,
     /// Logprob entries of the current decode step, drained by the registry.
     pub(crate) pending_logprobs: Vec<crate::engine::TokenLogprob>,
 }
@@ -178,6 +299,7 @@ pub(crate) struct ChatReplayCheckpoint {
     sampler: ChatSampler,
     reply: Qwen4Reply,
     max_new_tokens: usize,
+    media: Option<Arc<Qwen4PromptMedia>>,
 }
 
 impl ChatReplayCheckpoint {
@@ -229,6 +351,7 @@ impl ChatDecodeState {
             sampler: self.sampler.clone(),
             reply: self.reply.clone(),
             max_new_tokens: self.max_new_tokens,
+            media: self.media.clone(),
         })
     }
 
@@ -401,6 +524,11 @@ pub struct Qwen4ChatModel {
     /// Whether prompts share committed prefixes (set at load from the
     /// catalog's prefix-reuse cell and the operator's setting).
     prefix_caching: bool,
+    model_dir: PathBuf,
+    /// The vision tower, loaded on the first image (admission prices it
+    /// from the start).
+    vision: OnceLock<Qwen4Vision>,
+    vision_load: Mutex<()>,
 }
 
 impl InferenceStateContractProvider for Qwen4ChatModel {
@@ -491,6 +619,9 @@ impl Qwen4ChatModel {
             vocab,
             max_context_tokens,
             prefix_caching: false,
+            model_dir: model_dir.to_path_buf(),
+            vision: OnceLock::new(),
+            vision_load: Mutex::new(()),
             config: Arc::new(config),
             text,
         })
@@ -609,28 +740,197 @@ impl Qwen4ChatModel {
         Ok(())
     }
 
+    /// The prompt's tokens, one image pad per image.
+    fn render_ids(
+        &self,
+        messages: &[ChatMessage],
+        config: &ChatGenerationConfig,
+    ) -> Result<Vec<u32>> {
+        // A JSON reply does not think first: the grammar holds the whole
+        // reply from its first token.
+        let request = if config.constrain_json_object {
+            let mut request = config.request.clone();
+            request.enable_thinking = Some(false);
+            request.reasoning_effort = None;
+            Cow::Owned(request)
+        } else {
+            Cow::Borrowed(&config.request)
+        };
+        self.encoder
+            .encode(&render_segments(messages, &request, true)?)
+    }
+
+    /// Whether this checkpoint takes images.
+    pub fn accepts_images(&self) -> bool {
+        self.config.vision.is_some() && self.config.vision_tokens.is_some()
+    }
+
+    /// The vision geometry and the image pad id, checked against the
+    /// tokenizer.
+    fn image_input(&self) -> Result<(&super::config::Qwen4VisionConfig, u32)> {
+        let (Some(vision), Some(tokens)) = (&self.config.vision, &self.config.vision_tokens) else {
+            return Err(Error::InvalidInput(format!(
+                "this {NAME} checkpoint has no vision tower"
+            )));
+        };
+        if self.encoder.control_id(IMAGE_PAD) != Some(tokens.image) {
+            return Err(chat_error(
+                "the tokenizer's image pad is not the config's image token",
+            ));
+        }
+        if vision.out_hidden != self.config.hidden {
+            return Err(chat_error(format!(
+                "the vision tower makes {}-wide tokens for a {}-wide trunk",
+                vision.out_hidden, self.config.hidden
+            )));
+        }
+        Ok((vision, tokens.image))
+    }
+
+    /// The vision tower, loaded on first use.
+    fn vision(&self) -> Result<&Qwen4Vision> {
+        if let Some(vision) = self.vision.get() {
+            return Ok(vision);
+        }
+        let (config, _) = self.image_input()?;
+        let _load = self
+            .vision_load
+            .lock()
+            .map_err(|_| chat_error("a vision tower load panicked"))?;
+        if let Some(vision) = self.vision.get() {
+            return Ok(vision);
+        }
+        let started = std::time::Instant::now();
+        let checkpoint = Qwen4Checkpoint::open(&self.model_dir, &self.config)?;
+        let (device, dtype) = self.text.vision_placement();
+        let vision = Qwen4Vision::load(&checkpoint, config, &device, dtype)?;
+        tracing::info!(
+            "{NAME} vision tower loaded: {:.2} GiB ({dtype:?}) in {:.1} s",
+            vision.bytes() as f64 / (1u64 << 30) as f64,
+            started.elapsed().as_secs_f64()
+        );
+        Ok(self.vision.get_or_init(|| vision))
+    }
+
+    /// A request's images, fetched and decoded.
+    fn decoded_images(media_inputs: &[ChatMediaInput]) -> Result<Vec<image::DynamicImage>> {
+        media_resource_estimate(media_inputs)?;
+        media_inputs
+            .iter()
+            .map(|media| decode_image(&fetch_media_bytes(&media.source)?))
+            .collect()
+    }
+
+    /// The prompt's tokens, each image's placeholder as the image's pads
+    /// (counted from the image's size; the tower does not run).
     pub fn prompt_token_ids(
         &self,
         messages: &[ChatMessage],
         config: &ChatGenerationConfig,
     ) -> Result<Vec<u32>> {
-        if !config.request.media_inputs.is_empty() {
-            return Err(Error::InvalidInput(format!(
-                "{NAME} does not read images, videos or audio yet"
-            )));
-        }
-        let mut request = config.request.clone();
-        // A JSON reply does not think first: the grammar holds the whole
-        // reply from its first token.
-        if config.constrain_json_object {
-            request.enable_thinking = Some(false);
-            request.reasoning_effort = None;
-        }
-        let ids = self
-            .encoder
-            .encode(&render_segments(messages, &request, true)?)?;
+        let ids = self.render_ids(messages, config)?;
+        let media = &config.request.media_inputs;
+        let ids = if media.is_empty() {
+            self.refuse_bare_image_pads(&ids)?;
+            ids
+        } else {
+            let (vision, pad) = self.image_input()?;
+            let counts = Self::decoded_images(media)?
+                .iter()
+                .map(|image| {
+                    let grid = vision::image_grid(
+                        image.height() as usize,
+                        image.width() as usize,
+                        vision,
+                    )?;
+                    Ok(vision::image_tokens(grid, vision.merge))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            expand_image_pads(&ids, pad, &counts)?
+        };
         self.check_context(ids.len())?;
         Ok(ids)
+    }
+
+    /// A prompt without images must not hold an image pad: nothing would
+    /// take its place.
+    fn refuse_bare_image_pads(&self, ids: &[u32]) -> Result<()> {
+        let pad = self.config.vision_tokens.map(|tokens| tokens.image);
+        if pad.is_some_and(|pad| ids.contains(&pad)) {
+            return Err(Error::InvalidInput(format!(
+                "the conversation places an image but the request carries none for {NAME}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The prompt of a request with images: fetches and decodes each image
+    /// (one per image placeholder, in order) and seals the tokens with the
+    /// images' features and positions.
+    pub fn prepare_prompt(
+        &self,
+        messages: &[ChatMessage],
+        config: &ChatGenerationConfig,
+    ) -> Result<Qwen4PreparedPrompt> {
+        self.image_input()?;
+        let images = Self::decoded_images(&config.request.media_inputs)?;
+        self.prepare_prompt_with_images(messages, config, &images)
+    }
+
+    /// [`Self::prepare_prompt`] for decoded `images`.
+    pub fn prepare_prompt_with_images(
+        &self,
+        messages: &[ChatMessage],
+        config: &ChatGenerationConfig,
+        images: &[image::DynamicImage],
+    ) -> Result<Qwen4PreparedPrompt> {
+        let (vision_config, pad) = self.image_input()?;
+        if images.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "a {NAME} prompt with images needs at least one image"
+            )));
+        }
+        let vision = self.vision()?;
+        let mut grids = Vec::with_capacity(images.len());
+        let mut features = Vec::new();
+        for image in images {
+            let patches = vision::preprocess(image, vision_config)?;
+            grids.push(patches.grid);
+            features.extend(
+                vision
+                    .encode(&patches)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            );
+        }
+        let counts = grids
+            .iter()
+            .map(|grid| vision::image_tokens(*grid, vision_config.merge))
+            .collect::<Vec<_>>();
+        let prompt_ids = expand_image_pads(&self.render_ids(messages, config)?, pad, &counts)?;
+        self.check_context(prompt_ids.len())?;
+        let positions = vision::prompt_positions(&prompt_ids, pad, &grids, vision_config.merge)?;
+        let pads = prompt_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| (*id == pad).then_some(index))
+            .collect::<Vec<_>>();
+        if features.len() != pads.len() * self.config.hidden {
+            return Err(chat_error(format!(
+                "{} image pads for {} feature values",
+                pads.len(),
+                features.len()
+            )));
+        }
+        Ok(Qwen4PreparedPrompt {
+            prompt_ids,
+            media: Arc::new(Qwen4PromptMedia {
+                positions,
+                pads,
+                features,
+            }),
+        })
     }
 
     fn new_state(
@@ -639,17 +939,17 @@ impl Qwen4ChatModel {
         max_new_tokens: usize,
         config: &ChatGenerationConfig,
         cache: PhysicalPagedKvCache,
+        media: Option<Arc<Qwen4PromptMedia>>,
     ) -> Result<ChatDecodeState> {
         self.text.validate_cache(&cache)?;
         let attached = cache.context_len();
+        let positions = media
+            .as_ref()
+            .map_or_else(PositionPlan::text, |media| media.positions.clone());
         let seq = if attached == 0 {
-            Qwen4SequenceState::new(&self.config, PositionPlan::text())
+            Qwen4SequenceState::new(&self.config, positions)
         } else {
-            Qwen4SequenceState::continuing(
-                &self.config,
-                &prompt_ids[..attached],
-                PositionPlan::text(),
-            )
+            Qwen4SequenceState::continuing(&self.config, &prompt_ids[..attached], positions)
         };
         Ok(ChatDecodeState {
             kv: cache,
@@ -670,6 +970,7 @@ impl Qwen4ChatModel {
             finished: false,
             prefill_progress: attached,
             replay_end: None,
+            media,
             pending_logprobs: Vec::new(),
         })
     }
@@ -680,6 +981,40 @@ impl Qwen4ChatModel {
         max_new_tokens: usize,
         config: &ChatGenerationConfig,
         cache: PhysicalPagedKvCache,
+    ) -> Result<ChatDecodeState> {
+        self.refuse_bare_image_pads(prompt_ids)?;
+        self.begin_prefill(prompt_ids, max_new_tokens, config, cache, None)
+    }
+
+    /// [`Self::begin_resumable_prefill_managed`] for a prompt with images.
+    pub(crate) fn begin_prepared_prefill_managed(
+        &self,
+        prepared: &Qwen4PreparedPrompt,
+        max_new_tokens: usize,
+        config: &ChatGenerationConfig,
+        cache: PhysicalPagedKvCache,
+    ) -> Result<ChatDecodeState> {
+        if cache.context_len() != 0 {
+            return Err(Error::InvalidInput(format!(
+                "a {NAME} prompt with images does not attach a shared prefix"
+            )));
+        }
+        self.begin_prefill(
+            &prepared.prompt_ids,
+            max_new_tokens,
+            config,
+            cache,
+            Some(prepared.media.clone()),
+        )
+    }
+
+    fn begin_prefill(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        config: &ChatGenerationConfig,
+        cache: PhysicalPagedKvCache,
+        media: Option<Arc<Qwen4PromptMedia>>,
     ) -> Result<ChatDecodeState> {
         // An attached prefix starts the cache above zero: its pages hold the
         // prompt's first `attached` tokens, and the engine restores the
@@ -706,7 +1041,7 @@ impl Qwen4ChatModel {
                 "{NAME} configured stop ID exceeds vocabulary"
             )));
         }
-        self.new_state(prompt_ids, max_new_tokens, config, cache)
+        self.new_state(prompt_ids, max_new_tokens, config, cache, media)
     }
 
     /// Runs `tokens` of one sequence and returns the logits of the last
@@ -722,10 +1057,16 @@ impl Qwen4ChatModel {
         } else {
             KernelPhase::Span
         };
+        let embeds = match &state.media {
+            Some(media) => {
+                media.span_embeds(&self.text, tokens, state.position(), self.config.hidden)?
+            }
+            None => None,
+        };
         let logits = self.text.forward(
             &mut [Segment {
                 tokens,
-                embeds: None,
+                embeds: embeds.as_deref(),
                 state: &mut state.seq,
                 cache: &mut state.kv,
             }],
@@ -780,6 +1121,21 @@ impl Qwen4ChatModel {
         Ok(state)
     }
 
+    /// [`Self::start_decode_managed`] for a prompt with images.
+    pub(crate) fn start_prepared_decode_managed(
+        &self,
+        prepared: &Qwen4PreparedPrompt,
+        max_new_tokens: usize,
+        config: &ChatGenerationConfig,
+        cache: PhysicalPagedKvCache,
+    ) -> Result<ChatDecodeState> {
+        let mut state =
+            self.begin_prepared_prefill_managed(prepared, max_new_tokens, config, cache)?;
+        let prompt_ids = &prepared.prompt_ids;
+        self.continue_resumable_prefill(&mut state, prompt_ids, 0, prompt_ids.len())?;
+        Ok(state)
+    }
+
     /// Starts rebuilding a suspended session in an empty reservation.
     pub(crate) fn begin_replay_managed(
         &self,
@@ -792,9 +1148,13 @@ impl Qwen4ChatModel {
                 "{NAME} replay requires an empty reservation and a non-empty journal"
             )));
         }
+        let positions = saved
+            .media
+            .as_ref()
+            .map_or_else(PositionPlan::text, |media| media.positions.clone());
         Ok(ChatDecodeState {
             kv: cache,
-            seq: Qwen4SequenceState::new(&self.config, PositionPlan::text()),
+            seq: Qwen4SequenceState::new(&self.config, positions),
             tensor_sequence: None,
             config: self.config.clone(),
             state_device: self.device.device.clone(),
@@ -808,6 +1168,7 @@ impl Qwen4ChatModel {
             finished: false,
             prefill_progress: saved.prefill_progress,
             replay_end: Some(saved.replay_tokens),
+            media: saved.media.clone(),
             pending_logprobs: Vec::new(),
         })
     }

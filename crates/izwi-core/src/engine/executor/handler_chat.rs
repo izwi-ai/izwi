@@ -530,6 +530,7 @@ impl NativeExecutor {
                         Self::run_blocking(|| {
                             model.start_qwen4_decode_state_managed(
                                 &request.prompt_tokens,
+                                prepared_chat_prompt.and_then(|prepared| prepared.as_qwen4()),
                                 max_new_tokens,
                                 &generation_config,
                                 cache,
