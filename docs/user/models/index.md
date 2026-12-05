@@ -256,9 +256,10 @@ model directory; replies are the same with or without it.
 token. It is its own family (`Qwen4Chat`). Beside its 256 experts it has a
 hashed n-gram memory (a 19.1 GiB table) and sparse attention that reads the
 512 most relevant 4-token blocks of a long conversation. A loaded model holds
-about 34 GiB of weights in memory and reads the n-gram table and the token
-embeddings from the downloaded files as it needs them, so plan for 64 GB of
-memory and keep the model on a fast disk. It answers in text, thinks by
+about 35 GiB of weights (on the GPU on Metal and recent NVIDIA GPUs, in
+memory on the CPU) and reads the n-gram table and the token embeddings from
+the downloaded files as it needs them, so plan for 64 GB of memory and keep
+the model on a fast disk. It answers in text, thinks by
 default (effort `high`) and calls tools. A conversation can hold 262,144
 tokens; `IZWI_QWEN4_MAX_CONTEXT_TOKENS` raises that up to the checkpoint's
 1,048,576, at the cost of more state per conversation.

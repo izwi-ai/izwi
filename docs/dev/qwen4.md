@@ -69,21 +69,49 @@ token for token.
 - Replies are parsed on control ids: the prompt opens `<think>`, and
   `</think>`, `<tool_call>` and the turn end are recognised as ids.
 
+## Two trunks
+
+The text trunk comes in two forms behind `text.rs`:
+
+- **Host trunk** (`trunk.rs`), the reference: row loops on the host over
+  `Vec<f32>`, threaded over rows. It serves the CPU, GPUs the device trunk
+  does not take, and every backend when `IZWI_QWEN4_DEVICE_TRUNK=off`.
+- **Device trunk** (`device/`), the same model as Candle tensors on the GPU.
+  It serves Metal (F16 activations and dense weights) and CUDA SM80+ (BF16).
+  One forward runs every row of a batch; row work (projections, the
+  residual, the MoE) runs over all rows at once, sequence work (DeltaNet,
+  QSA, the n-gram convolution) per sequence. Sequence state stays on the
+  device between quanta.
+
+The device trunk runs on the shared kernels where they take the shapes:
+the fused gated DeltaNet conv and recurrence (`kernels::cuda::gdn`, span
+kernels on Metal), the FP8 expert router, gate-up and down kernels and the
+grouped expert GEMM for spans of 32 tokens or more (`kernels::cuda::moe`),
+the fused q/k norm and rope, the paged write-and-attend for dense QSA and
+write-and-gather for the sparse lane, and the row-invariant step matvecs.
+Where a kernel does not take a shape, plain Candle ops (or the host DeltaNet
+maths) stand in. Sparse QSA's block choice runs on the host from scores
+computed on the device.
+
 ## Weights in memory
 
-`memory.rs` prices a load from the census before a weight is read, and a
-test holds the price equal to what the trunk holds.
+`memory.rs` prices a load from the census before a weight is read, and tests
+hold each price equal to what its trunk holds.
 
-| Part | Held as |
-| --- | --- |
-| Routed and shared experts, DeltaNet and QSA projections, LM head | Q8_0 (served) or F32 (exact), per class |
-| Norms, gates, routers, residual mixers, PLE projections | F32 |
-| Token embeddings, n-gram table | mapped from the files |
-| Vision tower, MTP head | not loaded |
+| Part | Host trunk | Device trunk |
+| --- | --- | --- |
+| Routed experts | Q8_0 (served) or F32 (exact) | FP8 bytes and F32 block scales |
+| Shared experts, DeltaNet and QSA projections, LM head | Q8_0 or F32, per class | F16 (Metal) or BF16 (CUDA) |
+| DeltaNet `a`/`b`, PLE projections | F32 | 16-bit |
+| Norms, gates, routers, residual mixers | F32 | F32 |
+| Token embeddings, n-gram table | mapped from the files | mapped from the files |
+| Vision tower, MTP head | not loaded | not loaded |
 
-Each projection class is requantized to Q8_0 at load behind a precision
-check of sampled rows against the original bytes; a class that fails stays
-F32 and the diagnostics count it. The published model holds about 34 GiB.
+The host trunk requantizes each projection class to Q8_0 at load behind a
+precision check of sampled rows against the original bytes; a class that
+fails stays F32 and the diagnostics count it. The published model holds
+about 34 GiB on the host trunk and 35 GiB on the device trunk; both map the
+20 GiB of tables and embeddings.
 
 ## Serving
 
@@ -101,13 +129,14 @@ F32 and the diagnostics count it. The published model holds about 34 GiB.
   conversation's next turn attaches the previous one. Verified on the CPU
   (`a_second_turn_attaches_the_first_turns_prefix`); not enabled on Metal or
   CUDA until a device parity run.
-- **Admission** charges the resident weights to host memory (unified memory
-  on Metal), and the engine prices state per token and per sequence.
+- **Admission** charges the host trunk's weights to host memory and the
+  device trunk's to the device (unified memory on Metal), with the largest
+  tensor in flight at load on top; the engine prices state per token and per
+  sequence.
 - **Context.** 262,144 tokens by default; `IZWI_QWEN4_MAX_CONTEXT_TOKENS`
   sets it, up to the checkpoint's 1,048,576.
 
-The trunk currently runs row-wise on the host on every backend. CUDA support
-is source-reviewed, not validated on a GPU.
+The device trunk's CUDA path is type-checked, not run on a GPU.
 
 ## Tests
 
@@ -118,6 +147,18 @@ allocation, chats alone and concurrently, prefill spans and prefix
 sharing; `chat_tests.rs` covers batched rows, staged quanta with a rollback,
 and replay after release. Logit parity against the reference on a tiny model is
 in `tests.rs` (goldens from `scripts/fixtures/generate_qwen4_golden.py`).
+
+`device/tests.rs` holds the device trunk to the host trunk: exactly in F32
+on the CPU, through the fallbacks (the golden checkpoint) and through the
+fused kernels' references (a checkpoint with the published head sizes and
+FP8 block shape, built from the census), and bitwise row-invariant for
+batched steps. With the `metal` feature the same checks run on Metal
+(within F16 rounding through the fused kernels, exactly in F32 through the
+fallbacks), along with a chat on the device trunk:
+
+```bash
+cargo test -p izwi-core --features metal --lib qwen4
+```
 
 `IZWI_QWEN4_TOKENIZER_DIR` names the published tokenizer folder for the
 tests that encode the protocol goldens with it.
@@ -141,4 +182,4 @@ It checks the prompt ids exactly, and the best token and the top 5 logits
 after the prompt and along the reply while ours follows the reference
 (a lead under 0.75 logits counts as noise between a BF16 and a Q8_0 run).
 
-Nothing here has run on the published weights or on a GPU.
+Nothing here has run on the published weights or on an NVIDIA GPU.
