@@ -26,6 +26,7 @@
 //! own reader, trunk, state contract and chat surface. The isolation test at
 //! the bottom of this file holds that line.
 
+pub mod cache;
 pub mod checkpoint;
 pub mod config;
 pub mod deltanet;

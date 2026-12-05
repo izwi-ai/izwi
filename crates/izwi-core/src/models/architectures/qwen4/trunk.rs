@@ -349,6 +349,11 @@ impl Qwen4Trunk {
         for segment in segments.iter() {
             let n = segment.tokens.len();
             let start = segment.state.position;
+            if !segment.state.is_resident() {
+                return Err(Error::InferenceError(
+                    "a Qwen4 sequence runs only after its tensor state is restored".into(),
+                ));
+            }
             self.validate_cache(segment.cache)?;
             if n == 0 || segment.cache.context_len() != start {
                 return Err(Error::InferenceError(format!(

@@ -7,7 +7,8 @@
 //! * the position plan and the number of tokens consumed.
 //!
 //! The QSA layers keep nothing here: their keys, values and index keys live
-//! in the sequence's paged cache (`qsa`). A clone is a snapshot.
+//! in the sequence's paged cache (`qsa`). A clone is a snapshot. Between
+//! serving quanta the tensor state lives in the engine's arena (`cache`).
 
 use super::config::Qwen4Config;
 use super::deltanet::DeltaNetState;
@@ -24,6 +25,9 @@ pub struct Qwen4SequenceState {
     pub ple: Vec<Vec<f32>>,
     pub ngram: NgramContext,
     pub positions: PositionPlan,
+    /// The tensor state was staged into the engine's arena and is not here
+    /// (`cache::Qwen4SequenceState::restore_tensor_domains` brings it back).
+    pub(crate) drained: bool,
 }
 
 impl Qwen4SequenceState {
@@ -42,7 +46,27 @@ impl Qwen4SequenceState {
                 .collect(),
             ngram: NgramContext::start(p.context(), p.segment_token),
             positions,
+            drained: false,
         }
+    }
+
+    /// Zero recurrent, convolution and PLE state (a sequence with no history).
+    pub fn reset_tensor_state(&mut self, config: &Qwen4Config) {
+        let fresh = Self::new(config, PositionPlan::text());
+        self.deltanet = fresh.deltanet;
+        self.ple = fresh.ple;
+        self.drained = false;
+    }
+
+    /// The state of a sequence whose first `history.len()` tokens are already
+    /// in its KV and tensor state (restored separately): the n-gram context
+    /// and the position.
+    pub fn continuing(config: &Qwen4Config, history: &[u32], positions: PositionPlan) -> Self {
+        let p = &config.ple;
+        let mut state = Self::new(config, positions);
+        state.ngram = NgramContext::after(history, p.context(), p.segment_token);
+        state.position = history.len();
+        state
     }
 
     /// F32 values the state holds (for admission and diagnostics).
