@@ -27,6 +27,7 @@
 //! the bottom of this file holds that line.
 
 pub mod cache;
+pub mod chat;
 pub mod checkpoint;
 pub mod config;
 pub mod deltanet;
@@ -42,9 +43,12 @@ pub mod residual;
 pub mod rope;
 pub mod state;
 #[cfg(test)]
+pub(crate) mod synthetic;
+#[cfg(test)]
 pub(crate) mod tests;
 pub mod trunk;
 
+pub use chat::{ChatDecodeState as Qwen4ChatDecodeState, Qwen4ChatModel};
 pub use checkpoint::Qwen4Checkpoint;
 pub use config::{Qwen4Config, Qwen4GenerationConfig, Qwen4LayerKind};
 pub use linear::KernelPhase as Qwen4KernelPhase;

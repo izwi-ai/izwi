@@ -1,0 +1,998 @@
+//! Qwen4 as a served chat model: prompt, sampling and reply text around the
+//! trunk, on engine-owned state.
+//!
+//! A sequence's QSA keys, values and index keys live in the engine's paged
+//! cache (one domain, `cache`); its DeltaNet states, convolution histories
+//! and n-gram memory histories live in the engine's tensor-state arena
+//! between quanta. The trunk runs a span at a time (a prompt span during
+//! prefill, one token per decode step) and each span is one transaction: the
+//! cache commit and the state advance happen together after the trunk
+//! succeeds. A batch of decode rows is one trunk pass with row-wise kernels,
+//! so a row's result does not depend on the rows beside it.
+//!
+//! The trunk runs on the host on every backend; the paged keys and values
+//! live on the worker's device.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use candle_core::{DType, Device, Tensor};
+
+use super::cache::state_contract;
+use super::checkpoint::Qwen4Checkpoint;
+use super::config::{Qwen4Config, Qwen4GenerationConfig};
+use super::linear::KernelPhase;
+use super::prompt::{render_segments, Qwen4PromptEncoder, END_OF_TEXT, IM_END, IM_START};
+use super::rope::PositionPlan;
+use super::state::Qwen4SequenceState;
+use super::trunk::{Qwen4CpuPrecision, Qwen4Trunk, Segment};
+use crate::backends::kv::KvWriteBatchCompletion;
+use crate::backends::state::{
+    PhysicalStateSequenceId, PhysicalStateTransactionId, TensorStateArena,
+};
+use crate::backends::{BackendKind, DeviceProfile};
+use crate::error::{Error, Result};
+use crate::kv::{InferenceStateCapability, InferenceStateContractProvider};
+use crate::model::ModelVariant;
+use crate::models::shared::attention::paged::default_kv_page_size;
+use crate::models::shared::attention::physical::PhysicalPagedKvCache;
+use crate::models::shared::chat::{replay_journal_span, ChatGenerationConfig, ChatMessage};
+use crate::models::shared::sampling::{
+    resolve_token_logprob, sample_chat_rows, ChatSampler, RawTokenLogprobs,
+};
+use crate::tokenizer::{IncrementalDecoder, Tokenizer};
+
+const NAME: &str = "Qwen4";
+
+/// Context a sequence may reach unless the operator asks for more. Every
+/// held token costs keys, values and index keys in ten QSA layers.
+pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 262_144;
+/// Raises (or lowers) the served context, up to the checkpoint's 1M
+/// positions: a token count.
+pub const MAX_CONTEXT_ENV: &str = "IZWI_QWEN4_MAX_CONTEXT_TOKENS";
+/// The checkpoint's Hugging Face tokenizer folder.
+pub const TOKENIZER_DIR: &str = "tokenizer-compat";
+
+fn chat_error(message: impl std::fmt::Display) -> Error {
+    Error::InferenceError(format!("{NAME}: {message}"))
+}
+
+/// The served context: [`MAX_CONTEXT_ENV`] when it holds a token count,
+/// else [`DEFAULT_MAX_CONTEXT_TOKENS`], never beyond `native`.
+fn max_context_from(value: Option<&str>, native: usize) -> usize {
+    value
+        .and_then(|value| value.trim().replace('_', "").parse::<usize>().ok())
+        .filter(|tokens| *tokens > 0)
+        .unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS)
+        .min(native)
+}
+
+/// The paged keys' storage type on each backend.
+pub fn kv_dtype(backend: BackendKind) -> DType {
+    match backend {
+        BackendKind::Metal => DType::F16,
+        BackendKind::Cpu | BackendKind::Cuda => DType::BF16,
+    }
+}
+
+/// The reply as text, decoded token by token. Control tokens the server
+/// parses (`</think>`, `<tool_call>`) are written; the ends of the turn
+/// end it.
+#[derive(Clone)]
+struct Qwen4Reply {
+    decoder: IncrementalDecoder,
+    text: String,
+    ended: bool,
+}
+
+impl Qwen4Reply {
+    fn new() -> Self {
+        Self {
+            decoder: IncrementalDecoder::new(true),
+            text: String::new(),
+            ended: false,
+        }
+    }
+
+    fn push(&mut self, tokenizer: &Tokenizer, turn_ends: &[u32], token: u32) -> Result<String> {
+        if turn_ends.contains(&token) {
+            self.ended = true;
+            return Ok(String::new());
+        }
+        let delta = tokenizer.decode_incrementally(&mut self.decoder, token)?;
+        self.text.push_str(&delta);
+        Ok(delta)
+    }
+
+    fn finish(&mut self, tokenizer: &Tokenizer) -> Result<String> {
+        let tail = tokenizer.finish_incremental_decode(&mut self.decoder)?;
+        self.text.push_str(&tail);
+        Ok(tail)
+    }
+}
+
+enum Taken {
+    /// A configured stop: not emitted.
+    Stop,
+    /// The reply ended on it; the text it completed.
+    Ended(String),
+    /// A token kept, now pending; the text it added.
+    Next(String),
+}
+
+pub struct ChatDecodeState {
+    kv: PhysicalPagedKvCache,
+    /// Recurrent, convolution and n-gram state; its tensors are in the
+    /// engine's arena between a stage and the next restore.
+    seq: Qwen4SequenceState,
+    tensor_sequence: Option<PhysicalStateSequenceId>,
+    /// Logits of the last prefilled token, `[vocab]`, not sampled yet.
+    unconsumed_logits: Option<Tensor>,
+    pending_token: Option<u32>,
+    generated_ids: Vec<u32>,
+    sampler: ChatSampler,
+    reply: Qwen4Reply,
+    max_new_tokens: usize,
+    finished: bool,
+    /// Scheduler-visible prompt cursor.
+    prefill_progress: usize,
+    /// Cache length a capacity replay is rebuilding.
+    replay_end: Option<usize>,
+    /// Logprob entries of the current decode step, drained by the registry.
+    pub(crate) pending_logprobs: Vec<crate::engine::TokenLogprob>,
+}
+
+/// What a quantum's rollback restores. The tensor state is not copied: the
+/// rolled-back quantum's transaction is aborted, so the arena still holds
+/// the state before it, and the next quantum restores from there.
+pub(crate) struct ChatDecodeCheckpoint {
+    kv: PhysicalPagedKvCache,
+    position: usize,
+    ngram: super::ngram::NgramContext,
+    unconsumed_logits: Option<Tensor>,
+    pending_token: Option<u32>,
+    generated_ids: Vec<u32>,
+    sampler: ChatSampler,
+    reply: Qwen4Reply,
+    finished: bool,
+    prefill_progress: usize,
+}
+
+/// CPU continuation record of a session released for capacity: the
+/// released state is rebuilt by replaying the prompt and every generated
+/// token but the pending one.
+#[derive(Clone)]
+pub(crate) struct ChatReplayCheckpoint {
+    replay_tokens: usize,
+    pending_token: u32,
+    prefill_progress: usize,
+    generated_ids: Vec<u32>,
+    sampler: ChatSampler,
+    reply: Qwen4Reply,
+    max_new_tokens: usize,
+}
+
+impl ChatReplayCheckpoint {
+    pub(crate) fn replay_tokens(&self) -> usize {
+        self.replay_tokens
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatDecodeStep {
+    pub delta: String,
+    /// The whole reply; only a terminal step carries it.
+    pub text: String,
+    pub tokens_generated: usize,
+    pub input_tokens_committed: usize,
+    pub finished: bool,
+}
+
+impl ChatDecodeState {
+    pub(crate) fn prefill_progress(&self) -> usize {
+        self.prefill_progress
+    }
+
+    pub(crate) fn replay_tokens(&self) -> Option<usize> {
+        self.replay_end
+    }
+
+    fn position(&self) -> usize {
+        self.seq.position
+    }
+
+    pub(crate) fn replay_checkpoint(&self) -> Result<ChatReplayCheckpoint> {
+        let replay_tokens = self.replay_end.unwrap_or(self.position());
+        let pending_token = self.pending_token.filter(|_| {
+            !self.finished
+                && self.unconsumed_logits.is_none()
+                && replay_tokens + 1 == self.prefill_progress + self.generated_ids.len()
+        });
+        let Some(pending_token) = pending_token else {
+            return Err(Error::InvalidInput(
+                "a Qwen4 session suspends only between decode quanta".into(),
+            ));
+        };
+        Ok(ChatReplayCheckpoint {
+            replay_tokens,
+            pending_token,
+            prefill_progress: self.prefill_progress,
+            generated_ids: self.generated_ids.clone(),
+            sampler: self.sampler.clone(),
+            reply: self.reply.clone(),
+            max_new_tokens: self.max_new_tokens,
+        })
+    }
+
+    fn continues(&self, cache: &PhysicalPagedKvCache) -> Result<()> {
+        if cache.arena().id() != self.kv.arena().id()
+            || cache.context_len() != self.kv.context_len()
+        {
+            return Err(chat_error(
+                "a managed reservation does not continue the session",
+            ));
+        }
+        Ok(())
+    }
+
+    fn single(
+        cache: PhysicalPagedKvCache,
+        second: Option<PhysicalPagedKvCache>,
+    ) -> Result<PhysicalPagedKvCache> {
+        if second.is_some() {
+            return Err(chat_error(
+                "a reservation carries a second cache; Qwen4 has one",
+            ));
+        }
+        Ok(cache)
+    }
+
+    /// Takes the next quantum's reservation.
+    pub(crate) fn begin_managed_quantum(
+        &mut self,
+        cache: PhysicalPagedKvCache,
+        second: Option<PhysicalPagedKvCache>,
+    ) -> Result<ChatDecodeCheckpoint> {
+        let cache = Self::single(cache, second)?;
+        self.continues(&cache)?;
+        Ok(ChatDecodeCheckpoint {
+            kv: std::mem::replace(&mut self.kv, cache),
+            position: self.seq.position,
+            ngram: self.seq.ngram.clone(),
+            unconsumed_logits: self.unconsumed_logits.clone(),
+            pending_token: self.pending_token,
+            generated_ids: self.generated_ids.clone(),
+            sampler: self.sampler.clone(),
+            reply: self.reply.clone(),
+            finished: self.finished,
+            prefill_progress: self.prefill_progress,
+        })
+    }
+
+    pub(crate) fn install_managed_reservation(
+        &mut self,
+        cache: PhysicalPagedKvCache,
+        second: Option<PhysicalPagedKvCache>,
+    ) -> Result<()> {
+        let cache = Self::single(cache, second)?;
+        self.continues(&cache)?;
+        self.kv = cache;
+        Ok(())
+    }
+
+    pub(crate) fn rollback_managed_quantum(&mut self, checkpoint: ChatDecodeCheckpoint) {
+        self.kv = checkpoint.kv;
+        if self.seq.position != checkpoint.position || !self.seq.is_resident() {
+            // The tensors moved on (or into the aborted transaction): they
+            // come back from the arena before the next forward.
+            self.seq.drained = true;
+        }
+        self.seq.position = checkpoint.position;
+        self.seq.ngram = checkpoint.ngram;
+        self.unconsumed_logits = checkpoint.unconsumed_logits;
+        self.pending_token = checkpoint.pending_token;
+        self.generated_ids = checkpoint.generated_ids;
+        self.sampler = checkpoint.sampler;
+        self.reply = checkpoint.reply;
+        self.finished = checkpoint.finished;
+        self.prefill_progress = checkpoint.prefill_progress;
+    }
+
+    pub(crate) fn bind_tensor_sequence(&mut self, sequence: u64) -> Result<()> {
+        let sequence = PhysicalStateSequenceId::new(sequence)?;
+        if self
+            .tensor_sequence
+            .is_some_and(|current| current != sequence)
+        {
+            return Err(chat_error("the tensor-state sequence identity changed"));
+        }
+        self.tensor_sequence = Some(sequence);
+        Ok(())
+    }
+
+    pub(crate) fn restore_tensor_state(
+        &mut self,
+        config: &Qwen4Config,
+        arena: &TensorStateArena,
+    ) -> Result<()> {
+        let sequence = self
+            .tensor_sequence
+            .ok_or_else(|| chat_error("the state has no tensor sequence"))?;
+        let cursor = self.seq.restore_tensor_domains(config, arena, sequence)?;
+        if cursor as usize != self.seq.position {
+            return Err(chat_error(format!(
+                "the arena's state is at {cursor}, the session at {}",
+                self.seq.position
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage_tensor_state(
+        &mut self,
+        arena: &TensorStateArena,
+        transaction: u64,
+        device: &Device,
+    ) -> Result<()> {
+        self.seq.stage_tensor_domains(
+            arena,
+            PhysicalStateTransactionId::new(transaction)?,
+            self.kv.context_len() as u64,
+            device,
+        )
+    }
+
+    pub(crate) fn take_physical_write_completions(&mut self) -> Vec<Arc<KvWriteBatchCompletion>> {
+        self.kv.take_completed_writes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generated_ids_for_test(&self) -> &[u32] {
+        &self.generated_ids
+    }
+}
+
+pub struct Qwen4ChatModel {
+    variant: ModelVariant,
+    device: DeviceProfile,
+    config: Qwen4Config,
+    trunk: Qwen4Trunk,
+    tokenizer: Tokenizer,
+    /// The tokenizer as the sampler's grammar takes it, shared by requests.
+    grammar_tokenizer: Arc<Tokenizer>,
+    encoder: Qwen4PromptEncoder,
+    /// `<|im_start|>`: where the reply's turn opens.
+    turn_start: u32,
+    /// The turn's own end first (`<|im_end|>`), then the checkpoint's other
+    /// stop tokens.
+    turn_ends: Vec<u32>,
+    /// Ids the sampler may pick: the LM head's rows the tokenizer names.
+    vocab: usize,
+    max_context_tokens: usize,
+    /// Whether prompts share committed prefixes (set at load from the
+    /// catalog's prefix-reuse cell and the operator's setting).
+    prefix_caching: bool,
+}
+
+impl InferenceStateContractProvider for Qwen4ChatModel {
+    fn inference_state_contract(&self) -> Result<InferenceStateCapability> {
+        Ok(InferenceStateCapability::Managed(state_contract(
+            &self.config,
+            kv_dtype(self.device_kind()),
+            default_kv_page_size(),
+            self.prefix_caching,
+        )?))
+    }
+}
+
+fn validate_generation_config(config: &ChatGenerationConfig) -> Result<()> {
+    if !config.temperature.is_finite()
+        || config.temperature < 0.0
+        || !config.top_p.is_finite()
+        || !(0.0..=1.0).contains(&config.top_p)
+        || config.top_p == 0.0
+        || !config.repetition_penalty.is_finite()
+        || config.repetition_penalty < 1.0
+        || !config.presence_penalty.is_finite()
+    {
+        return Err(Error::InvalidInput(format!(
+            "{NAME} invalid sampling configuration (repetition penalty must be >= 1)"
+        )));
+    }
+    Ok(())
+}
+
+impl Qwen4ChatModel {
+    /// Loads the model for serving.
+    pub fn load(model_dir: &Path, variant: ModelVariant, device: DeviceProfile) -> Result<Self> {
+        Self::load_with_precision(model_dir, variant, device, Qwen4CpuPrecision::default())
+    }
+
+    pub fn load_with_precision(
+        model_dir: &Path,
+        variant: ModelVariant,
+        device: DeviceProfile,
+        precision: Qwen4CpuPrecision,
+    ) -> Result<Self> {
+        let config = Qwen4Config::load(model_dir)?;
+        let generation = Qwen4GenerationConfig::load(model_dir)?;
+        let checkpoint = Qwen4Checkpoint::open(model_dir, &config)?;
+        let trunk = Qwen4Trunk::load(&checkpoint, &config, precision)?;
+        let tokenizer = Tokenizer::from_path_keeping_parsed_markup(&model_dir.join(TOKENIZER_DIR))?;
+        let encoder = Qwen4PromptEncoder::new(&tokenizer)?;
+        let control = |token: &str| {
+            encoder
+                .control_id(token)
+                .ok_or_else(|| Error::ModelLoadError(format!("{NAME} tokenizer has no {token}")))
+        };
+        let turn_start = control(IM_START)?;
+        let mut turn_ends = vec![control(IM_END)?, control(END_OF_TEXT)?];
+        for id in generation.stop_tokens {
+            if !turn_ends.contains(&id) {
+                turn_ends.push(id);
+            }
+        }
+        let vocab = tokenizer.vocab_size().min(trunk.vocab());
+        if turn_ends.iter().any(|id| *id as usize >= vocab) {
+            return Err(Error::ModelLoadError(format!(
+                "{NAME} stop tokens {turn_ends:?} are outside the {vocab}-token vocabulary"
+            )));
+        }
+        let max_context_tokens = max_context_from(
+            std::env::var(MAX_CONTEXT_ENV).ok().as_deref(),
+            config.max_position_embeddings,
+        );
+        tracing::info!(
+            "{NAME} loaded ({variant}): {} layers, {:.1} GiB resident on the host, context {max_context_tokens}",
+            config.layer_count(),
+            trunk.resident_bytes() as f64 / (1u64 << 30) as f64
+        );
+        Ok(Self {
+            variant,
+            device,
+            grammar_tokenizer: Arc::new(tokenizer.clone()),
+            tokenizer,
+            encoder,
+            turn_start,
+            turn_ends,
+            vocab,
+            max_context_tokens,
+            prefix_caching: false,
+            config,
+            trunk,
+        })
+    }
+
+    pub(crate) fn set_prefix_caching(&mut self, enabled: bool) {
+        self.prefix_caching = enabled;
+    }
+
+    pub(crate) fn prefix_caching(&self) -> bool {
+        self.prefix_caching
+    }
+
+    /// Tokens of a rendered prompt that the conversation's next turn renders
+    /// again: everything before the reply's turn. What the prompt writes
+    /// into that turn (the opened think block, a forced call's opening)
+    /// the next prompt may write differently.
+    pub(crate) fn history_boundary(&self, prompt_ids: &[u32]) -> Option<usize> {
+        prompt_ids
+            .iter()
+            .rposition(|id| *id == self.turn_start)
+            .filter(|boundary| *boundary > 0)
+    }
+
+    pub fn variant(&self) -> ModelVariant {
+        self.variant
+    }
+
+    pub fn config(&self) -> &Qwen4Config {
+        &self.config
+    }
+
+    pub fn device_kind(&self) -> BackendKind {
+        BackendKind::from(self.device.kind)
+    }
+
+    /// The device the engine's state lives on.
+    pub(crate) fn state_device(&self) -> &Device {
+        &self.device.device
+    }
+
+    pub fn max_context_tokens(&self) -> Result<usize> {
+        Ok(self.max_context_tokens)
+    }
+
+    pub fn runtime_device_kind(&self) -> String {
+        format!("{:?}", self.device.kind).to_ascii_lowercase()
+    }
+
+    pub fn runtime_compute_dtype(&self) -> Option<String> {
+        Some(format!("{:?}", self.trunk.precision()).to_ascii_lowercase())
+    }
+
+    pub fn runtime_diagnostics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "family": "qwen4_chat",
+            "layers": self.config.layer_count(),
+            "prefix_sharing": self.prefix_caching,
+            "max_context_tokens": self.max_context_tokens,
+            "kv_dtype": format!("{:?}", kv_dtype(self.device_kind())).to_ascii_lowercase(),
+            "trunk": self.trunk.diagnostics(),
+        })
+    }
+
+    pub fn supports_incremental_decode(&self) -> bool {
+        true
+    }
+
+    /// A continuous batch's rows run in one pass.
+    pub fn supports_continuous_decode_batch(&self) -> bool {
+        true
+    }
+
+    /// Tokens a decode quantum takes.
+    pub fn preferred_decode_tokens(&self) -> usize {
+        1
+    }
+
+    /// Prefill span: long enough for the tile kernels to pay off, short
+    /// enough that other sequences' decode steps are not held behind a
+    /// whole long prompt.
+    pub fn preferred_prefill_tokens(&self) -> usize {
+        256
+    }
+
+    /// Live activations of one prefill token: the residual streams and
+    /// their mixes, one sublayer's projections, and the experts it routes.
+    pub(crate) fn prefill_workspace_per_token_bytes(&self) -> u64 {
+        let c = &self.config;
+        let q = &c.qsa;
+        let values = c.stream_width() * 6
+            + (q.heads + 2 * q.kv_heads) * q.head_dim * 2
+            + c.deltanet.conv_channels() * 2
+            + c.experts_per_token * c.expert_width * 3
+            + c.shared_width * 3;
+        values as u64 * 4
+    }
+
+    /// One decode row: a token's activations and its logits row.
+    pub fn continuous_decode_batch_workspace_per_row_bytes(&self) -> Result<u64> {
+        Ok(self.prefill_workspace_per_token_bytes() + self.trunk.vocab() as u64 * 4)
+    }
+
+    fn check_context(&self, prompt_tokens: usize) -> Result<()> {
+        if prompt_tokens >= self.max_context_tokens {
+            return Err(Error::ContextLengthExceeded(format!(
+                "the prompt is {prompt_tokens} tokens; {NAME} holds {} for prompt and reply",
+                self.max_context_tokens
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn prompt_token_ids(
+        &self,
+        messages: &[ChatMessage],
+        config: &ChatGenerationConfig,
+    ) -> Result<Vec<u32>> {
+        if !config.request.media_inputs.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "{NAME} does not read images, videos or audio yet"
+            )));
+        }
+        let mut request = config.request.clone();
+        // A JSON reply does not think first: the grammar holds the whole
+        // reply from its first token.
+        if config.constrain_json_object {
+            request.enable_thinking = Some(false);
+            request.reasoning_effort = None;
+        }
+        let ids = self
+            .encoder
+            .encode(&render_segments(messages, &request, true)?)?;
+        self.check_context(ids.len())?;
+        Ok(ids)
+    }
+
+    fn new_state(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        config: &ChatGenerationConfig,
+        cache: PhysicalPagedKvCache,
+    ) -> Result<ChatDecodeState> {
+        self.trunk.validate_cache(&cache)?;
+        let attached = cache.context_len();
+        let seq = if attached == 0 {
+            Qwen4SequenceState::new(&self.config, PositionPlan::text())
+        } else {
+            Qwen4SequenceState::continuing(
+                &self.config,
+                &prompt_ids[..attached],
+                PositionPlan::text(),
+            )
+        };
+        Ok(ChatDecodeState {
+            kv: cache,
+            seq,
+            tensor_sequence: None,
+            unconsumed_logits: None,
+            pending_token: None,
+            generated_ids: Vec::new(),
+            sampler: ChatSampler::new(config.clone(), prompt_ids).with_json_object_constraint(
+                self.grammar_tokenizer.clone(),
+                self.turn_ends.clone(),
+            ),
+            reply: Qwen4Reply::new(),
+            max_new_tokens: max_new_tokens.max(1),
+            finished: false,
+            prefill_progress: attached,
+            replay_end: None,
+            pending_logprobs: Vec::new(),
+        })
+    }
+
+    pub(crate) fn begin_resumable_prefill_managed(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        config: &ChatGenerationConfig,
+        cache: PhysicalPagedKvCache,
+    ) -> Result<ChatDecodeState> {
+        // An attached prefix starts the cache above zero: its pages hold the
+        // prompt's first `attached` tokens, and the engine restores the
+        // tensor state's snapshot at that cursor before the first span.
+        let attached = cache.context_len();
+        if prompt_ids.is_empty() || attached >= prompt_ids.len() {
+            return Err(Error::InvalidInput(format!(
+                "{NAME} managed prefill requires a non-empty prompt beyond any attached prefix"
+            )));
+        }
+        if attached > 0 && !self.prefix_caching {
+            return Err(Error::InvalidInput(format!(
+                "{NAME} managed prefill received an attached prefix without prefix caching"
+            )));
+        }
+        self.check_context(prompt_ids.len())?;
+        validate_generation_config(config)?;
+        if config
+            .stop_token_ids
+            .iter()
+            .any(|id| *id as usize >= self.vocab)
+        {
+            return Err(Error::InvalidInput(format!(
+                "{NAME} configured stop ID exceeds vocabulary"
+            )));
+        }
+        self.new_state(prompt_ids, max_new_tokens, config, cache)
+    }
+
+    /// Runs `tokens` of one sequence and returns the logits of the last
+    /// when `logits` is set.
+    fn forward_span(
+        &self,
+        tokens: &[u32],
+        state: &mut ChatDecodeState,
+        logits: bool,
+    ) -> Result<Option<Tensor>> {
+        let phase = if tokens.len() == 1 {
+            KernelPhase::Step
+        } else {
+            KernelPhase::Span
+        };
+        let hidden = self.trunk.forward(
+            &mut [Segment {
+                tokens,
+                embeds: None,
+                state: &mut state.seq,
+                cache: &mut state.kv,
+            }],
+            phase,
+            None,
+        )?;
+        if !logits {
+            return Ok(None);
+        }
+        let h = self.config.hidden;
+        let last = &hidden[hidden.len() - h..];
+        let row = self.trunk.logits(last, 1, phase)?;
+        let vocab = row.len();
+        Ok(Some(Tensor::from_vec(row, vocab, &Device::Cpu)?))
+    }
+
+    pub(crate) fn continue_resumable_prefill(
+        &self,
+        state: &mut ChatDecodeState,
+        prompt_ids: &[u32],
+        span_start: usize,
+        span_end: usize,
+    ) -> Result<bool> {
+        if state.prefill_progress != span_start
+            || span_start >= span_end
+            || span_end > prompt_ids.len()
+            || state.position() != span_start
+            || state.unconsumed_logits.is_some()
+            || state.pending_token.is_some()
+            || !state.generated_ids.is_empty()
+            || state.finished
+        {
+            return Err(Error::InvalidInput(format!(
+                "{NAME} resumable prefill span [{span_start},{span_end}) does not match cursor {}",
+                state.prefill_progress
+            )));
+        }
+        let complete = span_end == prompt_ids.len();
+        let logits = self.forward_span(&prompt_ids[span_start..span_end], state, complete)?;
+        state.prefill_progress = span_end;
+        if complete {
+            state.unconsumed_logits = logits;
+        }
+        Ok(complete)
+    }
+
+    /// Starts a session and prefills its whole prompt.
+    pub(crate) fn start_decode_managed(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        config: &ChatGenerationConfig,
+        cache: PhysicalPagedKvCache,
+    ) -> Result<ChatDecodeState> {
+        let mut state =
+            self.begin_resumable_prefill_managed(prompt_ids, max_new_tokens, config, cache)?;
+        let start = state.prefill_progress;
+        self.continue_resumable_prefill(&mut state, prompt_ids, start, prompt_ids.len())?;
+        Ok(state)
+    }
+
+    /// Starts rebuilding a suspended session in an empty reservation.
+    pub(crate) fn begin_replay_managed(
+        &self,
+        saved: &ChatReplayCheckpoint,
+        cache: PhysicalPagedKvCache,
+    ) -> Result<ChatDecodeState> {
+        self.trunk.validate_cache(&cache)?;
+        if cache.context_len() != 0 || saved.replay_tokens == 0 {
+            return Err(Error::InvalidInput(format!(
+                "{NAME} replay requires an empty reservation and a non-empty journal"
+            )));
+        }
+        Ok(ChatDecodeState {
+            kv: cache,
+            seq: Qwen4SequenceState::new(&self.config, PositionPlan::text()),
+            tensor_sequence: None,
+            unconsumed_logits: None,
+            pending_token: Some(saved.pending_token),
+            generated_ids: saved.generated_ids.clone(),
+            sampler: saved.sampler.clone(),
+            reply: saved.reply.clone(),
+            max_new_tokens: saved.max_new_tokens,
+            finished: false,
+            prefill_progress: saved.prefill_progress,
+            replay_end: Some(saved.replay_tokens),
+            pending_logprobs: Vec::new(),
+        })
+    }
+
+    /// Writes `[span_start, span_end)` of the replay journal (the prompt,
+    /// then the generated tokens) without sampling. Returns whether the
+    /// replay is complete.
+    pub(crate) fn continue_replay(
+        &self,
+        state: &mut ChatDecodeState,
+        prompt_ids: &[u32],
+        span_start: usize,
+        span_end: usize,
+    ) -> Result<bool> {
+        let replay_end = state
+            .replay_end
+            .ok_or_else(|| Error::InvalidInput(format!("{NAME} state has no pending replay")))?;
+        if span_start != state.position()
+            || span_start >= span_end
+            || span_end > replay_end
+            || prompt_ids.len() != state.prefill_progress
+        {
+            return Err(Error::InvalidInput(format!(
+                "{NAME} replay span [{span_start},{span_end}) does not continue cursor {} of {replay_end}",
+                state.position()
+            )));
+        }
+        let ids = replay_journal_span(prompt_ids, &state.generated_ids, span_start, span_end)?;
+        self.forward_span(&ids, state, false)?;
+        let complete = span_end == replay_end;
+        if complete {
+            state.replay_end = None;
+        }
+        Ok(complete)
+    }
+
+    fn finish(
+        &self,
+        state: &mut ChatDecodeState,
+        mut delta: String,
+        committed: usize,
+    ) -> Result<ChatDecodeStep> {
+        state.finished = true;
+        delta.push_str(&state.reply.finish(&self.tokenizer)?);
+        Ok(ChatDecodeStep {
+            delta,
+            text: state.reply.text.trim().to_string(),
+            tokens_generated: state.generated_ids.len(),
+            input_tokens_committed: committed,
+            finished: true,
+        })
+    }
+
+    fn check_decodable(state: &ChatDecodeState) -> Result<()> {
+        if state.replay_end.is_some() {
+            return Err(chat_error("decode cannot run before the replay completes"));
+        }
+        Ok(())
+    }
+
+    pub fn decode_step(&self, state: &mut ChatDecodeState) -> Result<ChatDecodeStep> {
+        Self::check_decodable(state)?;
+        if state.finished || state.generated_ids.len() >= state.max_new_tokens {
+            return self.finish(state, String::new(), 0);
+        }
+        let mut committed = 0usize;
+        if let Some(token) = state.pending_token.take() {
+            match self.forward_span(&[token], state, true) {
+                Ok(logits) => state.unconsumed_logits = logits,
+                Err(error) => {
+                    state.pending_token = Some(token);
+                    return Err(error);
+                }
+            }
+            committed = 1;
+        }
+        self.sample_step(state, committed)
+    }
+
+    pub fn decode_quantum(
+        &self,
+        state: &mut ChatDecodeState,
+        _budget: usize,
+    ) -> Result<ChatDecodeStep> {
+        self.decode_step(state)
+    }
+
+    /// Samples the next token from the state's unconsumed logits and
+    /// advances the reply; `committed` input tokens were run to get them.
+    fn sample_step(&self, state: &mut ChatDecodeState, committed: usize) -> Result<ChatDecodeStep> {
+        let logits = state
+            .unconsumed_logits
+            .take()
+            .ok_or_else(|| chat_error("the decode state has no logits to sample"))?;
+        state.pending_logprobs.clear();
+        let mut samplers = [&mut state.sampler];
+        let sampled = sample_chat_rows(&mut samplers, &logits.unsqueeze(0)?, self.vocab)?;
+        let (token, raw) = sampled
+            .into_iter()
+            .next()
+            .ok_or_else(|| chat_error("the sampler returned no token"))?;
+        self.after_sample(state, token, raw, committed)
+    }
+
+    fn after_sample(
+        &self,
+        state: &mut ChatDecodeState,
+        token: u32,
+        raw: Option<RawTokenLogprobs>,
+        committed: usize,
+    ) -> Result<ChatDecodeStep> {
+        match self.take_token(state, token, raw)? {
+            Taken::Stop => self.finish(state, String::new(), committed),
+            Taken::Ended(delta) => self.finish(state, delta, committed),
+            Taken::Next(delta) if state.generated_ids.len() >= state.max_new_tokens => {
+                self.finish(state, delta, committed)
+            }
+            Taken::Next(delta) => Ok(ChatDecodeStep {
+                delta,
+                text: String::new(),
+                tokens_generated: state.generated_ids.len(),
+                input_tokens_committed: committed,
+                finished: false,
+            }),
+        }
+    }
+
+    /// Gives a sampled token to the reply. A token the reply keeps is
+    /// generated and becomes the pending token (the next one the model
+    /// runs); one that stops or ends the reply is not. The token cap is the
+    /// caller's.
+    fn take_token(
+        &self,
+        state: &mut ChatDecodeState,
+        next: u32,
+        raw: Option<RawTokenLogprobs>,
+    ) -> Result<Taken> {
+        if next as usize >= self.vocab {
+            return Err(chat_error(format!(
+                "sampled token {next} is outside the vocabulary"
+            )));
+        }
+        if state.sampler.is_configured_stop(next) {
+            return Ok(Taken::Stop);
+        }
+        let delta = state.reply.push(&self.tokenizer, &self.turn_ends, next)?;
+        if state.reply.ended {
+            return Ok(Taken::Ended(delta));
+        }
+        state.generated_ids.push(next);
+        state.pending_token = Some(next);
+        if let Some(raw) = raw.filter(|_| state.sampler.wants_logprobs()) {
+            state
+                .pending_logprobs
+                .push(resolve_token_logprob(&self.tokenizer, &raw)?);
+        }
+        Ok(Taken::Next(delta))
+    }
+
+    /// One decode step of every row in one trunk pass. A row's result does
+    /// not depend on the others.
+    pub fn decode_step_batch(
+        &self,
+        states: &mut [&mut ChatDecodeState],
+    ) -> Result<Vec<ChatDecodeStep>> {
+        if states.iter().any(|state| {
+            state.finished
+                || state.generated_ids.len() >= state.max_new_tokens
+                || state.unconsumed_logits.is_some()
+                || state.pending_token.is_none()
+                || state.replay_end.is_some()
+        }) {
+            return Err(Error::InvalidInput(format!(
+                "{NAME} continuous batch contains a non-decodable state"
+            )));
+        }
+        if states.len() == 1 {
+            return Ok(vec![self.decode_step(states[0])?]);
+        }
+        let tokens = states
+            .iter()
+            .map(|state| [state.pending_token.unwrap_or_default()])
+            .collect::<Vec<_>>();
+        let hidden = {
+            let mut segments = states
+                .iter_mut()
+                .zip(&tokens)
+                .map(|(state, token)| {
+                    let state = &mut **state;
+                    Segment {
+                        tokens: token,
+                        embeds: None,
+                        state: &mut state.seq,
+                        cache: &mut state.kv,
+                    }
+                })
+                .collect::<Vec<_>>();
+            self.trunk.forward(&mut segments, KernelPhase::Step, None)?
+        };
+        let rows = states.len();
+        let logits = self.trunk.logits(&hidden, rows, KernelPhase::Step)?;
+        let width = logits.len() / rows;
+        let logits = Tensor::from_vec(logits, (rows, width), &Device::Cpu)?;
+        for state in states.iter_mut() {
+            state.pending_token = None;
+            state.pending_logprobs.clear();
+        }
+        let sampled = {
+            let mut samplers = states
+                .iter_mut()
+                .map(|state| &mut state.sampler)
+                .collect::<Vec<_>>();
+            sample_chat_rows(&mut samplers, &logits, self.vocab)?
+        };
+        states
+            .iter_mut()
+            .zip(sampled)
+            .map(|(state, (token, raw))| self.after_sample(state, token, raw, 1))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+#[path = "chat_tests.rs"]
+mod tests;
