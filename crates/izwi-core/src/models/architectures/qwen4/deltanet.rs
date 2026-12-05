@@ -19,6 +19,7 @@ use super::checkpoint::{layer_prefix, Qwen4Checkpoint};
 use super::config::{DeltaNetGeometry, OutputGate, Qwen4Config};
 use super::linear::{KernelPhase, Qwen4Linear, WeightForm};
 use super::math::{dot, l2_normalize, rms_norm_heads, sigmoid, silu, softplus};
+use super::state::StateBuffer;
 use crate::error::{Error, Result};
 
 /// The chunk of the chunked prefill form.
@@ -247,16 +248,16 @@ pub(crate) fn delta_rule(
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeltaNetState {
     /// `[value_heads, key_dim, value_dim]` F32.
-    pub recurrent: Vec<f32>,
+    pub recurrent: StateBuffer,
     /// `[kernel - 1, channels]` pre-conv rows, oldest first.
-    pub conv: Vec<f32>,
+    pub conv: StateBuffer,
 }
 
 impl DeltaNetState {
     pub fn zeros(geo: &DeltaNetGeometry) -> Self {
         Self {
-            recurrent: vec![0.0; geo.state_values()],
-            conv: vec![0.0; (geo.conv_kernel - 1) * geo.conv_channels()],
+            recurrent: StateBuffer::zeros(geo.state_values()),
+            conv: StateBuffer::zeros((geo.conv_kernel - 1) * geo.conv_channels()),
         }
     }
 }
@@ -355,7 +356,8 @@ impl DeltaNet {
         let b = self.in_proj_b.forward(h, n, phase)?;
         let a = self.in_proj_a.forward(h, n, phase)?;
 
-        let mut padded = std::mem::take(&mut state.conv);
+        let conv_state = state.conv.host_mut()?;
+        let mut padded = std::mem::take(conv_state);
         padded.extend_from_slice(&mixed);
         let mut conv = vec![0f32; n * channels];
         for t in 0..n {
@@ -369,7 +371,7 @@ impl DeltaNet {
                 *value = silu(sum);
             }
         }
-        state.conv = padded[n * channels..].to_vec();
+        *conv_state = padded[n * channels..].to_vec();
 
         let (kw, vw) = (geo.key_width(), geo.value_width());
         let mut q = Vec::with_capacity(n * kw);
@@ -395,7 +397,8 @@ impl DeltaNet {
             })
             .collect::<Vec<_>>();
         let chunk = (phase == KernelPhase::Span).then_some(GDN_CHUNK);
-        let core = delta_rule(geo, &q, &k, &v, &g, &beta, n, &mut state.recurrent, chunk);
+        let recurrent = state.recurrent.host_mut()?;
+        let core = delta_rule(geo, &q, &k, &v, &g, &beta, n, recurrent, chunk);
         let mut gated = rms_norm_heads(&core, &self.norm, self.eps);
         let gate = match geo.output_gate {
             OutputGate::Sigmoid => sigmoid,

@@ -19,7 +19,7 @@
 use candle_core::{DType, Device, Tensor};
 
 use super::config::Qwen4Config;
-use super::state::Qwen4SequenceState;
+use super::state::{Qwen4SequenceState, StateBuffer, StateHome};
 use super::trunk::kv_layers;
 use crate::backends::state::{
     PhysicalStateSequenceId, PhysicalStateTransactionId, StateComponentValue, TensorStateArena,
@@ -238,31 +238,44 @@ pub fn paged_bytes_per_token(config: &Qwen4Config, dtype: DType) -> u64 {
         * dtype.size_in_bytes() as u64
 }
 
-fn component(index: usize, values: Vec<f32>, device: &Device) -> Result<StateComponentValue> {
-    let len = values.len();
+fn component(index: usize, buffer: StateBuffer, device: &Device) -> Result<StateComponentValue> {
+    let tensor = match buffer {
+        StateBuffer::Host(values) => {
+            let len = values.len();
+            Tensor::from_vec(values, len, device)?
+        }
+        StateBuffer::Device(tensor) => tensor.flatten_all()?.to_device(device)?,
+    };
     Ok(StateComponentValue {
         component: StateComponentId::new(as_u32(index + 1, "state component")?),
-        tensor: Some(Tensor::from_vec(values, len, device)?),
+        tensor: Some(tensor),
     })
 }
 
-fn component_values(value: &StateComponentValue, expected: usize, what: &str) -> Result<Vec<f32>> {
+/// A component's values where `home` keeps them: copied to the host, or the
+/// arena's tensor itself on the device (arena tensors are never written in
+/// place).
+fn component_buffer(
+    value: &StateComponentValue,
+    expected: usize,
+    what: &str,
+    home: &StateHome,
+) -> Result<StateBuffer> {
     let tensor = value
         .tensor
         .as_ref()
         .ok_or_else(|| state_error(format!("a {what} component is absent")))?;
-    let values = tensor
-        .to_dtype(DType::F32)?
-        .flatten_all()?
-        .to_device(&Device::Cpu)?
-        .to_vec1::<f32>()?;
-    if values.len() != expected {
+    if tensor.elem_count() != expected {
         return Err(state_error(format!(
             "a {what} component holds {} values, expected {expected}",
-            values.len()
+            tensor.elem_count()
         )));
     }
-    Ok(values)
+    let flat = tensor.to_dtype(DType::F32)?.flatten_all()?;
+    Ok(match home {
+        StateHome::Host => StateBuffer::Host(flat.to_device(&Device::Cpu)?.to_vec1::<f32>()?),
+        StateHome::Device(device) => StateBuffer::Device(flat.to_device(device)?),
+    })
 }
 
 impl Qwen4SequenceState {
@@ -297,20 +310,12 @@ impl Qwen4SequenceState {
         let mut recurrent = Vec::with_capacity(self.deltanet.len());
         let mut convolution = Vec::with_capacity(self.deltanet.len() + self.ple.len());
         for (index, layer) in self.deltanet.iter_mut().enumerate() {
-            recurrent.push(component(
-                index,
-                std::mem::take(&mut layer.recurrent),
-                device,
-            )?);
-            convolution.push(component(index, std::mem::take(&mut layer.conv), device)?);
+            recurrent.push(component(index, layer.recurrent.take(), device)?);
+            convolution.push(component(index, layer.conv.take(), device)?);
         }
         let deltanet = self.deltanet.len();
         for (index, history) in self.ple.iter_mut().enumerate() {
-            convolution.push(component(
-                deltanet + index,
-                std::mem::take(history),
-                device,
-            )?);
+            convolution.push(component(deltanet + index, history.take(), device)?);
         }
         self.drained = true;
         arena.stage_replace(
@@ -329,14 +334,15 @@ impl Qwen4SequenceState {
         )
     }
 
-    /// Reads the sequence's committed tensor state from `arena`. A sequence
-    /// the arena holds nothing for starts from zero state. Returns the
-    /// committed cursor (0 for a new sequence).
+    /// Reads the sequence's committed tensor state from `arena` into `home`.
+    /// A sequence the arena holds nothing for starts from zero state.
+    /// Returns the committed cursor (0 for a new sequence).
     pub(crate) fn restore_tensor_domains(
         &mut self,
         config: &Qwen4Config,
         arena: &TensorStateArena,
         sequence: PhysicalStateSequenceId,
+        home: &StateHome,
     ) -> Result<u64> {
         let recurrent = arena.read(sequence, RECURRENT_STATE_DOMAIN)?;
         let convolution = arena.read(sequence, CONVOLUTION_STATE_DOMAIN)?;
@@ -371,24 +377,27 @@ impl Qwen4SequenceState {
         let mut layers = Vec::with_capacity(deltanet);
         for index in 0..deltanet {
             layers.push(super::deltanet::DeltaNetState {
-                recurrent: component_values(
+                recurrent: component_buffer(
                     &recurrent.components[index],
                     recurrent_sizes[index],
                     "recurrent",
+                    home,
                 )?,
-                conv: component_values(
+                conv: component_buffer(
                     &convolution.components[index],
                     convolution_sizes[index],
                     "convolution",
+                    home,
                 )?,
             });
         }
         let ple = (deltanet..convolution_sizes.len())
             .map(|index| {
-                component_values(
+                component_buffer(
                     &convolution.components[index],
                     convolution_sizes[index],
                     "PLE history",
+                    home,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -523,19 +532,31 @@ mod tests {
         // A new sequence restores to zero state.
         assert_eq!(
             state
-                .restore_tensor_domains(&config, &arena, sequence)
+                .restore_tensor_domains(&config, &arena, sequence, &StateHome::Host)
                 .unwrap(),
             0
         );
         let mut value = 0.0f32;
         for layer in &mut state.deltanet {
-            for v in layer.recurrent.iter_mut().chain(layer.conv.iter_mut()) {
+            let conv = layer.conv.host_mut().unwrap();
+            for v in conv.iter_mut() {
                 value += 0.25;
                 *v = value;
             }
+            // A device-resident buffer stages as it is.
+            let recurrent = (0..layer.recurrent.len())
+                .map(|i| value + i as f32)
+                .collect::<Vec<_>>();
+            let len = recurrent.len();
+            layer.recurrent =
+                StateBuffer::Device(Tensor::from_vec(recurrent, len, &Device::Cpu).unwrap());
         }
         for history in &mut state.ple {
-            history.iter_mut().for_each(|v| *v = -1.5);
+            history
+                .host_mut()
+                .unwrap()
+                .iter_mut()
+                .for_each(|v| *v = -1.5);
         }
         let saved = state.clone();
         let transaction = PhysicalStateTransactionId::new(1).unwrap();
@@ -551,24 +572,32 @@ mod tests {
         let mut fresh = Qwen4SequenceState::new(&config, PositionPlan::text());
         assert_eq!(
             fresh
-                .restore_tensor_domains(&config, &arena, sequence)
+                .restore_tensor_domains(&config, &arena, sequence, &StateHome::Host)
                 .unwrap(),
             7
         );
         assert_eq!(fresh.deltanet, saved.deltanet);
         assert_eq!(fresh.ple, saved.ple);
         assert!(fresh.is_resident());
+        assert!(matches!(fresh.deltanet[0].recurrent, StateBuffer::Host(_)));
+        // A device home keeps the arena's tensors.
+        let mut on_device = Qwen4SequenceState::new(&config, PositionPlan::text());
+        on_device
+            .restore_tensor_domains(&config, &arena, sequence, &StateHome::Device(Device::Cpu))
+            .unwrap();
+        assert!(matches!(on_device.ple[0], StateBuffer::Device(_)));
+        assert_eq!(on_device.deltanet, saved.deltanet);
         // An aborted transaction leaves the committed state.
         let transaction = PhysicalStateTransactionId::new(2).unwrap();
         arena.begin(transaction, sequence).unwrap();
-        fresh.deltanet[0].recurrent[0] = 99.0;
+        fresh.deltanet[0].recurrent.host_mut().unwrap()[0] = 99.0;
         fresh
             .stage_tensor_domains(&arena, transaction, 8, &Device::Cpu)
             .unwrap();
         arena.abort(transaction).unwrap();
         assert_eq!(
             fresh
-                .restore_tensor_domains(&config, &arena, sequence)
+                .restore_tensor_domains(&config, &arena, sequence, &StateHome::Host)
                 .unwrap(),
             7
         );

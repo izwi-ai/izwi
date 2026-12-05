@@ -24,7 +24,7 @@ use super::config::{Qwen4Config, Qwen4GenerationConfig};
 use super::linear::KernelPhase;
 use super::prompt::{render_segments, Qwen4PromptEncoder, END_OF_TEXT, IM_END, IM_START};
 use super::rope::PositionPlan;
-use super::state::Qwen4SequenceState;
+use super::state::{Qwen4SequenceState, StateHome};
 use super::trunk::{Qwen4CpuPrecision, Qwen4Trunk, Segment};
 use crate::backends::kv::KvWriteBatchCompletion;
 use crate::backends::state::{
@@ -130,6 +130,8 @@ pub struct ChatDecodeState {
     /// device they are staged on.
     config: Arc<Qwen4Config>,
     state_device: Device,
+    /// Where the trunk keeps the tensor state between quanta.
+    state_home: StateHome,
     /// Logits of the last prefilled token, `[vocab]`, not sampled yet.
     unconsumed_logits: Option<Tensor>,
     pending_token: Option<u32>,
@@ -318,9 +320,9 @@ impl ChatDecodeState {
         let sequence = self
             .tensor_sequence
             .ok_or_else(|| chat_error("the state has no tensor sequence"))?;
-        let cursor = self
-            .seq
-            .restore_tensor_domains(&self.config, arena, sequence)?;
+        let cursor =
+            self.seq
+                .restore_tensor_domains(&self.config, arena, sequence, &self.state_home)?;
         if cursor as usize != self.seq.position {
             return Err(chat_error(format!(
                 "the arena's state is at {cursor}, the session at {}",
@@ -519,6 +521,11 @@ impl Qwen4ChatModel {
         BackendKind::from(self.device.kind)
     }
 
+    /// Where the trunk keeps a sequence's tensor state between quanta.
+    pub(crate) fn state_home(&self) -> StateHome {
+        StateHome::Host
+    }
+
     /// The device the engine's state lives on.
     pub(crate) fn state_device(&self) -> &Device {
         &self.device.device
@@ -644,6 +651,7 @@ impl Qwen4ChatModel {
             tensor_sequence: None,
             config: self.config.clone(),
             state_device: self.device.device.clone(),
+            state_home: self.state_home(),
             unconsumed_logits: None,
             pending_token: None,
             generated_ids: Vec::new(),
@@ -791,6 +799,7 @@ impl Qwen4ChatModel {
             tensor_sequence: None,
             config: self.config.clone(),
             state_device: self.device.device.clone(),
+            state_home: self.state_home(),
             unconsumed_logits: None,
             pending_token: Some(saved.pending_token),
             generated_ids: saved.generated_ids.clone(),

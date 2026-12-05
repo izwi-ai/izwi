@@ -510,7 +510,7 @@ impl Qwen4Trunk {
                     x,
                     &ple_embeddings[*slot][index],
                     n,
-                    &mut pass.next[index].ple[*slot],
+                    pass.next[index].ple[*slot].host_mut()?,
                     phase,
                 )?;
                 x.iter_mut().zip(&out).for_each(|(v, o)| *v += o);
