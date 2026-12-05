@@ -31,6 +31,7 @@ pub mod chat;
 pub mod checkpoint;
 pub mod config;
 pub mod deltanet;
+pub mod device;
 pub mod linear;
 pub(crate) mod math;
 pub mod memory;
@@ -40,11 +41,11 @@ pub mod ple;
 pub mod precision;
 pub mod prompt;
 pub mod qsa;
+#[cfg(test)]
+mod reference_tests;
 pub mod residual;
 pub mod rope;
 pub mod state;
-#[cfg(test)]
-mod reference_tests;
 #[cfg(test)]
 pub(crate) mod synthetic;
 #[cfg(test)]

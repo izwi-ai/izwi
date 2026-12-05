@@ -2939,6 +2939,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, Qwen3-TTS runs each code-predictor frame (the two-token prefill and the 15 acoustic codebooks, with each row's KV dense inside the frame) as a CUDA graph at 32 rows, spare rows zero, one graph per input dtype and sampling setting (greedy, or one sub-talker top-k and temperature at top-p 1, with each row's Gumbel noise drawn before the frame); a frame whose rows sample in up to four such ways replays one graph per way, and a frame with a row that samples on the host runs the same 32-row frame eagerly. A load-time self-check captures greedy and default-sampling graphs over xorshift inputs, compares replays with the eager frame bit for bit, and checks a frame of rows that sample apart against the eager frame; a mismatch or CUDA error keeps every frame eager. Loads price 128 MiB for the graphs. Any false value turns them off; `predictor_graphs` in the model diagnostics reports why they are off, captures, replays, and graphed, mixed and eager frames.",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_DEVICE_TRUNK",
+        Choice,
+        "auto",
+        Load,
+        "auto serves Qwen4 loads on Metal (F16) and CUDA SM80+ (BF16) from the device trunk: weights, activations and per-sequence state on the GPU, FP8 routed experts and DeltaNet on the shared fused kernels. off (or host, false, 0) keeps the text trunk on the host on every backend, the weights in host memory (Q8_0) and the state crossing to the host each quantum. `trunk.kind` in the model diagnostics reports which serves.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN4_MAX_CONTEXT_TOKENS",
         Int,
         "262144",

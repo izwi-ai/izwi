@@ -1,0 +1,417 @@
+//! The device trunk against the host trunk (F32), on the golden checkpoint
+//! (whose widths take the fallbacks) and on a generated checkpoint in the
+//! fused kernels' geometry: exactly on the CPU, where the shared kernels run
+//! their references, and in F16 on Metal.
+
+use std::path::Path;
+
+use candle_core::{DType, Device, Tensor};
+use safetensors::tensor::{Dtype, TensorView};
+use serde_json::{json, Value};
+
+use super::super::checkpoint::{expected_census, Qwen4Checkpoint, Stored};
+use super::super::config::Qwen4Config;
+use super::super::linear::KernelPhase;
+use super::super::rope::PositionPlan;
+use super::super::state::{Qwen4SequenceState, StateBuffer};
+use super::super::synthetic::TempDir;
+use super::super::tests::{golden_dir, test_caches_on};
+use super::super::trunk::{Qwen4CpuPrecision, Qwen4Trunk, Segment};
+use super::{DeviceForms, DeviceTrunk};
+use crate::models::shared::attention::physical::PhysicalPagedKvCache;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// Uniform in `[-1, 1)`.
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    }
+}
+
+/// A checkpoint with the golden fixture's layout and n-gram constants in the
+/// fused kernels' geometry: hidden 128, 128-wide DeltaNet heads, expert
+/// widths of 128 and 128x128 FP8 blocks, random weights.
+fn kernel_checkpoint() -> TempDir {
+    let golden = golden_dir();
+    let dir = std::env::temp_dir().join(format!("izwi-qwen4-kernel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir(dir);
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(golden.join("config.json")).unwrap()).unwrap();
+    let text = &mut config["text_config"];
+    for (key, value) in [
+        ("hidden_size", json!(128)),
+        ("linear_key_head_dim", json!(128)),
+        ("linear_value_head_dim", json!(128)),
+        ("linear_num_key_heads", json!(1)),
+        ("linear_num_value_heads", json!(2)),
+        ("head_dim", json!(128)),
+        ("num_attention_heads", json!(2)),
+        ("num_key_value_heads", json!(1)),
+        ("indexer_head_dim", json!(64)),
+        ("moe_intermediate_size", json!(128)),
+        ("shared_expert_intermediate_size", json!(128)),
+    ] {
+        text[key] = value;
+    }
+    text["rope_parameters"]["mrope_section"] = json!([6, 5, 5]);
+    config["quantization_config"]["weight_block_size"] = json!([128, 128]);
+    config["vision_config"]["out_hidden_size"] = json!(128);
+    std::fs::write(dir.0.join("config.json"), config.to_string()).unwrap();
+
+    let golden_config = Qwen4Config::load(&golden).unwrap();
+    let golden_checkpoint = Qwen4Checkpoint::open(&golden, &golden_config).unwrap();
+    let config = Qwen4Config::load(&dir.0).unwrap();
+    let mut rng = Rng(0x5EED_1234_ABCD_0001);
+    let mut tensors = Vec::new();
+    for entry in expected_census(&config).unwrap() {
+        let count = entry.shape.iter().product::<usize>();
+        let cols = *entry.shape.last().unwrap();
+        let (dtype, bytes) = match entry.stored {
+            Stored::Bf16 => {
+                // Matrices ~ 1/sqrt(cols); vectors (norms, biases) small.
+                let scale = if entry.shape.len() > 1 {
+                    1.0 / (cols as f32).sqrt()
+                } else {
+                    0.2
+                };
+                let bytes = (0..count)
+                    .flat_map(|_| half::bf16::from_f32(rng.unit() * scale).to_le_bytes())
+                    .collect::<Vec<_>>();
+                (Dtype::BF16, bytes)
+            }
+            Stored::F32 => {
+                // FP8 block scales: the codes below span +-1.875.
+                let bytes = (0..count)
+                    .flat_map(|_| {
+                        ((1.0 + 0.5 * rng.unit()) / (cols as f32 * 128.0).sqrt()).to_le_bytes()
+                    })
+                    .collect::<Vec<_>>();
+                (Dtype::F32, bytes)
+            }
+            Stored::Fp8 => {
+                let bytes = (0..count)
+                    .map(|_| {
+                        let r = rng.next();
+                        ((r >> 20) % 0x40) as u8 | if r & 1 == 1 { 0x80 } else { 0 }
+                    })
+                    .collect::<Vec<_>>();
+                (Dtype::F8_E4M3, bytes)
+            }
+            Stored::I64 => {
+                let values = golden_checkpoint.i64_values(&entry.name).unwrap();
+                assert_eq!(values.len(), count, "{}", entry.name);
+                (
+                    Dtype::I64,
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                )
+            }
+        };
+        tensors.push((entry.name, dtype, entry.shape, bytes));
+    }
+    let views = tensors
+        .iter()
+        .map(|(name, dtype, shape, bytes)| {
+            (
+                name.clone(),
+                TensorView::new(*dtype, shape.clone(), bytes).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    safetensors::serialize_to_file(views, None, &dir.0.join("model.safetensors")).unwrap();
+    dir
+}
+
+/// Logits after the prompt and after each of the following tokens, one
+/// token at a time.
+type Run = Vec<Vec<f32>>;
+
+fn host_run(dir: &Path, tokens: &[u32], prompt: usize) -> Run {
+    let config = Qwen4Config::load(dir).unwrap();
+    let checkpoint = Qwen4Checkpoint::open(dir, &config).unwrap();
+    let trunk = Qwen4Trunk::load(&checkpoint, &config, Qwen4CpuPrecision::F32).unwrap();
+    let mut cache =
+        test_caches_on(&config, tokens.len() + 8, 1, &Device::Cpu, DType::F32).remove(0);
+    let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
+    let mut out = Vec::new();
+    let mut at = 0;
+    for len in std::iter::once(prompt).chain(std::iter::repeat_n(1, tokens.len() - prompt)) {
+        let phase = if len == 1 {
+            KernelPhase::Step
+        } else {
+            KernelPhase::Span
+        };
+        let hidden = trunk
+            .forward(
+                &mut [Segment {
+                    tokens: &tokens[at..at + len],
+                    embeds: None,
+                    state: &mut state,
+                    cache: &mut cache,
+                }],
+                phase,
+                None,
+            )
+            .unwrap();
+        let h = config.hidden;
+        out.push(trunk.logits(&hidden[hidden.len() - h..], 1, phase).unwrap());
+        at += len;
+    }
+    out
+}
+
+fn host_values(t: &Tensor) -> Vec<f32> {
+    t.to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .to_vec1()
+        .unwrap()
+}
+
+fn load_device(dir: &Path, device: &Device, forms: DeviceForms) -> (Qwen4Config, DeviceTrunk) {
+    let config = Qwen4Config::load(dir).unwrap();
+    let checkpoint = Qwen4Checkpoint::open(dir, &config).unwrap();
+    let trunk = DeviceTrunk::load(&checkpoint, &config, device, forms).unwrap();
+    (config, trunk)
+}
+
+fn device_forward(
+    trunk: &DeviceTrunk,
+    tokens: &[u32],
+    state: &mut Qwen4SequenceState,
+    cache: &mut PhysicalPagedKvCache,
+) -> Vec<f32> {
+    let phase = if tokens.len() == 1 {
+        KernelPhase::Step
+    } else {
+        KernelPhase::Span
+    };
+    let hidden = trunk
+        .forward(
+            &mut [Segment {
+                tokens,
+                embeds: None,
+                state,
+                cache,
+            }],
+            phase,
+        )
+        .unwrap();
+    let last = hidden.narrow(0, tokens.len() - 1, 1).unwrap();
+    host_values(&trunk.logits(&last, phase).unwrap())
+}
+
+fn device_run(
+    dir: &Path,
+    device: &Device,
+    forms: DeviceForms,
+    tokens: &[u32],
+    prompt: usize,
+) -> Run {
+    let (config, trunk) = load_device(dir, device, forms);
+    let kv = if device.is_cpu() {
+        DType::F32
+    } else {
+        forms.dtype
+    };
+    let mut cache = test_caches_on(&config, tokens.len() + 8, 1, device, kv).remove(0);
+    let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
+    let mut out = vec![device_forward(
+        &trunk,
+        &tokens[..prompt],
+        &mut state,
+        &mut cache,
+    )];
+    for t in prompt..tokens.len() {
+        out.push(device_forward(
+            &trunk,
+            &tokens[t..t + 1],
+            &mut state,
+            &mut cache,
+        ));
+    }
+    assert!(
+        matches!(state.deltanet[0].recurrent, StateBuffer::Device(_))
+            || !trunk.layers.iter().any(
+                |l| matches!(&l.mixer, super::DeviceMixer::DeltaNet { net, .. } if net.is_fused())
+            )
+    );
+    out
+}
+
+/// The worst difference of any position's logits, over the reference's
+/// largest magnitude at that position.
+fn worst(ours: &Run, reference: &Run) -> f32 {
+    assert_eq!(ours.len(), reference.len());
+    ours.iter()
+        .zip(reference)
+        .map(|(a, b)| {
+            let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max)
+                / scale
+        })
+        .fold(0f32, f32::max)
+}
+
+fn tokens(n: usize, vocab: usize) -> Vec<u32> {
+    (0..n).map(|i| ((i * 37 + 11) % vocab) as u32).collect()
+}
+
+#[test]
+fn the_golden_checkpoint_matches_the_host_trunk_on_the_fallbacks() {
+    let dir = golden_dir();
+    let config = Qwen4Config::load(&dir).unwrap();
+    // 23 tokens: past the dense context of 11, so the sparse path runs.
+    let tokens = tokens(23, config.vocab);
+    let host = host_run(&dir, &tokens, 17);
+    let device = device_run(&dir, &Device::Cpu, DeviceForms::exact(), &tokens, 17);
+    let error = worst(&device, &host);
+    assert!(error < 1e-4, "relative logit error {error}");
+}
+
+#[test]
+fn the_fused_kernels_match_the_host_trunk() {
+    let dir = kernel_checkpoint();
+    let config = Qwen4Config::load(&dir.0).unwrap();
+    let tokens = tokens(23, config.vocab);
+    let host = host_run(&dir.0, &tokens, 17);
+    let (_, trunk) = load_device(&dir.0, &Device::Cpu, DeviceForms::exact());
+    assert_eq!(trunk.fused_deltanet_layers(), config.deltanet_layer_count());
+    assert_eq!(trunk.fused_moe_layers(), config.layer_count());
+    drop(trunk);
+    let device = device_run(&dir.0, &Device::Cpu, DeviceForms::exact(), &tokens, 17);
+    let error = worst(&device, &host);
+    assert!(error < 1e-4, "relative logit error {error}");
+}
+
+/// A row of a batched step equals the same row stepped alone, and the
+/// batch leaves every sequence where stepping it alone does.
+fn batched_steps_are_row_invariant(dir: &Path, device: &Device, forms: DeviceForms) {
+    let (config, trunk) = load_device(dir, device, forms);
+    let kv = if device.is_cpu() {
+        DType::F32
+    } else {
+        forms.dtype
+    };
+    let prompts = [
+        tokens(9, config.vocab),
+        tokens(14, config.vocab)[2..].to_vec(),
+    ];
+    let mut caches = test_caches_on(&config, 32, 3, device, kv);
+    let mut states = (0..3)
+        .map(|_| Qwen4SequenceState::new(&config, PositionPlan::text()))
+        .collect::<Vec<_>>();
+    let (alone_cache, rest) = caches.split_last_mut().unwrap();
+    let (alone_state, rest_states) = states.split_last_mut().unwrap();
+    for ((prompt, cache), state) in prompts
+        .iter()
+        .zip(rest.iter_mut())
+        .zip(rest_states.iter_mut())
+    {
+        device_forward(&trunk, prompt, state, cache);
+    }
+    device_forward(&trunk, &prompts[1], alone_state, alone_cache);
+    for step in 0..3u32 {
+        let next = [[5 + step], [9 + step]];
+        let hidden = {
+            let mut segments = rest
+                .iter_mut()
+                .zip(rest_states.iter_mut())
+                .zip(&next)
+                .map(|((cache, state), token)| Segment {
+                    tokens: token,
+                    embeds: None,
+                    state,
+                    cache,
+                })
+                .collect::<Vec<_>>();
+            trunk.forward(&mut segments, KernelPhase::Step).unwrap()
+        };
+        let batched = host_values(&trunk.logits(&hidden, KernelPhase::Step).unwrap());
+        let alone = device_forward(&trunk, &next[1], alone_state, alone_cache);
+        let diff = batched[config.vocab..]
+            .iter()
+            .zip(&alone)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert_eq!(
+            &batched[config.vocab..],
+            &alone[..],
+            "step {step}: max diff {diff}"
+        );
+    }
+}
+
+#[test]
+fn batched_cpu_steps_are_row_invariant() {
+    let dir = kernel_checkpoint();
+    batched_steps_are_row_invariant(&dir.0, &Device::Cpu, DeviceForms::exact());
+}
+
+#[cfg(feature = "metal")]
+mod metal {
+    use super::*;
+
+    #[test]
+    fn metal_f16_tracks_the_host_trunk() {
+        let Some((device, _lease)) =
+            crate::backends::metal_test_device_or_skip("metal_f16_tracks_the_host_trunk")
+        else {
+            return;
+        };
+        let dir = kernel_checkpoint();
+        let config = Qwen4Config::load(&dir.0).unwrap();
+        let tokens = tokens(23, config.vocab);
+        let host = host_run(&dir.0, &tokens, 17);
+        let forms = DeviceForms::for_device(&device).unwrap();
+        let ours = device_run(&dir.0, &device, forms, &tokens, 17);
+        let error = worst(&ours, &host);
+        eprintln!("Metal F16 relative logit error {error}");
+        assert!(error < 3e-2, "relative logit error {error}");
+    }
+
+    /// The fallbacks on Metal, in F32 so the check is exact: the golden
+    /// checkpoint's random weights sit outside F16's comfortable range (the
+    /// CPU in F16 is as far off as Metal in F16).
+    #[test]
+    fn metal_fallbacks_match_the_host_trunk() {
+        let Some((device, _lease)) =
+            crate::backends::metal_test_device_or_skip("metal_fallbacks_match_the_host_trunk")
+        else {
+            return;
+        };
+        let golden = golden_dir();
+        let config = Qwen4Config::load(&golden).unwrap();
+        let tokens = tokens(23, config.vocab);
+        let host = host_run(&golden, &tokens, 17);
+        let ours = device_run(&golden, &device, DeviceForms::exact(), &tokens, 17);
+        let error = worst(&ours, &host);
+        assert!(error < 1e-4, "relative logit error {error}");
+    }
+
+    #[test]
+    fn batched_metal_steps_are_row_invariant() {
+        let Some((device, _lease)) =
+            crate::backends::metal_test_device_or_skip("batched_metal_steps_are_row_invariant")
+        else {
+            return;
+        };
+        let dir = kernel_checkpoint();
+        let forms = DeviceForms::for_device(&device).unwrap();
+        batched_steps_are_row_invariant(&dir.0, &device, forms);
+    }
+}

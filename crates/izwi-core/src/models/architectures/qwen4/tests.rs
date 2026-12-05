@@ -77,12 +77,33 @@ pub(crate) fn test_caches(
     capacity: usize,
     rows: usize,
 ) -> Vec<PhysicalPagedKvCache> {
+    test_caches_on(
+        config,
+        capacity,
+        rows,
+        &candle_core::Device::Cpu,
+        candle_core::DType::F32,
+    )
+}
+
+/// [`test_caches`] in one `dtype` arena on `device`.
+pub(crate) fn test_caches_on(
+    config: &Qwen4Config,
+    capacity: usize,
+    rows: usize,
+    device: &candle_core::Device,
+    dtype: candle_core::DType,
+) -> Vec<PhysicalPagedKvCache> {
     let page_tokens = 8usize;
     let pages = capacity.div_ceil(page_tokens);
     let id = KvArenaId {
         model_instance: ModelInstanceId::new(4_004),
-        backend: BackendKind::Cpu,
-        device_ordinal: None,
+        backend: match device {
+            candle_core::Device::Cpu => BackendKind::Cpu,
+            candle_core::Device::Metal(_) => BackendKind::Metal,
+            candle_core::Device::Cuda(_) => BackendKind::Cuda,
+        },
+        device_ordinal: (!device.is_cpu()).then_some(0),
         generation: 1,
     };
     let group = KvGroupId::new(1);
@@ -95,27 +116,40 @@ pub(crate) fn test_caches(
             physical_layer: physical as u32,
         })
         .collect::<Vec<_>>();
-    let arena: Arc<dyn KvArena> = Arc::new(
-        CpuKvArena::new(KvArenaConfig {
-            id,
-            group,
-            page_tokens: page_tokens as u32,
-            capacity_pages: (pages * rows) as u32,
-            growth: None,
-            dtype: candle_core::DType::F32,
-            layers: bindings
-                .iter()
-                .zip(&layers)
-                .map(|(&binding, &(_, heads, key, value))| KvLayerConfig {
-                    binding,
-                    num_kv_heads: heads as u32,
-                    key_head_dim: key as u32,
-                    value_head_dim: value as u32,
-                })
-                .collect(),
-        })
-        .unwrap(),
-    );
+    let config = KvArenaConfig {
+        id,
+        group,
+        page_tokens: page_tokens as u32,
+        capacity_pages: (pages * rows) as u32,
+        growth: None,
+        dtype,
+        layers: bindings
+            .iter()
+            .zip(&layers)
+            .map(|(&binding, &(_, heads, key, value))| KvLayerConfig {
+                binding,
+                num_kv_heads: heads as u32,
+                key_head_dim: key as u32,
+                value_head_dim: value as u32,
+            })
+            .collect(),
+    };
+    let arena: Arc<dyn KvArena> = if device.is_cpu() {
+        Arc::new(CpuKvArena::new(config).unwrap())
+    } else {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        {
+            Arc::new(
+                crate::backends::kv::CandleAcceleratorKvArena::new_mutation_only(
+                    config,
+                    device.clone(),
+                )
+                .unwrap(),
+            )
+        }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        unreachable!("no accelerator in this build")
+    };
     (0..rows)
         .map(|row| {
             let blocks = (row * pages..(row + 1) * pages)

@@ -296,6 +296,22 @@ impl DeltaNetCore {
         })
     }
 
+    pub(crate) fn conv_weight(&self) -> &[f32] {
+        &self.conv
+    }
+
+    pub(crate) fn neg_a(&self) -> &[f32] {
+        &self.neg_a
+    }
+
+    pub(crate) fn dt_bias(&self) -> &[f32] {
+        &self.dt_bias
+    }
+
+    pub(crate) fn norm(&self) -> &[f32] {
+        &self.norm
+    }
+
     fn resident_bytes(&self) -> usize {
         (self.conv.len() + self.neg_a.len() + self.dt_bias.len() + self.norm.len()) * 4
     }
