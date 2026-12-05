@@ -262,82 +262,54 @@ impl DeltaNetState {
     }
 }
 
-pub struct DeltaNet {
-    in_proj_qkv: Qwen4Linear,
-    in_proj_z: Qwen4Linear,
-    in_proj_a: Qwen4Linear,
-    in_proj_b: Qwen4Linear,
-    /// `[channels, kernel]`: tap 0 multiplies the oldest row.
+/// The layer's maths between its projections: the causal conv, the q/k
+/// norms, the delta rule, the gated RMSNorm.
+pub(crate) struct DeltaNetCore {
+    /// `[channels, kernel]`.
     conv: Vec<f32>,
-    /// `-exp(A_log)`.
     neg_a: Vec<f32>,
     dt_bias: Vec<f32>,
-    /// The output norm's plain gain.
     norm: Vec<f32>,
-    out_proj: Qwen4Linear,
     geo: DeltaNetGeometry,
     eps: f32,
 }
 
-impl DeltaNet {
-    pub fn load(
+impl DeltaNetCore {
+    pub(crate) fn load(
         checkpoint: &Qwen4Checkpoint,
         config: &Qwen4Config,
         layer: usize,
-        input: WeightForm,
-        output: WeightForm,
     ) -> Result<Self> {
         let geo = config.deltanet;
-        let h = config.hidden;
         let x = format!("{}.linear_attn", layer_prefix(layer));
-        let linear =
-            |name: &str, rows: usize, cols: usize, form: WeightForm| -> Result<Qwen4Linear> {
-                Qwen4Linear::from_values(
-                    checkpoint.host_f32(&format!("{x}.{name}.weight"), &[rows, cols])?,
-                    rows,
-                    cols,
-                    form,
-                )
-            };
-        let channels = geo.conv_channels();
         let vector = |name: &str| checkpoint.host_f32(&format!("{x}.{name}"), &[geo.value_heads]);
         Ok(Self {
-            in_proj_qkv: linear("in_proj_qkv", channels, h, input)?,
-            in_proj_z: linear("in_proj_z", geo.value_width(), h, input)?,
-            // The decay and beta projections stay F32 beside the router.
-            in_proj_a: linear("in_proj_a", geo.value_heads, h, WeightForm::F32)?,
-            in_proj_b: linear("in_proj_b", geo.value_heads, h, WeightForm::F32)?,
             conv: checkpoint.host_f32(
                 &format!("{x}.conv1d.weight"),
-                &[channels, 1, geo.conv_kernel],
+                &[geo.conv_channels(), 1, geo.conv_kernel],
             )?,
             neg_a: vector("A_log")?.into_iter().map(|v| -v.exp()).collect(),
             dt_bias: vector("dt_bias")?,
             norm: checkpoint.host_f32(&format!("{x}.norm.weight"), &[geo.value_dim])?,
-            out_proj: linear("out_proj", h, geo.value_width(), output)?,
             geo,
             eps: config.rms_eps as f32,
         })
     }
 
-    pub fn resident_bytes(&self) -> usize {
-        [
-            &self.in_proj_qkv,
-            &self.in_proj_z,
-            &self.in_proj_a,
-            &self.in_proj_b,
-            &self.out_proj,
-        ]
-        .iter()
-        .map(|l| l.resident_bytes())
-        .sum::<usize>()
-            + (self.conv.len() + self.neg_a.len() + self.dt_bias.len() + self.norm.len()) * 4
+    fn resident_bytes(&self) -> usize {
+        (self.conv.len() + self.neg_a.len() + self.dt_bias.len() + self.norm.len()) * 4
     }
 
-    /// The mixer output `[n, hidden]` of one sequence's rows `h`, continuing `state`.
-    pub fn forward(
+    /// The out-projection input `[n, value_width]` of one sequence's `n`
+    /// rows of projections: `mixed` `[n, channels]`, `z` `[n, value_width]`,
+    /// `b` and `a` `[n, value_heads]`; `state` is read and advanced.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward(
         &self,
-        h: &[f32],
+        mixed: &[f32],
+        z: &[f32],
+        b: &[f32],
+        a: &[f32],
         n: usize,
         state: &mut DeltaNetState,
         phase: KernelPhase,
@@ -351,14 +323,9 @@ impl DeltaNet {
                 "the DeltaNet state does not match the layer".into(),
             ));
         }
-        let mixed = self.in_proj_qkv.forward(h, n, phase)?;
-        let z = self.in_proj_z.forward(h, n, phase)?;
-        let b = self.in_proj_b.forward(h, n, phase)?;
-        let a = self.in_proj_a.forward(h, n, phase)?;
-
         let conv_state = state.conv.host_mut()?;
         let mut padded = std::mem::take(conv_state);
-        padded.extend_from_slice(&mixed);
+        padded.extend_from_slice(mixed);
         let mut conv = vec![0f32; n * channels];
         for t in 0..n {
             let out = &mut conv[t * channels..(t + 1) * channels];
@@ -404,9 +371,78 @@ impl DeltaNet {
             OutputGate::Sigmoid => sigmoid,
             OutputGate::Silu => silu,
         };
-        for (value, z) in gated.iter_mut().zip(&z) {
+        for (value, z) in gated.iter_mut().zip(z) {
             *value *= gate(*z);
         }
+        Ok(gated)
+    }
+}
+
+pub struct DeltaNet {
+    in_proj_qkv: Qwen4Linear,
+    in_proj_z: Qwen4Linear,
+    in_proj_a: Qwen4Linear,
+    in_proj_b: Qwen4Linear,
+    core: DeltaNetCore,
+    out_proj: Qwen4Linear,
+}
+
+impl DeltaNet {
+    pub fn load(
+        checkpoint: &Qwen4Checkpoint,
+        config: &Qwen4Config,
+        layer: usize,
+        input: WeightForm,
+        output: WeightForm,
+    ) -> Result<Self> {
+        let geo = config.deltanet;
+        let h = config.hidden;
+        let x = format!("{}.linear_attn", layer_prefix(layer));
+        let linear =
+            |name: &str, rows: usize, cols: usize, form: WeightForm| -> Result<Qwen4Linear> {
+                Qwen4Linear::from_values(
+                    checkpoint.host_f32(&format!("{x}.{name}.weight"), &[rows, cols])?,
+                    rows,
+                    cols,
+                    form,
+                )
+            };
+        Ok(Self {
+            in_proj_qkv: linear("in_proj_qkv", geo.conv_channels(), h, input)?,
+            in_proj_z: linear("in_proj_z", geo.value_width(), h, input)?,
+            in_proj_a: linear("in_proj_a", geo.value_heads, h, WeightForm::F32)?,
+            in_proj_b: linear("in_proj_b", geo.value_heads, h, WeightForm::F32)?,
+            core: DeltaNetCore::load(checkpoint, config, layer)?,
+            out_proj: linear("out_proj", h, geo.value_width(), output)?,
+        })
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        [
+            &self.in_proj_qkv,
+            &self.in_proj_z,
+            &self.in_proj_a,
+            &self.in_proj_b,
+            &self.out_proj,
+        ]
+        .iter()
+        .map(|l| l.resident_bytes())
+        .sum::<usize>()
+            + self.core.resident_bytes()
+    }
+
+    pub fn forward(
+        &self,
+        h: &[f32],
+        n: usize,
+        state: &mut DeltaNetState,
+        phase: KernelPhase,
+    ) -> Result<Vec<f32>> {
+        let mixed = self.in_proj_qkv.forward(h, n, phase)?;
+        let z = self.in_proj_z.forward(h, n, phase)?;
+        let b = self.in_proj_b.forward(h, n, phase)?;
+        let a = self.in_proj_a.forward(h, n, phase)?;
+        let gated = self.core.forward(&mixed, &z, &b, &a, n, state, phase)?;
         self.out_proj.forward(&gated, n, phase)
     }
 }
