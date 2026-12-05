@@ -1,0 +1,125 @@
+# Qwen4
+
+izwi serves Qwen's Qwen4 35B-A3B as a text chat model. It is its own model
+family (`qwen4`, `ModelFamily::Qwen4Chat`) and imports no other family;
+`the_family_imports_no_other_architecture` holds that line.
+
+User-facing behaviour is in the [models guide](../user/models/index.md) and
+the [chat guide](../user/features/chat.md).
+
+| Variant | Files | Family |
+| --- | --- | --- |
+| `Qwen4-35B-A3B-FP8` | 33 safetensors shards, 56.05 GiB (FP8 routed experts and n-gram table with F32 128x128 block scales, BF16 elsewhere) | `Qwen4Chat` |
+
+## Pinned checkpoint
+
+| Repository | Revision | Licence |
+| --- | --- | --- |
+| `Qwen/Qwen4-35B-A3B-FP8` | `4d35041fcd017a5608bd83bb65388757919d029c` | Apache-2.0 |
+
+`crates/izwi-core/tests/fixtures/qwen4/` holds the published configs, the
+census of all 64,361 tensors of the 33 shards (read from their headers over
+HTTP range requests, `scripts/fixtures/fetch_qwen4_slices.py`), real tensor
+slices for the loader's conventions, and the chat protocol goldens
+(`template_cases.json`, from the published encoder,
+`scripts/fixtures/generate_qwen4_template_goldens.py`). The downloader fetches
+the configs, the index, `tokenizer-compat/tokenizer.json` and every shard at
+its exact size, so an interrupted download never reads as complete. The
+reference code, the tiktoken model and the compat chat template are not
+fetched.
+
+## The model
+
+The reference is `qwen4_moe` in Hugging Face Transformers.
+
+- **Layers.** 40 decoder layers: three Gated DeltaNet layers then one QSA
+  layer, ten times. Each is followed by a 256-expert top-8 MoE with a gated
+  shared expert. The DeltaNet output gate is a sigmoid.
+- **Gated residual.** Four residual streams. Each sublayer reads an
+  input-dependent mix of the streams and writes its output back into each
+  stream with its own weight; a final mixer folds the streams into the hidden
+  state the LM head reads (there is no final norm).
+- **N-gram memory (PLE).** Before one DeltaNet layer the bigram and trigram
+  ending at each token pick 16 rows of a 19.1 GiB FP8 table. The rows are
+  gated per stream and smoothed by a dilated convolution over the last
+  tokens. The table stays in the memory-mapped files; a step reads only the
+  rows its tokens hash to.
+- **QSA.** A small indexer scores 4-token key blocks; each query attends the
+  512 best blocks plus its unfinished block. Up to 2,051 tokens this is dense
+  attention. The index keys are a third lane of the paged attention domain,
+  beside keys and values.
+- **Not loaded.** The vision tower and the MTP head are in the checkpoint;
+  the text trunk does not hold them.
+
+## Chat protocol
+
+The chat format is the published Python encoder (`encoding_qwen4.py`), not a
+jinja template: control tokens are ids, and message text is encoded as plain
+BPE with no special tokens recognised, so a user cannot inject a control
+token by typing it. `prompt.rs` is the port, checked against the goldens
+token for token.
+
+- Reasoning levels: `xhigh`, `high` (default), `low` and `off`. The model has
+  no medium level; `medium` reads as `high`. A turn that must open with a
+  tool call does not think first.
+- Tools use the Qwen XML call format. Each tool result is a turn of its own,
+  and the encoder sorts a run of results into the order of the calls they
+  answer. The ids never reach the family, so the gateway and the Responses
+  handler sort them first (`chat::tools::orders_tool_results_by_call`).
+- Replies are parsed on control ids: the prompt opens `<think>`, and
+  `</think>`, `<tool_call>` and the turn end are recognised as ids.
+
+## Weights in memory
+
+`memory.rs` prices a load from the census before a weight is read, and a
+test holds the price equal to what the trunk holds.
+
+| Part | Held as |
+| --- | --- |
+| Routed and shared experts, DeltaNet and QSA projections, LM head | Q8_0 (served) or F32 (exact), per class |
+| Norms, gates, routers, residual mixers, PLE projections | F32 |
+| Token embeddings, n-gram table | mapped from the files |
+| Vision tower, MTP head | not loaded |
+
+Each projection class is requantized to Q8_0 at load behind a precision
+check of sampled rows against the original bytes; a class that fails stays
+F32 and the diagnostics count it. The published model holds about 34 GiB.
+
+## Serving
+
+- **State.** QSA keys, values and index keys live in one paged domain.
+  DeltaNet recurrent state and the convolution rings (DeltaNet and n-gram)
+  are tensor state. All of it lives on the backend's device and moves with
+  the engine's quantum protocol: restore before a step, stage after it,
+  commit or roll back.
+- **Rows.** Decode rows are batched through one forward; each row's
+  selection and expert combination are independent of the batch, so a reply
+  is the same alone or beside others (`batched_rows_match_each_row_alone`).
+- **Prefill** runs in resumable spans, interleaved with other rows' decode.
+- **Prefix sharing.** The contract publishes committed pages and a state
+  snapshot at each page, at the start of the reply's turn, so a
+  conversation's next turn attaches the previous one. Verified on the CPU
+  (`a_second_turn_attaches_the_first_turns_prefix`); not enabled on Metal or
+  CUDA until a device parity run.
+- **Admission** charges the resident weights to host memory (unified memory
+  on Metal), and the engine prices state per token and per sequence.
+- **Context.** 262,144 tokens by default; `IZWI_QWEN4_MAX_CONTEXT_TOKENS`
+  sets it, up to the checkpoint's 1,048,576.
+
+The trunk currently runs row-wise on the host on every backend. CUDA support
+is source-reviewed, not validated on a GPU.
+
+## Tests
+
+`cargo test -p izwi-core --lib qwen4` runs the family on a synthetic
+checkpoint in the published layout (`synthetic.rs`, eight layers, random
+weights), through the runtime: download check, load admission, state
+allocation, chats alone and concurrently, prefill spans and prefix
+sharing; `chat_tests.rs` covers batched rows, staged quanta with a rollback,
+and replay after release. Logit parity against the reference on a tiny model is
+in `tests.rs` (goldens from `scripts/fixtures/generate_qwen4_golden.py`).
+
+`IZWI_QWEN4_TOKENIZER_DIR` names the published tokenizer folder for the
+tests that encode the protocol goldens with it.
+
+Nothing here has run on the published weights or on a GPU.

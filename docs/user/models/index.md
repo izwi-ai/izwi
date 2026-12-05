@@ -223,6 +223,7 @@ For built-in speaker IDs, see [Voice Presets](/models/voice-presets).
 | Qwen3.5 GGUF | `Qwen3.5-0.8B`, `Qwen3.5-2B`, `Qwen3.5-4B`, `Qwen3.5-9B` |
 | Qwen3.6 FP8 | `Qwen3.6-35B-A3B-FP8` (text chat) |
 | Qwen3.8 FP8 | `Qwen3.8-27B-FP8` (text chat; 28.74 GiB checkpoint payload) |
+| Qwen4 FP8 | `Qwen4-35B-A3B-FP8` (text chat; 56.05 GiB download) |
 | Inkling 2 | `Inkling-2-Mini` (text and image chat; 18.21 GiB download) |
 | SOV-Omni | `SOV-Omni-1-Mini` (text and audio chat; 58.5 GiB download; CUDA only) |
 | LFM2.5 text | `LFM2.5-1.2B-Instruct-GGUF`, `LFM2.5-1.2B-Thinking-GGUF` |
@@ -249,6 +250,18 @@ images. A conversation can hold up to 32,768 tokens. The model's block drafter
 (`mtp.safetensors`, 636 MB, not downloaded by default) can be served for
 speculative decoding with `IZWI_INKLING2_DRAFTER=on` once the file is in the
 model directory; replies are the same with or without it.
+
+`Qwen4-35B-A3B-FP8` is Qwen's 35B-parameter sparse-expert model
+(`Qwen/Qwen4-35B-A3B-FP8`, Apache-2.0), with about 3B parameters active per
+token. It is its own family (`Qwen4Chat`). Beside its 256 experts it has a
+hashed n-gram memory (a 19.1 GiB table) and sparse attention that reads the
+512 most relevant 4-token blocks of a long conversation. A loaded model holds
+about 34 GiB of weights in memory and reads the n-gram table and the token
+embeddings from the downloaded files as it needs them, so plan for 64 GB of
+memory and keep the model on a fast disk. It answers in text, thinks by
+default (effort `high`) and calls tools. A conversation can hold 262,144
+tokens; `IZWI_QWEN4_MAX_CONTEXT_TOKENS` raises that up to the checkpoint's
+1,048,576, at the cost of more state per conversation.
 
 `Qwen3.8-27B-FP8` uses the separate `Qwen38Chat` architecture/model family.
 Qwen3.5 compatibility or backend evidence is not applied to it implicitly.

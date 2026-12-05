@@ -12,7 +12,7 @@ Have local conversations with chat models running on your own machine.
 Izwi chat provides:
 
 - **Local inference** — Model execution stays on-device
-- **Multiple model families** — Qwen3.5, Qwen3.6, Qwen3.8, Inkling 2, SOV-Omni, LFM2.5, and LFM3
+- **Multiple model families** — Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Inkling 2, SOV-Omni, LFM2.5, and LFM3
 - **System prompts** — Shape assistant behavior
 - **Streaming output** — Incremental response tokens
 - **Multimodal support (Qwen3.5 and Inkling 2)** — Image inputs in chat API requests
@@ -175,6 +175,7 @@ streaming sequence.
 | Qwen3.5 | `Qwen3.5-0.8B`, `Qwen3.5-2B`, `Qwen3.5-4B`, `Qwen3.5-9B` |
 | Qwen3.6 FP8 | `Qwen3.6-35B-A3B-FP8` (text only) |
 | Qwen3.8 FP8 | `Qwen3.8-27B-FP8` (text only) |
+| Qwen4 FP8 | `Qwen4-35B-A3B-FP8` (text only; thinking effort levels, tool calling) |
 | Inkling 2 | `Inkling-2-Mini` (image input; thinking effort levels, tool calling) |
 | SOV-Omni | `SOV-Omni-1-Mini` (audio input; thinking on request, tool calling; CUDA only) |
 | LFM2.5 | `LFM2.5-1.2B-Instruct-GGUF`, `LFM2.5-1.2B-Thinking-GGUF` |
