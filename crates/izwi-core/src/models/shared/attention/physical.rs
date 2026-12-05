@@ -745,12 +745,38 @@ impl PhysicalPagedKvCache {
         let table = self.sequence_table_from(visible_start, end_pos)?;
         let query_len = u32::try_from(token_count)
             .map_err(|_| Error::InvalidInput("physical paged query length exceeds u32".into()))?;
-        let prefill = PagedKvPrefillRow {
-            blocks: table.blocks.clone(),
-            first_page_offset: table.first_page_offset,
-            query_start: 0,
-            query_len,
-            context_len: table.context_len,
+        // A prefill is told the window and clips every query to its own, so
+        // on CUDA its view begins at the start of the page that holds the
+        // first visible key: the keys before it in that page are outside
+        // every query's window. A view that begins inside a page cannot take
+        // the FlashAttention path, and the kernel it fell to ran a 512-token
+        // span of SOV-Omni's fifty windowed layers in 1.3 s against 10 ms
+        // (H100). A decode row is not told the window and keeps the exact
+        // view.
+        let page_tokens = self.arena.config().page_tokens as usize;
+        let leading = visible_start % page_tokens;
+        let prefill = if token_count > 1
+            && leading != 0
+            && self.arena.backend_kind() == crate::backends::BackendKind::Cuda
+        {
+            PagedKvPrefillRow {
+                blocks: table.blocks.clone(),
+                first_page_offset: 0,
+                query_start: 0,
+                query_len,
+                context_len: table.context_len
+                    + u32::try_from(leading).map_err(|_| {
+                        Error::InvalidInput("physical first-page offset exceeds u32".into())
+                    })?,
+            }
+        } else {
+            PagedKvPrefillRow {
+                blocks: table.blocks.clone(),
+                first_page_offset: table.first_page_offset,
+                query_start: 0,
+                query_len,
+                context_len: table.context_len,
+            }
         };
         Ok((
             KvDecodeBatchMetadata {

@@ -123,6 +123,16 @@ describe("speech route model filters", () => {
     expect(VIEW_CONFIGS.chat.modelFilter("SOV-Transcribe-1")).toBe(false);
   });
 
+  it("lists sov-omni-1-mini on the chat route only", () => {
+    expect(VIEW_CONFIGS.chat.modelFilter("SOV-Omni-1-Mini")).toBe(true);
+    // It hears audio but answers in text: a chat model, not an ASR model.
+    expect(VIEW_CONFIGS.transcription.modelFilter("SOV-Omni-1-Mini")).toBe(
+      false,
+    );
+    expect(VIEW_CONFIGS.chat.description).toContain("SOV-Omni");
+    expect(VIEW_CONFIGS.chat.emptyStateDescription).toContain("SOV-Omni");
+  });
+
   it("includes granite speech on regular transcription routes", () => {
     expect(
       VIEW_CONFIGS.transcription.modelFilter("Granite-Speech-4.1-2B"),

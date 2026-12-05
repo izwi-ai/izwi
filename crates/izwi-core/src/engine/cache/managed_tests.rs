@@ -271,18 +271,39 @@ fn automatic_prefix_budget_takes_a_quarter_of_a_cuda_arena_allocated_at_load() {
     use BackendKind::{Cpu, Cuda, Metal};
 
     // Qwen3.8 on an H100: 9,769 pages keep 2,442 (156,288 tokens).
-    assert_eq!(prefix_index_pages(DEFAULT, true, Cuda, true, 9_769), 2_442);
-    assert_eq!(prefix_index_pages(DEFAULT, true, Cuda, true, 400), DEFAULT);
-    assert_eq!(prefix_index_pages(DEFAULT, true, Cuda, true, 100), 100);
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, true, 9_769, false),
+        2_442
+    );
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, true, 400, false),
+        DEFAULT
+    );
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, true, 100, false),
+        100
+    );
+    // A windowed-context pool keeps its whole arena: SOV-Omni's 512-page
+    // full arena is one 32,768-token context.
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, true, 512, true),
+        512
+    );
+    assert_eq!(
+        prefix_index_pages(DEFAULT, true, Cuda, false, 512, true),
+        DEFAULT
+    );
+    assert_eq!(prefix_index_pages(64, false, Cuda, true, 512, true), 64);
+    assert_eq!(prefix_index_pages(0, true, Cuda, true, 512, true), 0);
     // A CUDA arena that grows on demand, and CPU and Metal arenas.
     assert_eq!(
-        prefix_index_pages(DEFAULT, true, Cuda, false, 9_769),
+        prefix_index_pages(DEFAULT, true, Cuda, false, 9_769, false),
         DEFAULT
     );
     for backend in [Cpu, Metal] {
         for materialized in [false, true] {
             assert_eq!(
-                prefix_index_pages(DEFAULT, true, backend, materialized, 9_769),
+                prefix_index_pages(DEFAULT, true, backend, materialized, 9_769, false),
                 DEFAULT,
                 "{backend:?}"
             );
@@ -291,17 +312,17 @@ fn automatic_prefix_budget_takes_a_quarter_of_a_cuda_arena_allocated_at_load() {
     for backend in [Cpu, Metal, Cuda] {
         for pages in [0, 64, 4_096] {
             assert_eq!(
-                prefix_index_pages(pages, false, backend, true, 9_769),
+                prefix_index_pages(pages, false, backend, true, 9_769, false),
                 pages,
                 "{backend:?}"
             );
         }
         assert_eq!(
-            prefix_index_pages(4_096, false, backend, true, 1_000),
+            prefix_index_pages(4_096, false, backend, true, 1_000, false),
             1_000
         );
         // Disabled reuse stays disabled.
-        assert_eq!(prefix_index_pages(0, true, backend, true, 9_769), 0);
+        assert_eq!(prefix_index_pages(0, true, backend, true, 9_769, false), 0);
     }
 
     // CPU binding keeps the resolved budget when it is automatic.
@@ -2074,6 +2095,7 @@ fn cuda_admission_fit_with_snapshots(
         64,
         rows,
         prefix_snapshot_rows,
+        &[],
     )
 }
 
@@ -6452,4 +6474,260 @@ fn pooled_arena_admits_concurrent_contexts_but_not_an_oversized_request() {
         ensure_capacity_claim(state, &session, &oversized),
         Err(Error::Overloaded(message)) if message.contains("one sequence holds at most 32")
     ));
+}
+
+/// SOV-Omni on an H100: ten full-attention layers at 80 KiB a token and
+/// fifty sliding-window layers at 800 KiB a token. Backed alike, 13.6 GiB
+/// holds 15,872 tokens of both; split, the full domain holds the whole
+/// 32,768-token context and the windowed domain what is left.
+#[test]
+fn a_windowed_pool_backs_the_full_domain_for_the_whole_context() {
+    const KIB: u64 = 1024;
+    let paged = [
+        CudaContiguousPagedGeometry {
+            page_tokens: 16,
+            bytes_per_page: 16 * 80 * KIB,
+        },
+        CudaContiguousPagedGeometry {
+            page_tokens: 16,
+            bytes_per_page: 16 * 800 * KIB,
+        },
+    ];
+    let windows = [None, Some(1_024)];
+    let budget = 15_872 * 880 * KIB;
+    let equal = fit_cuda_resident_token_reach(32_768, 16, &paged, 0, budget).unwrap();
+    assert_eq!(equal, 15_872);
+    let (full, windowed) = fit_windowed_split(32_768, 16, &paged, &windows, 0, budget, equal)
+        .unwrap()
+        .expect("a split");
+    assert_eq!(full, 32_768);
+    assert!((14_000..15_872).contains(&windowed), "{windowed}");
+    let bytes = cuda_resident_required_bytes(full, &paged[..1], 0).unwrap()
+        + cuda_resident_required_bytes(windowed, &paged[1..], 0).unwrap();
+    assert!(bytes <= budget);
+    // One more page of the windowed domain would not fit.
+    assert!(bytes + paged[1].bytes_per_page > budget);
+
+    // A budget too small for a whole context of the full domain beside two
+    // windows of the other still raises the reach, and keeps the two windows.
+    let small = 4_096 * 880 * KIB;
+    let equal = fit_cuda_resident_token_reach(32_768, 16, &paged, 0, small).unwrap();
+    let (full, windowed) = fit_windowed_split(32_768, 16, &paged, &windows, 0, small, equal)
+        .unwrap()
+        .expect("a split");
+    assert!(full > equal && windowed >= 2_048, "{full} {windowed}");
+    assert!(
+        cuda_resident_required_bytes(full, &paged[..1], 0).unwrap()
+            + cuda_resident_required_bytes(windowed, &paged[1..], 0).unwrap()
+            <= small
+    );
+
+    // No split without a windowed domain, without a full one, or when it
+    // would not raise the reach.
+    for windows in [[None, None], [Some(1_024), Some(1_024)]] {
+        assert_eq!(
+            fit_windowed_split(32_768, 16, &paged, &windows, 0, budget, 15_872).unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        fit_windowed_split(32_768, 16, &paged, &windows, 0, budget, 32_768).unwrap(),
+        None
+    );
+    assert_eq!(
+        fit_windowed_split(32_768, 16, &paged, &[], 0, budget, 15_872).unwrap(),
+        None
+    );
+}
+
+/// The allocation plan gives a window-bounded domain its own reach and every
+/// other domain the logical one; without the split nothing changes.
+#[test]
+fn a_windowed_reach_sizes_only_the_windowed_domain() {
+    use crate::models::architectures::sov_omni::{
+        config::tests::published, decoder::state::decoder_state_contract,
+    };
+    let contract =
+        decoder_state_contract(&published().decoder, StateDType::Bf16, 16, false).unwrap();
+    let state_plan = negotiate_state_plan(
+        &contract,
+        &StateBackendPlanRequest {
+            backend: BackendKind::Cpu,
+            device_ordinal: None,
+            page_tokens_hint: Some(16),
+            storage_dtype_hint: None,
+        },
+    )
+    .unwrap();
+    let request = ManagedStateCapacityRequest {
+        total_paged_pages: u32::MAX,
+        logical_token_reach: Some(32_768),
+        retained_sequence_rows: 64,
+        staged_transaction_rows: 32,
+    };
+    let windowed = ManagedKvCacheManager::windowed_reach(&contract, 14_000).unwrap();
+    assert_eq!(windowed.domains.len(), 1);
+    let pages = |windowed: Option<&WindowedReach>| {
+        let (allocation, _) = plan_managed_state_capacity_with_policy(
+            &state_plan,
+            ModelInstanceId::new(7),
+            request,
+            false,
+            0,
+            windowed,
+        )
+        .unwrap();
+        state_plan
+            .paged_attention
+            .iter()
+            .map(|group| {
+                (
+                    sliding_window_for_domain(&contract, group.domain)
+                        .unwrap()
+                        .is_some(),
+                    allocation
+                        .group_capacity(group.group, group.domain)
+                        .unwrap()
+                        .strategy
+                        .maximum_blocks(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut alike = pages(None);
+    alike.sort_unstable();
+    assert_eq!(alike, [(false, 2_048), (true, 2_048)]);
+    let mut split = pages(Some(&windowed));
+    split.sort_unstable();
+    assert_eq!(split, [(false, 2_048), (true, 875)]);
+}
+
+/// A full domain beside a sliding-window one (window 64, pages of 32), both
+/// sharing their committed pages: the shape of a decoder with global and
+/// local layers in separate arenas.
+fn full_and_windowed_shared_contract() -> InferenceStateContract {
+    let mut contract = two_paged_contract();
+    let StateDomainSpec::PagedAttention(windowed) = &mut contract.domains[1] else {
+        unreachable!()
+    };
+    for layer in &mut windowed.layers {
+        layer.pattern = AttentionPattern::SlidingWindow { window_tokens: 64 };
+    }
+    contract.groups[1].prefix_shareable = true;
+    contract.validate().unwrap();
+    contract
+}
+
+#[test]
+fn a_shared_sliding_window_attaches_the_one_window_before_the_cursor() {
+    let model = ModelInstanceId::new(731);
+    let mut manager = ManagedKvCacheManager::with_prefix_cache_salt(None, Some([13; 32]));
+    let runtime = manager
+        .bind_request(
+            model,
+            BackendKind::Cpu,
+            64,
+            32,
+            &CacheCapability::Managed(full_and_windowed_shared_contract()),
+        )
+        .unwrap()
+        .expect("managed runtime");
+    let windowed = CacheDomainId::new(3);
+    let history = (0..160).collect::<Vec<u32>>();
+    let publisher = SessionKey::new("publisher".into(), 1);
+    let published = manager
+        .prepare(
+            &runtime,
+            71,
+            &publisher,
+            &sequence_work(0, history.len()),
+            Some(&prefix_request(model, history.clone())),
+        )
+        .unwrap()
+        .expect("managed reservation");
+    let published_window = published
+        .domains
+        .iter()
+        .find(|domain| domain.domain == windowed)
+        .unwrap()
+        .provisional_groups[0]
+        .blocks
+        .clone();
+    assert_eq!(published_window.len(), 5);
+    manager
+        .finalize(
+            &published,
+            Some(&published.completed_write_receipt_for_test()),
+            true,
+        )
+        .unwrap();
+    manager.release_session(&publisher).unwrap();
+
+    // The next turn attaches at the end of the shared history: every page
+    // of the full domain, and of the windowed one the pages a query at 160
+    // still attends (keys from 97: pages 3 and 4).
+    let mut next_turn = history.clone();
+    next_turn.extend(900..910);
+    let mut request = prefix_request(model, next_turn.clone());
+    assert_eq!(
+        manager.probe_managed_prefix(&runtime, &request).unwrap(),
+        Some(160)
+    );
+    request.set_managed_prefix_cursor(Some(160));
+    let session = SessionKey::new("next".into(), 1);
+    let attached = manager
+        .prepare(
+            &runtime,
+            72,
+            &session,
+            &sequence_work(160, next_turn.len()),
+            Some(&request),
+        )
+        .unwrap()
+        .expect("managed reservation");
+    for domain in &attached.domains {
+        assert_eq!(domain.execution_start_tokens, 160);
+        assert_eq!(domain.target_committed_tokens, 170);
+    }
+    let window = attached
+        .domains
+        .iter()
+        .find(|domain| domain.domain == windowed)
+        .unwrap();
+    assert_eq!(window.target_window_start, 97);
+    assert_eq!(window.first_page_offset, 1);
+    let blocks = &window.provisional_groups[0].blocks;
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[..2], published_window[3..]);
+    assert!(!published_window.contains(&blocks[2]));
+    let full = attached
+        .domains
+        .iter()
+        .find(|domain| domain.domain != windowed)
+        .unwrap();
+    assert_eq!(full.target_window_start, 0);
+    assert_eq!(full.provisional_groups[0].blocks.len(), 6);
+    manager
+        .finalize(
+            &attached,
+            Some(&attached.completed_write_receipt_for_test()),
+            true,
+        )
+        .unwrap();
+
+    // The window moves on from an attached table like from any other.
+    let more = manager
+        .prepare(&runtime, 73, &session, &sequence_work(170, 171), Some(&request))
+        .unwrap();
+    assert!(more.is_some());
+
+    // A prompt that shares only the first 64 tokens attaches there: the
+    // window before 64 is pages 0 and 1, still committed.
+    let mut branch = history[..64].to_vec();
+    branch.extend(700..710);
+    let branch = prefix_request(model, branch);
+    assert_eq!(
+        manager.probe_managed_prefix(&runtime, &branch).unwrap(),
+        Some(64)
+    );
 }

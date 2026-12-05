@@ -191,6 +191,9 @@ export function getChatRouteModelLabel(variant: string): string {
   if (variant === "Inkling-2-Mini") {
     return "Inkling 2 Mini (NVFP4 MoE)";
   }
+  if (variant === "SOV-Omni-1-Mini") {
+    return "SOV-Omni-1-Mini";
+  }
   if (variant === "LFM2.5-1.2B-Instruct-GGUF") {
     return "LFM2.5 1.2B Instruct GGUF (Q4_K_M)";
   }

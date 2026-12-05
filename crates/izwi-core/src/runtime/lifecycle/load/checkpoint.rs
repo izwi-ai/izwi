@@ -107,6 +107,11 @@ pub(super) fn checkpoint_resource_plan(
         return inkling2_memory::resource_plan(model_path, BackendKind::from(device.kind))
             .map(Some);
     }
+    if variant.family() == crate::catalog::ModelFamily::SovOmniChat {
+        // Priced from the config's census, before a weight is read.
+        return sov_omni_memory::resource_plan(model_path, BackendKind::from(device.kind))
+            .map(Some);
+    }
     // ASR, TTS, LFM2.5 chat and Qwen3.5 / Qwen3 chat (CPU and Metal) price what
     // their loader allocates; the catalog figure stays a display value for
     // them.

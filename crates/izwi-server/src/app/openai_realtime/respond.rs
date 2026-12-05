@@ -26,8 +26,8 @@ use izwi_agent::{
     TurnContext, TurnEvents, TurnFinish,
 };
 use izwi_core::{
-    ChatMessage, ChatRole, GenerationParams, ModelFamily, RuntimeService, SessionModelLeases,
-    CHAT_AUDIO_PLACEHOLDER,
+    ChatMediaInput, ChatMediaKind, ChatMessage, ChatRole, GenerationParams, ModelFamily,
+    RuntimeService, SessionModelLeases, CHAT_AUDIO_PLACEHOLDER,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -981,14 +981,20 @@ impl ReplySink for OpenAiReplySink {
 }
 
 /// Wait until every user audio item in `items` has its transcript, then
-/// take the items again with their transcripts.
+/// take the items again with their transcripts. `heard` is a reply by a
+/// chat model that hears: it reads the speech an item still holds, so only
+/// items whose speech was dropped are waited for.
 async fn with_transcripts(
     ctx: &ResponseContext,
     items: Vec<Item>,
     skip: Option<&str>,
+    heard: bool,
 ) -> Vec<Item> {
     for item in &items {
-        if Some(item.id.as_str()) == skip || !item.awaits_transcript() {
+        if Some(item.id.as_str()) == skip
+            || !item.awaits_transcript()
+            || (heard && item.audio.is_some())
+        {
             continue;
         }
         if let Some(mut ready) = item.transcript_ready.clone() {
@@ -1074,10 +1080,58 @@ fn user_audio_ms(items: &[Item]) -> u64 {
         .sum()
 }
 
+/// The most clips one reply by a chat model that hears is given: the
+/// model's limit for a request.
+const MAX_HEARD_CLIPS: usize = 64;
+
 /// The conversation as the agent runtime's messages: the user's and the
 /// assistant's words, the calls made and their results. System messages
 /// are part of the instructions.
 fn agent_conversation(items: &[Item]) -> Vec<MemoryMessage> {
+    conversation_of(items, Item::text)
+}
+
+/// The conversation for a chat model that hears, and its clips in order.
+/// A user item that still holds its speech is that speech (the newest
+/// [`MAX_HEARD_CLIPS`] of them); every other message is its words, as in
+/// [`agent_conversation`].
+fn heard_conversation(items: &[Item]) -> Result<(Vec<MemoryMessage>, Vec<ChatMediaInput>), String> {
+    let spoken = |item: &&Item| item.role() == Some(Role::User) && item.audio.is_some();
+    let skipped = items
+        .iter()
+        .filter(spoken)
+        .count()
+        .saturating_sub(MAX_HEARD_CLIPS);
+    let heard = items
+        .iter()
+        .filter(spoken)
+        .skip(skipped)
+        .map(|item| item.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let mut clips = Vec::with_capacity(heard.len());
+    for item in items.iter().filter(|item| heard.contains(item.id.as_str())) {
+        let Some(audio) = &item.audio else { continue };
+        clips.push(ChatMediaInput {
+            kind: ChatMediaKind::Audio,
+            source: format!(
+                "data:audio/wav;base64,{}",
+                base64(&wav(&audio.samples, audio.sample_rate)?)
+            ),
+        });
+    }
+    let conversation = conversation_of(items, |item| {
+        if heard.contains(item.id.as_str()) {
+            Some(CHAT_AUDIO_PLACEHOLDER.to_string())
+        } else {
+            // Words never stand for a clip.
+            item.text()
+                .map(|text| text.replace(CHAT_AUDIO_PLACEHOLDER, "audio"))
+        }
+    });
+    Ok((conversation, clips))
+}
+
+fn conversation_of(items: &[Item], words: impl Fn(&Item) -> Option<String>) -> Vec<MemoryMessage> {
     let mut conversation: Vec<MemoryMessage> = Vec::with_capacity(items.len() + 1);
     for item in items {
         match &item.kind {
@@ -1085,7 +1139,7 @@ fn agent_conversation(items: &[Item]) -> Vec<MemoryMessage> {
                 role: Role::System, ..
             } => {}
             ItemKind::Message { role, .. } => {
-                if let Some(text) = item.text() {
+                if let Some(text) = words(item) {
                     let role = match role {
                         Role::Assistant => MemoryMessageRole::Assistant,
                         _ => MemoryMessageRole::User,
@@ -1263,7 +1317,15 @@ async fn run_modular(
     } else {
         mcp_tools_for(&ctx.mcp, &plan.tools).await?
     };
-    let items = with_transcripts(ctx, prompt_items(ctx, plan), None).await;
+    // A chat model that hears is given the user's speech itself; the
+    // transcripts are for the client and for turns whose speech is gone.
+    let hears = crate::app::chat_content::variant_accepts_audio_input(text);
+    let items = with_transcripts(ctx, prompt_items(ctx, plan), None, hears).await;
+    let (conversation, clips) = if hears {
+        heard_conversation(&items)?
+    } else {
+        (agent_conversation(&items), Vec::new())
+    };
     // Tools for a model without a tool template are refused, as on the chat
     // routes, rather than dropped. A required or named tool opens the reply.
     let mut tools = tools_for(plan);
@@ -1332,8 +1394,9 @@ async fn run_modular(
         // The session's items are the conversation; nothing is read from
         // or written to the chat store.
         let memory = ThreadMemory::new(state.chat_store.clone(), ctx.scope.clone(), None);
-        let backend =
-            ChatAgentBackend::new(state, ctx.correlation_id.clone()).with_tool_choice(choice);
+        let backend = ChatAgentBackend::new(state, ctx.correlation_id.clone())
+            .with_tool_choice(choice)
+            .with_clips(clips);
         let (cancel, _cancel_link) = cancel_with(control);
         let (events, heard) = mpsc::unbounded_channel();
         let turn = TurnContext {
@@ -1350,7 +1413,7 @@ async fn run_modular(
             &turn,
             &session,
             Vec::new(),
-            agent_conversation(&items),
+            conversation,
             "",
             None,
             AgentTurnOptions {
@@ -1480,7 +1543,7 @@ async fn run_unified(
         .as_deref()
         .filter(|_| lfm3)
         .and_then(|item_id| TranscriptClaim::take(&ctx.pending_transcripts, item_id));
-    let items = with_transcripts(ctx, items, skip.as_deref()).await;
+    let items = with_transcripts(ctx, items, skip.as_deref(), false).await;
     if plan.tools.iter().any(is_mcp_tool) {
         return Err(
             "MCP tools need a profile with a chat model, not a speech-to-speech one".to_string(),
@@ -1775,6 +1838,70 @@ mod tests {
         assert_eq!(json["type"], "mcp_call");
         assert_eq!(json["error"]["type"], "tool_execution_error");
         assert!(json["output"].is_null());
+    }
+
+    #[test]
+    fn a_model_that_hears_is_given_the_speech_an_item_still_holds() {
+        let spoken = |id: &str, transcript: Option<&str>, held: bool| {
+            let mut item = Item::new(
+                id.to_string(),
+                ItemKind::Message {
+                    role: Role::User,
+                    content: vec![ContentPart::InputAudio {
+                        transcript: transcript.map(str::to_string),
+                    }],
+                },
+                ItemStatus::Completed,
+            );
+            item.audio = held.then(|| super::super::items::ItemAudio {
+                samples: std::sync::Arc::new(vec![7; 240]),
+                sample_rate: 24_000,
+            });
+            item
+        };
+        let typed = Item::new(
+            "u3".to_string(),
+            ItemKind::Message {
+                role: Role::User,
+                content: vec![ContentPart::InputText(format!(
+                    "what is {CHAT_AUDIO_PLACEHOLDER}?"
+                ))],
+            },
+            ItemStatus::Completed,
+        );
+        let items = vec![
+            // Speech the budget dropped is its transcript.
+            spoken("u1", Some("hello there"), false),
+            // Speech still held needs no transcript.
+            spoken("u2", None, true),
+            typed,
+            spoken("u4", Some("and this"), true),
+        ];
+        let (conversation, clips) = heard_conversation(&items).expect("conversation");
+        assert_eq!(
+            conversation,
+            vec![
+                MemoryMessage::user("hello there"),
+                MemoryMessage::user(CHAT_AUDIO_PLACEHOLDER),
+                MemoryMessage::user("what is audio?"),
+                MemoryMessage::user(CHAT_AUDIO_PLACEHOLDER),
+            ]
+        );
+        // One clip for each placeholder, and no placeholder without one.
+        assert_eq!(clips.len(), 2);
+        assert!(clips.iter().all(|clip| clip.kind == ChatMediaKind::Audio
+            && clip.source.starts_with("data:audio/wav;base64,")));
+        // A model that does not hear reads the words only.
+        assert_eq!(agent_conversation(&items).len(), 3);
+
+        // Past the model's clip limit the oldest speech is its transcript.
+        let many = (0..MAX_HEARD_CLIPS + 2)
+            .map(|index| spoken(&format!("m{index}"), Some("said"), true))
+            .collect::<Vec<_>>();
+        let (conversation, clips) = heard_conversation(&many).expect("conversation");
+        assert_eq!(clips.len(), MAX_HEARD_CLIPS);
+        assert_eq!(conversation[1], MemoryMessage::user("said"));
+        assert_eq!(conversation[2], MemoryMessage::user(CHAT_AUDIO_PLACEHOLDER));
     }
 
     #[tokio::test]

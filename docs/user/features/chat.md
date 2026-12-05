@@ -12,10 +12,11 @@ Have local conversations with chat models running on your own machine.
 Izwi chat provides:
 
 - **Local inference** — Model execution stays on-device
-- **Multiple model families** — Qwen3.5, Qwen3.6, Qwen3.8, Inkling 2, LFM2.5, and LFM3
+- **Multiple model families** — Qwen3.5, Qwen3.6, Qwen3.8, Inkling 2, SOV-Omni, LFM2.5, and LFM3
 - **System prompts** — Shape assistant behavior
 - **Streaming output** — Incremental response tokens
 - **Multimodal support (Qwen3.5 and Inkling 2)** — Image inputs in chat API requests
+- **Audio input (SOV-Omni-1-Mini)** — Audio clips in chat messages, answered in text
 
 ---
 
@@ -128,6 +129,38 @@ Image inputs are supported on Qwen3.5 GGUF chat variants and `Inkling-2-Mini`:
 }
 ```
 
+### Audio Example
+
+`SOV-Omni-1-Mini` hears audio clips. A user message can carry text and any
+number of clips, in any order; the model answers in text. Each clip is an
+OpenAI `input_audio` part with base64 audio and its format (`wav`, `mp3`,
+`flac`, `ogg`, `m4a`):
+
+```json
+{
+  "model": "SOV-Omni-1-Mini",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {"type": "input_audio", "input_audio": {"data": "<base64 audio>", "format": "wav"}},
+        {"type": "text", "text": "Summarise this voicemail and list any phone numbers."}
+      ]
+    }
+  ]
+}
+```
+
+A request can carry up to 64 clips, each up to 30 minutes and 48 MiB of
+encoded audio; a whole request is at most 64 MiB, so send long recordings in a
+compressed format such as MP3. Audio is sent inline: the server does not fetch
+audio URLs. A clip takes about 6.3 tokens of context per second (188 per 30
+seconds). In the app, the Chat page shows an attach-audio control and a
+microphone button when the selected model hears.
+
+Other chat models refuse audio clips with a `400`. For spoken conversations
+with spoken replies, use [Voice](/features/voice).
+
 The API also supports SSE streaming, `stream_options.include_usage`, tool-call
 payloads, and strict/relaxed OpenAI compatibility profiles. See the
 [API Reference](/api#chat-completions) for the full request contract and
@@ -143,6 +176,7 @@ streaming sequence.
 | Qwen3.6 FP8 | `Qwen3.6-35B-A3B-FP8` (text only) |
 | Qwen3.8 FP8 | `Qwen3.8-27B-FP8` (text only) |
 | Inkling 2 | `Inkling-2-Mini` (image input; thinking effort levels, tool calling) |
+| SOV-Omni | `SOV-Omni-1-Mini` (audio input; thinking on request, tool calling; CUDA only) |
 | LFM2.5 | `LFM2.5-1.2B-Instruct-GGUF`, `LFM2.5-1.2B-Thinking-GGUF` |
 | LFM3 | `LFM3-1.7B-GGUF`, `LFM3-1.7B-Q8_0-GGUF` (reasoning on by default, tool calling) |
 

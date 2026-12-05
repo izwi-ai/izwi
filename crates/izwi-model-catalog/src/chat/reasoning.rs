@@ -22,8 +22,9 @@ pub fn reasoning_opened_in_prompt(variant: ModelVariant, enable_thinking: Option
     !matches!(
         variant.family(),
         // These write their own opener: LFM2.5 Thinking in its text, and
-        // Inkling 2 as a thinking message its reply parser prints as one.
-        ModelFamily::Lfm2Chat | ModelFamily::Inkling2Chat
+        // Inkling 2 and SOV-Omni as a thinking message or channel their
+        // reply parsers print as one.
+        ModelFamily::Lfm2Chat | ModelFamily::Inkling2Chat | ModelFamily::SovOmniChat
     ) && variant.chat_capabilities().is_some_and(|caps| {
         caps.supports_thinking && enable_thinking.unwrap_or(caps.default_thinking_enabled)
     })

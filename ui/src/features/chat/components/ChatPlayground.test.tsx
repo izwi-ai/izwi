@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { useEffect } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, useNavigate, type NavigateFunction } from "react-router";
 import { ChatPlayground } from "@/features/chat/components/ChatPlayground";
 
@@ -54,6 +54,15 @@ vi.mock("@/features/text-to-speech/pcmPlayer", () => ({
     playerMocks.instances.push(instance);
     return instance;
   }),
+}));
+
+const audioMocks = vi.hoisted(() => ({
+  transcodeToWav: vi.fn(),
+}));
+
+vi.mock("@/shared/audioUpload", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/shared/audioUpload")>()),
+  transcodeToWav: audioMocks.transcodeToWav,
 }));
 
 const createObjectUrlMock = vi.fn<(file: File) => string>();
@@ -637,7 +646,7 @@ describe("ChatPlayground", () => {
     expect(actionButtons[0]).toBe(attachImageButton);
     expect(actionButtons[1]).toBe(thinkingButton);
 
-    const imageInput = screen.getByTestId("chat-image-input");
+    const imageInput = screen.getByTestId("chat-attachment-input");
     const imageFile = new File(["image"], "sample.png", { type: "image/png" });
 
     fireEvent.change(imageInput, {
@@ -723,7 +732,7 @@ describe("ChatPlayground", () => {
       expect(apiMocks.getChatThread).toHaveBeenCalledWith("thread-2"),
     );
 
-    const imageInput = screen.getByTestId("chat-image-input");
+    const imageInput = screen.getByTestId("chat-attachment-input");
     fireEvent.change(imageInput, {
       target: {
         files: [new File(["vision"], "cat.png", { type: "image/png" })],
@@ -796,7 +805,7 @@ describe("ChatPlayground", () => {
     await waitFor(() =>
       expect(apiMocks.getChatThread).toHaveBeenCalledWith("thread-switch"),
     );
-    fireEvent.change(screen.getByTestId("chat-image-input"), {
+    fireEvent.change(screen.getByTestId("chat-attachment-input"), {
       target: { files: [new File(["image"], "chart.png", { type: "image/png" })] },
     });
     expect(
@@ -823,6 +832,394 @@ describe("ChatPlayground", () => {
     rerender(renderWith("Qwen3.5-4B", "Qwen3.5 4B"));
     expect(screen.queryByText(/can't read images/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+  });
+
+  describe("audio clips", () => {
+    const thread = {
+      id: "thread-audio",
+      title: "Call notes",
+      model_id: "SOV-Omni-1-Mini",
+      created_at: 1,
+      updated_at: 2,
+      last_message_preview: null,
+      message_count: 0,
+    };
+    let clipDurationSecs = 12;
+
+    const renderWith = (
+      model: string,
+      label: string,
+      props: Partial<Parameters<typeof ChatPlayground>[0]> = {},
+    ) => (
+      <MemoryRouter initialEntries={["/chat?threadId=thread-audio"]}>
+        <ChatPlayground
+          selectedModel={model}
+          selectedModelReady={true}
+          supportsThinking={false}
+          modelLabel={label}
+          modelOptions={[
+            { value: model, label, statusLabel: "Ready", isReady: true },
+          ]}
+          onSelectModel={vi.fn()}
+          onOpenModelManager={vi.fn()}
+          onModelRequired={vi.fn()}
+          {...props}
+        />
+      </MemoryRouter>
+    );
+    const renderOmni = async () => {
+      const view = render(renderWith("SOV-Omni-1-Mini", "SOV-Omni-1-Mini"));
+      await waitFor(() =>
+        expect(apiMocks.getChatThread).toHaveBeenCalledWith("thread-audio"),
+      );
+      return view;
+    };
+    const attach = (...files: File[]) =>
+      fireEvent.change(screen.getByTestId("chat-attachment-input"), {
+        target: { files },
+      });
+
+    beforeEach(() => {
+      clipDurationSecs = 12;
+      apiMocks.listChatThreads.mockResolvedValue([thread]);
+      apiMocks.getChatThread.mockResolvedValue({ thread, messages: [] });
+      apiMocks.sendChatThreadMessageStream.mockReturnValue(new AbortController());
+      audioMocks.transcodeToWav.mockReset();
+      // jsdom loads no media: report each clip's length at once.
+      vi.stubGlobal(
+        "Audio",
+        class {
+          preload = "";
+          onloadedmetadata: (() => void) | null = null;
+          onerror: (() => void) | null = null;
+          get duration() {
+            return clipDurationSecs;
+          }
+          set src(_url: string) {
+            queueMicrotask(() => this.onloadedmetadata?.());
+          }
+        },
+      );
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("attaches a clip on a model that hears and sends it before the text", async () => {
+      await renderOmni();
+
+      // It hears but does not see: audio attach and a microphone, no images.
+      expect(
+        screen.getByRole("button", { name: "Attach audio" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Record an audio clip" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Attach image" }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByTestId("chat-attachment-input")).toHaveAttribute(
+        "accept",
+        expect.stringContaining(".mp3"),
+      );
+      expect(
+        screen.getByTestId("chat-attachment-input").getAttribute("accept"),
+      ).not.toContain("image/");
+      expect(screen.getByRole("textbox")).toHaveAttribute(
+        "placeholder",
+        "Ask anything or attach an audio clip...",
+      );
+
+      attach(new File(["ABC"], "call.mp3", { type: "audio/mpeg" }));
+      expect(
+        await screen.findByRole("button", { name: "Remove call.mp3" }),
+      ).toBeInTheDocument();
+      const chip = screen.getByTestId("chat-pending-audio");
+      expect(within(chip).getByText("call.mp3")).toBeInTheDocument();
+      expect(within(chip).getByText("0:12")).toBeInTheDocument();
+      expect(within(chip).getByLabelText("Play call.mp3")).toHaveAttribute(
+        "src",
+        "blob:preview-call.mp3",
+      );
+
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "What is said here?" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+      await waitFor(() =>
+        expect(apiMocks.sendChatThreadMessageStream).toHaveBeenCalled(),
+      );
+      expect(apiMocks.sendChatThreadMessageStream).toHaveBeenCalledWith(
+        "thread-audio",
+        expect.objectContaining({
+          model_id: "SOV-Omni-1-Mini",
+          content: "What is said here?",
+          content_parts: [
+            {
+              type: "input_audio",
+              input_audio: { data: "QUJD", format: "mp3", name: "call.mp3" },
+            },
+            { type: "text", text: "What is said here?" },
+          ],
+        }),
+        expect.anything(),
+      );
+      // The message just sent shows its clip, playable.
+      const sent = await screen.findByRole("article", { name: "Your message" });
+      expect(within(sent).getByLabelText("Play call.mp3")).toHaveAttribute(
+        "src",
+        "data:audio/mpeg;base64,QUJD",
+      );
+    });
+
+    it("removes a pending clip and refuses files that are not audio", async () => {
+      await renderOmni();
+      attach(new File(["ABC"], "call.mp3", { type: "audio/mpeg" }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Remove call.mp3" }),
+      );
+      expect(screen.queryByTestId("chat-pending-audio")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+
+      attach(new File(["png"], "chart.png", { type: "image/png" }));
+      expect(
+        await screen.findByText(
+          "Attach WAV, MP3, M4A, AAC, FLAC or OGG audio, not chart.png.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("chat-pending-audio")).not.toBeInTheDocument();
+    });
+
+    it("enforces the clip limits when attaching", async () => {
+      await renderOmni();
+
+      clipDurationSecs = 30 * 60 + 1;
+      attach(new File(["ABC"], "lecture.mp3", { type: "audio/mpeg" }));
+      expect(
+        await screen.findByText(
+          "lecture.mp3 is longer than 30 minutes. Attach a shorter clip.",
+        ),
+      ).toBeInTheDocument();
+
+      clipDurationSecs = 60;
+      const large = new File(["ABC"], "raw.wav", { type: "audio/wav" });
+      Object.defineProperty(large, "size", { value: 45 * 1024 * 1024 + 1 });
+      attach(large);
+      expect(
+        await screen.findByText(
+          "A message's audio clips can total at most 45 MiB. Use a compressed format such as MP3, or a shorter clip.",
+        ),
+      ).toBeInTheDocument();
+
+      attach(
+        ...Array.from(
+          { length: 65 },
+          (_, index) =>
+            new File(["A"], `clip-${index}.mp3`, { type: "audio/mpeg" }),
+        ),
+      );
+      expect(
+        await screen.findByText("A message takes at most 64 audio clips."),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("chat-pending-audio")).not.toBeInTheDocument();
+    });
+
+    it("keeps pending clips on a model that does not hear and blocks sending them", async () => {
+      const { rerender } = await renderOmni();
+      attach(new File(["ABC"], "call.mp3", { type: "audio/mpeg" }));
+      expect(
+        await screen.findByRole("button", { name: "Remove call.mp3" }),
+      ).toBeInTheDocument();
+
+      // A model that sees but does not hear offers images only.
+      rerender(renderWith("Qwen3.5-4B", "Qwen3.5 4B"));
+      expect(
+        screen.getByRole("button", { name: "Attach image" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Record an audio clip" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Remove call.mp3" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Qwen3.5 4B can't hear audio clips. Remove them or switch to a model that takes audio.",
+        ),
+      ).toBeInTheDocument();
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "What is said here?" },
+      });
+      const send = screen.getByRole("button", { name: "Send message" });
+      expect(send).toBeDisabled();
+      fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+      expect(apiMocks.sendChatThreadMessageStream).not.toHaveBeenCalled();
+
+      rerender(renderWith("SOV-Omni-1-Mini", "SOV-Omni-1-Mini"));
+      expect(screen.queryByText(/can't hear audio clips/)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+    });
+
+    it("follows the catalog audio capability over the model name", async () => {
+      const { rerender } = render(
+        renderWith("SOV-Omni-1-Mini", "SOV-Omni-1-Mini", {
+          modelSupportsAudio: () => false,
+        }),
+      );
+      await waitFor(() => expect(apiMocks.getChatThread).toHaveBeenCalled());
+      expect(
+        screen.queryByRole("button", { name: "Attach audio" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Record an audio clip" }),
+      ).not.toBeInTheDocument();
+
+      rerender(
+        renderWith("Custom-Omni", "Custom Omni", {
+          modelSupportsAudio: () => true,
+          modelSupportsImages: () => true,
+        }),
+      );
+      expect(
+        screen.getByRole("button", { name: "Attach image or audio" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Record an audio clip" }),
+      ).toBeInTheDocument();
+    });
+
+    it("explains that a model that does not hear leaves earlier clips out", async () => {
+      apiMocks.getChatThread.mockResolvedValue({
+        thread,
+        messages: [
+          {
+            id: "m1",
+            thread_id: thread.id,
+            role: "user",
+            content: "What is said here?",
+            content_parts: [
+              { type: "input_audio", input_audio: { data: "QUJD", format: "wav" } },
+              { type: "text", text: "What is said here?" },
+            ],
+            created_at: 1,
+            tokens_generated: null,
+            generation_time_ms: null,
+          },
+        ],
+      });
+      const onSelectModel = vi.fn();
+      render(
+        renderWith("Qwen3.5-4B", "Qwen3.5 4B", {
+          onSelectModel,
+          modelOptions: [
+            { value: "Qwen3.5-4B", label: "Qwen3.5 4B", statusLabel: "Ready", isReady: true },
+            {
+              value: "SOV-Omni-1-Mini",
+              label: "SOV-Omni-1-Mini",
+              statusLabel: "Downloaded",
+              isReady: false,
+            },
+          ],
+        }),
+      );
+      expect(
+        await screen.findByText(
+          /Qwen3\.5 4B can't hear audio, so earlier clips are left out/,
+        ),
+      ).toBeInTheDocument();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Switch to SOV-Omni-1-Mini" }),
+      );
+      expect(onSelectModel).toHaveBeenCalledWith("SOV-Omni-1-Mini");
+    });
+
+    it("records a microphone clip into the composer as WAV", async () => {
+      const stopTrack = vi.fn();
+      class MockMediaRecorder {
+        static isTypeSupported = () => true;
+        readonly mimeType = "audio/webm";
+        state: "inactive" | "recording" = "inactive";
+        ondataavailable: ((event: { data: Blob }) => void) | null = null;
+        onstop: (() => void) | null = null;
+        start() {
+          this.state = "recording";
+        }
+        stop() {
+          this.state = "inactive";
+          this.ondataavailable?.({ data: new Blob(["opus"]) });
+          this.onstop?.();
+        }
+      }
+      vi.stubGlobal("MediaRecorder", MockMediaRecorder);
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: vi.fn(async () => ({
+            getTracks: () => [{ stop: stopTrack }],
+          })),
+        },
+      });
+      // Five seconds of 16 kHz mono 16-bit PCM.
+      const wav = new Blob([new Uint8Array(44 + 5 * 32_000)], {
+        type: "audio/wav",
+      });
+      audioMocks.transcodeToWav.mockResolvedValue(wav);
+      createObjectUrlMock.mockReturnValue("blob:recording");
+      await renderOmni();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Record an audio clip" }),
+      );
+      const stop = await screen.findByRole("button", { name: "Stop recording" });
+      expect(within(stop).getByRole("timer")).toHaveTextContent("0:00");
+      // Nothing is sent while the microphone is open.
+      expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+      fireEvent.click(stop);
+
+      const chip = await screen.findByTestId("chat-pending-audio");
+      expect(within(chip).getByText("Recording 1.wav")).toBeInTheDocument();
+      expect(within(chip).getByText("0:05")).toBeInTheDocument();
+      expect(audioMocks.transcodeToWav).toHaveBeenCalledWith(
+        expect.any(Blob),
+        16_000,
+      );
+      expect(stopTrack).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() =>
+        expect(apiMocks.sendChatThreadMessageStream).toHaveBeenCalled(),
+      );
+      const request = apiMocks.sendChatThreadMessageStream.mock.calls[0][1];
+      expect(request.content).toBe("Attached audio: Recording 1.wav");
+      expect(request.content_parts).toHaveLength(1);
+      expect(request.content_parts[0]).toMatchObject({
+        type: "input_audio",
+        input_audio: { format: "wav", name: "Recording 1.wav" },
+      });
+    });
+
+    it("says so when the microphone is not allowed", async () => {
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: vi.fn().mockRejectedValue(new Error("NotAllowedError")),
+        },
+      });
+      await renderOmni();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Record an audio clip" }),
+      );
+      expect(
+        await screen.findByText(
+          "Couldn't use the microphone. Allow microphone access and try again.",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Record an audio clip" }),
+      ).toBeEnabled();
+    });
   });
 
   it("starts a new chat locally without creating an empty thread", async () => {
@@ -1054,7 +1451,7 @@ describe("ChatPlayground", () => {
     fireEvent.change(screen.getByRole("textbox"), {
       target: { value: "Draft intended only for A" },
     });
-    fireEvent.change(screen.getByTestId("chat-image-input"), {
+    fireEvent.change(screen.getByTestId("chat-attachment-input"), {
       target: {
         files: [new File(["image-a"], "a.png", { type: "image/png" })],
       },
@@ -1150,7 +1547,7 @@ describe("ChatPlayground", () => {
     fireEvent.change(screen.getByRole("textbox"), {
       target: { value: "Keep this if stream setup fails" },
     });
-    fireEvent.change(screen.getByTestId("chat-image-input"), {
+    fireEvent.change(screen.getByTestId("chat-attachment-input"), {
       target: {
         files: [new File(["image"], "draft.png", { type: "image/png" })],
       },
@@ -2438,7 +2835,7 @@ describe("ChatPlayground", () => {
         modelSupportsImages: () => true,
       });
       await screen.findByText("Hello there");
-      const input = screen.getByTestId("chat-image-input");
+      const input = screen.getByTestId("chat-attachment-input");
       expect(input).toHaveAttribute("accept", "image/png,image/jpeg,image/gif,image/webp,image/bmp");
 
       fireEvent.change(input, { target: { files: [

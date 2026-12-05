@@ -30,6 +30,7 @@ impl ModelLifecycleController {
             | ModelFamily::Lfm3Chat
             | ModelFamily::Gemma3Chat
             | ModelFamily::Inkling2Chat
+            | ModelFamily::SovOmniChat
             | ModelFamily::Voxtral
             | ModelFamily::VibeVoiceAsr
             | ModelFamily::NemotronAsr

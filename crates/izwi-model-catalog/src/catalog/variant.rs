@@ -59,6 +59,10 @@ pub enum ModelFamily {
     /// Inkling 2: a looped sparse-expert text + image chat decoder with
     /// packed NVFP4/MXFP8 experts.
     Inkling2Chat,
+    /// SOV-Omni: the Whisper large-v3-turbo encoder over 30 s windows, a
+    /// frame-stacking projector and the dense Gemma 4 31B decoder; text and
+    /// audio in, text out. CUDA only.
+    SovOmniChat,
     Lfm2Chat,
     Lfm25Audio,
     /// LFM3 text chat: the tri-hybrid trunk on the LFM2 backbone, with its
@@ -111,6 +115,7 @@ impl ModelFamily {
             | Self::Qwen35MoeChat
             | Self::Qwen38Chat
             | Self::Inkling2Chat
+            | Self::SovOmniChat
             | Self::Lfm2Chat
             | Self::Lfm3Chat
             | Self::Gemma3Chat
@@ -145,11 +150,16 @@ impl ModelFamily {
     /// hour) are too long for one quantum to hold the device, or its model
     /// prefills on a grid of its own (Fish Audio Drama 3: one cell a
     /// quantum, so other users' work interleaves between them;
-    /// SOV-Transcribe-1: retained rows whose spans pack across requests).
+    /// SOV-Transcribe-1: retained rows whose spans pack across requests;
+    /// SOV-Omni-1-Mini: prompts of up to 32,768 tokens, and a sliding-window
+    /// cache domain that gives pages back between spans, not within one).
     pub fn requires_prefill_spans(self) -> bool {
         matches!(
             self,
-            Self::NemotronTranscribeAsr | Self::FishDrama3Tts | Self::SovTranscribeAsr
+            Self::NemotronTranscribeAsr
+                | Self::FishDrama3Tts
+                | Self::SovTranscribeAsr
+                | Self::SovOmniChat
         )
     }
 
@@ -492,6 +502,7 @@ impl ModelVariant {
             Qwen36Moe35BA3BFp8 => ModelFamily::Qwen35MoeChat,
             Qwen3827BFp8 => ModelFamily::Qwen38Chat,
             Inkling2Mini => ModelFamily::Inkling2Chat,
+            SovOmni1Mini => ModelFamily::SovOmniChat,
             Lfm2512BInstructGguf | Lfm2512BThinkingGguf => ModelFamily::Lfm2Chat,
             Lfm25Audio15BGguf => ModelFamily::Lfm25Audio,
             Lfm317BGguf | Lfm317BQ8Gguf => ModelFamily::Lfm3Chat,
@@ -532,6 +543,7 @@ impl ModelVariant {
             | ModelFamily::Qwen35MoeChat
             | ModelFamily::Qwen38Chat
             | ModelFamily::Inkling2Chat
+            | ModelFamily::SovOmniChat
             | ModelFamily::Lfm2Chat
             | ModelFamily::Lfm3Chat
             | ModelFamily::Gemma3Chat => ModelTask::Chat,
@@ -616,6 +628,16 @@ pub fn resolve_diarization_llm_variant(
 /// Whether a normalized identifier names SOV-Transcribe-1. Its draft model
 /// (`SOV-Transcribe-1-DFlash`) and the community quantizations are other
 /// repos the catalog does not carry.
+/// Whether a normalized identifier names SOV-Omni-1-Mini. Community
+/// quantizations are other repos the catalog does not carry.
+fn is_sov_omni(normalized: &str) -> bool {
+    normalized.contains("sov")
+        && normalized.contains("omni")
+        && !["4bit", "8bit", "mlx", "gguf", "awq", "fp8"]
+            .iter()
+            .any(|other| normalized.contains(other))
+}
+
 fn is_sov_transcribe(normalized: &str) -> bool {
     normalized.contains("sov")
         && normalized.contains("transcribe")
@@ -847,6 +869,10 @@ fn resolve_by_heuristic(normalized: &str) -> Option<ModelVariant> {
 
     if is_sov_transcribe(normalized) {
         return Some(SovTranscribe1);
+    }
+
+    if is_sov_omni(normalized) {
+        return Some(SovOmni1Mini);
     }
 
     if normalized.contains("nemotron") && normalized.contains("asr") {
@@ -1690,14 +1716,61 @@ mod tests {
             variant.supported_memory_required_gb_on(crate::BackendKind::Cuda),
             Some(variant.memory_required_gb())
         );
-        // Every other model runs everywhere.
+        // Every other model but SOV-Omni runs everywhere.
         for other in ModelVariant::all() {
-            if *other != variant {
+            if *other != variant && !other.is_sov_omni() {
                 assert_eq!(other.required_backend(), None, "{other:?}");
                 assert!(other
                     .supported_memory_required_gb_on(crate::BackendKind::Cpu)
                     .is_some());
             }
+        }
+    }
+
+    #[test]
+    fn sov_omni_resolves_as_a_cuda_only_chat_model_that_hears_audio() {
+        for input in [
+            "salesforce-sovereign-intelligence/SOV-Omni-1-Mini",
+            "SOV-Omni-1-Mini",
+            "sov-omni-1-mini",
+            "sov-omni",
+        ] {
+            assert_eq!(
+                parse_model_variant(input).unwrap(),
+                ModelVariant::SovOmni1Mini,
+                "{input}"
+            );
+        }
+        // The transcription model keeps its own names.
+        assert_eq!(
+            parse_model_variant("sov-transcribe-1").unwrap(),
+            ModelVariant::SovTranscribe1
+        );
+        let variant = ModelVariant::SovOmni1Mini;
+        assert_eq!(variant.family(), ModelFamily::SovOmniChat);
+        // Long prompts and the sliding-window domain: never one quantum.
+        assert!(variant.family().requires_prefill_spans());
+        assert_eq!(variant.primary_task(), ModelTask::Chat);
+        assert!(variant.is_chat() && variant.is_enabled() && !variant.is_asr());
+        assert!(variant.accepts_audio_input() && !variant.accepts_image_input());
+        assert_eq!(variant.license_label(), Some("Apache-2.0"));
+        assert_eq!(
+            variant.artifact_revision(),
+            Some("7afe5258479f60e3a1f00d44070fd8ced82f3bb4")
+        );
+        let capabilities = variant.chat_capabilities().unwrap();
+        assert!(capabilities.supports_thinking && !capabilities.default_thinking_enabled);
+        assert_eq!(variant.required_backend(), Some(crate::BackendKind::Cuda));
+        assert!(!variant.runs_on_backend(crate::BackendKind::Metal));
+        assert_eq!(
+            variant
+                .unsupported_backend_message(crate::BackendKind::Cpu)
+                .unwrap(),
+            "SOV-Omni-1-Mini needs an NVIDIA GPU (CUDA); this server runs on the CPU"
+        );
+        // No other chat model hears audio.
+        for other in ModelVariant::all() {
+            assert_eq!(other.accepts_audio_input(), *other == variant, "{other:?}");
         }
     }
 

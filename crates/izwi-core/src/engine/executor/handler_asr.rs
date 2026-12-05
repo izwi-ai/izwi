@@ -299,6 +299,7 @@ fn physical_asr_route(family: ModelFamily) -> Result<PhysicalAsrRoute> {
         | ModelFamily::Lfm3Chat
         | ModelFamily::Gemma3Chat
         | ModelFamily::Inkling2Chat
+        | ModelFamily::SovOmniChat
         | ModelFamily::Tokenizer => Err(Error::InvalidInput(format!(
             "{family:?} has no physical ASR route on the generic executor path"
         ))),

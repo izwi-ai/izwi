@@ -47,6 +47,36 @@ pub(super) fn reservation_for_group(
     Ok(KvGroupReservation { group, blocks })
 }
 
+/// The first table of a sequence attaching a sliding-window domain at a
+/// cursor: the committed pages of the window that ends there (`shared`,
+/// from the page of `window_start`), then fresh pages up to the target.
+pub(super) fn window_attach_reservation(
+    group: KvGroupId,
+    page_tokens: u32,
+    window_start: u32,
+    target_tokens: u32,
+    shared: &[crate::kv::CacheBlockRef],
+) -> Result<KvGroupReservation> {
+    let end_page = target_tokens
+        .checked_add(page_tokens - 1)
+        .ok_or_else(|| Error::Overloaded("managed KV page count overflow".into()))?
+        / page_tokens;
+    let pages = usize::try_from(end_page.saturating_sub(window_start / page_tokens))
+        .map_err(|_| Error::Overloaded("managed KV page count exceeds usize".into()))?;
+    if shared.len() >= pages {
+        return Err(Error::InferenceError(
+            "managed KV window attach leaves no page to write".into(),
+        ));
+    }
+    let mut blocks = Vec::with_capacity(pages);
+    blocks.extend(shared.iter().copied().map(KvBlockIntent::Shared));
+    blocks.extend(std::iter::repeat_n(
+        KvBlockIntent::Fresh,
+        pages - shared.len(),
+    ));
+    Ok(KvGroupReservation { group, blocks })
+}
+
 pub(super) fn abort_domains(
     state: &mut ManagedKvModelState,
     txn_id: PlanId,
@@ -406,7 +436,12 @@ impl ManagedKvCacheManager {
         };
         let mut tensor_attach: Option<(u64, Arc<[(StateDomainId, Arc<[StateComponentValue]>)]>)> =
             None;
+        // With a shared sliding window a prefix attaches only at the cursor
+        // admission verified in every domain: one domain's own longest match
+        // is not a cursor the window's pages are sure to follow.
+        let windowed_sharing = shares_windowed_prefixes(&state.contract)?;
         for group in &runtime.plan.groups {
+            let shared_window = shared_window_for_domain(&state.contract, group.domain)?;
             let domain_sequence_input = match (sequence_input, sequence_phase, request) {
                 (Some(input), Some(phase), Some(request)) => {
                     Some(request.project_paged_state_input(group.domain, phase, input)?)
@@ -486,7 +521,10 @@ impl ManagedKvCacheManager {
                             .is_some_and(|input| input.start == *cursor as usize)
                 });
             let mut prefix_match =
-                if prefix_eligible && session_generation == ManagedSessionGeneration::INITIAL {
+                if prefix_eligible
+                    && session_generation == ManagedSessionGeneration::INITIAL
+                    && !windowed_sharing
+                {
                     if let Some(namespace) = namespace.as_ref() {
                         let reusable_tokens =
                             usize::try_from(target_committed_tokens - 1).unwrap_or(usize::MAX);
@@ -513,6 +551,29 @@ impl ManagedKvCacheManager {
                     } else {
                         self.telemetry.record_prefix_rejection();
                         Default::default()
+                    }
+                } else if let (Some(cursor), Some(window)) = (expected_attach_cursor, shared_window)
+                {
+                    match namespace.as_ref() {
+                        Some(namespace) if cursor.is_multiple_of(group.page_tokens) => {
+                            let prefix_index = state
+                                .prefix_indexes
+                                .get_mut(&group.arena)
+                                .expect("resolved arena has a prefix index");
+                            // Counted once, by the domain that keeps whole
+                            // chains: both attach the same prompt tokens.
+                            prefix_index
+                                .lookup_window(
+                                    namespace,
+                                    &request
+                                        .expect("prefix namespace requires a request")
+                                        .prompt_tokens[..cursor as usize],
+                                    group.page_tokens,
+                                    window_first_page(cursor, window, group.page_tokens),
+                                )
+                                .map_err(prefix_error)?
+                        }
+                        _ => Default::default(),
                     }
                 } else if let Some(cursor) = expected_attach_cursor {
                     if let Some(namespace) = namespace.as_ref() {
@@ -678,18 +739,35 @@ impl ManagedKvCacheManager {
             let reserve_request = if established_window_table {
                 None
             } else {
-                let reservation = reservation_for_group(
-                    group.id,
-                    group.page_tokens,
-                    &snapshot,
-                    target_committed_tokens,
-                    &prefix_match.blocks,
-                )?;
+                // A window attached above zero begins its table at the
+                // window's first page; any other first table begins at page 0.
+                let attached_window = shared_window.is_some() && prefix_match.reused_tokens > 0;
+                let reservation = if attached_window {
+                    window_attach_reservation(
+                        group.id,
+                        group.page_tokens,
+                        target_window_start,
+                        target_committed_tokens,
+                        &prefix_match.blocks,
+                    )?
+                } else {
+                    reservation_for_group(
+                        group.id,
+                        group.page_tokens,
+                        &snapshot,
+                        target_committed_tokens,
+                        &prefix_match.blocks,
+                    )?
+                };
                 Some(KvReserveRequest {
                     txn_id,
                     expected: snapshot.clone(),
                     target_committed_tokens,
-                    target_window_start: 0,
+                    target_window_start: if attached_window {
+                        target_window_start
+                    } else {
+                        0
+                    },
                     groups: vec![reservation],
                 })
             };

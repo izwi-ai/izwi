@@ -135,7 +135,10 @@ and so do the hybrid chat families Qwen3.8, Qwen3.6, Qwen3.5, LFM2.5 and LFM3,
 which snapshot their recurrent and convolution state at each chat turn's history
 boundary (see [Hybrid prefix snapshots](#hybrid-prefix-snapshots)). A Qwen3.5
 prompt with images shares nothing. LFM2.5 Audio and LFM3 Audio keep their
-hybrid state private. `IZWI_QWEN38_PREFIX_REUSE=0` turns reuse off for
+hybrid state private. SOV-Omni-1-Mini shares both its full-attention and its
+sliding-window pages: a prompt attaches the window that ends where it stops
+matching, and a prompt with audio shares through its audio (two prompts match
+only where their clips do). `IZWI_QWEN38_PREFIX_REUSE=0` turns reuse off for
 Qwen3.8 alone, and a Qwen3.8 load with its MTP head (`IZWI_QWEN38_MTP=1` on
 CUDA, the default elsewhere) keeps every domain private.
 
@@ -158,7 +161,10 @@ quarter of that arena, never less than 128 pages: about 2,400 pages (over
 150,000 tokens of history) for Qwen3.8 on an 80 GB H100. Those pages occupy
 memory that is already allocated, and a request that needs pages held only
 by the prefix index evicts them, least recently used first, so the larger
-budget never holds a request back. Other CUDA models keep 128 pages.
+budget never holds a request back. SOV-Omni-1-Mini's pool backs one
+context, so its automatic budget is the whole arena: 512 pages (its
+32,768-token context) for the full-attention layers on an H100. Other CUDA
+models keep 128 pages.
 
 An explicit value, from the config file or `IZWI_MAX_PREFIX_CACHE_PAGES`,
 applies to every model as set (startup rejects `0` while prefix reuse is on;

@@ -1189,6 +1189,11 @@ impl EngineCoreRequest {
         self.managed_preamble_boundary
     }
 
+    /// Whether the prompt's tokens name the request's media.
+    pub(crate) fn prompt_names_media(&self) -> bool {
+        self.prompt_names_media
+    }
+
     #[cfg(test)]
     pub(crate) fn set_managed_snapshot_boundary_for_test(&mut self, boundary: Option<u32>) {
         self.managed_snapshot_boundary = boundary;

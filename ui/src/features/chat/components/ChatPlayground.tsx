@@ -11,11 +11,13 @@ import {
 import { motion, AnimatePresence } from "framer-motion";
 import {
   ArrowDown,
+  AudioLines,
   Brain,
   History,
   Send,
   Square,
   Loader2,
+  Mic,
   Plus,
   Trash2,
   AlertTriangle,
@@ -42,11 +44,20 @@ import {
 } from "@/components/ui/dialog";
 import {
   buildChatThreadMessagePayload,
+  CHAT_AUDIO_ACCEPT,
   CHAT_IMAGE_ACCEPT,
+  MAX_CHAT_RECORDING_SECS,
+  chatAudioFormat,
+  chatAudioLimitError,
+  formatClipDuration,
+  pendingAudioSource,
+  readAudioDurationSecs,
+  readFileAsBase64,
   DEFAULT_THREAD_TITLE,
   type ChatPlaygroundProps,
   type GenerateTitleArgs,
   type ImagePreviewState,
+  type PendingAudioAttachment,
   type PendingImageAttachment,
   defaultThinkingEnabledForModel,
   displayThreadTitle,
@@ -59,7 +70,9 @@ import {
   readChatImage,
   stoppedReplyContent,
   systemPromptForModel,
+  supportsAudioAttachmentsForModel,
   supportsImageAttachmentsForModel,
+  threadHasAudioAttachments,
   threadHasImageAttachments,
   supportsImplicitOpenThinkTagParsing,
 } from "@/features/chat/playground/support";
@@ -74,6 +87,7 @@ import {
 import { AssistantMessage } from "@/features/chat/components/messages/AssistantMessage";
 import { UserMessage } from "@/features/chat/components/messages/UserMessage";
 import { DaySeparator } from "@/features/chat/components/messages/MessageParts";
+import { useAudioClipRecorder } from "@/features/chat/hooks/useAudioClipRecorder";
 import { useReadAloud } from "@/features/chat/hooks/useReadAloud";
 import { ConfirmDeleteDialog } from "@/components/history/ConfirmDeleteDialog";
 import { ChatModelPicker } from "@/features/chat/components/ChatModelPicker";
@@ -123,7 +137,25 @@ const STOPPED_TURN_SYNC_DELAYS_MS = [0, 250, 750, 2000];
 interface ChatComposerDraft {
   input: string;
   pendingImages: PendingImageAttachment[];
+  pendingAudio: PendingAudioAttachment[];
 }
+
+const EMPTY_DRAFT: ChatComposerDraft = {
+  input: "",
+  pendingImages: [],
+  pendingAudio: [],
+};
+
+/** An audio file or recording on its way into the composer. */
+interface AudioClipSource {
+  blob: Blob;
+  label: string;
+  format: string;
+  /** Known for a recording; read from the file otherwise. */
+  durationSecs?: number;
+}
+
+const AUDIO_FORMATS_LABEL = "WAV, MP3, M4A, AAC, FLAC or OGG";
 
 function draftKeyForThread(threadId: string | null): string {
   return threadId ?? NEW_CHAT_DRAFT_KEY;
@@ -141,7 +173,11 @@ function isEditableUserMessage(message: ChatThreadMessageRecord): boolean {
 }
 
 function isEmptyDraft(draft: ChatComposerDraft): boolean {
-  return draft.input.length === 0 && draft.pendingImages.length === 0;
+  return (
+    draft.input.length === 0 &&
+    draft.pendingImages.length === 0 &&
+    draft.pendingAudio.length === 0
+  );
 }
 
 /** Whether the server has stored a stopped turn: a reply it did not have
@@ -174,6 +210,7 @@ export function ChatPlayground({
   modelSupportsThinking,
   modelChatCapabilities,
   modelSupportsImages,
+  modelSupportsAudio,
   onSelectModel,
   onOpenModelManager,
   onModelRequired,
@@ -245,7 +282,7 @@ export function ChatPlayground({
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(
     null,
   );
-  const [isReadingImages, setIsReadingImages] = useState(false);
+  const [isReadingAttachments, setIsReadingAttachments] = useState(false);
   const [isHistoryDrawerOpen, setIsHistoryDrawerOpen] = useState(false);
   // Desktop widths keep the thread list beside the conversation; narrower
   // windows open it as a drawer.
@@ -266,8 +303,9 @@ export function ChatPlayground({
   const followingOutputRef = useRef(true);
   const followingOutputThreadRef = useRef<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const pendingImageSeqRef = useRef(0);
+  const pendingAudioSeqRef = useRef(0);
   const composerDraftsRef = useRef<Record<string, ChatComposerDraft>>({});
   const revokedPreviewUrlsRef = useRef<Set<string>>(new Set());
   const isMountedRef = useRef(true);
@@ -282,6 +320,7 @@ export function ChatPlayground({
   const activeDraft = composerDrafts[activeDraftKey];
   const input = activeDraft?.input ?? "";
   const pendingImages = activeDraft?.pendingImages ?? [];
+  const pendingAudio = activeDraft?.pendingAudio ?? [];
 
   useEffect(() => {
     composerDraftsRef.current = composerDrafts;
@@ -327,8 +366,8 @@ export function ChatPlayground({
     [],
   );
 
-  const revokeImagePreviews = useCallback(
-    (images: PendingImageAttachment[]) => {
+  const revokePreviews = useCallback(
+    (images: { previewUrl?: string }[]) => {
       for (const image of images) {
         if (
           !image.previewUrl ||
@@ -350,9 +389,7 @@ export function ChatPlayground({
       update: (draft: ChatComposerDraft) => ChatComposerDraft,
     ) => {
       setComposerDrafts((previous) => {
-        const nextDraft = update(
-          previous[draftKey] ?? { input: "", pendingImages: [] },
-        );
+        const nextDraft = update(previous[draftKey] ?? EMPTY_DRAFT);
         if (isEmptyDraft(nextDraft)) {
           if (!(draftKey in previous)) {
             return previous;
@@ -374,13 +411,14 @@ export function ChatPlayground({
         if (!removedDraft) {
           return previous;
         }
-        revokeImagePreviews(removedDraft.pendingImages);
+        revokePreviews(removedDraft.pendingImages);
+        revokePreviews(removedDraft.pendingAudio);
         const next = { ...previous };
         delete next[draftKey];
         return next;
       });
     },
-    [revokeImagePreviews],
+    [revokePreviews],
   );
 
   const activeThread = useMemo(
@@ -463,6 +501,43 @@ export function ChatPlayground({
   const imageModelOption = modelOptions.find((option) =>
     acceptsImages(option.value),
   );
+  const acceptsAudio = useCallback(
+    (variant: string | null) =>
+      variant
+        ? (modelSupportsAudio?.(variant) ??
+          supportsAudioAttachmentsForModel(variant))
+        : false,
+    [modelSupportsAudio],
+  );
+  const supportsAudioAttachments = acceptsAudio(selectedModel);
+  // Clips survive a switch to a model that does not hear, as images do.
+  const hasUnsupportedAudio =
+    pendingAudio.length > 0 && !supportsAudioAttachments;
+  const unsupportedAudioMessage = `${modelLabel ?? "This model"} can't hear audio clips. Remove them or switch to a model that takes audio.`;
+  // Earlier audio turns reach a model that does not hear as text (server side).
+  const threadHasAudio = useMemo(
+    () => threadHasAudioAttachments(messages),
+    [messages],
+  );
+  const showHistoryAudioNotice =
+    Boolean(activeThreadId) && threadHasAudio && !supportsAudioAttachments;
+  const audioModelOption = modelOptions.find((option) =>
+    acceptsAudio(option.value),
+  );
+  const supportsAttachments =
+    supportsImageAttachments || supportsAudioAttachments;
+  const attachLabel = !supportsAudioAttachments
+    ? "Attach image"
+    : supportsImageAttachments
+      ? "Attach image or audio"
+      : "Attach audio";
+  const composerPrompt = !supportsAudioAttachments
+    ? supportsImageAttachments
+      ? "Ask anything or attach an image..."
+      : "Ask anything..."
+    : supportsImageAttachments
+      ? "Ask anything or attach an image or audio clip..."
+      : "Ask anything or attach an audio clip...";
   /** The model emits its reasoning before `</think>`. */
   const writesImplicitThink = useCallback(
     (variant: string) =>
@@ -611,10 +686,11 @@ export function ChatPlayground({
       isMountedRef.current = false;
       streamingTurnRef.current?.controller?.abort();
       for (const draft of Object.values(composerDraftsRef.current)) {
-        revokeImagePreviews(draft.pendingImages);
+        revokePreviews(draft.pendingImages);
+        revokePreviews(draft.pendingAudio);
       }
     };
-  }, [revokeImagePreviews]);
+  }, [revokePreviews]);
 
   useLayoutEffect(() => {
     if (followingOutputThreadRef.current !== activeThreadId) {
@@ -999,36 +1075,135 @@ export function ChatPlayground({
       const removedImages = draft.pendingImages.filter(
         (image) => image.id === imageId,
       );
-      revokeImagePreviews(removedImages);
+      revokePreviews(removedImages);
       return {
         ...draft,
         pendingImages: draft.pendingImages.filter((image) => image.id !== imageId),
       };
     });
-  }, [activeDraftKey, revokeImagePreviews, updateComposerDraft]);
+  }, [activeDraftKey, revokePreviews, updateComposerDraft]);
 
-  const handleComposerImageChange = useCallback(
+  const removePendingAudio = useCallback((clipId: string) => {
+    updateComposerDraft(activeDraftKey, (draft) => {
+      revokePreviews(draft.pendingAudio.filter((clip) => clip.id === clipId));
+      return {
+        ...draft,
+        pendingAudio: draft.pendingAudio.filter((clip) => clip.id !== clipId),
+      };
+    });
+  }, [activeDraftKey, revokePreviews, updateComposerDraft]);
+
+  /** Adds clips to a draft once they pass the limits. Throws when a clip
+   * cannot be read. */
+  const attachAudioClips = useCallback(
+    async (targetDraftKey: string, sources: AudioClipSource[]) => {
+      const prepared = await Promise.all(
+        sources.map(async (source) => {
+          pendingAudioSeqRef.current += 1;
+          const previewUrl =
+            typeof URL.createObjectURL === "function"
+              ? URL.createObjectURL(source.blob)
+              : undefined;
+          return {
+            id: `audio-${pendingAudioSeqRef.current}`,
+            label: source.label,
+            format: source.format,
+            byteLength: source.blob.size,
+            durationSecs:
+              source.durationSecs ??
+              (previewUrl ? await readAudioDurationSecs(previewUrl) : null),
+            previewUrl,
+          };
+        }),
+      );
+      const limitError = chatAudioLimitError(
+        composerDraftsRef.current[targetDraftKey]?.pendingAudio ?? [],
+        prepared,
+      );
+      if (limitError) {
+        revokePreviews(prepared);
+        setError(limitError);
+        return;
+      }
+
+      let clips: PendingAudioAttachment[];
+      try {
+        clips = await Promise.all(
+          prepared.map(async (clip, index) => ({
+            ...clip,
+            data: await readFileAsBase64(sources[index].blob),
+          })),
+        );
+      } catch (readError) {
+        revokePreviews(prepared);
+        throw readError;
+      }
+      if (
+        !isMountedRef.current ||
+        deletedDraftKeysRef.current.has(targetDraftKey)
+      ) {
+        revokePreviews(clips);
+        return;
+      }
+      updateComposerDraft(targetDraftKey, (draft) => ({
+        ...draft,
+        pendingAudio: [...draft.pendingAudio, ...clips],
+      }));
+    },
+    [revokePreviews, updateComposerDraft],
+  );
+
+  const handleComposerAttachmentChange = useCallback(
     async (event: ChangeEvent<HTMLInputElement>) => {
       const files = Array.from(event.target.files ?? []);
       if (files.length === 0) {
         return;
       }
 
-      const invalidFile = files.find((file) => !isChatImageFile(file));
+      const imageFiles = supportsImageAttachments
+        ? files.filter(isChatImageFile)
+        : [];
+      const audioSources: AudioClipSource[] = [];
+      let invalidFile: File | undefined;
+      for (const file of files) {
+        if (imageFiles.includes(file)) {
+          continue;
+        }
+        const format = supportsAudioAttachments ? chatAudioFormat(file) : null;
+        if (format) {
+          audioSources.push({
+            blob: file,
+            label: file.name || `audio.${format}`,
+            format,
+          });
+        } else {
+          invalidFile ??= file;
+        }
+      }
       if (invalidFile) {
         setError(
-          `Attach PNG, JPEG, GIF, WebP or BMP images, not ${invalidFile.name}.`,
+          !supportsAudioAttachments
+            ? `Attach PNG, JPEG, GIF, WebP or BMP images, not ${invalidFile.name}.`
+            : supportsImageAttachments
+              ? `Attach images or ${AUDIO_FORMATS_LABEL} audio, not ${invalidFile.name}.`
+              : `Attach ${AUDIO_FORMATS_LABEL} audio, not ${invalidFile.name}.`,
         );
         event.target.value = "";
         return;
       }
 
       setError(null);
-      setIsReadingImages(true);
+      setIsReadingAttachments(true);
       const targetDraftKey = activeDraftKey;
       try {
+        if (audioSources.length > 0) {
+          await attachAudioClips(targetDraftKey, audioSources);
+        }
+        if (imageFiles.length === 0) {
+          return;
+        }
         const nextImages = await Promise.all(
-          files.map(async (file) => {
+          imageFiles.map(async (file) => {
             pendingImageSeqRef.current += 1;
             const sequence = pendingImageSeqRef.current;
             const source = await readChatImage(file);
@@ -1049,7 +1224,7 @@ export function ChatPlayground({
           !supportsImageAttachmentsRef.current ||
           deletedDraftKeysRef.current.has(targetDraftKey)
         ) {
-          revokeImagePreviews(nextImages);
+          revokePreviews(nextImages);
           return;
         }
 
@@ -1057,32 +1232,72 @@ export function ChatPlayground({
           ...draft,
           pendingImages: [...draft.pendingImages, ...nextImages],
         }));
-      } catch (imageError) {
+      } catch (attachmentError) {
         setError(
-          getErrorMessage(imageError, "Failed to read the selected image."),
+          getErrorMessage(
+            attachmentError,
+            imageFiles.length > 0
+              ? "Failed to read the selected image."
+              : "Failed to read the selected audio clip.",
+          ),
         );
       } finally {
-        setIsReadingImages(false);
+        setIsReadingAttachments(false);
         event.target.value = "";
       }
     },
-    [activeDraftKey, revokeImagePreviews, updateComposerDraft],
+    [
+      activeDraftKey,
+      attachAudioClips,
+      revokePreviews,
+      supportsAudioAttachments,
+      supportsImageAttachments,
+      updateComposerDraft,
+    ],
   );
 
-  const openImagePicker = useCallback(() => {
-    imageInputRef.current?.click();
+  const openAttachmentPicker = useCallback(() => {
+    attachmentInputRef.current?.click();
   }, []);
+
+  const recorder = useAudioClipRecorder({
+    maxSecs: MAX_CHAT_RECORDING_SECS,
+    onError: setError,
+    onClip: (wav, targetDraftKey) => {
+      setIsReadingAttachments(true);
+      // 16 kHz mono 16-bit PCM after a 44-byte header.
+      const durationSecs = Math.max(0, wav.size - 44) / 32_000;
+      void attachAudioClips(targetDraftKey, [
+        {
+          blob: wav,
+          label: `Recording ${pendingAudioSeqRef.current + 1}.wav`,
+          format: "wav",
+          durationSecs,
+        },
+      ])
+        .catch((clipError) => {
+          setError(getErrorMessage(clipError, "Failed to read the recording."));
+        })
+        .finally(() => {
+          if (isMountedRef.current) {
+            setIsReadingAttachments(false);
+          }
+        });
+    },
+  });
+  const isRecorderBusy = recorder.state !== "idle";
 
   const sendMessage = async () => {
     const submittedDraftKey = activeDraftKey;
-    const submittedDraft = composerDrafts[submittedDraftKey] ?? {
-      input: "",
-      pendingImages: [],
-    };
+    const submittedDraft = composerDrafts[submittedDraftKey] ?? EMPTY_DRAFT;
     const text = submittedDraft.input.trim();
     if (
-      (text.length === 0 && submittedDraft.pendingImages.length === 0) ||
+      (text.length === 0 &&
+        submittedDraft.pendingImages.length === 0 &&
+        submittedDraft.pendingAudio.length === 0) ||
       (submittedDraft.pendingImages.length > 0 && !supportsImageAttachments) ||
+      (submittedDraft.pendingAudio.length > 0 && !supportsAudioAttachments) ||
+      isRecorderBusy ||
       isStreaming ||
       isPreparingThread
     ) {
@@ -1133,6 +1348,7 @@ export function ChatPlayground({
     const requestPayload = buildChatThreadMessagePayload({
       text,
       images: submittedDraft.pendingImages,
+      audioClips: submittedDraft.pendingAudio,
     });
 
     // eslint-disable-next-line react-hooks/purity -- runs on send, not during render
@@ -1185,6 +1401,10 @@ export function ChatPlayground({
                 input: submittedDraft.input,
                 pendingImages: submittedDraft.pendingImages.map((image) => ({
                   ...image,
+                  previewUrl: undefined,
+                })),
+                pendingAudio: submittedDraft.pendingAudio.map((clip) => ({
+                  ...clip,
                   previewUrl: undefined,
                 })),
               }
@@ -1675,7 +1895,7 @@ export function ChatPlayground({
           : "chat-composer-shell-docked",
       )}
     >
-      {pendingImages.length > 0 && (
+      {(pendingImages.length > 0 || pendingAudio.length > 0) && (
         <div className="border-b border-(--border-muted) px-4 pb-3 pt-4">
           {hasUnsupportedImages && (
             <p
@@ -1683,6 +1903,14 @@ export function ChatPlayground({
               className="mb-3 text-xs text-(--status-warning-text)"
             >
               {unsupportedImagesMessage}
+            </p>
+          )}
+          {hasUnsupportedAudio && (
+            <p
+              role="status"
+              className="mb-3 text-xs text-(--status-warning-text)"
+            >
+              {unsupportedAudioMessage}
             </p>
           )}
           <div className="flex flex-wrap gap-3">
@@ -1725,6 +1953,44 @@ export function ChatPlayground({
                 </div>
               </div>
             ))}
+            {pendingAudio.map((clip) => (
+              <figure
+                key={clip.id}
+                data-testid="chat-pending-audio"
+                className={cn(
+                  "flex w-64 max-w-full flex-col gap-1.5 rounded-xl border border-(--border-muted) bg-(--bg-surface-2) px-2.5 py-2",
+                  hasUnsupportedAudio && "opacity-50",
+                )}
+              >
+                <figcaption className="flex items-center gap-1.5 text-xs text-(--text-secondary)">
+                  <AudioLines className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate" title={clip.label}>
+                    {clip.label}
+                  </span>
+                  {clip.durationSecs !== null && (
+                    <span className="shrink-0 tabular-nums text-(--text-subtle)">
+                      {formatClipDuration(clip.durationSecs)}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => removePendingAudio(clip.id)}
+                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-(--text-subtle) transition-colors hover:bg-(--bg-surface-3) hover:text-(--text-primary)"
+                    title={`Remove ${clip.label}`}
+                    aria-label={`Remove ${clip.label}`}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </figcaption>
+                <audio
+                  controls
+                  preload="metadata"
+                  src={pendingAudioSource(clip)}
+                  aria-label={`Play ${clip.label}`}
+                  className="h-9 w-full"
+                />
+              </figure>
+            ))}
           </div>
         </div>
       )}
@@ -1763,30 +2029,32 @@ export function ChatPlayground({
         }}
         placeholder={
           !activeThreadId
-            ? supportsImageAttachments
-              ? "Ask anything or attach an image..."
-              : "Ask anything..."
+            ? composerPrompt
             : !selectedModel
               ? "Choose a model and ask anything..."
               : !selectedModelReady
                 ? "Model selected but not loaded. Open Models to load it."
-                : supportsImageAttachments
-                  ? "Ask anything or attach an image..."
-                  : "Ask anything..."
+                : composerPrompt
         }
         className="chat-composer-input w-full resize-none bg-transparent px-5 pt-5 pb-2 text-[0.9375rem] focus:outline-hidden placeholder:text-(--text-muted)"
-        disabled={isStreaming || isPreparingThread || isReadingImages}
+        disabled={isStreaming || isPreparingThread || isReadingAttachments}
       />
 
       <input
-        ref={imageInputRef}
-        data-testid="chat-image-input"
+        ref={attachmentInputRef}
+        data-testid="chat-attachment-input"
         type="file"
-        accept={CHAT_IMAGE_ACCEPT}
+        accept={
+          !supportsAudioAttachments
+            ? CHAT_IMAGE_ACCEPT
+            : supportsImageAttachments
+              ? `${CHAT_IMAGE_ACCEPT},${CHAT_AUDIO_ACCEPT}`
+              : CHAT_AUDIO_ACCEPT
+        }
         multiple
         className="hidden"
         onChange={(event) => {
-          void handleComposerImageChange(event);
+          void handleComposerAttachmentChange(event);
         }}
       />
 
@@ -1795,23 +2063,67 @@ export function ChatPlayground({
         className="chat-composer-actions flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 pb-4 pt-2"
       >
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {supportsImageAttachments && (
+          {supportsAttachments && (
             <Button
               variant="outline"
               size="icon"
-              onClick={openImagePicker}
-              disabled={isStreaming || isPreparingThread || isReadingImages}
+              onClick={openAttachmentPicker}
+              disabled={isStreaming || isPreparingThread || isReadingAttachments}
               className={cn("w-9 p-0", composerPillClass)}
-              title="Attach image"
-              aria-label="Attach image"
+              title={attachLabel}
+              aria-label={attachLabel}
             >
-              {isReadingImages ? (
+              {isReadingAttachments ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <Plus className="h-3.5 w-3.5" />
               )}
             </Button>
           )}
+          {supportsAudioAttachments &&
+            (recorder.state === "recording" ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={recorder.stop}
+                className={cn(
+                  "gap-1.5 px-3.5 tabular-nums",
+                  composerPillClass,
+                  composerPillActiveClass,
+                )}
+                title="Stop recording"
+                aria-label="Stop recording"
+              >
+                <Square className="h-3 w-3" aria-hidden="true" />
+                <span role="timer" aria-label="Recording time">
+                  {formatClipDuration(recorder.elapsedSecs)}
+                </span>
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => {
+                  setError(null);
+                  void recorder.start(activeDraftKey);
+                }}
+                disabled={
+                  isStreaming ||
+                  isPreparingThread ||
+                  isReadingAttachments ||
+                  isRecorderBusy
+                }
+                className={cn("w-9 p-0", composerPillClass)}
+                title="Record an audio clip"
+                aria-label="Record an audio clip"
+              >
+                {isRecorderBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Mic className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            ))}
           {renderModelSelector(centered ? "bottom" : "top")}
           {supportsThinking && !thinkingToggleable && (
             <span
@@ -1885,10 +2197,14 @@ export function ChatPlayground({
             onClick={isStreaming ? stopStreaming : () => void sendMessage()}
             disabled={
               isPreparingThread ||
-              isReadingImages ||
+              isReadingAttachments ||
               (!isStreaming &&
                 (hasUnsupportedImages ||
-                  (input.trim().length === 0 && pendingImages.length === 0)))
+                  hasUnsupportedAudio ||
+                  isRecorderBusy ||
+                  (input.trim().length === 0 &&
+                    pendingImages.length === 0 &&
+                    pendingAudio.length === 0)))
             }
             variant="default"
             size="icon"
@@ -1899,7 +2215,9 @@ export function ChatPlayground({
                   ? "Starting chat"
                   : hasUnsupportedImages
                     ? unsupportedImagesMessage
-                    : "Send message"
+                    : hasUnsupportedAudio
+                      ? unsupportedAudioMessage
+                      : "Send message"
             }
             aria-label={
               isStreaming
@@ -2281,6 +2599,26 @@ export function ChatPlayground({
                           onClick={() => onSelectModel(imageModelOption.value)}
                         >
                           Switch to {imageModelOption.label}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {showHistoryAudioNotice && (
+                    <div
+                      role="note"
+                      className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-(--status-info-border) bg-(--status-info-bg) px-3 py-2 text-xs text-(--status-info-text)"
+                    >
+                      <span>
+                        This chat has audio clips. {modelLabel ?? "This model"}{" "}
+                        can't hear audio, so earlier clips are left out.
+                      </span>
+                      {audioModelOption && (
+                        <button
+                          type="button"
+                          className="ml-auto font-medium underline underline-offset-2"
+                          onClick={() => onSelectModel(audioModelOption.value)}
+                        >
+                          Switch to {audioModelOption.label}
                         </button>
                       )}
                     </div>

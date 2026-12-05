@@ -651,9 +651,45 @@ fn clip(format: &str) -> serde_json::Value {
     json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": format}})
 }
 
-/// No chat model hears audio: LFM3-Audio is not a chat model (it serves
-/// voice mode, transcription and speech), audio clips are refused rather
-/// than dropped, and spoken replies are refused by name.
+/// A chat model that hears takes any number of clips in a user message,
+/// each where the message places it.
+#[test]
+fn a_hearing_model_takes_audio_clips_in_user_messages() {
+    use izwi_model_catalog::{ChatMediaKind, CHAT_AUDIO_PLACEHOLDER};
+    let body = json!({"model": "SOV-Omni-1-Mini", "messages": [{"role": "user", "content": [
+        clip("wav"),
+        {"type": "text", "text": "What is said, and then in this one?"},
+        clip("mp3"),
+    ]}]});
+    let (request, _) = chat_request(body).expect("audio clips");
+    assert_eq!(
+        request.variant,
+        izwi_model_catalog::ModelVariant::SovOmni1Mini
+    );
+    let media = &request.chat_config.media_inputs;
+    assert_eq!(media.len(), 2);
+    assert!(media.iter().all(|input| input.kind == ChatMediaKind::Audio));
+    assert!(media[0].source.starts_with("data:audio/wav;base64,"));
+    assert!(media[1].source.starts_with("data:audio/mpeg;base64,"));
+    let text = &request.messages.last().unwrap().content;
+    assert_eq!(text.matches(CHAT_AUDIO_PLACEHOLDER).count(), 2);
+    assert!(text.starts_with(CHAT_AUDIO_PLACEHOLDER));
+
+    // It does not see: an image is refused by name.
+    let body = json!({"model": "SOV-Omni-1-Mini", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+    ]}]});
+    let error = chat_request(body).expect_err("an image");
+    assert!(
+        error.message.contains("does not take images"),
+        "{}",
+        error.message
+    );
+}
+
+/// A chat model that does not hear refuses clips: LFM3-Audio is not a chat
+/// model (it serves voice mode, transcription and speech), audio clips are
+/// refused rather than dropped, and spoken replies are refused by name.
 #[test]
 fn chat_refuses_audio_models_clips_and_spoken_replies() {
     let user =
@@ -665,10 +701,10 @@ fn chat_refuses_audio_models_clips_and_spoken_replies() {
         assert_eq!(error.status, StatusCode::BAD_REQUEST, "{}", error.message);
     }
     let refusals = [
-        (user(json!([clip("wav")])), "do not hear audio clips"),
+        (user(json!([clip("wav")])), "does not hear audio clips"),
         (
             user(json!([{"type": "text", "text": "What is said?"}, clip("mp3")])),
-            "do not hear audio clips",
+            "does not hear audio clips",
         ),
         (
             user(json!([{"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}}])),

@@ -222,6 +222,9 @@ fn certified_topology(
         // Inkling 2 commits one paged layer per layer application and the
         // ring of its short convolutions' inputs in one transaction.
         (Inkling2Chat, Chat) => RetainedPagedRing,
+        // SOV-Omni retains two paged domains (its full-attention layers and
+        // its sliding-window layers) in one transaction.
+        (SovOmniChat, Chat) => RetainedPaged,
 
         // Qwen TTS retains talker pages plus tensor continuation state and
         // leases a separate predictor page domain per invocation.

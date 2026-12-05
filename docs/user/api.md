@@ -240,7 +240,7 @@ Supported request fields:
 |-------|-------|
 | `model` | Required model variant. Must resolve to a chat-capable model. |
 | `messages` | Required array. Roles: `system`, `user`, `assistant`, `tool`. |
-| Audio input | No chat model hears audio. A message carrying an audio content part (`input_audio`, or an `audio_url` / `audio` part) is a `400`; for spoken conversations use the [voice realtime API](#voice-realtime). LFM3-Audio is not a chat model. |
+| Audio input | `SOV-Omni-1-Mini` hears audio clips: a user message may carry `input_audio` parts (`{"data": base64, "format": "wav" \| "mp3" \| …}`), or `audio_url` / `audio` parts holding a `data:` URL, in any order with its text. Up to 64 clips a request, 30 minutes and 48 MiB of encoded audio each; the server does not fetch audio URLs. Only user messages carry audio. Every other chat model answers a message carrying an audio part with a `400`; for spoken conversations use the [voice realtime API](#voice-realtime). LFM3-Audio is not a chat model. |
 | `modalities`, `audio` | Chat completions answer in text. `modalities` other than `["text"]`, and any `audio` output object, are a `400` naming the field; spoken replies use the [voice realtime API](#voice-realtime). |
 | `max_tokens`, `max_completion_tokens` | Optional output budgets (`max_completion_tokens` wins). Unset, the reply may use the rest of the context. An explicit budget that does not fit beside the prompt is a `400` (as in vLLM) unless `truncation` is `auto`. |
 | `truncation` | Izwi extension, as in the Responses API. `disabled` (default): a prompt that does not fit the context is a `400` with `code: context_length_exceeded`, `param: messages` and the token counts. `auto`: the oldest complete turns are dropped (the system message and newest user message are kept) and an explicit budget is shortened to the remaining context. Through the gateway, workers on worker protocol minor 4 apply this exactly as the local server; older workers still truncate automatically. |
@@ -379,7 +379,7 @@ Multimodal content parts:
 }
 ```
 
-Image and video inputs are validated against the selected model. Text-only chat models reject media parts.
+Image, video and audio inputs are validated against the selected model. Text-only chat models reject media parts; a model that hears takes audio parts and rejects images.
 
 ### Audio Service Tier
 
@@ -1927,7 +1927,7 @@ Send-message request fields:
 |-------|-------|
 | `model` | Optional chat model. |
 | `content` | User text. |
-| `content_parts` | Multimodal content parts in OpenAI-like shape: images for Qwen3.5. A thread can switch models: earlier turns keep their media for a model that hears it and otherwise reach the model as their text, or as `[Image attachment]` when a turn has none. A new message carrying audio is a `400`; audio clips in threads saved while LFM3-Audio answered chat still play back and reach the model as their text, or as `[Audio attachment]`. |
+| `content_parts` | Multimodal content parts in OpenAI-like shape: images for Qwen3.5 and Inkling 2, audio clips for SOV-Omni-1-Mini. A thread can switch models: earlier turns keep their media for a model that hears it and otherwise reach the model as their text, or as `[Image attachment]` when a turn has none. A new message carrying audio for a model that does not hear is a `400`; audio clips of earlier turns still play back and reach such a model as their text, or as `[Audio attachment]`. |
 | `max_tokens` | Optional output limit. |
 | `stream` | `true` emits SSE events. |
 | `system_prompt` | Optional per-request system prompt. |
@@ -2649,9 +2649,12 @@ Events are the GA protocol's: `session.update`, `input_audio_buffer.*`, `convers
 | `izwi-voice-compact` | Speech-to-speech: LFM3-Audio-2B-GGUF |
 | an audio-chat model id (`LFM3-Audio-2B-GGUF`, `LFM2.5-Audio-1.5B-GGUF`) | Speech-to-speech with that model |
 | a chat model id (`Qwen3.5-9B`) | Modular, with that chat model and the default ASR and TTS |
+| a chat model id that hears (`SOV-Omni-1-Mini`) | Modular, and the chat model is given the user's speech itself, not its transcript (see below) |
 | an OpenAI model name (`gpt-realtime`, `gpt-realtime-2.1`, `gpt-4o-realtime-preview`), or none | The default profile (`IZWI_REALTIME_DEFAULT_PROFILE`) |
 
 `IZWI_REALTIME_PROFILES` adds profiles (a JSON array of `{id, asr_model_id, text_model_id, tts_model_id}` or `{id, s2s_model_id}`). An unknown `model` refuses the upgrade with `400`. The resolved models are in the upgrade response's `x-izwi-realtime-profile` header, and `GET /v1/realtime/capabilities` lists the profiles, the transcription models and how each transcribes, voices, audio formats and limits.
+
+With a chat model that hears (`SOV-Omni-1-Mini`, on an NVIDIA GPU), a reply reads the audio of the user's turns directly: tone, language and what a transcript would get wrong reach the model. Each user turn that the session still holds audio for (about five minutes in all) is sent as a clip, the newest 64; older turns are their transcripts. The profile's ASR model still transcribes for the `input_audio_transcription` events, but the reply does not wait for it. These replies are decoded greedily. A session whose turns no longer fit the model's 32,768-token context fails its next response with a context-length error instead of dropping audio. `/v1/voice/realtime` sessions keep giving the chat model transcripts.
 
 ### Audio, voices and turns
 

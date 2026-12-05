@@ -107,6 +107,10 @@ impl GrammarRuntime {
         }
     }
 
+    fn json_open(&self) -> bool {
+        matches!(&self.constraint, OutputConstraint::Json { machine, .. } if !machine.is_complete())
+    }
+
     /// Whether `config` asks for any constraint, before a caller builds
     /// what [`Self::for_request`] needs.
     pub(crate) fn requested(config: &ChatGenerationConfig) -> bool {
@@ -369,6 +373,19 @@ impl ChatSampler {
     /// DS9.3: whether this request collects per-token logprobs.
     pub fn wants_logprobs(&self) -> bool {
         self.config.logprobs
+    }
+
+    /// Whether a grammar holds this reply.
+    pub fn is_constrained(&self) -> bool {
+        self.grammar.is_some()
+    }
+
+    /// Whether this reply is a JSON value that is not whole yet. The
+    /// grammar leaves the end of the turn sampleable throughout; a family
+    /// whose model would rather end the turn than write the value keeps
+    /// the end out until this is false.
+    pub fn json_value_open(&self) -> bool {
+        self.grammar.as_ref().is_some_and(GrammarRuntime::json_open)
     }
 
     pub fn is_configured_stop(&self, token: u32) -> bool {

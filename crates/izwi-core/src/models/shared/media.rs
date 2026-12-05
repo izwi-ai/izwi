@@ -23,6 +23,9 @@ use crate::models::shared::chat::{ChatMediaInput, ChatMediaKind};
 
 pub(crate) const MAX_MEDIA_INPUTS: usize = 4;
 const MAX_ENCODED_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Encoded bytes one audio clip of a chat request may be: what fits a chat
+/// request's body as base64.
+pub(crate) const MAX_ENCODED_AUDIO_BYTES: u64 = 48 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 8_192;
 const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_DECODER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
@@ -85,6 +88,12 @@ pub(crate) fn image_media_host_bytes(media_inputs: &[ChatMediaInput], family: &s
 }
 
 fn encoded_media_budget(source: &str) -> Result<u64> {
+    encoded_media_budget_within(source, MAX_ENCODED_IMAGE_BYTES)
+}
+
+/// Host bytes to reserve for one media source whose encoded form may be at
+/// most `limit` bytes.
+pub(crate) fn encoded_media_budget_within(source: &str, limit: u64) -> Result<u64> {
     if source.starts_with("data:") {
         let (metadata, payload) = source
             .split_once(',')
@@ -100,10 +109,9 @@ fn encoded_media_budget(source: &str) -> Result<u64> {
         } else {
             payload_len
         };
-        if decoded_upper > MAX_ENCODED_IMAGE_BYTES {
+        if decoded_upper > limit {
             return Err(Error::InvalidInput(format!(
-                "Chat encoded image exceeds the {} byte limit",
-                MAX_ENCODED_IMAGE_BYTES
+                "Chat encoded media exceeds the {limit} byte limit"
             )));
         }
         return Ok(decoded_upper);
@@ -111,7 +119,7 @@ fn encoded_media_budget(source: &str) -> Result<u64> {
 
     // Remote and filesystem sources are not touched before admission. Reserve
     // the strict fetch cap and enforce the actual byte count while reading.
-    Ok(MAX_ENCODED_IMAGE_BYTES)
+    Ok(limit)
 }
 
 /// Decodes encoded image bytes within the dimension, pixel and allocation limits.
@@ -149,29 +157,35 @@ fn bounded_image_reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
 /// Fetches one image source's encoded bytes (data URL, public http(s), or a local file
 /// under IZWI_MEDIA_LOCAL_ROOT), bounded in size.
 pub(crate) fn fetch_media_bytes(source: &str) -> Result<Vec<u8>> {
+    fetch_media_bytes_within(source, MAX_ENCODED_IMAGE_BYTES)
+}
+
+/// [`fetch_media_bytes`] for a source that may be up to `limit` encoded
+/// bytes (an audio clip).
+pub(crate) fn fetch_media_bytes_within(source: &str, limit: u64) -> Result<Vec<u8>> {
     if source.starts_with("data:") {
-        let bytes = decode_data_url(source)?;
-        return enforce_encoded_media_limit(bytes);
+        let bytes = decode_data_url(source, limit)?;
+        return enforce_encoded_media_limit(bytes, limit);
     }
 
     if Path::new(source).is_absolute() {
-        return fetch_file_media_bytes(source);
+        return fetch_file_media_bytes(source, limit);
     }
 
     if let Ok(url) = reqwest::Url::parse(source) {
         return match url.scheme() {
-            "http" | "https" => fetch_remote_media_bytes(source),
-            "file" => fetch_file_media_bytes(source),
+            "http" | "https" => fetch_remote_media_bytes(source, limit),
+            "file" => fetch_file_media_bytes(source, limit),
             scheme => Err(Error::InvalidInput(format!(
                 "Chat media URL scheme {scheme:?} is not supported"
             ))),
         };
     }
 
-    fetch_file_media_bytes(source)
+    fetch_file_media_bytes(source, limit)
 }
 
-fn fetch_remote_media_bytes(source: &str) -> Result<Vec<u8>> {
+fn fetch_remote_media_bytes(source: &str, limit: u64) -> Result<Vec<u8>> {
     let validated = validate_remote_media_url_with(source, resolve_media_host)?;
     // reqwest's rustls has no built-in crypto provider in this workspace.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -193,19 +207,18 @@ fn fetch_remote_media_bytes(source: &str) -> Result<Vec<u8>> {
     let response = response.error_for_status()?;
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_ENCODED_IMAGE_BYTES)
+        .is_some_and(|length| length > limit)
     {
         return Err(Error::InvalidInput(format!(
-            "Chat remote image exceeds the {} byte limit",
-            MAX_ENCODED_IMAGE_BYTES
+            "Chat remote media exceeds the {limit} byte limit"
         )));
     }
-    read_bounded(response)
+    read_with_limit(response, limit)
 }
 
-fn fetch_file_media_bytes(source: &str) -> Result<Vec<u8>> {
+fn fetch_file_media_bytes(source: &str, limit: u64) -> Result<Vec<u8>> {
     let root = configured_local_media_root()?;
-    fetch_file_media_bytes_under_root(source, &root)
+    fetch_file_media_bytes_under_root(source, &root, limit)
 }
 
 /// [`LOCAL_MEDIA_ROOT_ENV`] as set, read once; each request still validates it.
@@ -279,7 +292,11 @@ fn canonical_local_media_path(source: &str, canonical_root: &Path) -> Result<Pat
     Ok(canonical)
 }
 
-fn fetch_file_media_bytes_under_root(source: &str, canonical_root: &Path) -> Result<Vec<u8>> {
+fn fetch_file_media_bytes_under_root(
+    source: &str,
+    canonical_root: &Path,
+    limit: u64,
+) -> Result<Vec<u8>> {
     let path = canonical_local_media_path(source, canonical_root)?;
     let file = open_canonical_local_media(&path, canonical_root)?;
     let metadata = file.metadata()?;
@@ -288,13 +305,12 @@ fn fetch_file_media_bytes_under_root(source: &str, canonical_root: &Path) -> Res
             "Chat local media source must be a regular file".to_string(),
         ));
     }
-    if metadata.len() > MAX_ENCODED_IMAGE_BYTES {
+    if metadata.len() > limit {
         return Err(Error::InvalidInput(format!(
-            "Chat local image exceeds the {} byte limit",
-            MAX_ENCODED_IMAGE_BYTES
+            "Chat local media exceeds the {limit} byte limit"
         )));
     }
-    read_bounded(file)
+    read_with_limit(file, limit)
 }
 
 #[cfg(unix)]
@@ -567,10 +583,6 @@ fn is_public_media_ip(address: IpAddr) -> bool {
     crate::media_policy::is_public_ip(address)
 }
 
-fn read_bounded(mut reader: impl Read) -> Result<Vec<u8>> {
-    read_with_limit(&mut reader, MAX_ENCODED_IMAGE_BYTES)
-}
-
 fn read_with_limit(mut reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
     let limit = max_bytes
         .checked_add(1)
@@ -590,11 +602,10 @@ fn read_with_limit(mut reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn enforce_encoded_media_limit(bytes: Vec<u8>) -> Result<Vec<u8>> {
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_ENCODED_IMAGE_BYTES {
+fn enforce_encoded_media_limit(bytes: Vec<u8>, limit: u64) -> Result<Vec<u8>> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
         return Err(Error::InvalidInput(format!(
-            "Chat encoded image exceeds the {} byte limit",
-            MAX_ENCODED_IMAGE_BYTES
+            "Chat encoded image exceeds the {limit} byte limit"
         )));
     }
     if bytes.is_empty() {
@@ -605,8 +616,8 @@ fn enforce_encoded_media_limit(bytes: Vec<u8>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_data_url(data_url: &str) -> Result<Vec<u8>> {
-    let _ = encoded_media_budget(data_url)?;
+fn decode_data_url(data_url: &str, limit: u64) -> Result<Vec<u8>> {
+    let _ = encoded_media_budget_within(data_url, limit)?;
     let (_, payload) = data_url
         .split_once(',')
         .ok_or_else(|| Error::InvalidInput("Invalid data URL image payload".to_string()))?;
@@ -629,7 +640,7 @@ mod tests {
     fn decode_data_url_accepts_base64_payload() {
         let payload = base64::engine::general_purpose::STANDARD.encode(b"png");
         let data_url = format!("data:image/png;base64,{payload}");
-        let decoded = decode_data_url(&data_url).expect("decode");
+        let decoded = decode_data_url(&data_url, MAX_ENCODED_IMAGE_BYTES).expect("decode");
         assert_eq!(decoded, b"png");
     }
 
@@ -717,22 +728,36 @@ mod tests {
         let canonical_root =
             configured_local_media_root_from(Some(root.clone())).expect("canonical root");
         assert_eq!(
-            fetch_file_media_bytes_under_root("nested/inside.png", &canonical_root).unwrap(),
+            fetch_file_media_bytes_under_root(
+                "nested/inside.png",
+                &canonical_root,
+                MAX_ENCODED_IMAGE_BYTES
+            )
+            .unwrap(),
             b"inside"
         );
         let file_url = reqwest::Url::from_file_path(nested.join("inside.png"))
             .unwrap()
             .to_string();
         assert_eq!(
-            fetch_file_media_bytes_under_root(&file_url, &canonical_root).unwrap(),
+            fetch_file_media_bytes_under_root(&file_url, &canonical_root, MAX_ENCODED_IMAGE_BYTES)
+                .unwrap(),
             b"inside"
         );
         assert!(matches!(
-            fetch_file_media_bytes_under_root("../outside.png", &canonical_root),
+            fetch_file_media_bytes_under_root(
+                "../outside.png",
+                &canonical_root,
+                MAX_ENCODED_IMAGE_BYTES
+            ),
             Err(Error::InvalidInput(_))
         ));
         assert!(matches!(
-            fetch_file_media_bytes_under_root(outside.to_str().unwrap(), &canonical_root),
+            fetch_file_media_bytes_under_root(
+                outside.to_str().unwrap(),
+                &canonical_root,
+                MAX_ENCODED_IMAGE_BYTES
+            ),
             Err(Error::InvalidInput(_))
         ));
 
@@ -740,7 +765,11 @@ mod tests {
         {
             std::os::unix::fs::symlink(&outside, root.join("outside-link.png")).unwrap();
             assert!(matches!(
-                fetch_file_media_bytes_under_root("outside-link.png", &canonical_root),
+                fetch_file_media_bytes_under_root(
+                    "outside-link.png",
+                    &canonical_root,
+                    MAX_ENCODED_IMAGE_BYTES
+                ),
                 Err(Error::InvalidInput(_))
             ));
 
@@ -787,7 +816,7 @@ mod tests {
 
         // Non-regular descriptors are never treated as bounded image content.
         assert!(matches!(
-            fetch_file_media_bytes_under_root("nested", &canonical_root),
+            fetch_file_media_bytes_under_root("nested", &canonical_root, MAX_ENCODED_IMAGE_BYTES),
             Err(Error::InvalidInput(_))
         ));
 

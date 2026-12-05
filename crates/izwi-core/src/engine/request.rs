@@ -1197,6 +1197,10 @@ pub struct EngineCoreRequest {
     /// system prompt but not their user turns share exactly these tokens, so
     /// a hybrid model also snapshots at its interval floor.
     pub(super) managed_preamble_boundary: Option<u32>,
+    /// Whether the prompt's tokens name the media behind them (a prepared
+    /// prompt says so): two such prompts share a token prefix only where
+    /// they share the media, so a request with media can share prefixes.
+    pub(super) prompt_names_media: bool,
     /// Request-specific shape/workspace facts produced by the exact loaded
     /// model. The engine remains model-neutral and keys these facts by the
     /// opaque stage identity from the loaded adapter contract.

@@ -249,10 +249,11 @@ impl EngineCoreRequest {
 
         let family = model_variant.family();
         // Hybrid Qwen prompts always carry an artifact; an Inkling 2 prompt
-        // does when it has images, whose features the artifact holds.
+        // does when it has images and a SOV-Omni prompt when it has audio,
+        // whose features the artifact holds.
         let needs_prepared_prompt =
             matches!(family, ModelFamily::Qwen35Chat | ModelFamily::Qwen38Chat)
-                || (family == ModelFamily::Inkling2Chat
+                || (matches!(family, ModelFamily::Inkling2Chat | ModelFamily::SovOmniChat)
                     && !self.chat_config.media_inputs.is_empty());
         match prepared_chat_prompt.as_ref() {
             Some(prepared) if prepared.family() != family => {
@@ -308,6 +309,9 @@ impl EngineCoreRequest {
         let preamble_boundary = history_boundary.and_then(|history| {
             crate::models::registry::managed_preamble_boundary(&prompt_tokens, history)
         });
+        self.prompt_names_media = prepared_chat_prompt
+            .as_ref()
+            .is_some_and(NativeChatPreparedPrompt::names_its_media);
         self.managed_snapshot_boundary = history_boundary
             .filter(|boundary| *boundary <= prompt_tokens.len())
             .and_then(|boundary| u32::try_from(boundary).ok());
@@ -442,8 +446,10 @@ impl EngineCoreRequest {
             None if matches!(
                 model_variant.family(),
                 ModelFamily::Qwen35Chat | ModelFamily::Qwen38Chat
-            ) || (model_variant.family() == ModelFamily::Inkling2Chat
-                && !self.chat_config.media_inputs.is_empty()) =>
+            ) || (matches!(
+                model_variant.family(),
+                ModelFamily::Inkling2Chat | ModelFamily::SovOmniChat
+            ) && !self.chat_config.media_inputs.is_empty()) =>
             {
                 Err(Error::InvalidInput(format!(
                     "Chat request {} is missing its prepared prompt artifact",

@@ -146,6 +146,13 @@ pub struct CommittedPrefixIndex {
     capacity_pages: usize,
     clock: u64,
     entries: HashMap<[u8; 32], PrefixEntry>,
+    /// Whether a page is only reachable through its ancestors (a chained
+    /// lookup from the first page), so removing one removes its
+    /// descendants. A sliding-window domain's index is not chained: a
+    /// sequence attaches the pages of one window, each looked up on its own
+    /// ([`CoordinatedPrefixIndex::lookup_window`]), and the pages before
+    /// them are gone by design.
+    chained: bool,
 }
 
 impl CommittedPrefixIndex {
@@ -154,6 +161,7 @@ impl CommittedPrefixIndex {
             capacity_pages,
             clock: 0,
             entries: HashMap::new(),
+            chained: true,
         }
     }
 
@@ -271,6 +279,9 @@ impl CommittedPrefixIndex {
     }
 
     fn remove_chain_from(&mut self, root: [u8; 32]) -> Vec<CacheBlockRef> {
+        if !self.chained {
+            return self.remove(root).into_iter().collect();
+        }
         let mut pending = vec![root];
         let mut removed = Vec::new();
         while let Some(digest) = pending.pop() {
@@ -402,6 +413,13 @@ impl CoordinatedPrefixIndex {
         }
     }
 
+    /// This index for a sliding-window domain: every page stands alone
+    /// (see [`CommittedPrefixIndex`]'s `chained`).
+    pub fn unchained(mut self) -> Self {
+        self.index.chained = false;
+        self
+    }
+
     pub fn telemetry(&self) -> &Arc<ManagedKvTelemetry> {
         &self.telemetry
     }
@@ -510,6 +528,85 @@ impl CoordinatedPrefixIndex {
         Ok(matched)
     }
 
+    /// The committed pages `first_page..` of `tokens` (whole pages), each
+    /// looked up on its own: what a sliding-window domain attaches at the
+    /// cursor `tokens.len()`. All of them or nothing: a match reuses
+    /// `tokens.len()` tokens and lists the blocks and digests of those pages
+    /// only; a miss is the empty match.
+    pub fn lookup_window(
+        &mut self,
+        namespace: &KvPrefixNamespace,
+        tokens: &[u32],
+        page_tokens: u32,
+        first_page: usize,
+    ) -> Result<KvPrefixMatch, KvPrefixIndexError> {
+        if page_tokens == 0 {
+            return Err(KvPrefixIndexError::PartialPage);
+        }
+        let page_len = page_tokens as usize;
+        if tokens.is_empty() || !tokens.len().is_multiple_of(page_len) {
+            return Ok(KvPrefixMatch::default());
+        }
+        let mut matched = KvPrefixMatch::default();
+        let mut previous = None;
+        for (page_index, page) in tokens.chunks_exact(page_len).enumerate() {
+            let start_position = u64::try_from(page_index * page_len)
+                .map_err(|_| KvPrefixIndexError::CounterOverflow)?;
+            let key = KvPrefixPageKey::new(namespace, previous, start_position, page.to_vec())?;
+            previous = Some(key.digest());
+            if page_index < first_page {
+                continue;
+            }
+            let Some(hit) = self.index.lookup(&key)? else {
+                return Ok(KvPrefixMatch::default());
+            };
+            matched.blocks.push(hit.block);
+            matched.page_digests.push(hit.digest);
+        }
+        matched.reused_tokens =
+            u32::try_from(tokens.len()).map_err(|_| KvPrefixIndexError::CounterOverflow)?;
+        Ok(matched)
+    }
+
+    /// The greatest whole-page cursor of `tokens` at which
+    /// [`Self::lookup_window`] finds every page of a `window`: where a
+    /// sequence can attach a sliding-window domain. Zero when there is none.
+    /// Reads the index only; an admission probe asks before any attach.
+    pub fn longest_window_cursor(
+        &self,
+        namespace: &KvPrefixNamespace,
+        tokens: &[u32],
+        page_tokens: u32,
+        window: u32,
+    ) -> Result<u32, KvPrefixIndexError> {
+        if page_tokens == 0 {
+            return Err(KvPrefixIndexError::PartialPage);
+        }
+        let page_len = page_tokens as usize;
+        let (mut previous, mut run, mut best) = (None, 0usize, 0u32);
+        for (page_index, page) in tokens.chunks_exact(page_len).enumerate() {
+            let start_position = u64::try_from(page_index * page_len)
+                .map_err(|_| KvPrefixIndexError::CounterOverflow)?;
+            let key = KvPrefixPageKey::new(namespace, previous, start_position, page.to_vec())?;
+            let digest = key.digest();
+            previous = Some(digest);
+            let committed = self
+                .index
+                .entries
+                .get(&digest)
+                .is_some_and(|entry| entry.key == key);
+            run = if committed { run + 1 } else { 0 };
+            let cursor = u32::try_from((page_index + 1) * page_len)
+                .map_err(|_| KvPrefixIndexError::CounterOverflow)?;
+            let oldest_key = cursor.saturating_add(1).saturating_sub(window);
+            let first_page = (oldest_key / page_tokens) as usize;
+            if run >= page_index + 1 - first_page {
+                best = cursor;
+            }
+        }
+        Ok(best)
+    }
+
     /// Evict one LRU entry and release exactly its durable prefix reference.
     /// A failure leaves the live index untouched.
     pub fn evict_lru(
@@ -590,15 +687,17 @@ impl CoordinatedPrefixIndex {
                 Some(entry) => (entry.key.clone(), entry.block),
                 None => continue,
             };
-            pending.extend(
-                self.index
-                    .entries
-                    .iter()
-                    .filter_map(|(child_digest, child)| {
-                        (child.key.previous_page == Some(digest)).then_some(*child_digest)
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            if self.index.chained {
+                pending.extend(
+                    self.index
+                        .entries
+                        .iter()
+                        .filter_map(|(child_digest, child)| {
+                            (child.key.previous_page == Some(digest)).then_some(*child_digest)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
             if let Some(entry) = self.index.entries.get_mut(&digest) {
                 entry.last_access = access;
             }
@@ -884,6 +983,78 @@ mod tests {
         );
         assert_eq!(coordinator.stats().prefix_refs, 0);
         coordinator.check_invariants().unwrap();
+    }
+
+    /// Pages of two tokens of `tokens`, each published as committed at the
+    /// block of its page number, except the pages in `missing`.
+    fn windowed_index(tokens: &[u32], missing: &[usize]) -> CoordinatedPrefixIndex {
+        let mut index = CoordinatedPrefixIndex::new(16).unchained();
+        let mut previous = None;
+        for (page, ids) in tokens.as_chunks::<2>().0.iter().enumerate() {
+            let key =
+                KvPrefixPageKey::new(&namespace(9), previous, page as u64 * 2, ids.to_vec())
+                    .unwrap();
+            previous = Some(key.digest());
+            if !missing.contains(&page) {
+                index.index.publish(key, 2, block(page as u32)).unwrap();
+            }
+        }
+        index
+    }
+
+    #[test]
+    fn a_window_lookup_takes_the_pages_of_one_window_and_nothing_before_them() {
+        let tokens = (0..12).collect::<Vec<u32>>();
+        // Pages 0 and 1 are gone, as a window that moved on leaves them.
+        let mut index = windowed_index(&tokens, &[0, 1]);
+        let matched = index.lookup_window(&namespace(9), &tokens, 2, 4).unwrap();
+        assert_eq!(matched.reused_tokens, 12);
+        assert_eq!(matched.blocks, vec![block(4), block(5)]);
+        // A window that reaches a missing page is no match at all.
+        let missed = index.lookup_window(&namespace(9), &tokens, 2, 1).unwrap();
+        assert_eq!((missed.reused_tokens, missed.blocks.len()), (0, 0));
+        // Another conversation's pages are another chain.
+        let mut other = tokens.clone();
+        other[0] = 99;
+        let foreign = index.lookup_window(&namespace(9), &other, 2, 4).unwrap();
+        assert_eq!(foreign.reused_tokens, 0);
+        // A partial page is never part of a cursor.
+        let partial = index.lookup_window(&namespace(9), &tokens[..11], 2, 4);
+        assert_eq!(partial.unwrap().reused_tokens, 0);
+    }
+
+    #[test]
+    fn the_window_cursor_walks_back_to_where_a_whole_window_is_committed() {
+        let tokens = (0..12).collect::<Vec<u32>>();
+        // A window of 4 tokens at cursor c attends keys from c - 3: the
+        // two pages before the cursor.
+        let cursor = |missing: &[usize], upto: usize| {
+            windowed_index(&tokens, missing)
+                .longest_window_cursor(&namespace(9), &tokens[..upto], 2, 4)
+                .unwrap()
+        };
+        assert_eq!(cursor(&[], 12), 12);
+        assert_eq!(cursor(&[], 11), 10, "whole pages only");
+        // Pages 0 to 3 released: cursor 12 needs pages 4 and 5.
+        assert_eq!(cursor(&[0, 1, 2, 3], 12), 12);
+        // Without page 5 the cursor falls to 10 (pages 3 and 4); without
+        // page 3 as well, to 6 (pages 1 and 2); then to 2 (page 0); then
+        // to nothing a window covers.
+        assert_eq!(cursor(&[5], 12), 10);
+        assert_eq!(cursor(&[3, 5], 12), 6);
+        assert_eq!(cursor(&[1, 3, 5], 12), 2);
+        assert_eq!(cursor(&[0, 1, 3, 5], 12), 0);
+    }
+
+    #[test]
+    fn evicting_a_window_page_leaves_the_pages_after_it() {
+        let tokens = (0..8).collect::<Vec<u32>>();
+        let mut index = windowed_index(&tokens, &[]);
+        // Page 0 is the least recently used; its descendants stay.
+        assert_eq!(index.index.evict_lru(), vec![block(0)]);
+        assert_eq!(index.len(), 3);
+        let matched = index.lookup_window(&namespace(9), &tokens, 2, 2).unwrap();
+        assert_eq!(matched.blocks, vec![block(2), block(3)]);
     }
 
     #[test]

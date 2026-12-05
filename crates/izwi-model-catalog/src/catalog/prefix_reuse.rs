@@ -283,6 +283,20 @@ impl ModelFamily {
             Self::NemotronTranscribeAsr => excluded(
                 "Nemotron 3.5 Transcribe rows share no useful prefix; its state contract declares every domain private",
             ),
+            // SOV-Omni keeps full-attention and sliding-window layers in two
+            // paged domains. Its contract publishes both domains' committed
+            // pages; a sequence attaches every page of the full domain and,
+            // of the sliding one, the window before the shared cursor. A
+            // request with audio shares nothing.
+            Self::SovOmniChat => match backend {
+                BackendKind::Cuda => supported(
+                    PrefixReuseEvidenceLevel::FixtureSuite,
+                    "both domains publish committed pages; on an H100 a conversation's second turn (up to 23,101 tokens, and spoken turns with their audio) and eight users sharing a system prompt attached and replied exactly as without sharing; through the runtime on the synthetic checkpoint a second turn, a spoken turn and a branching prompt attach likewise",
+                ),
+                BackendKind::Cpu | BackendKind::Metal => {
+                    excluded("SOV-Omni-1-Mini serves on CUDA only")
+                }
+            },
             // Prompts share about 20 tokens before the audio.
             Self::SovTranscribeAsr => excluded(
                 "SOV-Transcribe-1 rows share no useful prefix; its state contract declares its domain private",
@@ -444,6 +458,19 @@ mod tests {
             BackendKind::Cpu,
             PrefixReuseMode::Disabled
         ));
+    }
+
+    /// SOV-Omni serves on CUDA only and shares prefixes there, where its
+    /// attach ran on an H100.
+    #[test]
+    fn sov_omni_shares_prefixes_on_cuda() {
+        let variant = ModelVariant::SovOmni1Mini;
+        assert!(variant.prefix_reuse_support(BackendKind::Cuda).engages());
+        for backend in [BackendKind::Cpu, BackendKind::Metal] {
+            let cell = variant.prefix_reuse_support(backend);
+            assert!(!cell.engages(), "{backend:?}");
+            assert_eq!(cell.evidence, PrefixReuseEvidenceLevel::Excluded);
+        }
     }
 
     /// Inkling 2 shares prefixes where its attach test ran (CPU, Metal) and

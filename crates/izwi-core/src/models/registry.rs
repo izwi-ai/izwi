@@ -31,6 +31,10 @@ use crate::models::architectures::audio8::Audio8TtsModel;
 use crate::models::architectures::inkling2::{
     Inkling2ChatDecodeState, Inkling2ChatModel, Inkling2PreparedPrompt,
 };
+use crate::models::architectures::sov_omni::chat::{
+    caches as sov_omni_caches, ChatDecodeState as SovOmniChatDecodeState,
+};
+use crate::models::architectures::sov_omni::{SovOmniChatModel, SovOmniPreparedPrompt};
 use crate::models::architectures::gemma3::chat::{
     ChatDecodeCheckpoint as Gemma3ChatDecodeCheckpoint, ChatDecodeState as Gemma3ChatDecodeState,
     Gemma3ChatModel,
@@ -488,6 +492,19 @@ fn load_inkling2_chat_model(
     Ok(NativeChatModel::Inkling2(model))
 }
 
+fn load_sov_omni_chat_model(
+    model_dir: &Path,
+    variant: ModelVariant,
+    device: DeviceProfile,
+    _performance: &crate::performance::PerformanceConfig,
+    prefix_reuse: PrefixReuseMode,
+) -> Result<NativeChatModel> {
+    let prefix_reuse = prefix_reuse_engages(variant, BackendKind::from(device.kind), prefix_reuse);
+    let mut model = SovOmniChatModel::load(model_dir, variant, device)?;
+    model.set_prefix_caching(prefix_reuse);
+    Ok(NativeChatModel::SovOmni(model))
+}
+
 fn load_sortformer_diarization_model(
     model_dir: &Path,
     variant: ModelVariant,
@@ -854,6 +871,11 @@ const CHAT_LOADER_REGISTRY: &[ChatLoaderRegistration] = &[
         name: "inkling2_chat",
         family: ModelFamily::Inkling2Chat,
         loader: load_inkling2_chat_model,
+    },
+    ChatLoaderRegistration {
+        name: "sov_omni_chat",
+        family: ModelFamily::SovOmniChat,
+        loader: load_sov_omni_chat_model,
     },
     ChatLoaderRegistration {
         name: "gemma_chat",
@@ -5386,6 +5408,7 @@ pub enum NativeChatModel {
     Qwen38(Qwen38ChatModel),
     Gemma3(Gemma3ChatModel),
     Inkling2(Inkling2ChatModel),
+    SovOmni(SovOmniChatModel),
     Lfm2(Lfm2ChatModel),
 }
 
@@ -5401,6 +5424,7 @@ impl NativeChatModel {
             Self::Qwen38(model) => model.max_context_tokens(),
             Self::Gemma3(model) => model.max_context_tokens(),
             Self::Inkling2(model) => model.max_context_tokens(),
+            Self::SovOmni(model) => model.max_context_tokens(),
             Self::Lfm2(model) => model.max_context_tokens(),
         }
     }
@@ -5415,6 +5439,7 @@ impl NativeChatModel {
             Self::Qwen38(model) => model.preferred_prefill_tokens(),
             Self::Lfm2(model) => model.preferred_prefill_tokens(),
             Self::Inkling2(model) => model.preferred_prefill_tokens(),
+            Self::SovOmni(model) => model.preferred_prefill_tokens(),
             Self::Qwen3(_) | Self::Gemma3(_) => 0,
         }
     }
@@ -5471,6 +5496,7 @@ impl NativeChatModel {
             // With its drafter served, Inkling 2 takes the anchor and the
             // drafted tokens per quantum when decoding alone; otherwise one.
             Self::Inkling2(model) => (model.preferred_decode_tokens(), false, false),
+            Self::SovOmni(model) => (model.preferred_decode_tokens(), false, false),
             Self::Qwen3(_) | Self::Gemma3(_) => (1, false, false),
         }
     }
@@ -5485,6 +5511,7 @@ impl InferenceStateContractProvider for NativeChatModel {
             Self::Qwen38(model) => model.inference_state_contract(),
             Self::Gemma3(model) => model.inference_state_contract(),
             Self::Inkling2(model) => model.inference_state_contract(),
+            Self::SovOmni(model) => model.inference_state_contract(),
             Self::Lfm2(model) => model.inference_state_contract(),
         }
     }
@@ -6266,6 +6293,7 @@ pub enum NativeChatDecodeState {
     Qwen38(Qwen38ChatDecodeState),
     Gemma3(Gemma3ChatDecodeState),
     Inkling2(Inkling2ChatDecodeState),
+    SovOmni(SovOmniChatDecodeState),
     Lfm2(Lfm2ChatDecodeState),
 }
 
@@ -6279,6 +6307,7 @@ impl NativeChatDecodeState {
             Self::Qwen38(state) => std::mem::take(&mut state.pending_logprobs),
             Self::Gemma3(state) => std::mem::take(&mut state.pending_logprobs),
             Self::Inkling2(state) => std::mem::take(&mut state.pending_logprobs),
+            Self::SovOmni(state) => std::mem::take(&mut state.pending_logprobs),
             Self::Lfm2(state) => std::mem::take(&mut state.pending_logprobs),
         }
     }
@@ -6290,6 +6319,7 @@ pub(crate) enum NativeChatDecodeCheckpoint {
     Qwen36Moe(Qwen36SharedStepCheckpoint),
     Gemma3(Gemma3ChatDecodeCheckpoint),
     Inkling2(crate::models::architectures::inkling2::chat::ChatDecodeCheckpoint),
+    SovOmni(crate::models::architectures::sov_omni::chat::ChatDecodeCheckpoint),
     Qwen38(Qwen38SharedStepCheckpoint),
     Lfm2(Lfm2ChatDecodeCheckpoint),
 }
@@ -6301,6 +6331,7 @@ pub(crate) enum NativeChatReplayCheckpoint {
     Qwen3(crate::models::architectures::qwen3::chat::ChatReplayCheckpoint),
     Gemma3(crate::models::architectures::gemma3::chat::ChatReplayCheckpoint),
     Inkling2(crate::models::architectures::inkling2::chat::ChatReplayCheckpoint),
+    SovOmni(crate::models::architectures::sov_omni::chat::ChatReplayCheckpoint),
     Lfm2(crate::models::architectures::lfm2::chat::Lfm2ChatReplayCheckpoint),
     Qwen35(crate::models::architectures::qwen35::chat::Qwen35ReplayCheckpoint),
     Qwen38(crate::models::architectures::qwen38::chat::Qwen38ReplayCheckpoint),
@@ -6314,6 +6345,7 @@ impl NativeChatReplayCheckpoint {
             Self::Qwen3(checkpoint) => checkpoint.replay_tokens(),
             Self::Gemma3(checkpoint) => checkpoint.replay_tokens(),
             Self::Inkling2(checkpoint) => checkpoint.replay_tokens(),
+            Self::SovOmni(checkpoint) => checkpoint.replay_tokens(),
             Self::Lfm2(checkpoint) => checkpoint.replay_tokens(),
             Self::Qwen35(checkpoint) => checkpoint.replay_tokens(),
             Self::Qwen38(checkpoint) => checkpoint.replay_tokens(),
@@ -6329,6 +6361,8 @@ pub enum NativeChatPreparedPrompt {
     Qwen38(Qwen38PreparedPrompt),
     /// A prompt with images; a text prompt has no artifact.
     Inkling2(Inkling2PreparedPrompt),
+    /// A prompt with audio; a text prompt has no artifact.
+    SovOmni(SovOmniPreparedPrompt),
 }
 
 /// The end of a prompt's first turn (the system turn, with any tools, when
@@ -6351,6 +6385,7 @@ impl NativeChatPreparedPrompt {
             Self::Qwen36Moe(prepared) => prepared.prompt_ids(),
             Self::Qwen38(prepared) => prepared.prompt_ids(),
             Self::Inkling2(prepared) => prepared.prompt_ids(),
+            Self::SovOmni(prepared) => prepared.prompt_ids(),
         }
     }
 
@@ -6360,7 +6395,15 @@ impl NativeChatPreparedPrompt {
             Self::Qwen36Moe(_) => ModelFamily::Qwen35MoeChat,
             Self::Qwen38(_) => ModelFamily::Qwen38Chat,
             Self::Inkling2(_) => ModelFamily::Inkling2Chat,
+            Self::SovOmni(_) => ModelFamily::SovOmniChat,
         }
+    }
+
+    /// Whether the prompt's tokens name the media behind them, so two
+    /// prompts share a token prefix only where they share the media: a
+    /// SOV-Omni audio slot's id is derived from its clip.
+    pub fn names_its_media(&self) -> bool {
+        matches!(self, Self::SovOmni(_))
     }
 
     /// Phase 5a: token count of the prompt's stable history (what the next
@@ -6372,6 +6415,9 @@ impl NativeChatPreparedPrompt {
             Self::Qwen38(prepared) => prepared.history_boundary(),
             // Prompts with images share no prefix.
             Self::Inkling2(_) => None,
+            // A prompt with audio names its audio in its tokens, so it
+            // shares a prefix like a text prompt.
+            Self::SovOmni(prepared) => prepared.history_boundary(),
         }
     }
 
@@ -6387,28 +6433,35 @@ impl NativeChatPreparedPrompt {
     pub(crate) fn as_qwen35(&self) -> Option<&Qwen35PreparedPrompt> {
         match self {
             Self::Qwen35(prepared) => Some(prepared),
-            Self::Qwen36Moe(_) | Self::Qwen38(_) | Self::Inkling2(_) => None,
+            Self::Qwen36Moe(_) | Self::Qwen38(_) | Self::Inkling2(_) | Self::SovOmni(_) => None,
         }
     }
 
     pub(crate) fn as_inkling2(&self) -> Option<&Inkling2PreparedPrompt> {
         match self {
             Self::Inkling2(prepared) => Some(prepared),
-            Self::Qwen35(_) | Self::Qwen36Moe(_) | Self::Qwen38(_) => None,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_sov_omni(&self) -> Option<&SovOmniPreparedPrompt> {
+        match self {
+            Self::SovOmni(prepared) => Some(prepared),
+            _ => None,
         }
     }
 
     pub(crate) fn as_qwen36_moe(&self) -> Option<&Qwen36PreparedPrompt> {
         match self {
             Self::Qwen36Moe(prepared) => Some(prepared),
-            Self::Qwen35(_) | Self::Qwen38(_) | Self::Inkling2(_) => None,
+            Self::Qwen35(_) | Self::Qwen38(_) | Self::Inkling2(_) | Self::SovOmni(_) => None,
         }
     }
 
     pub(crate) fn as_qwen38(&self) -> Option<&Qwen38PreparedPrompt> {
         match self {
             Self::Qwen38(prepared) => Some(prepared),
-            Self::Qwen35(_) | Self::Qwen36Moe(_) | Self::Inkling2(_) => None,
+            Self::Qwen35(_) | Self::Qwen36Moe(_) | Self::Inkling2(_) | Self::SovOmni(_) => None,
         }
     }
 }
@@ -6424,6 +6477,7 @@ impl NativeChatDecodeState {
             Self::Qwen38(state) => Some(state.prefill_progress()),
             Self::Gemma3(state) => Some(state.prefill_progress()),
             Self::Inkling2(state) => Some(state.prefill_progress()),
+            Self::SovOmni(state) => Some(state.prefill_progress()),
             Self::Lfm2(state) => Some(state.prefill_progress()),
         }
     }
@@ -6438,6 +6492,7 @@ impl NativeChatDecodeState {
             Self::Inkling2(state) => {
                 NativeChatReplayCheckpoint::Inkling2(state.replay_checkpoint()?)
             }
+            Self::SovOmni(state) => NativeChatReplayCheckpoint::SovOmni(state.replay_checkpoint()?),
             Self::Lfm2(state) => NativeChatReplayCheckpoint::Lfm2(state.replay_checkpoint()?),
             Self::Qwen35(state) => NativeChatReplayCheckpoint::Qwen35(state.replay_checkpoint()?),
             Self::Qwen38(state) => NativeChatReplayCheckpoint::Qwen38(state.replay_checkpoint()?),
@@ -6454,6 +6509,7 @@ impl NativeChatDecodeState {
             Self::Qwen3(state) => state.replay_tokens(),
             Self::Gemma3(state) => state.replay_tokens(),
             Self::Inkling2(state) => state.replay_tokens(),
+            Self::SovOmni(state) => state.replay_tokens(),
             Self::Lfm2(state) => state.replay_tokens(),
             Self::Qwen35(state) => state.replay_tokens(),
             Self::Qwen38(state) => state.replay_tokens(),
@@ -6517,6 +6573,10 @@ impl NativeChatDecodeState {
             Self::Inkling2(state) => state
                 .begin_managed_quantum(cache, mtp_cache)
                 .map(NativeChatDecodeCheckpoint::Inkling2),
+            // SOV-Omni's second cache is its sliding-window domain's.
+            Self::SovOmni(state) => state
+                .begin_managed_quantum(cache, mtp_cache)
+                .map(NativeChatDecodeCheckpoint::SovOmni),
         }
     }
 
@@ -6550,6 +6610,10 @@ impl NativeChatDecodeState {
                 Ok(())
             }
             (Self::Inkling2(state), NativeChatDecodeCheckpoint::Inkling2(checkpoint)) => {
+                state.rollback_managed_quantum(checkpoint);
+                Ok(())
+            }
+            (Self::SovOmni(state), NativeChatDecodeCheckpoint::SovOmni(checkpoint)) => {
                 state.rollback_managed_quantum(checkpoint);
                 Ok(())
             }
@@ -6619,6 +6683,7 @@ impl NativeChatDecodeState {
                 state.install_managed_reservation(cache)
             }
             Self::Inkling2(state) => state.install_managed_reservation(cache, mtp_cache),
+            Self::SovOmni(state) => state.install_managed_reservation(cache, mtp_cache),
         }
     }
 
@@ -6631,6 +6696,7 @@ impl NativeChatDecodeState {
             Self::Gemma3(_) => true,
             Self::Lfm2(_) => true,
             Self::Inkling2(_) => true,
+            Self::SovOmni(_) => true,
         }
     }
 
@@ -6645,6 +6711,7 @@ impl NativeChatDecodeState {
             Self::Gemma3(state) => state.take_physical_write_completions(),
             Self::Lfm2(state) => state.take_physical_write_completions(),
             Self::Inkling2(state) => state.take_physical_write_completions(),
+            Self::SovOmni(state) => state.take_physical_write_completions(),
         }
     }
 
@@ -6655,6 +6722,9 @@ impl NativeChatDecodeState {
             Self::Qwen38(state) => state.bind_tensor_sequence(sequence),
             Self::Lfm2(state) => state.bind_tensor_sequence(sequence),
             Self::Inkling2(state) => state.bind_tensor_sequence(sequence),
+            Self::SovOmni(_) => Err(Error::InvalidInput(
+                "tensor-state reservation was routed to a SOV-Omni model".into(),
+            )),
             Self::Qwen3(_) => Err(Error::InvalidInput(
                 "tensor-state reservation was routed to a dense Qwen3 model".into(),
             )),
@@ -6674,6 +6744,9 @@ impl NativeChatDecodeState {
             Self::Qwen38(state) => state.restore_tensor_state(arena),
             Self::Lfm2(state) => state.restore_tensor_state(arena),
             Self::Inkling2(state) => state.restore_tensor_state(arena),
+            Self::SovOmni(_) => Err(Error::InvalidInput(
+                "tensor-state arena was routed to a SOV-Omni model".into(),
+            )),
             Self::Qwen3(_) => Err(Error::InvalidInput(
                 "tensor-state arena was routed to a dense Qwen3 model".into(),
             )),
@@ -6694,6 +6767,9 @@ impl NativeChatDecodeState {
             Self::Qwen38(state) => state.stage_tensor_state(arena, transaction),
             Self::Lfm2(state) => state.stage_tensor_state(arena, transaction),
             Self::Inkling2(state) => state.stage_tensor_state(arena, transaction),
+            Self::SovOmni(_) => Err(Error::InvalidInput(
+                "tensor-state arena was routed to a SOV-Omni model".into(),
+            )),
             Self::Qwen3(_) => Err(Error::InvalidInput(
                 "tensor-state arena was routed to a dense Qwen3 model".into(),
             )),
@@ -6781,6 +6857,13 @@ impl NativeChatModel {
                     Some(NativeChatPreparedPrompt::Inkling2(prepared)),
                 ))
             }
+            Self::SovOmni(model) if !config.request.media_inputs.is_empty() => {
+                let prepared = model.prepare_prompt(messages, config)?;
+                Ok((
+                    prepared.prompt_ids().to_vec(),
+                    Some(NativeChatPreparedPrompt::SovOmni(prepared)),
+                ))
+            }
             _ => Ok((self.prompt_token_ids_with_config(messages, config)?, None)),
         }
     }
@@ -6804,6 +6887,7 @@ impl NativeChatModel {
             Self::Gemma3(model) => model.prompt_token_ids(messages),
             Self::Lfm2(model) => model.prompt_token_ids_for_request(messages, &config.request),
             Self::Inkling2(model) => model.prompt_token_ids(messages, config),
+            Self::SovOmni(model) => model.prompt_token_ids(messages, config),
         }
     }
 
@@ -6845,6 +6929,9 @@ impl NativeChatModel {
             )),
             Self::Inkling2(_) => Err(Error::InvalidInput(
                 "Inkling 2 chat requires scheduler-owned physical state".into(),
+            )),
+            Self::SovOmni(_) => Err(Error::InvalidInput(
+                "SOV-Omni chat requires scheduler-owned physical state".into(),
             )),
         }
     }
@@ -6890,6 +6977,9 @@ impl NativeChatModel {
             Self::Inkling2(_) => Err(Error::InvalidInput(
                 "Inkling 2 chat requires scheduler-owned physical state".into(),
             )),
+            Self::SovOmni(_) => Err(Error::InvalidInput(
+                "SOV-Omni chat requires scheduler-owned physical state".into(),
+            )),
         }
     }
 
@@ -6902,6 +6992,7 @@ impl NativeChatModel {
             Self::Gemma3(model) => model.supports_incremental_decode(),
             Self::Lfm2(model) => model.supports_incremental_decode(),
             Self::Inkling2(model) => model.supports_incremental_decode(),
+            Self::SovOmni(model) => model.supports_incremental_decode(),
         }
     }
 
@@ -7056,6 +7147,7 @@ impl NativeChatModel {
             Self::Qwen38(model) => model.supports_continuous_decode_batch(),
             Self::Lfm2(model) => model.supports_continuous_decode_batch(),
             Self::Inkling2(model) => model.supports_continuous_decode_batch(),
+            Self::SovOmni(model) => model.supports_continuous_decode_batch(),
         }
     }
 
@@ -7066,6 +7158,7 @@ impl NativeChatModel {
         match self {
             Self::Lfm2(model) if model.prefix_caching() => model.history_boundary(prompt_ids),
             Self::Inkling2(model) if model.prefix_caching() => model.history_boundary(prompt_ids),
+            Self::SovOmni(model) if model.prefix_caching() => model.history_boundary(prompt_ids),
             _ => None,
         }
     }
@@ -7080,8 +7173,17 @@ impl NativeChatModel {
             Self::Qwen38(model) => model.shares_prefixes(),
             Self::Lfm2(model) => model.prefix_caching(),
             Self::Inkling2(model) => model.prefix_caching(),
+            Self::SovOmni(model) => model.prefix_caching(),
             _ => false,
         }
+    }
+
+    /// Whether every prompt of this model prefills in resumable spans,
+    /// whatever the engine's chunked-prefill switch says
+    /// (`ModelFamily::requires_prefill_spans`).
+    pub(crate) fn requires_prefill_spans(&self) -> bool {
+        matches!(self, Self::SovOmni(_))
+            && crate::catalog::ModelFamily::SovOmniChat.requires_prefill_spans()
     }
 
     /// Whether scheduler-authored prompt spans can be committed and resumed
@@ -7097,6 +7199,7 @@ impl NativeChatModel {
             | Self::Gemma3(_)
             | Self::Lfm2(_)
             | Self::Inkling2(_)
+            | Self::SovOmni(_)
         )
     }
 
@@ -7110,7 +7213,8 @@ impl NativeChatModel {
             | Self::Gemma3(_)
             | Self::Lfm2(_)
             | Self::Qwen38(_)
-            | Self::Inkling2(_) => ReplayCapability::TokenReplay,
+            | Self::Inkling2(_)
+            | Self::SovOmni(_) => ReplayCapability::TokenReplay,
             Self::Qwen36Moe(_) => ReplayCapability::None,
         }
     }
@@ -7156,6 +7260,12 @@ impl NativeChatModel {
                 Ok(NativeChatDecodeState::Inkling2(model.begin_replay_managed(
                     checkpoint,
                     crate::models::architectures::inkling2::state::Inkling2Caches::new(cache, mtp_cache)?,
+                )?))
+            }
+            (Self::SovOmni(model), NativeChatReplayCheckpoint::SovOmni(checkpoint)) => {
+                Ok(NativeChatDecodeState::SovOmni(model.begin_replay_managed(
+                    checkpoint,
+                    sov_omni_caches(cache, mtp_cache)?,
                 )?))
             }
             (Self::Qwen35(model), NativeChatReplayCheckpoint::Qwen35(checkpoint))
@@ -7213,6 +7323,9 @@ impl NativeChatModel {
             (Self::Inkling2(model), NativeChatDecodeState::Inkling2(state)) => {
                 model.continue_replay(state, prompt_ids, span_start, span_end)
             }
+            (Self::SovOmni(model), NativeChatDecodeState::SovOmni(state)) => {
+                model.continue_replay(state, prompt_ids, span_start, span_end)
+            }
             (Self::Lfm2(model), NativeChatDecodeState::Lfm2(state)) => {
                 model.continue_replay(state, prompt_ids, span_start, span_end)
             }
@@ -7240,6 +7353,7 @@ impl NativeChatModel {
             | Self::Gemma3(_)
             | Self::Qwen38(_)
             | Self::Lfm2(_)
+            | Self::SovOmni(_)
         )
     }
 
@@ -7252,6 +7366,7 @@ impl NativeChatModel {
             Self::Qwen38(model) => model.continuous_decode_batch_workspace_per_row_bytes(),
             Self::Lfm2(model) => model.continuous_decode_batch_workspace_per_row_bytes(),
             Self::Inkling2(model) => model.continuous_decode_batch_workspace_per_row_bytes(),
+            Self::SovOmni(model) => model.continuous_decode_batch_workspace_per_row_bytes(),
         }
     }
 
@@ -7522,6 +7637,32 @@ impl NativeChatModel {
                     )?,
                 ))
             }
+            Self::SovOmni(model) if prepared.is_none() => Ok(NativeChatDecodeState::SovOmni(
+                model.begin_resumable_prefill_managed(
+                    prompt_ids,
+                    max_new_tokens,
+                    config,
+                    sov_omni_caches(target_cache, mtp_cache)?,
+                )?,
+            )),
+            Self::SovOmni(model) => {
+                let prepared = prepared
+                    .and_then(NativeChatPreparedPrompt::as_sov_omni)
+                    .filter(|prepared| prepared.prompt_ids() == prompt_ids)
+                    .ok_or_else(|| {
+                        Error::InvalidInput(
+                            "SOV-Omni prefill was given another prompt's prepared artifact".into(),
+                        )
+                    })?;
+                Ok(NativeChatDecodeState::SovOmni(
+                    model.begin_prepared_prefill_managed(
+                        prepared,
+                        max_new_tokens,
+                        config,
+                        sov_omni_caches(target_cache, mtp_cache)?,
+                    )?,
+                ))
+            }
             Self::Lfm2(model) if prepared.is_none() && mtp_cache.is_none() => Ok(
                 NativeChatDecodeState::Lfm2(model.begin_resumable_prefill_state_managed(
                     prompt_ids,
@@ -7640,6 +7781,19 @@ impl NativeChatModel {
                     model.continue_resumable_prefill(state, prompt_ids, span_start, span_end)?;
                 (complete, state.prefill_progress())
             }
+            // A prompt with audio: the state took the embeddings when it
+            // began, so the artifact only has to be this prompt's.
+            (Self::SovOmni(model), NativeChatDecodeState::SovOmni(state))
+                if prepared.is_none_or(|prepared| {
+                    prepared
+                        .as_sov_omni()
+                        .is_some_and(|prepared| prepared.prompt_ids() == prompt_ids)
+                }) =>
+            {
+                let complete =
+                    model.continue_resumable_prefill(state, prompt_ids, span_start, span_end)?;
+                (complete, state.prefill_progress())
+            }
             (Self::Lfm2(model), NativeChatDecodeState::Lfm2(state)) if prepared.is_none() => {
                 let complete = model
                     .continue_resumable_prefill_managed(state, prompt_ids, span_start, span_end)?;
@@ -7713,6 +7867,34 @@ impl NativeChatModel {
         }
     }
 
+    pub(crate) fn start_sov_omni_decode_state_managed(
+        &self,
+        prompt_ids: &[u32],
+        prepared: Option<&SovOmniPreparedPrompt>,
+        max_new_tokens: usize,
+        config: &ChatGenerationConfig,
+        cache: PhysicalPagedKvCache,
+        windowed: Option<PhysicalPagedKvCache>,
+    ) -> Result<NativeChatDecodeState> {
+        let cache = sov_omni_caches(cache, windowed)?;
+        match (self, prepared) {
+            (Self::SovOmni(model), Some(prepared)) if prepared.prompt_ids() == prompt_ids => {
+                Ok(NativeChatDecodeState::SovOmni(
+                    model.start_prepared_decode_managed(prepared, max_new_tokens, config, cache)?,
+                ))
+            }
+            (Self::SovOmni(_), Some(_)) => Err(Error::InvalidInput(
+                "SOV-Omni was given another prompt's prepared artifact".into(),
+            )),
+            (Self::SovOmni(model), None) => Ok(NativeChatDecodeState::SovOmni(
+                model.start_decode_managed(prompt_ids, max_new_tokens, config, cache)?,
+            )),
+            _ => Err(Error::InvalidInput(
+                "managed SOV-Omni state was routed to another model family".into(),
+            )),
+        }
+    }
+
     pub fn start_decode_state_with_config(
         &self,
         messages: &[ChatMessage],
@@ -7752,7 +7934,7 @@ impl NativeChatModel {
             Self::Gemma3(_) => Err(Error::InvalidInput(
                 "Incremental decode state is not available for this chat model".to_string(),
             )),
-            Self::Lfm2(_) | Self::Inkling2(_) => Err(Error::InvalidInput(
+            Self::Lfm2(_) | Self::Inkling2(_) | Self::SovOmni(_) => Err(Error::InvalidInput(
                 "Incremental decode state is not available for this chat model".to_string(),
             )),
         }
@@ -7760,6 +7942,18 @@ impl NativeChatModel {
 
     pub fn decode_step(&self, state: &mut NativeChatDecodeState) -> Result<NativeChatDecodeStep> {
         match (self, state) {
+            (Self::SovOmni(model), NativeChatDecodeState::SovOmni(state)) => {
+                let step = model.decode_step(state)?;
+                let logprobs = std::mem::take(&mut state.pending_logprobs);
+                Ok(NativeChatDecodeStep {
+                    delta: step.delta,
+                    text: step.text,
+                    tokens_generated: step.tokens_generated,
+                    input_tokens_committed: step.input_tokens_committed,
+                    finished: step.finished,
+                    logprobs,
+                })
+            }
             (Self::Inkling2(model), NativeChatDecodeState::Inkling2(state)) => {
                 let step = model.decode_step(state)?;
                 let logprobs = std::mem::take(&mut state.pending_logprobs);
@@ -8036,6 +8230,34 @@ impl NativeChatModel {
                         text: step.text,
                         tokens_generated: step.tokens_generated,
                         input_tokens_committed: 1,
+                        finished: step.finished,
+                        logprobs,
+                    });
+                }
+                Ok(out)
+            }
+            Self::SovOmni(model) => {
+                let mut typed = Vec::with_capacity(states.len());
+                for state in states.iter_mut() {
+                    match &mut **state {
+                        NativeChatDecodeState::SovOmni(state) => typed.push(state),
+                        _ => {
+                            return Err(Error::InvalidInput(
+                                "SOV-Omni continuous batch received another model's state"
+                                    .into(),
+                            ))
+                        }
+                    }
+                }
+                let typed_steps = model.decode_step_batch(&mut typed)?;
+                let mut out = Vec::with_capacity(typed_steps.len());
+                for (step, state) in typed_steps.into_iter().zip(states.iter_mut()) {
+                    let logprobs = state.drain_pending_logprobs();
+                    out.push(NativeChatDecodeStep {
+                        delta: step.delta,
+                        text: step.text,
+                        tokens_generated: step.tokens_generated,
+                        input_tokens_committed: step.input_tokens_committed,
                         finished: step.finished,
                         logprobs,
                     });
@@ -8465,6 +8687,7 @@ fn model_family_name(family: ModelFamily) -> &'static str {
         ModelFamily::Lfm3Audio => "lfm3_audio",
         ModelFamily::Gemma3Chat => "gemma3_chat",
         ModelFamily::Inkling2Chat => "inkling2_chat",
+        ModelFamily::SovOmniChat => "sov_omni_chat",
         ModelFamily::Qwen3ForcedAligner => "qwen3_forced_aligner",
         ModelFamily::Voxtral => "voxtral",
         ModelFamily::Tokenizer => "tokenizer",
@@ -8554,6 +8777,7 @@ fn native_chat_model_kind(model: &NativeChatModel) -> &'static str {
         NativeChatModel::Qwen38(_) => "qwen38_chat",
         NativeChatModel::Gemma3(_) => "gemma3_chat",
         NativeChatModel::Inkling2(_) => "inkling2_chat",
+        NativeChatModel::SovOmni(_) => "sov_omni_chat",
         NativeChatModel::Lfm2(_) => "lfm2_chat",
     }
 }
@@ -8862,6 +9086,7 @@ impl ModelRegistry {
                         NativeChatModel::Qwen36Moe(model) => Some(model.runtime_diagnostics()),
                         NativeChatModel::Lfm2(model) => Some(model.runtime_diagnostics()),
                         NativeChatModel::Inkling2(model) => Some(model.runtime_diagnostics()),
+                        NativeChatModel::SovOmni(model) => Some(model.runtime_diagnostics()),
                         _ => None,
                     },
                 ));
