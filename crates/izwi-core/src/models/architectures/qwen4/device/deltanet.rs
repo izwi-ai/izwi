@@ -128,8 +128,18 @@ impl DeviceDeltaNet {
         self.fused.is_some()
     }
 
+    /// Device bytes held (the host maths of an unfused layer are not).
     pub fn bytes(&self) -> usize {
-        self.in_proj.bytes() + self.out_proj.bytes()
+        let tensor = |t: &Tensor| t.elem_count() * t.dtype().size_in_bytes();
+        self.in_proj.bytes()
+            + self.out_proj.bytes()
+            + self.fused.as_ref().map_or(0, |f| {
+                tensor(&f.conv)
+                    + tensor(&f.neg_a)
+                    + tensor(&f.dt_bias)
+                    + tensor(&f.norm)
+                    + tensor(&f.ones)
+            })
     }
 
     /// The mixer output `[rows, hidden]` (the trunk's dtype) of `input`

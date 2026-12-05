@@ -10,8 +10,9 @@
 //! succeeds. A batch of decode rows is one trunk pass with row-wise kernels,
 //! so a row's result does not depend on the rows beside it.
 //!
-//! The trunk runs on the host on every backend; the paged keys and values
-//! live on the worker's device.
+//! On Metal and CUDA (SM80+) the device trunk serves, its weights, activations
+//! and state on the GPU; elsewhere the host trunk does (`text`). The paged
+//! keys and values live on the worker's device.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -25,7 +26,8 @@ use super::linear::KernelPhase;
 use super::prompt::{render_segments, Qwen4PromptEncoder, END_OF_TEXT, IM_END, IM_START};
 use super::rope::PositionPlan;
 use super::state::{Qwen4SequenceState, StateHome};
-use super::trunk::{Qwen4CpuPrecision, Qwen4Trunk, Segment};
+use super::text::{Logits, Qwen4Text};
+use super::trunk::{Qwen4CpuPrecision, Segment};
 use crate::backends::kv::KvWriteBatchCompletion;
 use crate::backends::state::{
     PhysicalStateSequenceId, PhysicalStateTransactionId, TensorStateArena,
@@ -383,7 +385,7 @@ pub struct Qwen4ChatModel {
     variant: ModelVariant,
     device: DeviceProfile,
     config: Arc<Qwen4Config>,
-    trunk: Qwen4Trunk,
+    text: Qwen4Text,
     tokenizer: Tokenizer,
     /// The tokenizer as the sampler's grammar takes it, shared by requests.
     grammar_tokenizer: Arc<Tokenizer>,
@@ -444,7 +446,7 @@ impl Qwen4ChatModel {
         let config = Qwen4Config::load(model_dir)?;
         let generation = Qwen4GenerationConfig::load(model_dir)?;
         let checkpoint = Qwen4Checkpoint::open(model_dir, &config)?;
-        let trunk = Qwen4Trunk::load(&checkpoint, &config, precision)?;
+        let text = Qwen4Text::load(&checkpoint, &config, &device.device, precision)?;
         let tokenizer = Tokenizer::from_path_keeping_parsed_markup(&model_dir.join(TOKENIZER_DIR))?;
         let encoder = Qwen4PromptEncoder::new(&tokenizer)?;
         let control = |token: &str| {
@@ -459,7 +461,7 @@ impl Qwen4ChatModel {
                 turn_ends.push(id);
             }
         }
-        let vocab = tokenizer.vocab_size().min(trunk.vocab());
+        let vocab = tokenizer.vocab_size().min(text.vocab());
         if turn_ends.iter().any(|id| *id as usize >= vocab) {
             return Err(Error::ModelLoadError(format!(
                 "{NAME} stop tokens {turn_ends:?} are outside the {vocab}-token vocabulary"
@@ -469,10 +471,14 @@ impl Qwen4ChatModel {
             crate::env::value(MAX_CONTEXT_ENV).as_deref(),
             config.max_position_embeddings,
         );
+        let (host_bytes, device_bytes) = text.weight_bytes();
+        let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
         tracing::info!(
-            "{NAME} loaded ({variant}): {} layers, {:.1} GiB resident on the host, context {max_context_tokens}",
+            "{NAME} loaded ({variant}): {} layers, {:.1} GiB of weights on the host and {:.1} GiB on the device ({}), context {max_context_tokens}",
             config.layer_count(),
-            trunk.resident_bytes() as f64 / (1u64 << 30) as f64
+            gib(host_bytes),
+            gib(device_bytes),
+            text.compute_dtype(),
         );
         Ok(Self {
             variant,
@@ -486,7 +492,7 @@ impl Qwen4ChatModel {
             max_context_tokens,
             prefix_caching: false,
             config: Arc::new(config),
-            trunk,
+            text,
         })
     }
 
@@ -523,7 +529,7 @@ impl Qwen4ChatModel {
 
     /// Where the trunk keeps a sequence's tensor state between quanta.
     pub(crate) fn state_home(&self) -> StateHome {
-        StateHome::Host
+        self.text.state_home()
     }
 
     /// The device the engine's state lives on.
@@ -540,7 +546,7 @@ impl Qwen4ChatModel {
     }
 
     pub fn runtime_compute_dtype(&self) -> Option<String> {
-        Some(format!("{:?}", self.trunk.precision()).to_ascii_lowercase())
+        Some(self.text.compute_dtype())
     }
 
     pub fn runtime_diagnostics(&self) -> serde_json::Value {
@@ -550,7 +556,7 @@ impl Qwen4ChatModel {
             "prefix_sharing": self.prefix_caching,
             "max_context_tokens": self.max_context_tokens,
             "kv_dtype": format!("{:?}", kv_dtype(self.device_kind())).to_ascii_lowercase(),
-            "trunk": self.trunk.diagnostics(),
+            "trunk": self.text.diagnostics(),
         })
     }
 
@@ -590,7 +596,7 @@ impl Qwen4ChatModel {
 
     /// One decode row: a token's activations and its logits row.
     pub fn continuous_decode_batch_workspace_per_row_bytes(&self) -> Result<u64> {
-        Ok(self.prefill_workspace_per_token_bytes() + self.trunk.vocab() as u64 * 4)
+        Ok(self.prefill_workspace_per_token_bytes() + self.text.vocab() as u64 * 4)
     }
 
     fn check_context(&self, prompt_tokens: usize) -> Result<()> {
@@ -634,7 +640,7 @@ impl Qwen4ChatModel {
         config: &ChatGenerationConfig,
         cache: PhysicalPagedKvCache,
     ) -> Result<ChatDecodeState> {
-        self.trunk.validate_cache(&cache)?;
+        self.text.validate_cache(&cache)?;
         let attached = cache.context_len();
         let seq = if attached == 0 {
             Qwen4SequenceState::new(&self.config, PositionPlan::text())
@@ -716,7 +722,7 @@ impl Qwen4ChatModel {
         } else {
             KernelPhase::Span
         };
-        let hidden = self.trunk.forward(
+        let logits = self.text.forward(
             &mut [Segment {
                 tokens,
                 embeds: None,
@@ -724,16 +730,9 @@ impl Qwen4ChatModel {
                 cache: &mut state.kv,
             }],
             phase,
-            None,
+            if logits { Logits::Last } else { Logits::None },
         )?;
-        if !logits {
-            return Ok(None);
-        }
-        let h = self.config.hidden;
-        let last = &hidden[hidden.len() - h..];
-        let row = self.trunk.logits(last, 1, phase)?;
-        let vocab = row.len();
-        Ok(Some(Tensor::from_vec(row, vocab, &Device::Cpu)?))
+        logits.map(|rows| Ok(rows.get(0)?)).transpose()
     }
 
     pub(crate) fn continue_resumable_prefill(
@@ -787,7 +786,7 @@ impl Qwen4ChatModel {
         saved: &ChatReplayCheckpoint,
         cache: PhysicalPagedKvCache,
     ) -> Result<ChatDecodeState> {
-        self.trunk.validate_cache(&cache)?;
+        self.text.validate_cache(&cache)?;
         if cache.context_len() != 0 || saved.replay_tokens == 0 {
             return Err(Error::InvalidInput(format!(
                 "{NAME} replay requires an empty reservation and a non-empty journal"
@@ -992,7 +991,7 @@ impl Qwen4ChatModel {
             .iter()
             .map(|state| [state.pending_token.unwrap_or_default()])
             .collect::<Vec<_>>();
-        let hidden = {
+        let logits = {
             let mut segments = states
                 .iter_mut()
                 .zip(&tokens)
@@ -1006,12 +1005,10 @@ impl Qwen4ChatModel {
                     }
                 })
                 .collect::<Vec<_>>();
-            self.trunk.forward(&mut segments, KernelPhase::Step, None)?
+            self.text
+                .forward(&mut segments, KernelPhase::Step, Logits::Last)?
+                .ok_or_else(|| chat_error("the batch step returned no logits"))?
         };
-        let rows = states.len();
-        let logits = self.trunk.logits(&hidden, rows, KernelPhase::Step)?;
-        let width = logits.len() / rows;
-        let logits = Tensor::from_vec(logits, (rows, width), &Device::Cpu)?;
         for state in states.iter_mut() {
             state.pending_token = None;
             state.pending_logprobs.clear();

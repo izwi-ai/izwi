@@ -144,7 +144,15 @@ impl DeviceQsa {
     }
 
     pub fn bytes(&self) -> usize {
-        self.proj.bytes() + self.o_proj.bytes()
+        let norms = [
+            &self.q_norm,
+            &self.k_norm,
+            &self.index_q_norm,
+            &self.index_k_norm,
+        ];
+        self.proj.bytes()
+            + self.o_proj.bytes()
+            + norms.iter().map(|t| t.elem_count() * 4).sum::<usize>()
     }
 
     /// The norm + RoPE launch over `heads` query heads at `offsets` (query

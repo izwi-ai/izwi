@@ -47,6 +47,16 @@ fn greedy() -> ChatGenerationConfig {
 
 /// A tensor-state arena for `sequences` sequences of the model.
 fn tensor_arena(model: &Qwen4ChatModel, sequences: u32) -> TensorStateArena {
+    tensor_arena_on(model, sequences, BackendKind::Cpu, &Device::Cpu)
+}
+
+/// The same arena on `device`, as the engine builds it on its worker.
+fn tensor_arena_on(
+    model: &Qwen4ChatModel,
+    sequences: u32,
+    backend: BackendKind,
+    device: &Device,
+) -> TensorStateArena {
     let [recurrent, convolution] =
         tensor_state_domains(model.config(), PrefixPolicy::Disabled).unwrap();
     let contract = InferenceStateContract {
@@ -61,15 +71,16 @@ fn tensor_arena(model: &Qwen4ChatModel, sequences: u32) -> TensorStateArena {
     let plan = negotiate_state_plan(
         &contract,
         &StateBackendPlanRequest {
-            backend: BackendKind::Cpu,
-            device_ordinal: None,
+            backend,
+            device_ordinal: (backend != BackendKind::Cpu).then_some(0),
             page_tokens_hint: None,
             storage_dtype_hint: None,
         },
     )
     .unwrap();
     let capacity = TensorStateCapacity::for_plan(&plan, sequences, sequences).unwrap();
-    TensorStateArena::new_with_contract(Arc::new(plan), &contract, capacity, Device::Cpu).unwrap()
+    TensorStateArena::new_with_contract(Arc::new(plan), &contract, capacity, device.clone())
+        .unwrap()
 }
 
 /// The same view of a session's cache the engine hands back each quantum.
@@ -128,7 +139,16 @@ fn prompts_open_the_reply_as_the_protocol_does() {
 #[test]
 fn batched_rows_match_each_row_alone() {
     let (model, _dir) = model();
-    let model = endless(model);
+    batched_rows_match_alone(endless(model), |model, rows| {
+        test_caches(model.config(), 256, rows)
+    });
+}
+
+/// Rows decoded in one batch generate what each generates alone.
+fn batched_rows_match_alone(
+    model: Qwen4ChatModel,
+    caches: impl Fn(&Qwen4ChatModel, usize) -> Vec<PhysicalPagedKvCache>,
+) {
     let prompts = [
         "Hello there",
         "2+2?",
@@ -138,7 +158,7 @@ fn batched_rows_match_each_row_alone() {
     let alone = prompts
         .iter()
         .map(|prompt| {
-            let cache = test_caches(model.config(), 256, 1).remove(0);
+            let cache = caches(&model, 1).remove(0);
             let mut state = model
                 .start_decode_managed(prompt, 6, &greedy(), cache)
                 .unwrap();
@@ -147,10 +167,9 @@ fn batched_rows_match_each_row_alone() {
         })
         .collect::<Vec<_>>();
 
-    let caches = test_caches(model.config(), 256, prompts.len());
     let mut states = prompts
         .iter()
-        .zip(caches)
+        .zip(caches(&model, prompts.len()))
         .map(|(prompt, cache)| {
             let mut state = model
                 .start_decode_managed(prompt, 6, &greedy(), cache)
@@ -174,29 +193,31 @@ fn batched_rows_match_each_row_alone() {
 fn quanta_staged_into_the_arena_continue_exactly() {
     let (model, _dir) = model();
     let model = endless(model);
+    let arena = tensor_arena(&model, 1);
+    staged_quanta_continue_exactly(&model, &arena, || {
+        test_caches(model.config(), 256, 1).remove(0)
+    });
+}
+
+/// A session staged into `arena` after every quantum, and restored from it
+/// before the next, generates what a session never staged does.
+fn staged_quanta_continue_exactly(
+    model: &Qwen4ChatModel,
+    arena: &TensorStateArena,
+    cache: impl Fn() -> PhysicalPagedKvCache,
+) {
     let prompt = model.prompt_token_ids(&user("Tell me"), &greedy()).unwrap();
     let mut plain = model
-        .start_decode_managed(
-            &prompt,
-            8,
-            &greedy(),
-            test_caches(model.config(), 256, 1).remove(0),
-        )
+        .start_decode_managed(&prompt, 8, &greedy(), cache())
         .unwrap();
-    generate(&model, &mut plain, 8);
+    generate(model, &mut plain, 8);
 
-    let arena = tensor_arena(&model, 1);
     let sequence = 9u64;
     arena
         .register(PhysicalStateSequenceId::new(sequence).unwrap())
         .unwrap();
     let mut state = model
-        .start_decode_managed(
-            &prompt,
-            8,
-            &greedy(),
-            test_caches(model.config(), 256, 1).remove(0),
-        )
+        .start_decode_managed(&prompt, 8, &greedy(), cache())
         .unwrap();
     state.bind_tensor_sequence(sequence).unwrap();
     let mut transaction = 0u64;
@@ -205,7 +226,7 @@ fn quanta_staged_into_the_arena_continue_exactly() {
         arena
             .begin(id, PhysicalStateSequenceId::new(sequence).unwrap())
             .unwrap();
-        state.stage_tensor_state(&arena, transaction).unwrap();
+        state.stage_tensor_state(arena, transaction).unwrap();
         id
     };
     // The prefill's quantum.
@@ -213,7 +234,7 @@ fn quanta_staged_into_the_arena_continue_exactly() {
     let id = stage(&mut state, transaction);
     arena.commit(id, state.kv.context_len() as u64).unwrap();
     for step in 0..8 {
-        state.restore_tensor_state(&arena).unwrap();
+        state.restore_tensor_state(arena).unwrap();
         let checkpoint = state.begin_managed_quantum(view(&state), None).unwrap();
         model.decode_step(&mut state).unwrap();
         transaction += 1;
@@ -227,7 +248,7 @@ fn quanta_staged_into_the_arena_continue_exactly() {
                 model.decode_step(&mut state).is_err(),
                 "runs on stale state"
             );
-            state.restore_tensor_state(&arena).unwrap();
+            state.restore_tensor_state(arena).unwrap();
             let _ = state.begin_managed_quantum(view(&state), None).unwrap();
             model.decode_step(&mut state).unwrap();
             transaction += 1;
@@ -322,4 +343,81 @@ fn replies_keep_the_markup_the_server_parses() {
         .unwrap()
         .is_empty());
     assert!(reply.ended);
+}
+
+#[cfg(feature = "metal")]
+mod metal {
+    use super::super::super::tests::test_caches_on;
+    use super::*;
+    use crate::backends::{DeviceCapabilities, DeviceKind};
+
+    fn metal_model(device: &Device) -> (Qwen4ChatModel, TempDir) {
+        let dir = checkpoint_dir();
+        let profile = DeviceProfile {
+            device: device.clone(),
+            kind: DeviceKind::Metal,
+            capabilities: DeviceCapabilities::default(),
+            memory_pool: None,
+        };
+        let model = Qwen4ChatModel::load(&dir.0, VARIANT, profile).unwrap();
+        (model, dir)
+    }
+
+    fn caches(model: &Qwen4ChatModel, rows: usize) -> Vec<PhysicalPagedKvCache> {
+        let device = model.state_device();
+        test_caches_on(
+            model.config(),
+            256,
+            rows,
+            device,
+            kv_dtype(BackendKind::Metal),
+        )
+    }
+
+    /// The chat surface on the device trunk: its sequence state lives on the
+    /// device, batched rows decode as each does alone, quanta staged into a
+    /// Metal arena continue exactly, and the logits track the CPU's.
+    #[test]
+    fn metal_chat_serves_from_the_device_trunk() {
+        let Some((device, _lease)) =
+            crate::backends::metal_test_device_or_skip("metal_chat_serves_from_the_device_trunk")
+        else {
+            return;
+        };
+        let (model, _dir) = metal_model(&device);
+        let model = endless(model);
+        assert_eq!(model.runtime_diagnostics()["trunk"]["kind"], "device");
+        assert!(matches!(model.state_home(), StateHome::Device(_)));
+
+        let prompt = model.prompt_token_ids(&user("Hello"), &greedy()).unwrap();
+        let (cpu, _cpu_dir) = super::model();
+        let reference = {
+            let cache = test_caches(cpu.config(), 256, 1).remove(0);
+            let mut state = cpu
+                .start_decode_managed(&prompt, 1, &greedy(), cache)
+                .unwrap();
+            cpu.next_logits_for_test(&mut state).unwrap()
+        };
+        let ours = {
+            let cache = caches(&model, 1).remove(0);
+            let mut state = model
+                .start_decode_managed(&prompt, 1, &greedy(), cache)
+                .unwrap();
+            model.next_logits_for_test(&mut state).unwrap()
+        };
+        let scale = reference.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let error = ours
+            .iter()
+            .zip(&reference)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max)
+            / scale;
+        // F16 on the golden checkpoint's random weights; the trunk's own
+        // tests hold Metal to the host trunk exactly in F32.
+        assert!(error < 0.1, "relative logit error {error}");
+
+        let arena = tensor_arena_on(&model, 1, BackendKind::Metal, &device);
+        staged_quanta_continue_exactly(&model, &arena, || caches(&model, 1).remove(0));
+        batched_rows_match_alone(model, caches);
+    }
 }

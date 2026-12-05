@@ -415,3 +415,15 @@ mod metal {
         batched_steps_are_row_invariant(&dir.0, &device, forms);
     }
 }
+
+/// The census prices exactly what the device trunk holds when every layer
+/// runs on the fused kernels, as the published geometry does.
+#[test]
+fn the_census_prices_what_the_device_trunk_holds() {
+    let dir = kernel_checkpoint();
+    let (config, trunk) = load_device(&dir.0, &Device::Cpu, DeviceForms { dtype: DType::F16 });
+    assert_eq!(trunk.fused_deltanet_layers(), config.deltanet_layer_count());
+    assert_eq!(trunk.fused_moe_layers(), config.layer_count());
+    let footprint = super::super::memory::Qwen4Footprint::on_device(&config).unwrap();
+    assert_eq!(footprint.resident_bytes, trunk.bytes() as u64);
+}

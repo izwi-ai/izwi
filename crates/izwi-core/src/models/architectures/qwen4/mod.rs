@@ -50,6 +50,7 @@ pub mod state;
 pub(crate) mod synthetic;
 #[cfg(test)]
 pub(crate) mod tests;
+pub mod text;
 pub mod trunk;
 
 pub use chat::{ChatDecodeState as Qwen4ChatDecodeState, Qwen4ChatModel};

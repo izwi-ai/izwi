@@ -109,7 +109,7 @@ pub(super) fn checkpoint_resource_plan(
     }
     if variant.family() == crate::catalog::ModelFamily::Qwen4Chat {
         // Priced from the tensor census, before a weight is read.
-        return qwen4_memory::resource_plan(model_path, BackendKind::from(device.kind)).map(Some);
+        return qwen4_memory::resource_plan(model_path, device).map(Some);
     }
     if variant.family() == crate::catalog::ModelFamily::SovOmniChat {
         // Priced from the config's census, before a weight is read.

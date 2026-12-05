@@ -12,6 +12,13 @@
 //! requantized (the experts are requantized row by row from the mapped
 //! bytes). A class whose Q8_0 self-check fails stays F32 and grows the load
 //! past this plan; the trunk's diagnostics count such classes.
+//!
+//! The device trunk ([`Qwen4Footprint::on_device`]) holds its weights on the
+//! GPU: routed experts as their FP8 bytes and F32 block scales, the other
+//! projections (and the PLE projections, DeltaNet `a`/`b`) in the 16-bit
+//! activation dtype, the residual mixers, routers, gates and norms F32. Its
+//! host transient is the larger of one layer's stacked experts and one
+//! dense tensor read as F32.
 
 use std::path::Path;
 
@@ -154,6 +161,55 @@ impl Qwen4Footprint {
         Self::of(&Qwen4Config::load(model_dir)?, Qwen4CpuPrecision::default())
     }
 
+    /// The footprint of the device trunk for `config`'s geometry: weights on
+    /// the device in `resident_bytes`, 16-bit activations.
+    pub fn on_device(config: &Qwen4Config) -> Result<Self> {
+        // The fused DeltaNet's 16-bit row of ones (its kernels' gate input).
+        let ones = config.deltanet_layer_count() * config.deltanet.value_width() * 2;
+        let mut footprint = Self {
+            resident_bytes: ones as u64,
+            mapped_bytes: 0,
+            transient_bytes: 0,
+        };
+        // One layer's stacked expert codes (the scales are 1/16384 of them).
+        footprint.transient_bytes =
+            (config.experts * 3 * config.hidden * config.expert_width) as u64;
+        for entry in expected_census(config)? {
+            let name = entry.name.as_str();
+            let held_16 = |entry: &CensusEntry| values(entry) * 2;
+            match placement(&entry) {
+                Placement::Projection(ProjectionClass::RoutedExperts) => {
+                    footprint.resident_bytes += values(&entry);
+                }
+                Placement::Projection(_) => {
+                    footprint.resident_bytes += held_16(&entry);
+                    footprint.transient_bytes = footprint.transient_bytes.max(values(&entry) * 4);
+                }
+                Placement::Dense => {
+                    let sixteen = name.ends_with(".in_proj_a.weight")
+                        || name.ends_with(".in_proj_b.weight")
+                        || name.ends_with(".ple.key_proj.weight")
+                        || name.ends_with(".ple.value_proj.weight");
+                    footprint.resident_bytes += if sixteen {
+                        held_16(&entry)
+                    } else {
+                        values(&entry) * 4
+                    };
+                }
+                Placement::Mapped => footprint.mapped_bytes += stored_bytes(&entry),
+                Placement::NotHeld => {
+                    if name.contains(".mlp.experts.")
+                        && name.ends_with(FP8_SCALE_SUFFIX)
+                        && !name.starts_with(super::checkpoint::MTP_PREFIX)
+                    {
+                        footprint.resident_bytes += values(&entry) * 4;
+                    }
+                }
+            }
+        }
+        Ok(footprint)
+    }
+
     /// The load's peak: the resident weights and one tensor in flight.
     pub fn load_peak_bytes(&self) -> u64 {
         self.resident_bytes + self.transient_bytes
@@ -200,5 +256,24 @@ mod tests {
         assert!((19.5..20.5).contains(&mapped), "{mapped:.2} GiB");
         // The LM head read whole as F32.
         assert_eq!(footprint.transient_bytes, 248_320 * 2048 * 4);
+    }
+
+    /// The published geometry on the device trunk: FP8 experts and 16-bit
+    /// projections on the GPU, the same tables mapped.
+    #[test]
+    fn the_published_model_fits_the_device_trunk() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4");
+        let config = Qwen4Config::load(&dir).unwrap();
+        let footprint = Qwen4Footprint::on_device(&config).unwrap();
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let resident = gib(footprint.resident_bytes);
+        eprintln!(
+            "device trunk: {resident:.2} GiB resident, {:.2} GiB mapped, {:.2} GiB transient",
+            gib(footprint.mapped_bytes),
+            gib(footprint.transient_bytes)
+        );
+        assert!((30.0..40.0).contains(&resident), "{resident:.2} GiB");
+        let host = Qwen4Footprint::of(&config, Qwen4CpuPrecision::Q8_0).unwrap();
+        assert_eq!(footprint.mapped_bytes, host.mapped_bytes);
     }
 }
