@@ -3451,6 +3451,17 @@ impl ModelExecutor for NativeExecutor {
                 _ => "f32",
             }
             .into();
+        } else if variant.family() == crate::catalog::ModelFamily::Qwen4Chat {
+            // Qwen4's host trunk computes in F32; its paged KV is stored as
+            // `qwen4::chat::kv_dtype` picks (F16 on Metal, BF16 elsewhere).
+            profile.compute_dtype = "f32".into();
+            profile.kv_dtype =
+                match crate::models::architectures::qwen4::chat::kv_dtype(self.config.backend) {
+                    candle_core::DType::F16 => "f16",
+                    candle_core::DType::BF16 => "bf16",
+                    _ => "f32",
+                }
+                .into();
         } else if variant.family() == crate::catalog::ModelFamily::SovOmniChat {
             // SOV-Omni computes and stores its paged KV in one dtype per
             // backend (`sov_omni::decoder::state::kv_state_dtype`).
@@ -6226,6 +6237,7 @@ mod tests {
             ModelFamily::Lfm3Chat,
             ModelFamily::Inkling2Chat,
             ModelFamily::SovOmniChat,
+            ModelFamily::Qwen4Chat,
             ModelFamily::Qwen3Asr,
             ModelFamily::VibeVoiceAsr,
             ModelFamily::ParakeetAsr,

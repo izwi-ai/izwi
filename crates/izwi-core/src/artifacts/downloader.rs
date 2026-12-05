@@ -591,6 +591,101 @@ fn sov_omni_bundle_is_complete(model_dir: &Path) -> bool {
         })
 }
 
+/// Qwen4 35B-A3B at its pinned revision: the configs, the index, the
+/// tokenizer the Rust tokenizer reads (`tokenizer-compat/`) and the 33
+/// shards at their exact sizes (HF tree API). The reference code, the
+/// tiktoken model and the compat tokenizer's chat template and BPE text
+/// files are not downloaded.
+const QWEN4_METADATA_FILES: [&str; 9] = [
+    "config.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "video_preprocessor_config.json",
+    "tokenizer_config.json",
+    "model.safetensors.index.json",
+    "tokenizer-compat/tokenizer.json",
+    "tokenizer-compat/tokenizer_config.json",
+];
+const QWEN4_WEIGHT_FILES: [(&str, u64); 33] = [
+    ("model-00001-of-00033.safetensors", 1_920_045_114),
+    ("model-00002-of-00033.safetensors", 1_920_044_992),
+    ("model-00003-of-00033.safetensors", 1_920_044_992),
+    ("model-00004-of-00033.safetensors", 1_920_044_992),
+    ("model-00005-of-00033.safetensors", 1_920_044_992),
+    ("model-00006-of-00033.safetensors", 1_920_044_992),
+    ("model-00007-of-00033.safetensors", 1_920_044_992),
+    ("model-00008-of-00033.safetensors", 1_920_044_992),
+    ("model-00009-of-00033.safetensors", 1_920_045_000),
+    ("model-00010-of-00033.safetensors", 1_920_045_000),
+    ("model-00011-of-00033.safetensors", 1_841_239_424),
+    ("model-00012-of-00033.safetensors", 1_880_020_064),
+    ("model-00013-of-00033.safetensors", 1_611_445_048),
+    ("model-00014-of-00033.safetensors", 1_611_445_048),
+    ("model-00015-of-00033.safetensors", 1_611_445_048),
+    ("model-00016-of-00033.safetensors", 1_611_446_584),
+    ("model-00017-of-00033.safetensors", 1_611_513_792),
+    ("model-00018-of-00033.safetensors", 1_611_448_120),
+    ("model-00019-of-00033.safetensors", 1_628_225_560),
+    ("model-00020-of-00033.safetensors", 1_613_611_120),
+    ("model-00021-of-00033.safetensors", 1_615_642_608),
+    ("model-00022-of-00033.safetensors", 1_611_448_120),
+    ("model-00023-of-00033.safetensors", 1_611_464_648),
+    ("model-00024-of-00033.safetensors", 1_611_448_120),
+    ("model-00025-of-00033.safetensors", 1_612_496_832),
+    ("model-00026-of-00033.safetensors", 1_611_448_120),
+    ("model-00027-of-00033.safetensors", 1_682_752_024),
+    ("model-00028-of-00033.safetensors", 1_613_545_432),
+    ("model-00029-of-00033.safetensors", 1_611_513_808),
+    ("model-00030-of-00033.safetensors", 1_611_464_648),
+    ("model-00031-of-00033.safetensors", 2_380_878_184),
+    ("model-00032-of-00033.safetensors", 3_983_573_400),
+    ("model-00033-of-00033.safetensors", 1_775_814_456),
+];
+
+fn qwen4_files() -> Vec<String> {
+    QWEN4_METADATA_FILES
+        .iter()
+        .copied()
+        .chain(QWEN4_WEIGHT_FILES.iter().map(|(file, _)| *file))
+        .map(str::to_string)
+        .collect()
+}
+
+fn qwen4_file_bytes(file: &str) -> Option<u64> {
+    QWEN4_WEIGHT_FILES
+        .iter()
+        .find(|(name, _)| *name == file)
+        .map(|(_, bytes)| *bytes)
+}
+
+/// Every file present and every shard at its exact pinned size, so an
+/// interrupted 60 GB download never reads as complete.
+fn qwen4_bundle_is_complete(model_dir: &Path) -> bool {
+    // Tests load a tiny two-shard checkpoint in the published layout
+    // through the real runtime, at its own sizes.
+    #[cfg(test)]
+    if model_dir
+        .join(crate::models::architectures::qwen4::synthetic::SYNTHETIC_MARKER)
+        .is_file()
+    {
+        return [
+            "config.json",
+            "tokenizer-compat/tokenizer.json",
+            "model.safetensors.index.json",
+        ]
+        .iter()
+        .all(|file| model_dir.join(file).is_file());
+    }
+    QWEN4_METADATA_FILES
+        .iter()
+        .all(|file| model_dir.join(file).is_file())
+        && QWEN4_WEIGHT_FILES.iter().all(|(file, bytes)| {
+            std::fs::metadata(model_dir.join(file))
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == *bytes)
+        })
+}
+
 /// Inkling 2 Mini at its pinned revision. `mtp.safetensors` (the block
 /// drafter, 636 MB) is not fetched: serving it is a request
 /// (`IZWI_INKLING2_DRAFTER`), and the model loads without it.
@@ -2182,6 +2277,7 @@ impl ModelDownloader {
             ModelFamily::SovTranscribeAsr => sov_transcribe_bundle_is_complete(&path),
             ModelFamily::Inkling2Chat => inkling2_bundle_is_complete(&path),
             ModelFamily::SovOmniChat => sov_omni_bundle_is_complete(&path),
+            ModelFamily::Qwen4Chat => qwen4_bundle_is_complete(&path),
             ModelFamily::SortformerDiarization => {
                 let nemo_file = match variant {
                     ModelVariant::DiarStreamingSortformer4SpkV21 => {
@@ -2936,6 +3032,7 @@ impl ModelDownloader {
             ModelFamily::SovTranscribeAsr => sov_transcribe_files(),
             ModelFamily::Inkling2Chat => inkling2_files(),
             ModelFamily::SovOmniChat => sov_omni_files(),
+            ModelFamily::Qwen4Chat => qwen4_files(),
             ModelFamily::SortformerDiarization => match variant {
                 ModelVariant::Nemotron3Diarization => {
                     vec!["Nemotron-3-Diarization.nemo".to_string()]
@@ -3459,6 +3556,7 @@ impl ModelDownloader {
             || variant.family() == ModelFamily::SovTranscribeAsr
             || variant.family() == ModelFamily::Inkling2Chat
             || variant.family() == ModelFamily::SovOmniChat
+            || variant.family() == ModelFamily::Qwen4Chat
             || variant.family() == ModelFamily::FishDrama3Tts;
 
         let mut repo_tree_indexes: HashMap<(String, String), HashMap<String, u64>> = HashMap::new();
@@ -3751,6 +3849,11 @@ impl ModelDownloader {
             size
         } else if let Some(size) = (variant.family() == ModelFamily::SovOmniChat)
             .then(|| sov_omni_file_bytes(file))
+            .flatten()
+        {
+            size
+        } else if let Some(size) = (variant.family() == ModelFamily::Qwen4Chat)
+            .then(|| qwen4_file_bytes(file))
             .flatten()
         {
             size
@@ -5093,6 +5196,46 @@ mod tests {
         // Present but short shards are not a download.
         let dir = downloader.model_path(variant);
         std::fs::create_dir_all(&dir).unwrap();
+        for file in &files {
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        assert!(!downloader.is_downloaded(variant));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn qwen4_downloads_every_shard_at_its_pinned_size() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("izwi-qwen4-download-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let downloader = ModelDownloader::new(temp_dir.clone()).unwrap();
+        let variant = ModelVariant::Qwen4Moe35BA3BFp8;
+        let files = downloader.get_model_files(variant);
+        assert_eq!(files.len(), 42);
+        for file in [
+            "config.json",
+            "tokenizer-compat/tokenizer.json",
+            "model.safetensors.index.json",
+            "model-00001-of-00033.safetensors",
+            "model-00033-of-00033.safetensors",
+        ] {
+            assert!(files.iter().any(|f| f == file), "{file}");
+        }
+        // Neither the reference code nor the tiktoken model.
+        assert!(files
+            .iter()
+            .all(|file| !file.ends_with(".py") && file != "tiktoken.model"));
+        let weights = QWEN4_WEIGHT_FILES
+            .iter()
+            .map(|(_, bytes)| bytes)
+            .sum::<u64>();
+        assert_eq!(weights, 60_165_780_266);
+        // The catalog's size is the shards plus the small files.
+        assert!(variant.estimated_size() > weights);
+        assert!(variant.estimated_size() - weights < 40_000_000);
+        // Present but short shards are not a download.
+        let dir = downloader.model_path(variant);
+        std::fs::create_dir_all(dir.join("tokenizer-compat")).unwrap();
         for file in &files {
             std::fs::write(dir.join(file), b"x").unwrap();
         }

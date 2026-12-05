@@ -94,7 +94,8 @@ pub(in crate::runtime::lifecycle) async fn load_into_registry(
         | ModelFamily::Lfm3Chat
         | ModelFamily::Gemma3Chat
         | ModelFamily::Inkling2Chat
-        | ModelFamily::SovOmniChat => {
+        | ModelFamily::SovOmniChat
+        | ModelFamily::Qwen4Chat => {
             registry.load_chat(variant, model_path).await?;
             InstantiatedPayload::None
         }

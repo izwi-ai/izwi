@@ -225,6 +225,9 @@ fn certified_topology(
         // SOV-Omni retains two paged domains (its full-attention layers and
         // its sliding-window layers) in one transaction.
         (SovOmniChat, Chat) => RetainedPaged,
+        // Qwen4 retains one paged domain (QSA keys, values and index keys)
+        // beside its recurrent and convolution tensor state.
+        (Qwen4Chat, Chat) => RetainedPagedTensorTensor,
 
         // Qwen TTS retains talker pages plus tensor continuation state and
         // leases a separate predictor page domain per invocation.

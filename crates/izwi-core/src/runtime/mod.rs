@@ -29,6 +29,8 @@ mod lifecycle;
 #[cfg(test)]
 mod nemotron_transcribe_tests;
 mod pipeline;
+#[cfg(test)]
+mod qwen4_tests;
 mod request;
 pub(crate) mod rollout;
 mod routing;

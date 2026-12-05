@@ -126,6 +126,10 @@ pub struct ChatDecodeState {
     /// engine's arena between a stage and the next restore.
     seq: Qwen4SequenceState,
     tensor_sequence: Option<PhysicalStateSequenceId>,
+    /// The geometry the arena's components are read back with, and the
+    /// device they are staged on.
+    config: Arc<Qwen4Config>,
+    state_device: Device,
     /// Logits of the last prefilled token, `[vocab]`, not sampled yet.
     unconsumed_logits: Option<Tensor>,
     pending_token: Option<u32>,
@@ -310,15 +314,13 @@ impl ChatDecodeState {
         Ok(())
     }
 
-    pub(crate) fn restore_tensor_state(
-        &mut self,
-        config: &Qwen4Config,
-        arena: &TensorStateArena,
-    ) -> Result<()> {
+    pub(crate) fn restore_tensor_state(&mut self, arena: &TensorStateArena) -> Result<()> {
         let sequence = self
             .tensor_sequence
             .ok_or_else(|| chat_error("the state has no tensor sequence"))?;
-        let cursor = self.seq.restore_tensor_domains(config, arena, sequence)?;
+        let cursor = self
+            .seq
+            .restore_tensor_domains(&self.config, arena, sequence)?;
         if cursor as usize != self.seq.position {
             return Err(chat_error(format!(
                 "the arena's state is at {cursor}, the session at {}",
@@ -332,13 +334,12 @@ impl ChatDecodeState {
         &mut self,
         arena: &TensorStateArena,
         transaction: u64,
-        device: &Device,
     ) -> Result<()> {
         self.seq.stage_tensor_domains(
             arena,
             PhysicalStateTransactionId::new(transaction)?,
             self.kv.context_len() as u64,
-            device,
+            &self.state_device,
         )
     }
 
@@ -355,7 +356,7 @@ impl ChatDecodeState {
 pub struct Qwen4ChatModel {
     variant: ModelVariant,
     device: DeviceProfile,
-    config: Qwen4Config,
+    config: Arc<Qwen4Config>,
     trunk: Qwen4Trunk,
     tokenizer: Tokenizer,
     /// The tokenizer as the sampler's grammar takes it, shared by requests.
@@ -439,7 +440,7 @@ impl Qwen4ChatModel {
             )));
         }
         let max_context_tokens = max_context_from(
-            std::env::var(MAX_CONTEXT_ENV).ok().as_deref(),
+            crate::env::value(MAX_CONTEXT_ENV).as_deref(),
             config.max_position_embeddings,
         );
         tracing::info!(
@@ -458,7 +459,7 @@ impl Qwen4ChatModel {
             vocab,
             max_context_tokens,
             prefix_caching: false,
-            config,
+            config: Arc::new(config),
             trunk,
         })
     }
@@ -617,6 +618,8 @@ impl Qwen4ChatModel {
             kv: cache,
             seq,
             tensor_sequence: None,
+            config: self.config.clone(),
+            state_device: self.device.device.clone(),
             unconsumed_logits: None,
             pending_token: None,
             generated_ids: Vec::new(),
@@ -762,6 +765,8 @@ impl Qwen4ChatModel {
             kv: cache,
             seq: Qwen4SequenceState::new(&self.config, PositionPlan::text()),
             tensor_sequence: None,
+            config: self.config.clone(),
+            state_device: self.device.device.clone(),
             unconsumed_logits: None,
             pending_token: Some(saved.pending_token),
             generated_ids: saved.generated_ids.clone(),

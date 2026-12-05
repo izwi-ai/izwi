@@ -491,7 +491,7 @@ mod tests {
     /// The published tokenizer (`tokenizer-compat/tokenizer.json` beside a
     /// `tokenizer_config.json`), when `IZWI_QWEN4_TOKENIZER_DIR` names it.
     fn published_tokenizer() -> Option<Tokenizer> {
-        let dir = std::env::var_os("IZWI_QWEN4_TOKENIZER_DIR")?;
+        let dir = crate::env::value("IZWI_QWEN4_TOKENIZER_DIR")?;
         Some(Tokenizer::from_path(&PathBuf::from(dir)).expect("published Qwen4 tokenizer"))
     }
 

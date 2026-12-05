@@ -85,6 +85,7 @@ pub fn chat_supports_json_object(variant: ModelVariant) -> bool {
             | ModelFamily::Qwen35MoeChat
             | ModelFamily::Inkling2Chat
             | ModelFamily::SovOmniChat
+            | ModelFamily::Qwen4Chat
     )
 }
 
@@ -212,15 +213,15 @@ fn qwen_sampling_profile(
         presence_penalty,
     };
     match variant {
-        // The Qwen3.6-35B-A3B-FP8 `generation_config.json` is exactly the
-        // thinking branch.
-        ModelVariant::Qwen3827BFp8 | ModelVariant::Qwen36Moe35BA3BFp8 => {
-            Some(if enable_thinking.unwrap_or(true) {
-                profile(1.0, 0.95, 0.0)
-            } else {
-                profile(0.7, 0.80, 1.5)
-            })
-        }
+        // The Qwen3.6-35B-A3B-FP8 and Qwen4-35B-A3B-FP8
+        // `generation_config.json` files are exactly the thinking branch.
+        ModelVariant::Qwen3827BFp8
+        | ModelVariant::Qwen36Moe35BA3BFp8
+        | ModelVariant::Qwen4Moe35BA3BFp8 => Some(if enable_thinking.unwrap_or(true) {
+            profile(1.0, 0.95, 0.0)
+        } else {
+            profile(0.7, 0.80, 1.5)
+        }),
         // Qwen3.5-4B and -9B think by default. Their cards give the general
         // thinking and instruct profiles below.
         ModelVariant::Qwen354BGguf | ModelVariant::Qwen359BGguf => {
@@ -315,8 +316,23 @@ mod tests {
         assert!(chat_supports_json_object(variant));
     }
 
-    const QWEN_THINKING_VARIANTS: [ModelVariant; 2] =
-        [ModelVariant::Qwen3827BFp8, ModelVariant::Qwen36Moe35BA3BFp8];
+    #[test]
+    fn qwen4_holds_tool_calls_and_json() {
+        let variant = ModelVariant::Qwen4Moe35BA3BFp8;
+        assert!(chat_supports_tools(variant));
+        assert!(chat_supports_tool_constraint(variant));
+        assert!(chat_supports_json_object(variant));
+        assert_eq!(
+            super::super::tools::ToolDialect::of(variant),
+            Some(super::super::tools::ToolDialect::QwenXml)
+        );
+    }
+
+    const QWEN_THINKING_VARIANTS: [ModelVariant; 3] = [
+        ModelVariant::Qwen3827BFp8,
+        ModelVariant::Qwen36Moe35BA3BFp8,
+        ModelVariant::Qwen4Moe35BA3BFp8,
+    ];
 
     const QWEN35_VARIANTS: [ModelVariant; 4] = [
         ModelVariant::Qwen3508BGguf,

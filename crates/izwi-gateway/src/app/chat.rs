@@ -1623,7 +1623,15 @@ mod tests {
     #[test]
     fn every_chat_model_resolves_its_pinned_default_sampling() {
         type Sampling = (f32, f32, usize, f32, f32);
-        let profiled: [(ModelVariant, [Sampling; 3]); 12] = [
+        let profiled: [(ModelVariant, [Sampling; 3]); 13] = [
+            (
+                ModelVariant::Qwen4Moe35BA3BFp8,
+                [
+                    (1.0, 0.95, 20, 1.0, 0.0),
+                    (1.0, 0.95, 20, 1.0, 0.0),
+                    (0.7, 0.80, 20, 1.0, 1.5),
+                ],
+            ),
             (
                 ModelVariant::Qwen3827BFp8,
                 [

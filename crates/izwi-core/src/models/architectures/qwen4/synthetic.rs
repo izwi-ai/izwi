@@ -10,6 +10,10 @@ use serde_json::{json, Map, Value};
 use super::prompt::{CONTROL_TOKENS, END_OF_TEXT, IM_END};
 use super::tests::golden_dir;
 
+/// Marks a synthetic checkpoint, which the downloader reads as complete at
+/// its own sizes.
+pub(crate) const SYNTHETIC_MARKER: &str = ".izwi-synthetic-checkpoint";
+
 /// The checkpoint files copied from the golden fixture.
 const WEIGHT_FILES: [&str; 4] = [
     "config.json",
@@ -88,6 +92,7 @@ pub(crate) fn write_checkpoint(dir: &Path) {
         tokenizer_json().to_string(),
     )
     .unwrap();
+    std::fs::write(dir.join(SYNTHETIC_MARKER), b"").unwrap();
     std::fs::write(
         dir.join("generation_config.json"),
         json!({"eos_token_id": [control_id(IM_END), control_id(END_OF_TEXT)]}).to_string(),

@@ -12,8 +12,8 @@ use crate::kv::v2::{
 };
 use crate::models::shared::chat::{ChatReasoningEffort, ChatRole};
 
-/// Stands in for the catalog entry until the family is registered.
-const VARIANT: ModelVariant = ModelVariant::Qwen36Moe35BA3BFp8;
+/// The catalog entry the tests load as.
+const VARIANT: ModelVariant = ModelVariant::Qwen4Moe35BA3BFp8;
 
 fn model() -> (Qwen4ChatModel, TempDir) {
     let dir = checkpoint_dir();
@@ -205,9 +205,7 @@ fn quanta_staged_into_the_arena_continue_exactly() {
         arena
             .begin(id, PhysicalStateSequenceId::new(sequence).unwrap())
             .unwrap();
-        state
-            .stage_tensor_state(&arena, transaction, model.state_device())
-            .unwrap();
+        state.stage_tensor_state(&arena, transaction).unwrap();
         id
     };
     // The prefill's quantum.
@@ -215,7 +213,7 @@ fn quanta_staged_into_the_arena_continue_exactly() {
     let id = stage(&mut state, transaction);
     arena.commit(id, state.kv.context_len() as u64).unwrap();
     for step in 0..8 {
-        state.restore_tensor_state(model.config(), &arena).unwrap();
+        state.restore_tensor_state(&arena).unwrap();
         let checkpoint = state.begin_managed_quantum(view(&state), None).unwrap();
         model.decode_step(&mut state).unwrap();
         transaction += 1;
@@ -229,7 +227,7 @@ fn quanta_staged_into_the_arena_continue_exactly() {
                 model.decode_step(&mut state).is_err(),
                 "runs on stale state"
             );
-            state.restore_tensor_state(model.config(), &arena).unwrap();
+            state.restore_tensor_state(&arena).unwrap();
             let _ = state.begin_managed_quantum(view(&state), None).unwrap();
             model.decode_step(&mut state).unwrap();
             transaction += 1;

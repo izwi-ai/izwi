@@ -2939,6 +2939,20 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, Qwen3-TTS runs each code-predictor frame (the two-token prefill and the 15 acoustic codebooks, with each row's KV dense inside the frame) as a CUDA graph at 32 rows, spare rows zero, one graph per input dtype and sampling setting (greedy, or one sub-talker top-k and temperature at top-p 1, with each row's Gumbel noise drawn before the frame); a frame whose rows sample in up to four such ways replays one graph per way, and a frame with a row that samples on the host runs the same 32-row frame eagerly. A load-time self-check captures greedy and default-sampling graphs over xorshift inputs, compares replays with the eager frame bit for bit, and checks a frame of rows that sample apart against the eager frame; a mismatch or CUDA error keeps every frame eager. Loads price 128 MiB for the graphs. Any false value turns them off; `predictor_graphs` in the model diagnostics reports why they are off, captures, replays, and graphed, mixed and eager frames.",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_MAX_CONTEXT_TOKENS",
+        Int,
+        "262144",
+        Load,
+        "Sets the context Qwen4 serves, in tokens, up to the checkpoint's 1,048,576 positions (0 or invalid ignored). Longer contexts hold more paged keys, values and index keys per conversation.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_QWEN4_TOKENIZER_DIR",
+        Path,
+        "unset (tests skipped)",
+        TestHarness,
+        "The published Qwen4 tokenizer folder (tokenizer-compat with tokenizer.json, beside tokenizer_config.json) for the tests that check prompts encode as the published tokenizer does.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN_ASR_AUDIO_DTYPE",
         Choice,
         "GGUF: the text dtype (BF16 on CUDA), behind a load-time probe on Metal and CUDA; safetensors: F32",

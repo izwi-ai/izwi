@@ -33,6 +33,7 @@ pub mod config;
 pub mod deltanet;
 pub mod linear;
 pub(crate) mod math;
+pub mod memory;
 pub mod moe;
 pub mod ngram;
 pub mod ple;

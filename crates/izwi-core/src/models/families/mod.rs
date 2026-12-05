@@ -116,6 +116,7 @@ const LFM3_AUDIO_VARIANTS: &[ModelVariant] =
 const GEMMA3_CHAT_VARIANTS: &[ModelVariant] = &[ModelVariant::Gemma34BIt];
 const INKLING2_CHAT_VARIANTS: &[ModelVariant] = &[ModelVariant::Inkling2Mini];
 const SOV_OMNI_CHAT_VARIANTS: &[ModelVariant] = &[ModelVariant::SovOmni1Mini];
+const QWEN4_CHAT_VARIANTS: &[ModelVariant] = &[ModelVariant::Qwen4Moe35BA3BFp8];
 const QWEN3_FORCED_ALIGNER_VARIANTS: &[ModelVariant] = &[ModelVariant::Qwen3ForcedAligner06B];
 const VOXTRAL_VARIANTS: &[ModelVariant] = &[ModelVariant::VoxtralMini4BRealtime2602];
 const TOKENIZER_VARIANTS: &[ModelVariant] = &[ModelVariant::Qwen3TtsTokenizer12Hz];
@@ -286,6 +287,11 @@ pub const MODEL_FAMILY_REGISTRATIONS: &[FamilyRegistration] = &[
         family: ModelFamily::SovOmniChat,
         module_path: "crate::models::architectures::sov_omni::chat",
         variants: SOV_OMNI_CHAT_VARIANTS,
+    },
+    FamilyRegistration {
+        family: ModelFamily::Qwen4Chat,
+        module_path: "crate::models::architectures::qwen4::chat",
+        variants: QWEN4_CHAT_VARIANTS,
     },
     FamilyRegistration {
         family: ModelFamily::Gemma3Chat,

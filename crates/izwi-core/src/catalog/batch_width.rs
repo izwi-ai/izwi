@@ -92,6 +92,7 @@ pub(crate) const fn certified_decode_width(family: ModelFamily, backend: Backend
             | ModelFamily::Lfm3Chat
             | ModelFamily::Inkling2Chat
             | ModelFamily::SovOmniChat
+            | ModelFamily::Qwen4Chat
             | ModelFamily::Qwen3Asr
             | ModelFamily::VibeVoiceAsr
             | ModelFamily::ParakeetAsr
@@ -103,7 +104,10 @@ pub(crate) const fn certified_decode_width(family: ModelFamily, backend: Backend
             | ModelFamily::SovTranscribeAsr,
         ) => CUDA_MAX_WIDTH,
         (BackendKind::Cuda, _) => CUDA_DEFAULT_WIDTH,
-        (BackendKind::Cpu | BackendKind::Metal, ModelFamily::Lfm2Chat | ModelFamily::Lfm3Chat)
+        (
+            BackendKind::Cpu | BackendKind::Metal,
+            ModelFamily::Lfm2Chat | ModelFamily::Lfm3Chat | ModelFamily::Qwen4Chat,
+        )
         | (BackendKind::Metal, ModelFamily::Qwen35Chat) => 8,
         (BackendKind::Cpu | BackendKind::Metal, ModelFamily::FishDrama3Tts) => 1,
         _ => PORTABLE_BASELINE_WIDTH,
