@@ -454,6 +454,97 @@ mod metal {
     }
 }
 
+/// The same checks on a CUDA GPU (SM80+ for the BF16 forms): compiled here,
+/// run on the H100 (docs/dev/qwen4.md, "Bringing it up on an H100").
+#[cfg(feature = "cuda")]
+mod cuda {
+    use super::*;
+
+    fn bf16_forms(device: &Device) -> Option<DeviceForms> {
+        let forms = DeviceForms::for_device(device);
+        if forms.is_none() {
+            eprintln!("skipping: the CUDA device is older than SM80");
+        }
+        forms
+    }
+
+    #[test]
+    fn cuda_bf16_tracks_the_host_trunk() {
+        let Some(device) = crate::kernels::cuda::cuda_test_device() else {
+            return;
+        };
+        let Some(forms) = bf16_forms(&device) else {
+            return;
+        };
+        let dir = kernel_checkpoint();
+        let config = Qwen4Config::load(&dir.0).unwrap();
+        let tokens = tokens(23, config.vocab);
+        let host = host_run(&dir.0, &tokens, 17);
+        let ours = device_run(&dir.0, &device, forms, &tokens, 17);
+        let error = worst(&ours, &host);
+        eprintln!("CUDA BF16 relative logit error {error}");
+        assert!(error < 6e-2, "relative logit error {error}");
+    }
+
+    /// The fallbacks on CUDA in F32, where the check is exact.
+    #[test]
+    fn cuda_fallbacks_match_the_host_trunk() {
+        let Some(device) = crate::kernels::cuda::cuda_test_device() else {
+            return;
+        };
+        let golden = golden_dir();
+        let config = Qwen4Config::load(&golden).unwrap();
+        let tokens = tokens(23, config.vocab);
+        let host = host_run(&golden, &tokens, 17);
+        let ours = device_run(&golden, &device, DeviceForms::exact(), &tokens, 17);
+        let error = worst(&ours, &host);
+        assert!(error < 1e-4, "relative logit error {error}");
+    }
+
+    #[test]
+    fn cuda_mtp_head_tracks_the_host_head() {
+        let Some(device) = crate::kernels::cuda::cuda_test_device() else {
+            return;
+        };
+        let golden = golden_dir();
+        let config = Qwen4Config::load(&golden).unwrap();
+        let (tokens, following) = mtp_inputs(config.vocab);
+        let host = host_mtp_run(&golden, &tokens, &following, 9);
+        let ours = device_mtp_run(
+            &golden,
+            &device,
+            DeviceForms::exact(),
+            &tokens,
+            &following,
+            9,
+        );
+        let error = worst(&ours, &host);
+        assert!(error < 1e-4, "CUDA F32 relative MTP logit error {error}");
+
+        let Some(forms) = bf16_forms(&device) else {
+            return;
+        };
+        let dir = kernel_checkpoint();
+        let host = host_mtp_run(&dir.0, &tokens, &following, 9);
+        let ours = device_mtp_run(&dir.0, &device, forms, &tokens, &following, 9);
+        let error = worst(&ours, &host);
+        eprintln!("CUDA BF16 relative MTP logit error {error}");
+        assert!(error < 6e-2, "CUDA BF16 relative MTP logit error {error}");
+    }
+
+    #[test]
+    fn batched_cuda_steps_are_row_invariant() {
+        let Some(device) = crate::kernels::cuda::cuda_test_device() else {
+            return;
+        };
+        let Some(forms) = bf16_forms(&device) else {
+            return;
+        };
+        let dir = kernel_checkpoint();
+        batched_steps_are_row_invariant(&dir.0, &device, forms);
+    }
+}
+
 /// The MTP head's draft logits for a 23-token prompt (every row, written in
 /// the trunk's append; the sparse path past 11 tokens), then for one
 /// chained draft from its own streams: `[n + 1][vocab]`.

@@ -866,3 +866,68 @@ mod metal {
         assert!(error < 0.1, "relative logit error {error}");
     }
 }
+
+/// The chat surface on a CUDA GPU (SM80+): compiled here, run on the H100
+/// (docs/dev/qwen4.md, "Bringing it up on an H100").
+#[cfg(feature = "cuda")]
+mod cuda {
+    use super::*;
+    use crate::backends::{BackendPreference, DeviceSelector};
+
+    /// The CUDA profile when the GPU serves the device trunk.
+    fn profile() -> Option<DeviceProfile> {
+        crate::kernels::cuda::cuda_test_device()?;
+        let profile = DeviceSelector::detect_for_preference(BackendPreference::Cuda).unwrap();
+        if super::super::super::device::DeviceForms::for_device(&profile.device).is_none() {
+            eprintln!("skipping: the CUDA device is older than SM80");
+            return None;
+        }
+        Some(profile)
+    }
+
+    fn cuda_model(profile: &DeviceProfile, drafts: usize) -> (Qwen4ChatModel, TempDir) {
+        let dir = checkpoint_dir();
+        let model = Qwen4ChatModel::load_drafting(
+            &dir.0,
+            VARIANT,
+            profile.clone(),
+            Qwen4CpuPrecision::default(),
+            drafts,
+        )
+        .unwrap();
+        (endless(model), dir)
+    }
+
+    fn caches(model: &Qwen4ChatModel, rows: usize) -> Vec<PhysicalPagedKvCache> {
+        super::super::super::tests::test_caches_on(
+            model.config(),
+            256,
+            rows,
+            model.state_device(),
+            kv_dtype(BackendKind::Cuda),
+        )
+    }
+
+    /// The device trunk on CUDA: its sequence state lives on the GPU,
+    /// quanta staged into a CUDA arena continue exactly, and batched rows
+    /// decode as each does alone; with the MTP head served, speculative
+    /// quanta reply as single steps do and batched rows still decode as
+    /// alone.
+    #[test]
+    fn cuda_chat_serves_from_the_device_trunk() {
+        let Some(profile) = profile() else {
+            return;
+        };
+        let (model, _dir) = cuda_model(&profile, 0);
+        assert_eq!(model.runtime_diagnostics()["trunk"]["kind"], "device");
+        assert!(matches!(model.state_home(), StateHome::Device(_)));
+        let arena = tensor_arena_on(&model, 1, BackendKind::Cuda, &profile.device);
+        staged_quanta_continue_exactly(&model, &arena, || caches(&model, 1).remove(0));
+
+        let (mtp, _mtp_dir) = cuda_model(&profile, 2);
+        assert_eq!(mtp.preferred_decode_tokens(), 3);
+        mtp_rounds_match_plain(&model, &mtp, &caches);
+        batched_rows_match_alone(model, caches);
+        batched_rows_match_alone(mtp, caches);
+    }
+}
