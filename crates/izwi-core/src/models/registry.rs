@@ -8263,6 +8263,22 @@ impl NativeChatModel {
                 logprobs,
             });
         }
+        if let (Self::Qwen4(model), NativeChatDecodeState::Qwen4(state)) = (self, &mut *state) {
+            // Speculative rounds through the budget where the MTP head is
+            // served; the scalar loop below else.
+            if model.serves_mtp() {
+                let step = model.decode_quantum(state, input_budget.max(1))?;
+                let logprobs = std::mem::take(&mut state.pending_logprobs);
+                return Ok(NativeChatDecodeStep {
+                    delta: step.delta,
+                    text: step.text,
+                    tokens_generated: step.tokens_generated,
+                    input_tokens_committed: step.input_tokens_committed,
+                    finished: step.finished,
+                    logprobs,
+                });
+            }
+        }
         if let (Self::Inkling2(model), NativeChatDecodeState::Inkling2(state)) = (self, &mut *state) {
             // A speculative round where the drafter is served; one step else.
             let mut delta = String::new();

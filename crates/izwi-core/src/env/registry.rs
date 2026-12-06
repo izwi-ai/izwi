@@ -2960,6 +2960,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "The Qwen/Qwen4-35B-A3B-FP8 checkpoint at 4d35041f for the ignored Qwen4 reference parity test (64 GB of memory).",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_MTP",
+        Choice,
+        "off",
+        Load,
+        "on (or 1) serves Qwen4's MTP head and drafts one token a round; 2 drafts two (the second chained from the head's own streams). The head writes its row for every token the trunk runs, in the trunk's own paged append (two more paged layers per token), and a sequence decoding alone then verifies the drafts in one pass, keeping each while the sampler's own pick matches it, so replies are what single steps give. Batched rows decode one token each. A checkpoint without exactly one MTP layer serves without it; a load that serves it shares no prefixes. `mtp` in the model diagnostics reports rounds, drafted and kept tokens.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN4_REFERENCE",
         Path,
         "tests/fixtures/qwen4/reference.json",

@@ -32,6 +32,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod deltanet;
 pub mod device;
+pub mod draft;
 pub mod linear;
 pub(crate) mod math;
 pub mod memory;

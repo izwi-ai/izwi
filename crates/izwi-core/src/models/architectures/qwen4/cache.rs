@@ -473,6 +473,44 @@ mod tests {
         assert_ne!(contract.fingerprint().unwrap(), off.fingerprint().unwrap());
     }
 
+    /// A load that serves the MTP head adds its QSA layer and lane after
+    /// the trunk's (model layers 50 and 51) and shares no prefix.
+    #[test]
+    fn the_served_head_adds_its_layers_and_shares_nothing() {
+        let config = published().serving_mtp().unwrap();
+        let contract = state_contract(&config, DType::BF16, 16, true).unwrap();
+        let StateDomainSpec::PagedAttention(paged) = &contract.domains[0] else {
+            panic!("the first domain is the paged attention");
+        };
+        assert_eq!(paged.layers.len(), 22);
+        assert_eq!(
+            (paged.layers[20].model_layer, paged.layers[21].model_layer),
+            (50, 51)
+        );
+        assert_eq!(
+            (paged.layers[20].kv_heads, paged.layers[21].key_head_dim),
+            (2, 64)
+        );
+        assert_eq!(
+            paged_bytes_per_token(&config, DType::BF16),
+            11 * (1024 + 128) * 2
+        );
+        assert!(contract
+            .domains
+            .iter()
+            .all(|domain| matches!(domain.header().prefix, PrefixPolicy::Disabled)));
+        negotiate_state_plan(
+            &state_contract(&config, DType::F32, 16, true).unwrap(),
+            &StateBackendPlanRequest {
+                backend: BackendKind::Cpu,
+                device_ordinal: None,
+                page_tokens_hint: Some(16),
+                storage_dtype_hint: Some(StateDType::F32),
+            },
+        )
+        .unwrap();
+    }
+
     #[test]
     fn the_whole_contract_negotiates_on_the_cpu() {
         for config in [

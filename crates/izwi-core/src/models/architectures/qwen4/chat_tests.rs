@@ -163,7 +163,7 @@ fn batched_rows_match_alone(
                 .start_decode_managed(prompt, 6, &greedy(), cache)
                 .unwrap();
             generate(&model, &mut state, 6);
-            state.generated_ids.clone()
+            (state.generated_ids.clone(), state.draft_for_test())
         })
         .collect::<Vec<_>>();
 
@@ -184,8 +184,10 @@ fn batched_rows_match_alone(
         let steps = model.decode_step_batch(&mut rows).unwrap();
         assert_eq!(steps.len(), prompts.len());
     }
-    for (state, alone) in states.iter().zip(&alone) {
-        assert_eq!(state.generated_ids_for_test(), alone.as_slice());
+    for (state, (ids, draft)) in states.iter().zip(&alone) {
+        assert_eq!(state.generated_ids_for_test(), ids.as_slice());
+        // With the MTP head served, each row's next draft as well.
+        assert_eq!(state.draft_for_test(), *draft);
     }
 }
 
@@ -322,6 +324,232 @@ fn resumable_prefill_in_spans_matches_one_span() {
     }
     generate(&model, &mut spans, 4);
     assert_eq!(spans.generated_ids_for_test(), one.generated_ids_for_test());
+}
+
+/// A model serving the MTP head, drafting `drafts` tokens a round.
+fn mtp_model(drafts: usize) -> (Qwen4ChatModel, TempDir) {
+    let dir = checkpoint_dir();
+    let model = Qwen4ChatModel::load_drafting(
+        &dir.0,
+        VARIANT,
+        DeviceProfile::cpu(),
+        Qwen4CpuPrecision::F32,
+        drafts,
+    )
+    .unwrap();
+    (model, dir)
+}
+
+fn sampled(seed: u64) -> ChatGenerationConfig {
+    ChatGenerationConfig {
+        temperature: 1.0,
+        seed,
+        ..ChatGenerationConfig::default()
+    }
+}
+
+/// Runs `state`'s quanta of the model's preferred size until it finishes,
+/// after the first, which emits the token the prefill sampled.
+fn decode_in_quanta(model: &Qwen4ChatModel, state: &mut ChatDecodeState) {
+    let first = model.decode_quantum(state, 1).unwrap();
+    assert_eq!(first.input_tokens_committed, 0);
+    assert_eq!(first.tokens_generated, 1);
+    while !state.finished {
+        model
+            .decode_quantum(state, model.preferred_decode_tokens())
+            .unwrap();
+    }
+}
+
+/// `mtp` replies through speculative quanta exactly as `plain` replies
+/// decoding one token at a time, greedy and with seeded sampling.
+fn mtp_rounds_match_plain(
+    plain: &Qwen4ChatModel,
+    mtp: &Qwen4ChatModel,
+    caches: &impl Fn(&Qwen4ChatModel, usize) -> Vec<PhysicalPagedKvCache>,
+) {
+    let prompt = plain
+        .prompt_token_ids(&user("Count to ten"), &greedy())
+        .unwrap();
+    let steps = 16;
+    for config in [greedy(), sampled(7)] {
+        let mut one = plain
+            .start_decode_managed(&prompt, steps, &config, caches(plain, 1).remove(0))
+            .unwrap();
+        generate(plain, &mut one, steps);
+        let want = one.generated_ids_for_test().to_vec();
+        assert_eq!(want.len(), steps);
+
+        let mut state = mtp
+            .start_decode_managed(&prompt, steps, &config, caches(mtp, 1).remove(0))
+            .unwrap();
+        decode_in_quanta(mtp, &mut state);
+        assert_eq!(state.generated_ids_for_test(), want, "{config:?}");
+    }
+}
+
+/// With the MTP head served (one or two drafts a round), replies are what
+/// single steps give; the head's weights and rounds show in the
+/// diagnostics, and the load shares no prefix.
+#[test]
+fn mtp_rounds_reply_as_single_steps_do() {
+    let (plain, _plain_dir) = model();
+    let plain = endless(plain);
+    assert_eq!(plain.preferred_decode_tokens(), 1);
+    assert!(plain.runtime_diagnostics()["mtp"].is_null());
+    for drafts in [1, 2] {
+        let (mtp, _dir) = mtp_model(drafts);
+        let mut mtp = endless(mtp);
+        assert_eq!(mtp.preferred_decode_tokens(), drafts + 1);
+        mtp.set_prefix_caching(true);
+        assert!(!mtp.prefix_caching());
+        mtp_rounds_match_plain(&plain, &mtp, &|model, rows| {
+            test_caches(model.config(), 256, rows)
+        });
+        let mtp_diagnostics = &mtp.runtime_diagnostics()["mtp"];
+        assert_eq!(mtp_diagnostics["drafts_per_round"], drafts);
+        assert!(mtp_diagnostics["rounds"].as_u64().unwrap() > 0);
+        assert!(mtp_diagnostics["weight_bytes"].as_u64().unwrap() > 0);
+    }
+}
+
+/// Drafts are kept up to the first one the sampler disagrees with; the
+/// state then continues as if it had decoded those tokens one at a time,
+/// and the head's next draft is the one single steps leave.
+#[test]
+fn mtp_drafts_are_kept_up_to_the_first_disagreement() {
+    let (mtp, _dir) = mtp_model(2);
+    let mtp = endless(mtp);
+    let prompt = mtp
+        .prompt_token_ids(&user("Count to ten"), &greedy())
+        .unwrap();
+    let steps = 20;
+    let fresh = || {
+        mtp.start_decode_managed(
+            &prompt,
+            steps,
+            &greedy(),
+            test_caches(mtp.config(), 256, 1).remove(0),
+        )
+        .unwrap()
+    };
+    // Single steps, each writing its head row; the draft after each.
+    let mut one = fresh();
+    let mut draft_at = vec![None];
+    while !one.finished {
+        mtp.decode_step(&mut one).unwrap();
+        draft_at.push(one.draft_for_test());
+    }
+    let want = one.generated_ids_for_test().to_vec();
+    assert_eq!(want.len(), steps);
+
+    let wrong = (want[4] + 1) % mtp.vocab as u32;
+    let mut state = fresh();
+    mtp.decode_step(&mut state).unwrap();
+    // Three drafts agree and the fourth does not.
+    let step = mtp
+        .verify_drafts_for_test(&mut state, vec![want[1], want[2], want[3], wrong, want[5]])
+        .unwrap();
+    assert_eq!(step.input_tokens_committed, 4);
+    assert_eq!(state.generated_ids_for_test(), &want[..5]);
+    assert_eq!(state.kv.context_len(), prompt.len() + 4);
+    assert_eq!(state.draft_for_test(), draft_at[5]);
+    // All four agree: the pick after the last is pending.
+    let step = mtp
+        .verify_drafts_for_test(&mut state, want[5..9].to_vec())
+        .unwrap();
+    assert_eq!(step.input_tokens_committed, 5);
+    assert_eq!(state.generated_ids_for_test(), &want[..10]);
+    assert_eq!(state.draft_for_test(), draft_at[10]);
+    // Rounds from here give the rest.
+    while !state.finished {
+        mtp.decode_quantum(&mut state, 3).unwrap();
+    }
+    assert_eq!(state.generated_ids_for_test(), want);
+    // More drafts than the token cap leaves room for are refused.
+    let mut capped = fresh();
+    mtp.decode_step(&mut capped).unwrap();
+    assert!(mtp
+        .verify_drafts_for_test(&mut capped, want[1..20].to_vec())
+        .is_err());
+}
+
+/// Batched rows write each row's head row too: they decode, and leave the
+/// drafts, as each row alone.
+#[test]
+fn batched_rows_with_the_head_decode_as_alone() {
+    let (mtp, _dir) = mtp_model(2);
+    batched_rows_match_alone(endless(mtp), |model, rows| {
+        test_caches(model.config(), 256, rows)
+    });
+}
+
+/// A session serving the head, released after a few rounds and replayed,
+/// has the draft it was released with and continues as one never released.
+#[test]
+fn a_replayed_session_with_the_head_continues_exactly() {
+    let (mtp, _dir) = mtp_model(2);
+    let mtp = endless(mtp);
+    let prompt = mtp.prompt_token_ids(&user("Count"), &greedy()).unwrap();
+    let fresh = || test_caches(mtp.config(), 256, 1).remove(0);
+    let mut whole = mtp
+        .start_decode_managed(&prompt, 12, &greedy(), fresh())
+        .unwrap();
+    decode_in_quanta(&mtp, &mut whole);
+
+    let mut released = mtp
+        .start_decode_managed(&prompt, 12, &greedy(), fresh())
+        .unwrap();
+    // A bootstrap token not emitted yet cannot be suspended.
+    assert!(released.replay_checkpoint().is_err());
+    mtp.decode_quantum(&mut released, 1).unwrap();
+    mtp.decode_quantum(&mut released, 3).unwrap();
+    mtp.decode_quantum(&mut released, 3).unwrap();
+    let saved = released.replay_checkpoint().unwrap();
+    let draft = released.draft_for_test();
+    assert!(draft.is_some());
+    drop(released);
+    let mut replay = mtp.begin_replay_managed(&saved, fresh()).unwrap();
+    let end = saved.replay_tokens();
+    let mut start = 0;
+    while start < end {
+        let stop = (start + 7).min(end);
+        mtp.continue_replay(&mut replay, &prompt, start, stop)
+            .unwrap();
+        start = stop;
+    }
+    assert_eq!(replay.draft_for_test(), draft);
+    while !replay.finished {
+        mtp.decode_quantum(&mut replay, 3).unwrap();
+    }
+    assert_eq!(
+        replay.generated_ids_for_test(),
+        whole.generated_ids_for_test()
+    );
+}
+
+/// A checkpoint without exactly one MTP layer serves without the head.
+#[test]
+fn a_checkpoint_without_the_head_serves_without_it() {
+    let dir = checkpoint_dir();
+    let path = dir.0.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let text = config
+        .get_mut("text_config")
+        .unwrap_or_else(|| panic!("a text config"));
+    text["mtp_num_hidden_layers"] = 0.into();
+    if let Some(mtp) = text.get_mut("mtp") {
+        mtp["num_hidden_layers"] = 0.into();
+    }
+    std::fs::write(&path, config.to_string()).unwrap();
+    let served = draft::config_drafting(&dir.0, 2).unwrap();
+    assert!(!served.serves_mtp);
+    assert!(
+        draft::config_drafting(&checkpoint_dir().0, 2)
+            .unwrap()
+            .serves_mtp
+    );
 }
 
 #[test]
@@ -500,15 +728,18 @@ mod metal {
     use super::*;
     use crate::backends::{DeviceCapabilities, DeviceKind};
 
-    fn metal_model(device: &Device) -> (Qwen4ChatModel, TempDir) {
-        let dir = checkpoint_dir();
-        let profile = DeviceProfile {
+    fn profile(device: &Device) -> DeviceProfile {
+        DeviceProfile {
             device: device.clone(),
             kind: DeviceKind::Metal,
             capabilities: DeviceCapabilities::default(),
             memory_pool: None,
-        };
-        let model = Qwen4ChatModel::load(&dir.0, VARIANT, profile).unwrap();
+        }
+    }
+
+    fn metal_model(device: &Device) -> (Qwen4ChatModel, TempDir) {
+        let dir = checkpoint_dir();
+        let model = Qwen4ChatModel::load(&dir.0, VARIANT, profile(device)).unwrap();
         (model, dir)
     }
 
@@ -568,6 +799,33 @@ mod metal {
         let arena = tensor_arena_on(&model, 1, BackendKind::Metal, &device);
         staged_quanta_continue_exactly(&model, &arena, || caches(&model, 1).remove(0));
         batched_rows_match_alone(model, caches);
+    }
+
+    /// The MTP head on the device trunk: speculative quanta reply as single
+    /// steps do, and batched rows (writing their head rows) decode as alone.
+    #[test]
+    fn metal_mtp_rounds_reply_as_single_steps_do() {
+        let Some((device, _lease)) =
+            crate::backends::metal_test_device_or_skip("metal_mtp_rounds_reply_as_single_steps_do")
+        else {
+            return;
+        };
+        let (plain, _plain_dir) = metal_model(&device);
+        let plain = endless(plain);
+        let dir = checkpoint_dir();
+        let mtp = Qwen4ChatModel::load_drafting(
+            &dir.0,
+            VARIANT,
+            profile(&device),
+            Qwen4CpuPrecision::default(),
+            2,
+        )
+        .unwrap();
+        let mtp = endless(mtp);
+        assert_eq!(mtp.runtime_diagnostics()["trunk"]["kind"], "device");
+        assert_eq!(mtp.preferred_decode_tokens(), 3);
+        mtp_rounds_match_plain(&plain, &mtp, &caches);
+        batched_rows_match_alone(mtp, caches);
     }
 
     /// A prompt with an image on the device trunk: the tower runs on Metal

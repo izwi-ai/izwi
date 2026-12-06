@@ -22,6 +22,16 @@
 //! that holds pads runs on embeddings with the pads' rows replaced by the
 //! image features. Such a prompt shares no prefix: a pad's id says nothing
 //! of the image behind it.
+//!
+//! A load that serves the MTP head (`draft::MTP_ENV`, off by default) writes
+//! the head's row for every token in the trunk's own append, which needs the
+//! token after it before the span commits: a prefill span reads the next
+//! prompt token, the prompt's last span samples the first reply token then
+//! (the first decode quantum emits it), a decode step samples before it
+//! commits and a replay reads the next journal token. A sequence decoding
+//! alone then verifies the head's drafts in speculative rounds
+//! (`draft`); batched rows decode one token each. Such a load shares no
+//! prefix.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -32,6 +42,7 @@ use candle_core::{DType, Device, Tensor};
 use super::cache::state_contract;
 use super::checkpoint::Qwen4Checkpoint;
 use super::config::{Qwen4Config, Qwen4GenerationConfig};
+use super::draft::{self, Draft, Qwen4Drafter};
 use super::linear::KernelPhase;
 use super::prompt::{
     render_segments, Qwen4PromptEncoder, END_OF_TEXT, IMAGE_PAD, IM_END, IM_START,
@@ -269,6 +280,24 @@ pub struct ChatDecodeState {
     media: Option<Arc<Qwen4PromptMedia>>,
     /// Logprob entries of the current decode step, drained by the registry.
     pub(crate) pending_logprobs: Vec<crate::engine::TokenLogprob>,
+    /// With the MTP head served: the first reply token, sampled when the
+    /// prompt's last span ran and emitted by the first decode quantum.
+    bootstrap: Option<Sampled>,
+    /// With the MTP head served: its proposal for the token after the
+    /// pending one.
+    draft: Option<Draft>,
+}
+
+/// A sampled token and its raw logprobs (when the request asked for them).
+type Sampled = (u32, Option<RawTokenLogprobs>);
+
+/// What follows a span's last token, which the MTP head's last row reads.
+#[derive(Debug, Clone, Copy)]
+enum Following {
+    /// A token already known: the next prompt or journal token.
+    Token(u32),
+    /// The token the span's last logits sample.
+    Sampled,
 }
 
 /// What a quantum's rollback restores. The tensor state is not copied: the
@@ -285,6 +314,8 @@ pub(crate) struct ChatDecodeCheckpoint {
     reply: Qwen4Reply,
     finished: bool,
     prefill_progress: usize,
+    bootstrap: Option<Sampled>,
+    draft: Option<Draft>,
 }
 
 /// CPU continuation record of a session released for capacity: the
@@ -397,6 +428,8 @@ impl ChatDecodeState {
             reply: self.reply.clone(),
             finished: self.finished,
             prefill_progress: self.prefill_progress,
+            bootstrap: self.bootstrap.clone(),
+            draft: self.draft.clone(),
         })
     }
 
@@ -427,6 +460,8 @@ impl ChatDecodeState {
         self.reply = checkpoint.reply;
         self.finished = checkpoint.finished;
         self.prefill_progress = checkpoint.prefill_progress;
+        self.bootstrap = checkpoint.bootstrap;
+        self.draft = checkpoint.draft;
     }
 
     pub(crate) fn bind_tensor_sequence(&mut self, sequence: u64) -> Result<()> {
@@ -477,6 +512,11 @@ impl ChatDecodeState {
     #[cfg(test)]
     pub(crate) fn generated_ids_for_test(&self) -> &[u32] {
         &self.generated_ids
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_for_test(&self) -> Option<u32> {
+        self.draft.as_ref().map(|draft| draft.token)
     }
 }
 
@@ -529,6 +569,8 @@ pub struct Qwen4ChatModel {
     /// from the start).
     vision: OnceLock<Qwen4Vision>,
     vision_load: Mutex<()>,
+    /// The MTP head and its rounds, when the load serves it.
+    drafter: Option<Qwen4Drafter>,
 }
 
 impl InferenceStateContractProvider for Qwen4ChatModel {
@@ -571,10 +613,27 @@ impl Qwen4ChatModel {
         device: DeviceProfile,
         precision: Qwen4CpuPrecision,
     ) -> Result<Self> {
-        let config = Qwen4Config::load(model_dir)?;
+        Self::load_drafting(model_dir, variant, device, precision, draft::drafts_asked())
+    }
+
+    /// [`Self::load_with_precision`] with the MTP head drafting `drafts`
+    /// tokens a round (0 serves without it; so does a checkpoint without
+    /// one MTP layer).
+    pub(crate) fn load_drafting(
+        model_dir: &Path,
+        variant: ModelVariant,
+        device: DeviceProfile,
+        precision: Qwen4CpuPrecision,
+        drafts: usize,
+    ) -> Result<Self> {
+        let config = draft::config_drafting(model_dir, drafts)?;
         let generation = Qwen4GenerationConfig::load(model_dir)?;
         let checkpoint = Qwen4Checkpoint::open(model_dir, &config)?;
         let text = Qwen4Text::load(&checkpoint, &config, &device.device, precision)?;
+        let drafter = config
+            .serves_mtp
+            .then(|| Qwen4Drafter::load(&checkpoint, &text, drafts))
+            .transpose()?;
         let tokenizer = Tokenizer::from_path_keeping_parsed_markup(&model_dir.join(TOKENIZER_DIR))?;
         let encoder = Qwen4PromptEncoder::new(&tokenizer)?;
         let control = |token: &str| {
@@ -599,14 +658,20 @@ impl Qwen4ChatModel {
             crate::env::value(MAX_CONTEXT_ENV).as_deref(),
             config.max_position_embeddings,
         );
-        let (host_bytes, device_bytes) = text.weight_bytes();
+        let (mut host_bytes, mut device_bytes) = text.weight_bytes();
+        if let Some(drafter) = &drafter {
+            let (host, device) = drafter.weight_bytes();
+            host_bytes += host;
+            device_bytes += device;
+        }
         let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
         tracing::info!(
-            "{NAME} loaded ({variant}): {} layers, {:.1} GiB of weights on the host and {:.1} GiB on the device ({}), context {max_context_tokens}",
+            "{NAME} loaded ({variant}): {} layers, {:.1} GiB of weights on the host and {:.1} GiB on the device ({}), context {max_context_tokens}, MTP drafts {}",
             config.layer_count(),
             gib(host_bytes),
             gib(device_bytes),
             text.compute_dtype(),
+            drafter.as_ref().map_or(0, Qwen4Drafter::drafts),
         );
         Ok(Self {
             variant,
@@ -624,11 +689,20 @@ impl Qwen4ChatModel {
             vision_load: Mutex::new(()),
             config: Arc::new(config),
             text,
+            drafter,
         })
     }
 
+    /// Turns prefix sharing on or off; a load that serves the MTP head
+    /// shares none (its contract says so).
     pub(crate) fn set_prefix_caching(&mut self, enabled: bool) {
-        self.prefix_caching = enabled;
+        self.prefix_caching = enabled && !self.config.serves_mtp;
+    }
+
+    /// Whether the load serves the MTP head (its quanta are speculative
+    /// rounds).
+    pub fn serves_mtp(&self) -> bool {
+        self.drafter.is_some()
     }
 
     pub(crate) fn prefix_caching(&self) -> bool {
@@ -688,6 +762,7 @@ impl Qwen4ChatModel {
             "max_context_tokens": self.max_context_tokens,
             "kv_dtype": format!("{:?}", kv_dtype(self.device_kind())).to_ascii_lowercase(),
             "trunk": self.text.diagnostics(),
+            "mtp": self.drafter.as_ref().map(Qwen4Drafter::diagnostics),
         })
     }
 
@@ -700,9 +775,12 @@ impl Qwen4ChatModel {
         true
     }
 
-    /// Tokens a decode quantum takes.
+    /// Tokens a decode quantum takes: the pending token and the drafts when
+    /// the MTP head is served, else one.
     pub fn preferred_decode_tokens(&self) -> usize {
-        1
+        self.drafter
+            .as_ref()
+            .map_or(1, |drafter| drafter.drafts() + 1)
     }
 
     /// Prefill span: long enough for the tile kernels to pay off, short
@@ -722,12 +800,21 @@ impl Qwen4ChatModel {
             + c.deltanet.conv_channels() * 2
             + c.experts_per_token * c.expert_width * 3
             + c.shared_width * 3;
-        values as u64 * 4
+        // The MTP head's row runs after the trunk's, which holds the
+        // token's streams and the next token's embedding until then.
+        let head = if c.serves_mtp {
+            c.stream_width() + c.hidden
+        } else {
+            0
+        };
+        (values + head) as u64 * 4
     }
 
-    /// One decode row: a token's activations and its logits row.
+    /// One decode row: a token's activations and its logits row, and with
+    /// the MTP head served its row's activations and draft logits as well.
     pub fn continuous_decode_batch_workspace_per_row_bytes(&self) -> Result<u64> {
-        Ok(self.prefill_workspace_per_token_bytes() + self.text.vocab() as u64 * 4)
+        let row = self.prefill_workspace_per_token_bytes() + self.text.vocab() as u64 * 4;
+        Ok(row * if self.drafter.is_some() { 2 } else { 1 })
     }
 
     fn check_context(&self, prompt_tokens: usize) -> Result<()> {
@@ -972,6 +1059,8 @@ impl Qwen4ChatModel {
             replay_end: None,
             media,
             pending_logprobs: Vec::new(),
+            bootstrap: None,
+            draft: None,
         })
     }
 
@@ -1076,6 +1165,99 @@ impl Qwen4ChatModel {
         logits.map(|rows| Ok(rows.get(0)?)).transpose()
     }
 
+    /// The input embeddings of the journal tokens `tokens` from `start`, an
+    /// image pad's row its feature.
+    fn journal_embeds(
+        &self,
+        media: Option<&Qwen4PromptMedia>,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<Vec<f32>> {
+        if let Some(media) = media {
+            if let Some(embeds) =
+                media.span_embeds(&self.text, tokens, start, self.config.hidden)?
+            {
+                return Ok(embeds);
+            }
+        }
+        self.text.embed_rows(tokens)
+    }
+
+    /// Samples one token with `sampler` from `logits` (`[1, vocab]`).
+    fn sample_one(&self, sampler: &mut ChatSampler, logits: &Tensor) -> Result<Sampled> {
+        let mut samplers = [sampler];
+        sample_chat_rows(&mut samplers, logits, self.vocab)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| chat_error("the sampler returned no token"))
+    }
+
+    /// [`Self::forward_span`] on a load that serves the MTP head: the head
+    /// writes its row for each token into the span's append, reading the
+    /// token after it (`following` the one after the last). Returns the
+    /// token the last row's logits sampled when `following` asks for it,
+    /// and the head's proposal after the span when `draft` is set.
+    fn head_span(
+        &self,
+        drafter: &Qwen4Drafter,
+        tokens: &[u32],
+        state: &mut ChatDecodeState,
+        following: Following,
+        draft: bool,
+    ) -> Result<(Option<Sampled>, Option<Draft>)> {
+        let phase = if tokens.len() == 1 {
+            KernelPhase::Step
+        } else {
+            KernelPhase::Span
+        };
+        let start = state.position();
+        let last = tokens.len() - 1;
+        let embeds = match &state.media {
+            Some(media) => media.span_embeds(&self.text, tokens, start, self.config.hidden)?,
+            None => None,
+        };
+        let ChatDecodeState {
+            seq,
+            kv,
+            sampler,
+            media,
+            ..
+        } = &mut *state;
+        let mut segments = [Segment {
+            tokens,
+            embeds: embeds.as_deref(),
+            state: seq,
+            cache: kv,
+        }];
+        self.text
+            .run_open(&mut segments, phase, false, |segments, pass| {
+                let (next, sampled) = match following {
+                    Following::Token(next) => (next, None),
+                    Following::Sampled => {
+                        let logits = self.text.pass_logits(pass, &[last], phase)?;
+                        let sampled = self.sample_one(sampler, &logits)?;
+                        (sampled.0, Some(sampled))
+                    }
+                };
+                let after = tokens[1..]
+                    .iter()
+                    .copied()
+                    .chain([next])
+                    .collect::<Vec<_>>();
+                let after = self.journal_embeds(media.as_deref(), &after, start + 1)?;
+                let mut drafts = drafter.write(
+                    &self.text,
+                    segments,
+                    pass,
+                    &[after],
+                    &[draft.then_some(last)],
+                    self.vocab,
+                    phase,
+                )?;
+                Ok(((sampled, drafts.pop().flatten()), None))
+            })
+    }
+
     pub(crate) fn continue_resumable_prefill(
         &self,
         state: &mut ChatDecodeState,
@@ -1089,6 +1271,7 @@ impl Qwen4ChatModel {
             || state.position() != span_start
             || state.unconsumed_logits.is_some()
             || state.pending_token.is_some()
+            || state.bootstrap.is_some()
             || !state.generated_ids.is_empty()
             || state.finished
         {
@@ -1098,7 +1281,22 @@ impl Qwen4ChatModel {
             )));
         }
         let complete = span_end == prompt_ids.len();
-        let logits = self.forward_span(&prompt_ids[span_start..span_end], state, complete)?;
+        let span = &prompt_ids[span_start..span_end];
+        if let Some(drafter) = &self.drafter {
+            let following = if complete {
+                Following::Sampled
+            } else {
+                Following::Token(prompt_ids[span_end])
+            };
+            let (sampled, draft) = self.head_span(drafter, span, state, following, complete)?;
+            state.prefill_progress = span_end;
+            if complete {
+                state.bootstrap = sampled;
+                state.draft = draft;
+            }
+            return Ok(complete);
+        }
+        let logits = self.forward_span(span, state, complete)?;
         state.prefill_progress = span_end;
         if complete {
             state.unconsumed_logits = logits;
@@ -1170,6 +1368,8 @@ impl Qwen4ChatModel {
             replay_end: Some(saved.replay_tokens),
             media: saved.media.clone(),
             pending_logprobs: Vec::new(),
+            bootstrap: None,
+            draft: None,
         })
     }
 
@@ -1197,8 +1397,19 @@ impl Qwen4ChatModel {
             )));
         }
         let ids = replay_journal_span(prompt_ids, &state.generated_ids, span_start, span_end)?;
-        self.forward_span(&ids, state, false)?;
         let complete = span_end == replay_end;
+        if let Some(drafter) = &self.drafter {
+            // The journal's token at `replay_end` is the pending one.
+            let next =
+                replay_journal_span(prompt_ids, &state.generated_ids, span_end, span_end + 1)?;
+            let (_, draft) =
+                self.head_span(drafter, &ids, state, Following::Token(next[0]), complete)?;
+            if complete {
+                state.draft = draft;
+            }
+        } else {
+            self.forward_span(&ids, state, false)?;
+        }
         if complete {
             state.replay_end = None;
         }
@@ -1231,6 +1442,10 @@ impl Qwen4ChatModel {
 
     pub fn decode_step(&self, state: &mut ChatDecodeState) -> Result<ChatDecodeStep> {
         Self::check_decodable(state)?;
+        if let Some(drafter) = &self.drafter {
+            state.pending_logprobs.clear();
+            return self.head_round(drafter, state, 1);
+        }
         if state.finished || state.generated_ids.len() >= state.max_new_tokens {
             return self.finish(state, String::new(), 0);
         }
@@ -1248,12 +1463,221 @@ impl Qwen4ChatModel {
         self.sample_step(state, committed)
     }
 
+    /// A decode quantum of up to `budget` input tokens: speculative rounds
+    /// while the budget lasts when the MTP head is served, else one step.
     pub fn decode_quantum(
         &self,
         state: &mut ChatDecodeState,
-        _budget: usize,
+        budget: usize,
     ) -> Result<ChatDecodeStep> {
-        self.decode_step(state)
+        let Some(drafter) = &self.drafter else {
+            return self.decode_step(state);
+        };
+        Self::check_decodable(state)?;
+        state.pending_logprobs.clear();
+        let mut budget = budget.max(1);
+        let mut delta = String::new();
+        let mut committed = 0usize;
+        loop {
+            let step = self.head_round(drafter, state, budget)?;
+            delta.push_str(&step.delta);
+            committed += step.input_tokens_committed;
+            budget = budget.saturating_sub(step.input_tokens_committed.max(1));
+            if step.finished || budget == 0 {
+                return Ok(ChatDecodeStep {
+                    delta,
+                    text: step.text,
+                    tokens_generated: step.tokens_generated,
+                    input_tokens_committed: committed,
+                    finished: step.finished,
+                });
+            }
+        }
+    }
+
+    /// One round on a load that serves the MTP head, of at most `budget`
+    /// input tokens: the first reply token sampled at the prompt's end, or
+    /// the pending token and as many drafts as the budget, the token cap
+    /// and the reservation leave room for. The state's sampler picks from
+    /// each row's logits in turn and the round goes on while its pick is
+    /// the next draft, so every emitted token is the sampler's own pick
+    /// given the tokens before it, as single steps give (up to a wider
+    /// span's summation order in attention).
+    fn head_round(
+        &self,
+        drafter: &Qwen4Drafter,
+        state: &mut ChatDecodeState,
+        budget: usize,
+    ) -> Result<ChatDecodeStep> {
+        if state.finished || state.generated_ids.len() >= state.max_new_tokens {
+            return self.finish(state, String::new(), 0);
+        }
+        if let Some((token, raw)) = state.bootstrap.take() {
+            return self.after_sample(state, token, raw, 0);
+        }
+        let drafts = self.propose(drafter, state, budget)?;
+        self.verify(drafter, state, drafts)
+    }
+
+    /// The head's drafts after the pending token: as many as the budget, the
+    /// token cap and the reservation leave room for (a kept draft costs a
+    /// generated token and an input token, and the token after the last one
+    /// needs room too).
+    fn propose(
+        &self,
+        drafter: &Qwen4Drafter,
+        state: &mut ChatDecodeState,
+        budget: usize,
+    ) -> Result<Vec<u32>> {
+        let room = (state.max_new_tokens - state.generated_ids.len())
+            .min(budget)
+            .min(
+                state
+                    .kv
+                    .capacity_tokens()
+                    .saturating_sub(state.kv.context_len()),
+            );
+        let count = drafter.drafts().min(room.saturating_sub(1));
+        match &state.draft {
+            Some(first) if count > 0 => drafter.chain(
+                &self.text,
+                first,
+                count,
+                &state.seq.positions,
+                &mut state.kv,
+                self.vocab,
+            ),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Runs the pending token and `drafts` in one pass and keeps the rows
+    /// the sampler's picks agree with (see [`Self::head_round`]): the trunk
+    /// keeps them and the state after the last, the head writes its rows
+    /// for them in the same append, and the last gives the next draft.
+    fn verify(
+        &self,
+        drafter: &Qwen4Drafter,
+        state: &mut ChatDecodeState,
+        drafts: Vec<u32>,
+    ) -> Result<ChatDecodeStep> {
+        let pending = state
+            .pending_token
+            .ok_or_else(|| chat_error("the decode state has no pending token"))?;
+        let (generated, cap) = (state.generated_ids.len(), state.max_new_tokens);
+        if generated + drafts.len() >= cap {
+            return Err(chat_error("more drafts than the token cap leaves room for"));
+        }
+        let tokens = std::iter::once(pending)
+            .chain(drafts.iter().copied())
+            .collect::<Vec<_>>();
+        let rows = tokens.len();
+        let phase = KernelPhase::Step;
+        let ChatDecodeState {
+            seq, kv, sampler, ..
+        } = &mut *state;
+        let mut segments = [Segment {
+            tokens: &tokens,
+            embeds: None,
+            state: seq,
+            cache: kv,
+        }];
+        let (picks, draft) =
+            self.text
+                .run_open(&mut segments, phase, rows > 1, |segments, pass| {
+                    let logits =
+                        self.text
+                            .pass_logits(pass, &(0..rows).collect::<Vec<_>>(), phase)?;
+                    let mut picks = Vec::with_capacity(rows);
+                    for row in 0..rows {
+                        let pick = self.sample_one(sampler, &logits.narrow(0, row, 1)?)?;
+                        let token = pick.0;
+                        picks.push(pick);
+                        let ends =
+                            sampler.is_configured_stop(token) || self.turn_ends.contains(&token);
+                        if ends || generated + picks.len() >= cap || drafts.get(row) != Some(&token)
+                        {
+                            break;
+                        }
+                    }
+                    let kept = picks.len();
+                    // The head reads the token after each row: the picks for
+                    // the rows kept, the drafts (or anything) past them.
+                    let after = (0..rows)
+                        .map(|row| {
+                            picks
+                                .get(row)
+                                .map(|pick| pick.0)
+                                .or_else(|| drafts.get(row).copied())
+                                .unwrap_or(pending)
+                        })
+                        .collect::<Vec<_>>();
+                    let mut written = drafter.write(
+                        &self.text,
+                        segments,
+                        pass,
+                        &[self.text.embed_rows(&after)?],
+                        &[Some(kept - 1)],
+                        self.vocab,
+                        phase,
+                    )?;
+                    Ok(((picks, written.pop().flatten()), (rows > 1).then_some(kept)))
+                })?;
+        let committed = picks.len();
+        state.draft = draft;
+        if !drafts.is_empty() {
+            drafter.record_round(drafts.len(), committed - 1);
+        }
+        self.apply_picks(state, picks, committed)
+    }
+
+    /// [`Self::verify`] with drafts a test chooses.
+    #[cfg(test)]
+    pub(crate) fn verify_drafts_for_test(
+        &self,
+        state: &mut ChatDecodeState,
+        drafts: Vec<u32>,
+    ) -> Result<ChatDecodeStep> {
+        let drafter = self
+            .drafter
+            .as_ref()
+            .ok_or_else(|| chat_error("the load does not serve the MTP head"))?;
+        state.pending_logprobs.clear();
+        self.verify(drafter, state, drafts)
+    }
+
+    /// Gives a round's picks to the reply in order; `committed` input
+    /// tokens were run to get them.
+    fn apply_picks(
+        &self,
+        state: &mut ChatDecodeState,
+        picks: Vec<Sampled>,
+        committed: usize,
+    ) -> Result<ChatDecodeStep> {
+        let mut delta = String::new();
+        for (token, raw) in picks {
+            state.pending_token = None;
+            match self.take_token(state, token, raw)? {
+                Taken::Stop => return self.finish(state, delta, committed),
+                Taken::Ended(text) => {
+                    delta.push_str(&text);
+                    return self.finish(state, delta, committed);
+                }
+                Taken::Next(text) => {
+                    delta.push_str(&text);
+                    if state.generated_ids.len() >= state.max_new_tokens {
+                        return self.finish(state, delta, committed);
+                    }
+                }
+            }
+        }
+        Ok(ChatDecodeStep {
+            delta,
+            text: String::new(),
+            tokens_generated: state.generated_ids.len(),
+            input_tokens_committed: committed,
+            finished: false,
+        })
     }
 
     /// Samples the next token from the state's unconsumed logits and
@@ -1348,6 +1772,9 @@ impl Qwen4ChatModel {
         if states.len() == 1 {
             return Ok(vec![self.decode_step(states[0])?]);
         }
+        if let Some(drafter) = &self.drafter {
+            return self.decode_rows_with_head(drafter, states);
+        }
         let tokens = states
             .iter()
             .map(|state| [state.pending_token.unwrap_or_default()])
@@ -1385,6 +1812,75 @@ impl Qwen4ChatModel {
             .iter_mut()
             .zip(sampled)
             .map(|(state, (token, raw))| self.after_sample(state, token, raw, 1))
+            .collect()
+    }
+
+    /// [`Self::decode_step_batch`] on a load that serves the MTP head: every
+    /// row samples before the pass commits, and the head writes each row's
+    /// row reading its pick, which leaves the row's next draft.
+    fn decode_rows_with_head(
+        &self,
+        drafter: &Qwen4Drafter,
+        states: &mut [&mut ChatDecodeState],
+    ) -> Result<Vec<ChatDecodeStep>> {
+        let tokens = states
+            .iter()
+            .map(|state| [state.pending_token.unwrap_or_default()])
+            .collect::<Vec<_>>();
+        let phase = KernelPhase::Step;
+        let (sampled, drafts) = {
+            let (mut segments, mut samplers): (Vec<_>, Vec<_>) = states
+                .iter_mut()
+                .zip(&tokens)
+                .map(|(state, token)| {
+                    let ChatDecodeState {
+                        seq, kv, sampler, ..
+                    } = &mut **state;
+                    let segment = Segment {
+                        tokens: token,
+                        embeds: None,
+                        state: seq,
+                        cache: kv,
+                    };
+                    (segment, sampler)
+                })
+                .unzip();
+            let rows = (0..segments.len()).collect::<Vec<_>>();
+            self.text
+                .run_open(&mut segments, phase, false, |segments, pass| {
+                    let logits = self.text.pass_logits(pass, &rows, phase)?;
+                    let sampled = sample_chat_rows(&mut samplers, &logits, self.vocab)?;
+                    let picks = sampled.iter().map(|(token, _)| *token).collect::<Vec<_>>();
+                    let hidden = self.config.hidden;
+                    let embeds = self.text.embed_rows(&picks)?;
+                    let embeds = embeds
+                        .chunks(hidden)
+                        .map(<[f32]>::to_vec)
+                        .collect::<Vec<_>>();
+                    let drafts = drafter.write(
+                        &self.text,
+                        segments,
+                        pass,
+                        &embeds,
+                        &vec![Some(0); rows.len()],
+                        self.vocab,
+                        phase,
+                    )?;
+                    Ok(((sampled, drafts), None))
+                })?
+        };
+        for state in states.iter_mut() {
+            state.pending_token = None;
+            state.pending_logprobs.clear();
+        }
+        states
+            .iter_mut()
+            .zip(sampled)
+            .zip(drafts)
+            .map(|((state, (token, raw)), draft)| {
+                state.draft = draft;
+                self.after_sample(state, token, raw, 1)
+            })
             .collect()
     }
 }
