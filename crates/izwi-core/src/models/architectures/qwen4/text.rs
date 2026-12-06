@@ -8,10 +8,11 @@ use super::checkpoint::Qwen4Checkpoint;
 use super::config::Qwen4Config;
 use super::device::{DeviceForms, DeviceTrunk};
 use super::linear::KernelPhase;
+use super::rope::Qwen4Rope;
 use super::state::StateHome;
-use super::trunk::{Qwen4CpuPrecision, Qwen4Trunk, Segment};
+use super::trunk::{self, OpenPass, Qwen4CpuPrecision, Qwen4Trunk, Segment};
 use crate::error::Result;
-use crate::models::shared::attention::physical::PhysicalPagedKvCache;
+use crate::models::shared::attention::physical::{PhysicalPagedKvCache, PreparedPhysicalPagedStep};
 
 /// Which logits a forward returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,22 @@ pub enum Logits {
 pub enum Qwen4Text {
     Host(Qwen4Trunk),
     Device(DeviceTrunk),
+}
+
+/// A forward of either trunk left open: its appends written, nothing
+/// committed (see [`trunk::OpenPass`]).
+pub enum TextPass {
+    Host(OpenPass<Vec<f32>>),
+    Device(OpenPass<Tensor>),
+}
+
+impl TextPass {
+    pub(crate) fn prepared_mut(&mut self) -> &mut [PreparedPhysicalPagedStep] {
+        match self {
+            Self::Host(pass) => pass.prepared_mut(),
+            Self::Device(pass) => pass.prepared_mut(),
+        }
+    }
 }
 
 impl Qwen4Text {
@@ -51,6 +68,13 @@ impl Qwen4Text {
         match self {
             Self::Host(trunk) => trunk.vocab(),
             Self::Device(trunk) => trunk.vocab(),
+        }
+    }
+
+    pub fn rope(&self) -> &Qwen4Rope {
+        match self {
+            Self::Host(trunk) => trunk.rope(),
+            Self::Device(trunk) => trunk.rope(),
         }
     }
 
@@ -119,39 +143,90 @@ impl Qwen4Text {
                 Some(*end - 1)
             })
             .collect::<Vec<_>>();
-        match self {
-            Self::Host(trunk) => {
-                let hidden = trunk.forward(segments, phase, None)?;
-                if logits == Logits::None {
-                    return Ok(None);
+        self.run_open(segments, phase, false, |_, pass| {
+            let out = match logits {
+                Logits::None => None,
+                Logits::Last => Some(self.pass_logits(pass, &lasts, phase)?),
+            };
+            Ok((out, None))
+        })
+    }
+
+    /// Runs `segments` without committing them (see [`trunk::OpenPass`]).
+    pub fn open(
+        &self,
+        segments: &mut [Segment<'_>],
+        phase: KernelPhase,
+        record: bool,
+    ) -> Result<TextPass> {
+        Ok(match self {
+            Self::Host(trunk) => TextPass::Host(trunk.open(segments, phase, record)?),
+            Self::Device(trunk) => TextPass::Device(trunk.open(segments, phase, record)?),
+        })
+    }
+
+    /// Opens a pass, gives it to `body`, then commits what `body` keeps
+    /// (every segment whole, or a prefix of its one recorded segment's
+    /// rows); a failed body drops the pass.
+    pub fn run_open<T>(
+        &self,
+        segments: &mut [Segment<'_>],
+        phase: KernelPhase,
+        record: bool,
+        body: impl FnOnce(&[Segment<'_>], &mut TextPass) -> Result<(T, Option<usize>)>,
+    ) -> Result<T> {
+        let mut pass = self.open(segments, phase, record)?;
+        match body(segments, &mut pass) {
+            Ok((out, kept)) => {
+                match pass {
+                    TextPass::Host(pass) => trunk::close(segments, pass, kept)?,
+                    TextPass::Device(pass) => trunk::close(segments, pass, kept)?,
                 }
+                Ok(out)
+            }
+            Err(err) => {
+                match pass {
+                    TextPass::Host(pass) => trunk::abort(segments, pass),
+                    TextPass::Device(pass) => trunk::abort(segments, pass),
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Logits `[rows.len(), vocab]` F32 on the CPU of a pass's hidden rows
+    /// `rows`.
+    pub fn pass_logits(
+        &self,
+        pass: &TextPass,
+        rows: &[usize],
+        phase: KernelPhase,
+    ) -> Result<Tensor> {
+        match (self, pass) {
+            (Self::Host(trunk), TextPass::Host(pass)) => {
                 let h = trunk.config().hidden;
-                let rows = lasts
+                let picked = rows
                     .iter()
-                    .flat_map(|row| hidden[row * h..(row + 1) * h].iter().copied())
+                    .flat_map(|row| pass.hidden[row * h..(row + 1) * h].iter().copied())
                     .collect::<Vec<_>>();
-                let values = trunk.logits(&rows, lasts.len(), phase)?;
-                let width = values.len() / lasts.len();
-                Ok(Some(Tensor::from_vec(
-                    values,
-                    (lasts.len(), width),
-                    &Device::Cpu,
-                )?))
+                let values = trunk.logits(&picked, rows.len(), phase)?;
+                let width = values.len() / rows.len().max(1);
+                Ok(Tensor::from_vec(values, (rows.len(), width), &Device::Cpu)?)
             }
-            Self::Device(trunk) => {
-                let hidden = trunk.forward(segments, phase)?;
-                if logits == Logits::None {
-                    return Ok(None);
-                }
-                let rows = if lasts.len() == hidden.dim(0)? {
-                    hidden
+            (Self::Device(trunk), TextPass::Device(pass)) => {
+                let hidden = &pass.hidden;
+                let picked = if rows.len() == hidden.dim(0)?
+                    && rows.iter().enumerate().all(|(i, row)| i == *row)
+                {
+                    hidden.clone()
                 } else {
-                    let picks = lasts.iter().map(|&row| row as u32).collect::<Vec<_>>();
-                    let picks = Tensor::from_vec(picks, lasts.len(), hidden.device())?;
-                    hidden.index_select(&picks, 0)?
+                    DeviceTrunk::pick_rows(hidden, rows)?
                 };
-                Ok(Some(trunk.logits(&rows, phase)?.to_device(&Device::Cpu)?))
+                Ok(trunk.logits(&picked, phase)?.to_device(&Device::Cpu)?)
             }
+            _ => Err(crate::error::Error::InferenceError(
+                "a Qwen4 pass belongs to the other trunk".into(),
+            )),
         }
     }
 }

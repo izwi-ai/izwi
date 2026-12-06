@@ -240,6 +240,17 @@ impl DeviceTrunk {
         self.config.vocab
     }
 
+    pub fn rope(&self) -> &Qwen4Rope {
+        &self.rope
+    }
+
+    /// The token rows of `hidden` (`[rows, hidden]`) at `rows`.
+    pub(crate) fn pick_rows(hidden: &Tensor, rows: &[usize]) -> Result<Tensor> {
+        let picks = rows.iter().map(|&row| row as u32).collect::<Vec<_>>();
+        let picks = Tensor::from_vec(picks, rows.len(), hidden.device())?;
+        Ok(hidden.index_select(&picks, 0)?)
+    }
+
     fn fused_deltanet_layers(&self) -> usize {
         self.layers
             .iter()
