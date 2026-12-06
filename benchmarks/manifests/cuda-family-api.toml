@@ -39,6 +39,14 @@ prompt = "Reply with one short sentence about KV caches."
 max_tokens = 16
 
 [[benchmarks]]
+name = "qwen4-chat-cuda"
+command = "chat"
+model = "Qwen4-35B-A3B-FP8"
+iterations = 1
+prompt = "Reply with one short sentence about sparse attention."
+max_tokens = 16
+
+[[benchmarks]]
 name = "qwen3-tts-cuda"
 command = "tts"
 model = "Qwen3-TTS-12Hz-0.6B-Base"

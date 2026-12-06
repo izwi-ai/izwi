@@ -249,6 +249,9 @@ speculative rounds on the device trunk:
 cargo test -p izwi-core --features metal --lib qwen4
 ```
 
+With the `cuda` feature the same device and chat checks run on a CUDA GPU
+(SM80 or newer for the BF16 forms); here they are compiled, not run.
+
 `IZWI_QWEN4_TOKENIZER_DIR` names the published tokenizer folder for the
 tests that encode the protocol goldens with it.
 
@@ -270,5 +273,65 @@ IZWI_QWEN4_MODEL_DIR=/models/Qwen4-35B-A3B-FP8 cargo test -p izwi-core --release
 It checks the prompt ids exactly, and the best token and the top 5 logits
 after the prompt and along the reply while ours follows the reference
 (a lead under 0.75 logits counts as noise between a BF16 and a Q8_0 run).
+The trunk is the one the build serves: build with `--features cuda` on an
+NVIDIA GPU or `--features metal` on a Mac to check the device trunk.
+
+`the_published_head_drafts_what_the_trunk_keeps` (in the same module)
+serves the MTP head with two drafts on the same conversations: speculative
+quanta must reply as single steps do (exactly on the host trunk; on the
+device trunk it reports where the wider span's rounding parts them), and the
+head's drafts must be kept at least 30% of the time. The published head has
+no reference logits (Transformers drops it), so the kept share on real
+weights is the evidence that it reads the trunk as it was trained to.
+
+## Bringing it up on an H100
+
+Nothing in this family has run on the published weights or on an NVIDIA GPU
+yet. Bring it up in this order and keep each step's output: each one is
+evidence the next relies on.
+
+1. **Room.** An 80 GB GPU (SM80 or newer), 64 GB of host memory or more (the
+   20 GiB of mapped tables sit in the page cache beside the load's staging),
+   and disk for the 56 GiB checkpoint, a CUDA build's `target/` (about
+   25 GB) and the reference's Python environment.
+2. **Synthetic checks on the GPU.** The device trunk, the MTP head and the
+   chat surface against the host trunk:
+
+   ```bash
+   IZWI_REQUIRE_CUDA_TEST_DEVICE=1 cargo test -p izwi-core --features cuda --release --lib qwen4
+   ```
+
+   `cuda_bf16_tracks_the_host_trunk` and `cuda_mtp_head_tracks_the_host_head`
+   print their BF16 errors; the F32 fallbacks must be exact, batched steps
+   bitwise row-invariant, and `cuda_chat_serves_from_the_device_trunk` holds
+   staged quanta, batched rows and speculative quanta to single steps.
+3. **Download** the pinned revision with `izwi pull Qwen4-35B-A3B-FP8`; the
+   downloader checks every shard's size.
+4. **Reference.** Write `reference.json` with Transformers on the same GPU
+   (see [Real-checkpoint parity](#real-checkpoint-parity)) before izwi loads
+   the model: the two do not fit together.
+5. **Parity.** Run `qwen4::reference_tests` built with `--features cuda`,
+   both tests: the device trunk in BF16 against the reference, then the MTP
+   head's kept share.
+6. **Serve.** Start the server, load the model and read its runtime
+   diagnostics: `trunk.kind` is `device`, `trunk.dtype` is `bf16`,
+   `trunk.fused_deltanet_layers` and `trunk.fused_moe_layers` equal the
+   DeltaNet and layer counts (30 and 40), and every entry of
+   `trunk.kernel_checks` (`row_gemv`, `chunked_deltanet`, `grouped_moe`)
+   reads `verified`.
+   Chat once with an image and once with a prompt past 2,051 tokens; the
+   replies must be coherent.
+7. **Measure.** Run the CUDA manifest twice, with `IZWI_QWEN4_MTP` unset and
+   with `IZWI_QWEN4_MTP=2` (the server reads it at load):
+
+   ```bash
+   izwi bench run benchmarks/manifests/qwen4-cuda.toml --artifact-dir benchmarks/results/qwen4-cuda
+   ```
+
+   Then long prompts at one stream and eight with
+   `scripts/bench/run-serving-benchmark.py --model Qwen4-35B-A3B-FP8
+   --input-len 2400 --output-len 128 --request-rate inf --max-concurrency 1,8`. Record the
+   results here and in the support matrix; until then both say not
+   observed.
 
 Nothing here has run on the published weights or on an NVIDIA GPU.

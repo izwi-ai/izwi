@@ -1,0 +1,21 @@
+# Qwen4-35B-A3B-FP8 on CUDA (the device trunk, SM80+): one stream and
+# continuous batches up to the decode width, on the bring-up recipe in
+# docs/dev/qwen4.md. Run it twice per SHA, once with IZWI_QWEN4_MTP unset
+# (off) and once with IZWI_QWEN4_MTP=2, and compare completion TPS and ITL
+# per case: the MTP head speeds up rows that decode alone (c1) and must not
+# slow the batched rows (c4 and wider decode one token each). Long prompts
+# (past the 2,051 tokens where QSA turns sparse) are measured with
+# scripts/bench/run-serving-benchmark.py --input-len, as the recipe says.
+
+[[benchmarks]]
+name = "qwen4-chat-cuda"
+command = "chat"
+model = "Qwen4-35B-A3B-FP8"
+iterations = 8
+warmup = true
+stream = true
+prompt = "In two sentences, explain why a sparse-expert model reads only a few experts per token."
+max_tokens = 256
+
+[benchmarks.matrix]
+concurrent = [1, 4, 8, 16, 32]
