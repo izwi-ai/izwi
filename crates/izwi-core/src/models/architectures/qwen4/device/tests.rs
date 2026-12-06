@@ -611,6 +611,25 @@ fn the_census_prices_what_the_device_trunk_holds() {
     assert_eq!(footprint.resident_bytes, trunk.bytes() as u64);
 }
 
+/// A load that serves the MTP head prices it as the device head holds it
+/// (on the fused kernels' shapes, as the trunk's own price is held).
+#[test]
+fn the_census_prices_the_served_device_head() {
+    let dir = kernel_checkpoint();
+    let plain = Qwen4Config::load(&dir.0).unwrap();
+    let config = plain.clone().serving_mtp().unwrap();
+    let checkpoint = Qwen4Checkpoint::open(&dir.0, &config).unwrap();
+    let forms = DeviceForms { dtype: DType::F16 };
+    let trunk = DeviceTrunk::load(&checkpoint, &config, &Device::Cpu, forms).unwrap();
+    let head = DeviceMtpHead::load(&checkpoint, &trunk).unwrap();
+    let price = |config: &Qwen4Config| {
+        super::super::memory::Qwen4Footprint::on_device(config)
+            .unwrap()
+            .resident_bytes
+    };
+    assert_eq!(price(&config) - price(&plain), head.bytes() as u64);
+}
+
 /// The CUDA causal conv over a span, on the CPU.
 fn reference_conv(input: &Tensor, weight: &Tensor, history: &Tensor) -> Option<(Tensor, Tensor)> {
     let run = || -> candle_core::Result<(Tensor, Tensor)> {

@@ -7,7 +7,7 @@
 //! | Norms, gates, routers, residual mixers, PLE projections | F32 |
 //! | Token embeddings, n-gram tables | mapped from the files (page cache, not resident) |
 //! | Vision tower | loaded on the first image, priced from the start ([`Qwen4Footprint::vision_bytes`]) |
-//! | MTP head | not loaded by the text trunk |
+//! | MTP head | as the trunk's own layers when the load serves it (`draft`), else not held |
 //!
 //! The load's transient is one dense tensor read whole as F32 before it is
 //! requantized (the experts are requantized row by row from the mapped
@@ -43,10 +43,16 @@ enum Placement {
     NotHeld,
 }
 
-fn placement(entry: &CensusEntry) -> Placement {
+/// Whether `name` is one of the MTP head's tensors, which a load holds only
+/// when it serves the head.
+fn is_mtp(name: &str) -> bool {
+    name.starts_with(&format!("{}.", super::checkpoint::MTP_PREFIX))
+}
+
+fn placement(entry: &CensusEntry, config: &Qwen4Config) -> Placement {
     let name = entry.name.as_str();
     let ends = |suffix: &str| name.ends_with(suffix);
-    if name.starts_with(super::checkpoint::MTP_PREFIX)
+    if (is_mtp(name) && !config.serves_mtp)
         || name.starts_with(super::checkpoint::VISION_PREFIX)
         || ends(FP8_SCALE_SUFFIX)
         || entry.stored == Stored::I64
@@ -58,6 +64,9 @@ fn placement(entry: &CensusEntry) -> Placement {
     }
     let class = if name == LM_HEAD {
         Some(ProjectionClass::LmHead)
+    } else if is_mtp(name) && (ends(".fc_embedding.weight") || ends(".fc_hidden.weight")) {
+        // The head's input projections take the attention class's form.
+        Some(ProjectionClass::Attention)
     } else if name.contains(".mlp.experts.") {
         Some(ProjectionClass::RoutedExperts)
     } else if name.contains(".mlp.shared_expert.") {
@@ -158,7 +167,7 @@ impl Qwen4Footprint {
             vision_bytes: vision_bytes(config, 4)?,
         };
         for entry in expected_census(config)? {
-            match placement(&entry) {
+            match placement(&entry, config) {
                 Placement::Projection(class) => {
                     footprint.resident_bytes += projection_bytes(&entry, form);
                     if class != ProjectionClass::RoutedExperts {
@@ -180,7 +189,10 @@ impl Qwen4Footprint {
     /// The footprint of the checkpoint at `model_dir` as the served load
     /// holds it.
     pub fn load(model_dir: &Path) -> Result<Self> {
-        Self::of(&Qwen4Config::load(model_dir)?, Qwen4CpuPrecision::default())
+        Self::of(
+            &super::draft::served_config(model_dir)?,
+            Qwen4CpuPrecision::default(),
+        )
     }
 
     /// The footprint of the device trunk for `config`'s geometry: weights on
@@ -200,7 +212,7 @@ impl Qwen4Footprint {
         for entry in expected_census(config)? {
             let name = entry.name.as_str();
             let held_16 = |entry: &CensusEntry| values(entry) * 2;
-            match placement(&entry) {
+            match placement(&entry, config) {
                 Placement::Projection(ProjectionClass::RoutedExperts) => {
                     footprint.resident_bytes += values(&entry);
                 }
@@ -223,7 +235,7 @@ impl Qwen4Footprint {
                 Placement::NotHeld => {
                     if name.contains(".mlp.experts.")
                         && name.ends_with(FP8_SCALE_SUFFIX)
-                        && !name.starts_with(super::checkpoint::MTP_PREFIX)
+                        && (!is_mtp(name) || config.serves_mtp)
                     {
                         footprint.resident_bytes += values(&entry) * 4;
                     }
@@ -267,6 +279,35 @@ mod tests {
             );
             assert!(footprint.mapped_bytes > 0);
             assert!(footprint.transient_bytes > 0);
+        }
+    }
+
+    /// A load that serves the MTP head prices it as the host head holds it,
+    /// in both forms.
+    #[test]
+    fn the_census_prices_the_served_head() {
+        let dir = golden_dir();
+        let plain = Qwen4Config::load(&dir).unwrap();
+        let config = plain.clone().serving_mtp().unwrap();
+        let checkpoint = Qwen4Checkpoint::open(&dir, &config).unwrap();
+        for precision in [Qwen4CpuPrecision::F32, Qwen4CpuPrecision::Q8_0] {
+            let trunk = Qwen4Trunk::load(&checkpoint, &config, precision).unwrap();
+            let head = super::super::mtp::Qwen4MtpHead::load(
+                &checkpoint,
+                &config,
+                &trunk.precision_report().forms,
+            )
+            .unwrap();
+            let price = |config: &Qwen4Config| {
+                Qwen4Footprint::of(config, precision)
+                    .unwrap()
+                    .resident_bytes
+            };
+            assert_eq!(
+                price(&config) - price(&plain),
+                head.resident_bytes() as u64,
+                "{precision:?}"
+            );
         }
     }
 

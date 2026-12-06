@@ -20,8 +20,8 @@ use crate::backends::{BackendKind, DeviceProfile};
 use crate::engine::{ResourceAmount, ResourceVector};
 use crate::error::Result;
 use crate::models::architectures::qwen4::cache::state_bytes_per_sequence;
-use crate::models::architectures::qwen4::config::Qwen4Config;
 use crate::models::architectures::qwen4::device::DeviceForms;
+use crate::models::architectures::qwen4::draft::served_config;
 use crate::models::architectures::qwen4::memory::Qwen4Footprint;
 
 /// The plan of a load on `device`, for the trunk the load picks there.
@@ -31,7 +31,7 @@ pub(super) fn resource_plan(
 ) -> Result<ModelResourcePlan> {
     let backend = BackendKind::from(device.kind);
     if DeviceForms::for_device(&device.device).is_some() {
-        let config = Qwen4Config::load(model_path)?;
+        let config = served_config(model_path)?;
         return device_plan_for(Qwen4Footprint::on_device(&config)?, backend);
     }
     plan_for(Qwen4Footprint::load(model_path)?, backend)
@@ -70,7 +70,7 @@ fn device_plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<Mo
 
 /// The recurrent and convolution state one sequence holds.
 pub(super) fn per_sequence_state_bytes(model_path: &Path) -> Result<u64> {
-    Ok(state_bytes_per_sequence(&Qwen4Config::load(model_path)?))
+    Ok(state_bytes_per_sequence(&served_config(model_path)?))
 }
 
 fn plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<ModelResourcePlan> {
