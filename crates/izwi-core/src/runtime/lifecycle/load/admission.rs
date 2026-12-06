@@ -559,6 +559,7 @@ impl ModelLifecycleController {
         }
         let per_sequence_bytes = match variant {
             ModelVariant::Qwen3827BFp8 => qwen38_memory::per_sequence_state_bytes(model_path)?,
+            ModelVariant::Qwen4Moe35BA3BFp8 => qwen4_memory::per_sequence_state_bytes(model_path)?,
             ModelVariant::Qwen36Moe35BA3BFp8 => {
                 use crate::models::architectures::qwen36moe::native as qwen36moe;
                 if qwen36moe::synthetic_geometry_enabled() {

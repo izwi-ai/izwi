@@ -3880,6 +3880,8 @@ async fn admin_models_expose_names_tasks_sizes_and_image_input() {
 
     let second_vision_chat = find("Inkling-2-Mini");
     assert!(modalities(second_vision_chat).contains(&"image_input".to_string()));
+    let third_vision_chat = find("Qwen4-35B-A3B-FP8");
+    assert!(modalities(third_vision_chat).contains(&"image_input".to_string()));
 
     let text_chat = find("LFM2.5-1.2B-Instruct-GGUF");
     assert!(!modalities(text_chat).contains(&"image_input".to_string()));

@@ -182,14 +182,20 @@ pub const JSON_REPLY_GRAMMAR: &str = "start: json_0\njson_0: %json {\"type\":\"o
 /// The effort number a request asks for. Thinking switched off is effort 0.
 pub fn thinking_effort(request: &ChatRequestConfig, json_reply: bool) -> f64 {
     // A turn that must be a tool call or a JSON object does not think first.
-    if request.enable_thinking == Some(false) || !request.response_prefix.is_empty() || json_reply {
+    if request.enable_thinking == Some(false)
+        || request.reasoning_effort == Some(ChatReasoningEffort::Off)
+        || !request.response_prefix.is_empty()
+        || json_reply
+    {
         return 0.0;
     }
     match request.reasoning_effort {
-        None => DEFAULT_THINKING_EFFORT,
+        // High is the template's own default.
+        None | Some(ChatReasoningEffort::High) => DEFAULT_THINKING_EFFORT,
         Some(ChatReasoningEffort::Xhigh) => 0.99,
         Some(ChatReasoningEffort::Medium) => 0.7,
         Some(ChatReasoningEffort::Low) => 0.2,
+        Some(ChatReasoningEffort::Off) => 0.0,
     }
 }
 

@@ -47,6 +47,7 @@ describe("chat playground support", () => {
     expect(supportsImplicitOpenThinkTagParsing("Qwen3.5-4B")).toBe(true);
     expect(supportsImplicitOpenThinkTagParsing("Qwen3.8-27B-FP8")).toBe(true);
     expect(supportsImplicitOpenThinkTagParsing("Qwen3.6-35B-A3B-FP8")).toBe(true);
+    expect(supportsImplicitOpenThinkTagParsing("Qwen4-35B-A3B-FP8")).toBe(true);
     expect(supportsImplicitOpenThinkTagParsing("LFM2.5-1.2B-Instruct-GGUF")).toBe(
       false,
     );
@@ -74,6 +75,7 @@ describe("chat playground support", () => {
     expect(defaultThinkingEnabledForModel("Qwen3.5-4B")).toBe(true);
     expect(defaultThinkingEnabledForModel("Qwen3.5-9B")).toBe(true);
     expect(defaultThinkingEnabledForModel("Qwen3.8-27B-FP8")).toBe(true);
+    expect(defaultThinkingEnabledForModel("Qwen4-35B-A3B-FP8")).toBe(true);
     expect(defaultThinkingEnabledForModel("LFM2.5-1.2B-thinking-gguf")).toBe(
       true,
     );
@@ -99,6 +101,7 @@ describe("chat playground support", () => {
   it("recognizes the image-capable chat families", () => {
     expect(supportsImageAttachmentsForModel("Qwen3.5-4B")).toBe(true);
     expect(supportsImageAttachmentsForModel("Inkling-2-Mini")).toBe(true);
+    expect(supportsImageAttachmentsForModel("Qwen4-35B-A3B-FP8")).toBe(true);
     expect(supportsImageAttachmentsForModel("Qwen3-14B-GGUF")).toBe(false);
   });
 

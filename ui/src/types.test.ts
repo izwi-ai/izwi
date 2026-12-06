@@ -22,6 +22,7 @@ describe("VIEW_CONFIGS.chat.modelFilter", () => {
 
   it("includes Qwen3.8 text chat", () => {
     expect(VIEW_CONFIGS.chat.modelFilter("Qwen3.8-27B-FP8")).toBe(true);
+    expect(VIEW_CONFIGS.chat.modelFilter("Qwen4-35B-A3B-FP8")).toBe(true);
   });
 
   it("leaves LFM3 Audio off chat, though it still transcribes and speaks", () => {

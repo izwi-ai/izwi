@@ -2271,8 +2271,10 @@
         "type": "string",
         "enum": [
           "xhigh",
+          "high",
           "medium",
-          "low"
+          "low",
+          "off"
         ]
       },
       "ChatTemplateKwargs": {

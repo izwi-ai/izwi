@@ -88,6 +88,21 @@ Apache License, Version 2.0) and includes a Rust port of:
   Copyright 2026 the HuggingFace Team.
   Apache License, Version 2.0.
 
+The Qwen4 chat family (crates/izwi-core/src/models/architectures/qwen4)
+runs Qwen's Qwen4-35B-A3B-FP8 (https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8,
+Apache License, Version 2.0) and includes a Rust port of:
+
+* The qwen4_moe model in Hugging Face Transformers
+  (https://github.com/huggingface/transformers): the gated residual streams,
+  the hashed n-gram memory, the QSA sparse attention and its indexer, the
+  gated DeltaNet layers, the routed experts and the FP8 block dequantization.
+  Copyright 2026 the HuggingFace Team.
+  Apache License, Version 2.0.
+* The chat encoder published with the model (encoding_qwen4.py), which
+  renders conversations, reasoning levels and tool calls.
+  Copyright (c) Alibaba Cloud.
+  Apache License, Version 2.0.
+
 The Maya 2 Native text-to-speech family
 (crates/izwi-core/src/models/architectures/maya2) runs Maya Research's
 Maya 2 Native (https://huggingface.co/maya-research/maya2-native, Apache

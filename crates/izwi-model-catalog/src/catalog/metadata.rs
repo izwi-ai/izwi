@@ -10,8 +10,12 @@ use super::{CudaQuantizationInfo, CudaSupportInfo};
 pub enum ChatReasoningEffort {
     #[default]
     Xhigh,
+    High,
     Medium,
     Low,
+    /// No reasoning: request resolution turns it into `enable_thinking`
+    /// false, so families read it there.
+    Off,
 }
 
 /// Revision-pinned model limits used when converted artifacts omit otherwise
@@ -322,6 +326,17 @@ pub enum ModelVariant {
         alias = "inkling-2-mini"
     )]
     Inkling2Mini,
+    /// Qwen4 35B-A3B: Qwen's text + image chat model, a hybrid sparse-MoE
+    /// decoder (DeltaNet and sparse-indexed attention, 256 experts with 8
+    /// routed + 1 shared) on a four-stream gated residual with an n-gram
+    /// memory table. FP8 routed experts and n-gram table, BF16 elsewhere.
+    #[serde(
+        rename = "Qwen4-35B-A3B-FP8",
+        alias = "Qwen/Qwen4-35B-A3B-FP8",
+        alias = "qwen4-35b-a3b-fp8",
+        alias = "Qwen4-35B-A3B"
+    )]
+    Qwen4Moe35BA3BFp8,
     /// SOV-Omni-1-Mini: Salesforce's audio-in chat model (the Whisper
     /// large-v3-turbo encoder over 30 s windows, a frame-stacking projector
     /// and the dense Gemma 4 31B decoder). It answers in text, with thinking
@@ -472,6 +487,10 @@ impl ModelVariant {
     /// from (HF repo state 2026-11-24).
     pub const INKLING2_MINI_ARTIFACT_REVISION: &'static str =
         "c9d028302cd0f035fdf8e7e91f089a4ce94d2195";
+    /// Revision the Qwen4 35B-A3B tensor census, renderer goldens and
+    /// fixtures were taken from (HF repo state 2026-12-04).
+    pub const QWEN4_MOE_35B_A3B_FP8_ARTIFACT_REVISION: &'static str =
+        "4d35041fcd017a5608bd83bb65388757919d029c";
     /// Revision the SOV-Omni-1-Mini tensor census and fixtures were taken
     /// from (HF repo state 2026-12-04).
     pub const SOV_OMNI_1_MINI_ARTIFACT_REVISION: &'static str =
@@ -663,6 +682,7 @@ impl ModelVariant {
             Self::Qwen3827BFp8 => Some(Self::QWEN38_27B_FP8_ARTIFACT_REVISION),
             Self::Qwen36Moe35BA3BFp8 => Some(Self::QWEN36_MOE_35B_A3B_FP8_ARTIFACT_REVISION),
             Self::Inkling2Mini => Some(Self::INKLING2_MINI_ARTIFACT_REVISION),
+            Self::Qwen4Moe35BA3BFp8 => Some(Self::QWEN4_MOE_35B_A3B_FP8_ARTIFACT_REVISION),
             Self::SovOmni1Mini => Some(Self::SOV_OMNI_1_MINI_ARTIFACT_REVISION),
             Self::FishAudioS2Pro => Some(Self::FISH_S2_PRO_ARTIFACT_REVISION),
             Self::FishAudioDrama3 => Some(Self::FISH_DRAMA3_ARTIFACT_REVISION),
@@ -756,6 +776,7 @@ impl ModelVariant {
             Self::Qwen3827BFp8 => "Qwen/Qwen3.8-27B-FP8",
             Self::Qwen36Moe35BA3BFp8 => "Qwen/Qwen3.6-35B-A3B-FP8",
             Self::Inkling2Mini => "thinkingmachines/Inkling-2-Mini",
+            Self::Qwen4Moe35BA3BFp8 => "Qwen/Qwen4-35B-A3B-FP8",
             Self::SovOmni1Mini => "salesforce-sovereign-intelligence/SOV-Omni-1-Mini",
             Self::Gemma34BIt => "google/gemma-3-4b-it",
             Self::Qwen3ForcedAligner06B => "Qwen/Qwen3-ForcedAligner-0.6B",
@@ -824,6 +845,7 @@ impl ModelVariant {
             Self::Qwen3827BFp8 => "Qwen3.8 27B FP8",
             Self::Qwen36Moe35BA3BFp8 => "Qwen3.6 35B-A3B FP8",
             Self::Inkling2Mini => "Inkling 2 Mini",
+            Self::Qwen4Moe35BA3BFp8 => "Qwen4 35B-A3B FP8",
             Self::SovOmni1Mini => "SOV-Omni-1-Mini",
             Self::Gemma34BIt => "Gemma 3 4B Instruct",
             Self::Qwen3ForcedAligner06B => "Qwen3-ForcedAligner 0.6B",
@@ -893,6 +915,7 @@ impl ModelVariant {
             Self::Qwen3827BFp8 => "Qwen3.8-27B-FP8",
             Self::Qwen36Moe35BA3BFp8 => "Qwen3.6-35B-A3B-FP8",
             Self::Inkling2Mini => "Inkling-2-Mini",
+            Self::Qwen4Moe35BA3BFp8 => "Qwen4-35B-A3B-FP8",
             Self::SovOmni1Mini => "SOV-Omni-1-Mini",
             Self::Gemma34BIt => "Gemma-3-4b-it",
             Self::Qwen3ForcedAligner06B => "Qwen3-ForcedAligner-0.6B",
@@ -975,6 +998,10 @@ impl ModelVariant {
             // the pinned revision (the downloader's file list; the MTP head is
             // not fetched).
             Self::Inkling2Mini => 19_552_331_059,
+            // The 33 shards (60,165,780,266 bytes), the index, configs and
+            // the compat tokenizer at the pinned revision (the downloader's
+            // file list, HF tree sizes).
+            Self::Qwen4Moe35BA3BFp8 => 60_186_505_970,
             // The 14 shards' tensors (62,774,559,352 bytes), their headers,
             // the index, configs, tokenizer and chat template at the pinned
             // revision.
@@ -1102,6 +1129,12 @@ impl ModelVariant {
             // for one conversation. Load admission prices each backend from
             // the checkpoint header.
             Self::Inkling2Mini => 24.0,
+            // A coarse hint: about 37 GiB of weights resident (FP8 experts,
+            // 16-bit dense; Q8_0 on the CPU) and room for a few
+            // conversations. The 19.1 GiB n-gram table stays mapped from the
+            // files rather than resident. Load admission prices each backend
+            // from the checkpoint header.
+            Self::Qwen4Moe35BA3BFp8 => 40.0,
             // CUDA only: 58.5 GiB of BF16 weights resident, the encoder's
             // workspace and room for a few conversations. An 80 GB card.
             Self::SovOmni1Mini => 64.0,
@@ -1415,6 +1448,7 @@ impl ModelVariant {
                 | crate::catalog::ModelFamily::Qwen38Chat
                 | crate::catalog::ModelFamily::Inkling2Chat
                 | crate::catalog::ModelFamily::SovOmniChat
+                | crate::catalog::ModelFamily::Qwen4Chat
                 | crate::catalog::ModelFamily::Gemma3Chat
                 | crate::catalog::ModelFamily::Lfm2Chat
                 | crate::catalog::ModelFamily::Lfm3Chat
@@ -1479,6 +1513,7 @@ impl ModelVariant {
             | Self::Qwen3827BFp8
             | Self::Qwen36Moe35BA3BFp8
             | Self::Inkling2Mini
+            | Self::Qwen4Moe35BA3BFp8
             | Self::SovOmni1Mini
             | Self::Maya13B
             | Self::Maya13BGguf
@@ -1880,6 +1915,19 @@ impl ModelVariant {
             // Thinking is on request only (`<|think|>` in the system turn);
             // the template has no effort levels.
             Self::SovOmni1Mini => (false, Vec::new(), true),
+            // The protocol states an effort in every prompt: xhigh, high
+            // (the default; `medium` reads as high) or low, and thinking
+            // switched off is effort `off`. Past reasoning is kept unless
+            // the request turns it off.
+            Self::Qwen4Moe35BA3BFp8 => (
+                true,
+                vec![
+                    ChatReasoningEffort::Xhigh,
+                    ChatReasoningEffort::High,
+                    ChatReasoningEffort::Low,
+                ],
+                true,
+            ),
             Self::Lfm2512BThinkingGguf => (true, Vec::new(), false),
             // LFM3 reasons by default; `enable_thinking=false` closes an empty
             // `<think></think>` instead.
@@ -1891,7 +1939,11 @@ impl ModelVariant {
             supports_thinking: true,
             thinking_toggleable: !matches!(self, Self::Lfm2512BThinkingGguf),
             default_thinking_enabled,
-            default_reasoning_effort: reasoning_efforts.first().copied(),
+            default_reasoning_effort: match self {
+                // The model's default sits between the levels it offers.
+                Self::Qwen4Moe35BA3BFp8 => Some(ChatReasoningEffort::High),
+                _ => reasoning_efforts.first().copied(),
+            },
             reasoning_efforts,
             supports_preserve_thinking,
         })
@@ -2029,6 +2081,7 @@ impl ModelVariant {
                 | Self::Qwen3827BFp8
                 | Self::Qwen36Moe35BA3BFp8
                 | Self::Inkling2Mini
+                | Self::Qwen4Moe35BA3BFp8
                 | Self::SovOmni1Mini
                 | Self::Nemotron35Transcribe30BA4BFp8
                 | Self::FishAudioDrama3
@@ -2099,7 +2152,7 @@ impl ModelVariant {
 
     /// Whether the chat model takes images in a conversation.
     pub fn accepts_image_input(&self) -> bool {
-        self.is_qwen35_chat_gguf() || self.is_inkling2()
+        self.is_qwen35_chat_gguf() || self.is_inkling2() || self.is_qwen4()
     }
 
     /// Whether this is the revision-pinned native Qwen3.8 FP8 checkpoint.
@@ -2117,6 +2170,11 @@ impl ModelVariant {
     /// Whether this is an Inkling 2 checkpoint.
     pub fn is_inkling2(&self) -> bool {
         matches!(self, Self::Inkling2Mini)
+    }
+
+    /// Whether this is a Qwen4 checkpoint.
+    pub fn is_qwen4(&self) -> bool {
+        matches!(self, Self::Qwen4Moe35BA3BFp8)
     }
 
     /// Whether this is a SOV-Omni checkpoint.
@@ -2176,6 +2234,7 @@ impl ModelVariant {
             | Self::Qwen36Moe35BA3BFp8
             | Self::Qwen3827BFp8
             | Self::Inkling2Mini
+            | Self::Qwen4Moe35BA3BFp8
             | Self::SovOmni1Mini
             | Self::Lfm2512BInstructGguf
             | Self::Lfm2512BThinkingGguf
@@ -2266,6 +2325,7 @@ impl ModelVariant {
             Self::Qwen3827BFp8,
             Self::Qwen36Moe35BA3BFp8,
             Self::Inkling2Mini,
+            Self::Qwen4Moe35BA3BFp8,
             Self::SovOmni1Mini,
             Self::Gemma34BIt,
             Self::Qwen3ForcedAligner06B,

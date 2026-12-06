@@ -248,13 +248,15 @@ impl EngineCoreRequest {
         }
 
         let family = model_variant.family();
-        // Hybrid Qwen prompts always carry an artifact; an Inkling 2 prompt
-        // does when it has images and a SOV-Omni prompt when it has audio,
-        // whose features the artifact holds.
+        // Hybrid Qwen prompts always carry an artifact; an Inkling 2 or Qwen4
+        // prompt does when it has images and a SOV-Omni prompt when it has
+        // audio, whose features the artifact holds.
         let needs_prepared_prompt =
             matches!(family, ModelFamily::Qwen35Chat | ModelFamily::Qwen38Chat)
-                || (matches!(family, ModelFamily::Inkling2Chat | ModelFamily::SovOmniChat)
-                    && !self.chat_config.media_inputs.is_empty());
+                || (matches!(
+                    family,
+                    ModelFamily::Inkling2Chat | ModelFamily::SovOmniChat | ModelFamily::Qwen4Chat
+                ) && !self.chat_config.media_inputs.is_empty());
         match prepared_chat_prompt.as_ref() {
             Some(prepared) if prepared.family() != family => {
                 return Err(Error::InvalidInput(format!(
@@ -448,7 +450,7 @@ impl EngineCoreRequest {
                 ModelFamily::Qwen35Chat | ModelFamily::Qwen38Chat
             ) || (matches!(
                 model_variant.family(),
-                ModelFamily::Inkling2Chat | ModelFamily::SovOmniChat
+                ModelFamily::Inkling2Chat | ModelFamily::SovOmniChat | ModelFamily::Qwen4Chat
             ) && !self.chat_config.media_inputs.is_empty()) =>
             {
                 Err(Error::InvalidInput(format!(

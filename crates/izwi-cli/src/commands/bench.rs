@@ -6590,6 +6590,25 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_cuda_manifest_covers_one_stream_to_the_decode_width() {
+        let manifest: BenchmarkManifest = toml::from_str(include_str!(
+            "../../../../benchmarks/manifests/qwen4-cuda.toml"
+        ))
+        .unwrap();
+        let cases = expand_manifest_cases(&manifest).unwrap();
+        assert_eq!(
+            cases
+                .iter()
+                .map(|case| case.concurrent.unwrap())
+                .collect::<Vec<_>>(),
+            [1, 4, 8, 16, 32]
+        );
+        assert!(cases.iter().all(
+            |case| case.command == "chat" && case.model.as_deref() == Some("Qwen4-35B-A3B-FP8")
+        ));
+    }
+
+    #[test]
     fn lfm_cuda_manifest_covers_text_audio_streaming_and_concurrency() {
         let manifest: BenchmarkManifest = toml::from_str(include_str!(
             "../../../../benchmarks/manifests/lfm-cuda.toml"
@@ -6669,7 +6688,7 @@ concurrent = [1, 2]
         let text = std::fs::read_to_string(path).expect("CUDA family manifest");
         let manifest: BenchmarkManifest = toml::from_str(&text).expect("valid CUDA manifest");
         let cases = expand_manifest_cases(&manifest).expect("unique CUDA cases");
-        assert_eq!(cases.len(), 22);
+        assert_eq!(cases.len(), 23);
         assert!(cases.iter().all(|case| case.model.is_some()));
         assert!(cases
             .iter()
@@ -6693,7 +6712,7 @@ concurrent = [1, 2]
             let manifest: BenchmarkManifest =
                 toml::from_str(&text).expect("valid chat performance manifest");
             let cases = expand_manifest_cases(&manifest).expect("unique chat performance cases");
-            assert_eq!(cases.len(), 5, "{name}");
+            assert_eq!(cases.len(), 6, "{name}");
             assert!(cases.iter().all(|case| case.command == "chat"), "{name}");
             let models: BTreeSet<_> = cases
                 .iter()
@@ -6707,6 +6726,7 @@ concurrent = [1, 2]
                     "LFM2.5-1.2B-Instruct-GGUF",
                     "LFM3-1.7B-GGUF",
                     "Inkling-2-Mini",
+                    "Qwen4-35B-A3B-FP8",
                 ]),
                 "{name} family coverage"
             );

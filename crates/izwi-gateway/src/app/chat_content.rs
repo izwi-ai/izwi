@@ -245,7 +245,7 @@ pub fn validate_media_inputs_for_variant(
         return Ok(());
     }
     Err(format!(
-        "Multimodal chat input is currently supported only for Qwen3.5 GGUF and Inkling 2 models, not {}",
+        "Multimodal chat input is currently supported only for Qwen3.5 GGUF, Inkling 2 and Qwen4 models, not {}",
         variant.dir_name()
     ))
 }
@@ -423,7 +423,11 @@ mod tests {
             kind: ChatMediaKind::Image,
             source: "https://example.com/cat.png".to_string(),
         }];
-        for variant in [ModelVariant::Qwen354BGguf, ModelVariant::Inkling2Mini] {
+        for variant in [
+            ModelVariant::Qwen354BGguf,
+            ModelVariant::Inkling2Mini,
+            ModelVariant::Qwen4Moe35BA3BFp8,
+        ] {
             assert!(variant_accepts_image_input(variant));
             assert!(variant_accepts_media(variant, ChatMediaKind::Image));
             assert!(!variant_accepts_media(variant, ChatMediaKind::Audio));

@@ -55,6 +55,8 @@ mod qwen36moe_memory;
 mod sov_omni_memory;
 #[path = "qwen38_memory.rs"]
 mod qwen38_memory;
+#[path = "qwen4_memory.rs"]
+mod qwen4_memory;
 mod state;
 #[path = "tts_memory.rs"]
 mod tts_memory;
@@ -480,7 +482,11 @@ fn managed_chat_capacity_policy(
     use crate::engine::CudaResidentPool;
     let cuda_resident_pool = match variant.family() {
         _ if backend != BackendKind::Cuda => CudaResidentPool::Disabled,
-        ModelFamily::Qwen38Chat | ModelFamily::Qwen35MoeChat => CudaResidentPool::RetainedRows,
+        // Qwen4 holds paged keys beside per-sequence tensor state, as the
+        // Qwen3.6 MoE does.
+        ModelFamily::Qwen38Chat | ModelFamily::Qwen35MoeChat | ModelFamily::Qwen4Chat => {
+            CudaResidentPool::RetainedRows
+        }
         // Without a fit LFM2.5 grew a 128K-token arena on demand, with a
         // replacement-copy peak and no CUDA context reserve (A1).
         // One context: every held token costs keys and values in all 48

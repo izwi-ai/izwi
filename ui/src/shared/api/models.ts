@@ -68,7 +68,7 @@ export interface SpeechControlRange {
   default: number;
 }
 
-export type ChatReasoningEffort = "xhigh" | "medium" | "low";
+export type ChatReasoningEffort = "xhigh" | "high" | "medium" | "low" | "off";
 
 export interface ChatModelCapabilities {
   supports_thinking: boolean;

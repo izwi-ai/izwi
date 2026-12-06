@@ -250,17 +250,27 @@ pub fn resolve_chat_request_config(
     truncation: Option<ChatTruncation>,
 ) -> Result<ChatRequestConfig, ApiError> {
     let template = chat_template_kwargs.cloned().unwrap_or_default();
+    let mut enable_thinking =
+        resolve_compatible_field("enable_thinking", enable_thinking, template.enable_thinking)?;
+    let mut reasoning_effort = resolve_compatible_field(
+        "reasoning_effort",
+        reasoning_effort,
+        template.reasoning_effort,
+    )?;
+    // `off` is thinking switched off, which every family reads from
+    // `enable_thinking`.
+    if reasoning_effort == Some(ChatReasoningEffort::Off) {
+        if enable_thinking == Some(true) {
+            return Err(ApiError::bad_request(
+                "`reasoning_effort` `off` conflicts with `enable_thinking: true`",
+            ));
+        }
+        enable_thinking = Some(false);
+        reasoning_effort = None;
+    }
     Ok(ChatRequestConfig {
-        enable_thinking: resolve_compatible_field(
-            "enable_thinking",
-            enable_thinking,
-            template.enable_thinking,
-        )?,
-        reasoning_effort: resolve_compatible_field(
-            "reasoning_effort",
-            reasoning_effort,
-            template.reasoning_effort,
-        )?,
+        enable_thinking,
+        reasoning_effort,
         preserve_thinking: resolve_compatible_field(
             "preserve_thinking",
             preserve_thinking,
@@ -1613,7 +1623,15 @@ mod tests {
     #[test]
     fn every_chat_model_resolves_its_pinned_default_sampling() {
         type Sampling = (f32, f32, usize, f32, f32);
-        let profiled: [(ModelVariant, [Sampling; 3]); 12] = [
+        let profiled: [(ModelVariant, [Sampling; 3]); 13] = [
+            (
+                ModelVariant::Qwen4Moe35BA3BFp8,
+                [
+                    (1.0, 0.95, 20, 1.0, 0.0),
+                    (1.0, 0.95, 20, 1.0, 0.0),
+                    (0.7, 0.80, 20, 1.0, 1.5),
+                ],
+            ),
             (
                 ModelVariant::Qwen3827BFp8,
                 [
@@ -1816,6 +1834,40 @@ mod tests {
         assert_eq!(config.reasoning_effort, Some(ChatReasoningEffort::Low));
         assert_eq!(config.preserve_thinking, Some(false));
         assert_eq!(config.truncation, ChatTruncation::Auto);
+    }
+
+    #[test]
+    fn effort_off_is_thinking_switched_off() {
+        let resolve = |enable_thinking, direct, template| {
+            resolve_chat_request_config(
+                enable_thinking,
+                direct,
+                None,
+                Some(&ChatTemplateKwargs {
+                    reasoning_effort: template,
+                    ..Default::default()
+                }),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+        };
+        let off = Some(ChatReasoningEffort::Off);
+        for (enable_thinking, direct, template) in [
+            (None, off, None),
+            (None, None, off),
+            (Some(false), off, None),
+        ] {
+            let config = resolve(enable_thinking, direct, template).unwrap();
+            assert_eq!(config.enable_thinking, Some(false));
+            assert_eq!(config.reasoning_effort, None);
+        }
+        let error = resolve(Some(true), off, None).unwrap_err();
+        assert!(error.message.contains("conflicts"));
+        // Other levels pass through.
+        let config = resolve(None, Some(ChatReasoningEffort::High), None).unwrap();
+        assert_eq!(config.reasoning_effort, Some(ChatReasoningEffort::High));
+        assert_eq!(config.enable_thinking, None);
     }
 
     #[tokio::test]

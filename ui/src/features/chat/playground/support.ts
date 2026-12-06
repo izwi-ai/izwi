@@ -385,6 +385,13 @@ export function isQwen38ThinkingModel(variant: string | null): boolean {
   return variant.trim().toLowerCase().startsWith("qwen3.8-");
 }
 
+export function isQwen4ThinkingModel(variant: string | null): boolean {
+  if (!variant) {
+    return false;
+  }
+  return variant.trim().toLowerCase().startsWith("qwen4-");
+}
+
 export function defaultThinkingEnabledForModel(variant: string | null): boolean {
   if (!variant) {
     return false;
@@ -397,7 +404,7 @@ export function defaultThinkingEnabledForModel(variant: string | null): boolean 
   if (normalized === "qwen3.5-4b" || normalized === "qwen3.5-9b") {
     return true;
   }
-  if (isQwen38ThinkingModel(variant)) {
+  if (isQwen38ThinkingModel(variant) || isQwen4ThinkingModel(variant)) {
     return true;
   }
   if (isLfm25ThinkingModel(variant) || isLfm3Model(variant)) {
@@ -450,7 +457,11 @@ export function supportsImageAttachmentsForModel(
     return false;
   }
   const name = variant.trim().toLowerCase();
-  return name.startsWith("qwen3.5-") || name.startsWith("inkling-2-");
+  return (
+    name.startsWith("qwen3.5-") ||
+    name.startsWith("inkling-2-") ||
+    name.startsWith("qwen4-")
+  );
 }
 
 export function isLfm25ThinkingModel(variant: string | null): boolean {
@@ -470,7 +481,7 @@ export function isLfm3Model(variant: string | null): boolean {
 
 /**
  * Name-based fallback for models missing from the catalog: the Qwen3.5/3.6/
- * 3.8, LFM2.5 Thinking and LFM3 templates pre-open `<think>` in the
+ * 3.8, Qwen4, LFM2.5 Thinking and LFM3 templates pre-open `<think>` in the
  * generation prompt, so their output can start inside an unopened think
  * block.
  */
@@ -482,7 +493,8 @@ export function supportsImplicitOpenThinkTagParsing(
     isLfm3Model(variant) ||
     isQwen35ThinkingModel(variant) ||
     isQwen36ThinkingModel(variant) ||
-    isQwen38ThinkingModel(variant)
+    isQwen38ThinkingModel(variant) ||
+    isQwen4ThinkingModel(variant)
   );
 }
 

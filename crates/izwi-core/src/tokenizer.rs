@@ -45,6 +45,22 @@ pub struct Tokenizer {
     constraint_vocabulary: crate::models::shared::tool_constraint::ConstraintVocabularyCell,
 }
 
+/// Encodes text as plain data (see [`Tokenizer::plain_text_encoder`]).
+#[derive(Clone)]
+pub struct PlainTextEncoder {
+    inner: HfTokenizer,
+}
+
+impl PlainTextEncoder {
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let encoding = self
+            .inner
+            .encode(text, false)
+            .map_err(|e| Error::TokenizationError(e.to_string()))?;
+        Ok(encoding.get_ids().to_vec())
+    }
+}
+
 /// Markup the serving stack parses out of generated text: tool calls
 /// (Qwen `<tool_call>` XML, LFM2 `<|tool_call_start|>` lists) and reasoning
 /// blocks. A tokenizer that flags one of these special still writes it into
@@ -180,6 +196,38 @@ impl Tokenizer {
                 });
         }
         Self::from_path(model_dir)
+    }
+
+    /// The tokenizer in `model_dir` for a checkpoint whose `tokenizer.json`
+    /// flags the parsed markup (`PARSED_OUTPUT_MARKUP`, `<think>` and
+    /// `<tool_call>` among it) special, as Qwen4's does: the markup is
+    /// unflagged first, so every decode writes it, as for checkpoints that
+    /// never flagged it (Qwen3.5). Encoding is unchanged: an added token
+    /// matches whether special or not.
+    pub fn from_path_keeping_parsed_markup(model_dir: &Path) -> Result<Self> {
+        let path = model_dir.join("tokenizer.json");
+        let bytes = std::fs::read(&path).map_err(|e| {
+            Error::TokenizationError(format!("Failed to read {}: {e}", path.display()))
+        })?;
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+            Error::TokenizationError(format!("Failed to parse {}: {e}", path.display()))
+        })?;
+        if let Some(tokens) = value
+            .get_mut("added_tokens")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for token in tokens {
+                let parsed = token
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|content| PARSED_OUTPUT_MARKUP.contains(&content));
+                if parsed {
+                    token["special"] = serde_json::Value::Bool(false);
+                }
+            }
+        }
+        Ok(Self::from_hf_json_bytes(value.to_string().as_bytes())?
+            .with_config_special_tokens(model_dir))
     }
 
     /// Also skip the tokens `tokenizer_config.json` flags special. A
@@ -509,6 +557,29 @@ impl Tokenizer {
             .encode(text, false)
             .map_err(|e| Error::TokenizationError(e.to_string()))?;
         Ok(encoding.get_ids().to_vec())
+    }
+
+    /// An encoder for text that is data, never markup: it runs this
+    /// tokenizer's normalizer, split and model with no added vocabulary, so
+    /// no added token (control or not, special or not) is matched and a
+    /// typed `<|im_start|>` encodes as the bytes of its characters. A chat
+    /// protocol that builds prompts from control-token scaffolding and data
+    /// segments encodes the data with it.
+    pub fn plain_text_encoder(&self) -> Result<PlainTextEncoder> {
+        let json = self
+            .inner
+            .to_string(false)
+            .map_err(|e| Error::TokenizationError(e.to_string()))?;
+        let mut value: serde_json::Value = serde_json::from_str(&json)
+            .map_err(|e| Error::TokenizationError(format!("tokenizer JSON: {e}")))?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| Error::TokenizationError("tokenizer JSON is not an object".into()))?;
+        object.insert("added_tokens".into(), serde_json::Value::Array(Vec::new()));
+        object.insert("post_processor".into(), serde_json::Value::Null);
+        let inner = HfTokenizer::from_bytes(value.to_string().as_bytes())
+            .map_err(|e| Error::TokenizationError(e.to_string()))?;
+        Ok(PlainTextEncoder { inner })
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
@@ -1186,6 +1257,64 @@ mod tests {
         assert_eq!(suffix, "");
         assert_eq!(decoder.decoded_text(), one_shot);
         assert_eq!(decoder.divergences(), 1);
+    }
+
+    #[test]
+    fn the_plain_text_encoder_matches_no_added_token() {
+        let tokenizer = Tokenizer::from_hf_json_bytes(
+            br#"{
+            "version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[
+                {"id":5,"content":"<c>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+                {"id":6,"content":"<d>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}
+            ],
+            "normalizer":null,
+            "pre_tokenizer":{"type":"Split","pattern":{"String":""},"behavior":"Isolated","invert":false},
+            "post_processor":null,"decoder":null,
+            "model":{"type":"WordLevel","unk_token":"?",
+                "vocab":{"<":0,"c":1,">":2,"d":3,"?":4}}
+        }"#,
+        )
+        .expect("tokenizer");
+        // The ordinary encode matches both added tokens, special or not.
+        assert_eq!(tokenizer.encode("<c>d<d>").unwrap(), vec![5, 3, 6]);
+        let plain = tokenizer.plain_text_encoder().unwrap();
+        assert_eq!(plain.encode("<c>d<d>").unwrap(), vec![0, 1, 2, 3, 0, 3, 2]);
+        // The tokenizer itself is unchanged.
+        assert_eq!(tokenizer.encode("<d>").unwrap(), vec![6]);
+    }
+
+    #[test]
+    fn parsed_markup_flagged_special_stays_in_every_decode() {
+        let dir = std::env::temp_dir().join(format!("izwi-tokenizer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            br#"{
+            "version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[
+                {"id":3,"content":"<think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+                {"id":4,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+            ],
+            "normalizer":null,
+            "pre_tokenizer":{"type":"Split","pattern":{"String":""},"behavior":"Isolated","invert":false},
+            "post_processor":null,"decoder":{"type":"Fuse"},
+            "model":{"type":"WordLevel","unk_token":"?","vocab":{"a":0,"b":1,"?":2}}
+        }"#,
+        )
+        .unwrap();
+        let flagged = Tokenizer::from_path(&dir).unwrap();
+        let kept = Tokenizer::from_path_keeping_parsed_markup(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A skipping decode drops flagged markup; the kept form writes it
+        // and still drops the other control tokens.
+        assert_eq!(flagged.decode(&[0, 3, 1, 4]).unwrap(), "ab");
+        assert_eq!(kept.decode(&[0, 3, 1, 4]).unwrap(), "a<think>b");
+        assert!(!kept.skips_special_token(3));
+        assert!(kept.skips_special_token(4));
+        // Both match the markup when encoding.
+        assert_eq!(kept.encode("a<think>").unwrap(), vec![0, 3]);
+        assert_eq!(flagged.encode("a<think>").unwrap(), vec![0, 3]);
     }
 
     #[test]

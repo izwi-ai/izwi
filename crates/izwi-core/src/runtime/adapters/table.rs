@@ -546,6 +546,9 @@ pub(crate) const CAPABILITY_TABLE: &[CapabilityRow] = {
         // SOV-Omni prefills in spans: the decoder commits each span's keys
         // and values in both domains together.
         chat(F::SovOmniChat).resumable(),
+        // Qwen4 prefills in spans: each span commits its pages and stages
+        // its tensor state together (`qwen4::chat_tests`).
+        chat(F::Qwen4Chat).resumable(),
         // Pipelines and artifacts.
         row(
             F::SortformerDiarization,

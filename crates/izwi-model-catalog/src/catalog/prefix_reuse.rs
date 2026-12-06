@@ -233,6 +233,20 @@ impl ModelFamily {
                     "the contract declares committed pages and convolution ring snapshots; no CUDA GPU run yet",
                 ),
             },
+            // Qwen4 keeps QSA keys, values and index keys in one paged
+            // domain and DeltaNet, convolution and n-gram rings as tensor
+            // state. Its contract publishes committed pages and a state
+            // snapshot at each page, at the start of the reply's turn.
+            Self::Qwen4Chat => match backend {
+                BackendKind::Cpu => supported(
+                    PrefixReuseEvidenceLevel::FixtureSuite,
+                    "Qwen4 runtime tests on the synthetic checkpoint: a second turn attaches the first turn's pages and state snapshot and replies exactly as it does without sharing",
+                ),
+                BackendKind::Metal | BackendKind::Cuda => not_enabled(
+                    PrefixReuseEvidenceLevel::ContractDeclared,
+                    "the contract declares committed pages and state snapshots; no device parity leg yet",
+                ),
+            },
             // Hybrid snapshots: attention publishes committed pages and the
             // ShortConv ring a snapshot at each page, at the conversation's
             // history boundary (before the final `<|im_start|>`).

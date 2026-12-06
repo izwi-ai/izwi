@@ -521,6 +521,22 @@ impl NativeExecutor {
                             mtp_cache.take(),
                         )
                     })?,
+                    NativeChatModel::Qwen4(_) => {
+                        if mtp_cache.is_some() {
+                            return Err(Error::InvalidInput(
+                                "a second cache was routed to Qwen4, which has one".into(),
+                            ));
+                        }
+                        Self::run_blocking(|| {
+                            model.start_qwen4_decode_state_managed(
+                                &request.prompt_tokens,
+                                prepared_chat_prompt.and_then(|prepared| prepared.as_qwen4()),
+                                max_new_tokens,
+                                &generation_config,
+                                cache,
+                            )
+                        })?
+                    }
                     NativeChatModel::Inkling2(_) => Self::run_blocking(|| {
                         model.start_inkling2_decode_state_managed(
                             &request.prompt_tokens,

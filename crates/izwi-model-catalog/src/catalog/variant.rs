@@ -63,6 +63,10 @@ pub enum ModelFamily {
     /// frame-stacking projector and the dense Gemma 4 31B decoder; text and
     /// audio in, text out. CUDA only.
     SovOmniChat,
+    /// Qwen4: a hybrid sparse-MoE text + image chat decoder (DeltaNet and
+    /// sparse-indexed attention) on a four-stream gated residual with an
+    /// n-gram memory table; FP8 experts.
+    Qwen4Chat,
     Lfm2Chat,
     Lfm25Audio,
     /// LFM3 text chat: the tri-hybrid trunk on the LFM2 backbone, with its
@@ -116,6 +120,7 @@ impl ModelFamily {
             | Self::Qwen38Chat
             | Self::Inkling2Chat
             | Self::SovOmniChat
+            | Self::Qwen4Chat
             | Self::Lfm2Chat
             | Self::Lfm3Chat
             | Self::Gemma3Chat
@@ -152,7 +157,8 @@ impl ModelFamily {
     /// quantum, so other users' work interleaves between them;
     /// SOV-Transcribe-1: retained rows whose spans pack across requests;
     /// SOV-Omni-1-Mini: prompts of up to 32,768 tokens, and a sliding-window
-    /// cache domain that gives pages back between spans, not within one).
+    /// cache domain that gives pages back between spans, not within one;
+    /// Qwen4: prompts of up to 262,144 tokens).
     pub fn requires_prefill_spans(self) -> bool {
         matches!(
             self,
@@ -160,6 +166,7 @@ impl ModelFamily {
                 | Self::FishDrama3Tts
                 | Self::SovTranscribeAsr
                 | Self::SovOmniChat
+                | Self::Qwen4Chat
         )
     }
 
@@ -503,6 +510,7 @@ impl ModelVariant {
             Qwen3827BFp8 => ModelFamily::Qwen38Chat,
             Inkling2Mini => ModelFamily::Inkling2Chat,
             SovOmni1Mini => ModelFamily::SovOmniChat,
+            Qwen4Moe35BA3BFp8 => ModelFamily::Qwen4Chat,
             Lfm2512BInstructGguf | Lfm2512BThinkingGguf => ModelFamily::Lfm2Chat,
             Lfm25Audio15BGguf => ModelFamily::Lfm25Audio,
             Lfm317BGguf | Lfm317BQ8Gguf => ModelFamily::Lfm3Chat,
@@ -544,6 +552,7 @@ impl ModelVariant {
             | ModelFamily::Qwen38Chat
             | ModelFamily::Inkling2Chat
             | ModelFamily::SovOmniChat
+            | ModelFamily::Qwen4Chat
             | ModelFamily::Lfm2Chat
             | ModelFamily::Lfm3Chat
             | ModelFamily::Gemma3Chat => ModelTask::Chat,
@@ -964,6 +973,12 @@ fn resolve_by_heuristic(normalized: &str) -> Option<ModelVariant> {
 
     if normalized.contains("kokoro") && normalized.contains("82m") {
         return Some(Kokoro82M);
+    }
+
+    // Qwen4 ships one checkpoint, the 35B-A3B MoE.
+    if normalized.contains("qwen435b") && !normalized.contains("asr") && !normalized.contains("tts")
+    {
+        return Some(Qwen4Moe35BA3BFp8);
     }
 
     if let Some(qwen35_variant) = resolve_qwen35_chat_variant(normalized) {
@@ -1985,6 +2000,24 @@ mod tests {
             assert_eq!(parsed.family(), ModelFamily::Qwen35MoeChat);
             assert_eq!(parsed.primary_task(), ModelTask::Chat);
         }
+    }
+
+    #[test]
+    fn parse_qwen4_chat_aliases() {
+        for alias in [
+            "Qwen4-35B-A3B-FP8",
+            "Qwen/Qwen4-35B-A3B-FP8",
+            "Qwen4 35B-A3B FP8",
+            "Qwen4-35B-A3B",
+            "qwen4-35b-a3b-fp8",
+        ] {
+            let parsed = parse_chat_model_variant(Some(alias)).expect("Qwen4 chat alias");
+            assert_eq!(parsed, ModelVariant::Qwen4Moe35BA3BFp8, "alias {alias}");
+            assert_eq!(parsed.family(), ModelFamily::Qwen4Chat);
+            assert_eq!(parsed.primary_task(), ModelTask::Chat);
+        }
+        let variant = ModelVariant::Qwen4Moe35BA3BFp8;
+        assert!(variant.accepts_image_input() && !variant.accepts_audio_input());
     }
 
     #[test]

@@ -369,6 +369,11 @@ impl ModelVariant {
                 Provider::CandleTensor,
                 "Inkling 2's four-tap causal convolutions (keys, values, attention and MLP outputs) are composed from Candle tensor operators over a ring of the last three inputs",
             ),
+            ModelFamily::Qwen4Chat => CudaOperatorCapability::source_reviewed(
+                Operator::Convolution,
+                Provider::HostOrchestration,
+                "Qwen4's DeltaNet four-tap causal convolutions and the n-gram memory's short convolution run row-wise on the host over rings of the last inputs",
+            ),
             ModelFamily::SovOmniChat => CudaOperatorCapability::source_reviewed(
                 Operator::Convolution,
                 Provider::CandleTensor,
@@ -391,6 +396,9 @@ impl ModelVariant {
             // Scores add a per-query position bias and a sink logit, which
             // FlashAttention does not take.
             | ModelFamily::Inkling2Chat => Provider::CandleTensor,
+            // Sparse attention over the blocks the indexer selects, on the
+            // host.
+            ModelFamily::Qwen4Chat => Provider::HostOrchestration,
             _ => Provider::CandleFlashAttentionEligible,
         };
         let paged_provider = match family {
@@ -401,6 +409,7 @@ impl ModelVariant {
             | ModelFamily::Qwen38Chat
             | ModelFamily::Inkling2Chat
             | ModelFamily::SovOmniChat
+            | ModelFamily::Qwen4Chat
             | ModelFamily::Lfm2Chat
             | ModelFamily::Lfm3Chat
             | ModelFamily::Gemma3Chat
@@ -523,6 +532,10 @@ impl ModelVariant {
         }
 
         match self.family() {
+            ModelFamily::Qwen4Chat => CudaSupportInfo::new(
+                CudaSupportLevel::CandleCudaGeneric,
+                "Qwen4 keeps its paged attention keys, values and index keys and its recurrent and convolution state in Candle CUDA tensors, and runs its trunk (gated residual streams, DeltaNet, sparse attention, experts, n-gram memory) row-wise on the host for now; source review is not runtime validation",
+            ),
             ModelFamily::Inkling2Chat => CudaSupportInfo::new(
                 CudaSupportLevel::CandleCudaGeneric,
                 "Inkling 2 runs its attention, depth-residual reads and convolutions on Candle CUDA tensor kernels over paged keys and values; the packed NVFP4/MXFP8 experts run on the host from the mapped checkpoint; source review is not runtime validation",
@@ -650,6 +663,13 @@ impl ModelVariant {
             return CudaQuantizationInfo::new(
                 CudaQuantizationSupportLevel::CandleQuantizedGeneric,
                 "Qwen3.5/3.6 MoE stores 128x128 block-scaled FP8 Safetensors weights; with CUDA performance optimizations on (the default) projections stay resident as raw block FP8 and the fp8 projection kernel applies weight_scale_inv per GEMM (per-tensor Q8_0 fallback for kernel-incompatible geometry); projection_backend = \"q8\" or disabled optimizations expand them to resident BF16 at load",
+            );
+        }
+
+        if self.is_qwen4() {
+            return CudaQuantizationInfo::new(
+                CudaQuantizationSupportLevel::CandleQuantizedGeneric,
+                "Qwen4 stores its routed experts and n-gram memory table as FP8 with F32 scales and everything else as BF16; the experts and large projections are requantized to Q8_0 at load behind a precision check against the original bytes, and the n-gram table stays FP8 in the mapped files, read row by row",
             );
         }
 

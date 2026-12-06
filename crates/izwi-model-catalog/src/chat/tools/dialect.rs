@@ -38,9 +38,10 @@ impl ToolDialect {
             // 2, its reply parser and prompt renderer speak Hermes blocks
             // to the server.
             ModelFamily::SovOmniChat => Some(Self::HermesJson),
-            ModelFamily::Qwen35Chat | ModelFamily::Qwen35MoeChat | ModelFamily::Qwen38Chat => {
-                Some(Self::QwenXml)
-            }
+            ModelFamily::Qwen35Chat
+            | ModelFamily::Qwen35MoeChat
+            | ModelFamily::Qwen38Chat
+            | ModelFamily::Qwen4Chat => Some(Self::QwenXml),
             ModelFamily::Lfm3Chat | ModelFamily::Lfm3Audio => Some(Self::Lfm3Xml),
             ModelFamily::Lfm2Chat => Some(Self::LfmPythonic),
             _ => None,

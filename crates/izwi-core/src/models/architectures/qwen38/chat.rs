@@ -3763,6 +3763,7 @@ fn render_prompt(
     // A forced tool call starts the turn itself, so the model does not
     // think first.
     let enable_thinking = config.request.response_prefix.is_empty()
+        && config.request.reasoning_effort != Some(ChatReasoningEffort::Off)
         && config
             .request
             .enable_thinking
@@ -3770,8 +3771,10 @@ fn render_prompt(
     let reasoning_instructions = if enable_thinking {
         match config.request.reasoning_effort.unwrap_or_default() {
             ChatReasoningEffort::Xhigh => Some(QWEN38_XHIGH_REASONING_INSTRUCTIONS),
-            ChatReasoningEffort::Medium => None,
+            // The template's own level: no instructions.
+            ChatReasoningEffort::High | ChatReasoningEffort::Medium => None,
             ChatReasoningEffort::Low => Some(QWEN38_LOW_REASONING_INSTRUCTIONS),
+            ChatReasoningEffort::Off => None,
         }
     } else {
         None

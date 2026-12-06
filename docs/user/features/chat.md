@@ -12,10 +12,10 @@ Have local conversations with chat models running on your own machine.
 Izwi chat provides:
 
 - **Local inference** — Model execution stays on-device
-- **Multiple model families** — Qwen3.5, Qwen3.6, Qwen3.8, Inkling 2, SOV-Omni, LFM2.5, and LFM3
+- **Multiple model families** — Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Inkling 2, SOV-Omni, LFM2.5, and LFM3
 - **System prompts** — Shape assistant behavior
 - **Streaming output** — Incremental response tokens
-- **Multimodal support (Qwen3.5 and Inkling 2)** — Image inputs in chat API requests
+- **Multimodal support (Qwen3.5, Inkling 2 and Qwen4)** — Image inputs in chat API requests
 - **Audio input (SOV-Omni-1-Mini)** — Audio clips in chat messages, answered in text
 
 ---
@@ -112,7 +112,8 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 ### Multimodal (Image) Example
 
-Image inputs are supported on Qwen3.5 GGUF chat variants and `Inkling-2-Mini`:
+Image inputs are supported on Qwen3.5 GGUF chat variants, `Inkling-2-Mini` and
+`Qwen4-35B-A3B-FP8`:
 
 ```json
 {
@@ -175,6 +176,7 @@ streaming sequence.
 | Qwen3.5 | `Qwen3.5-0.8B`, `Qwen3.5-2B`, `Qwen3.5-4B`, `Qwen3.5-9B` |
 | Qwen3.6 FP8 | `Qwen3.6-35B-A3B-FP8` (text only) |
 | Qwen3.8 FP8 | `Qwen3.8-27B-FP8` (text only) |
+| Qwen4 FP8 | `Qwen4-35B-A3B-FP8` (image input; thinking effort levels, tool calling) |
 | Inkling 2 | `Inkling-2-Mini` (image input; thinking effort levels, tool calling) |
 | SOV-Omni | `SOV-Omni-1-Mini` (audio input; thinking on request, tool calling; CUDA only) |
 | LFM2.5 | `LFM2.5-1.2B-Instruct-GGUF`, `LFM2.5-1.2B-Thinking-GGUF` |
@@ -190,9 +192,10 @@ scale-aware Q8_0 fallback.
 
 ## Multimodal Limits
 
-- Multimodal media chat is currently limited to **Qwen3.5 GGUF** models.
+- Image input works with **Qwen3.5 GGUF** models, `Inkling-2-Mini` and `Qwen4-35B-A3B-FP8`,
+  up to four images per request.
 - **Video inputs are not yet implemented**.
-- Non-Qwen3.5 chat variants, including `Qwen3.8-27B-FP8`, currently support text-only requests.
+- Other chat models, including `Qwen3.8-27B-FP8`, take text only.
 - Chat requests carrying audio clips are refused; for spoken conversations use [Voice Mode](/features/voice).
 
 ---
@@ -306,7 +309,7 @@ export IZWI_QWEN38_PREFIX_REUSE=0
 `IZWI_ENABLE_PREFIX_CACHING=0` turns it off for every model. A Qwen3.8 load with its MTP
 draft head (`IZWI_QWEN38_MTP=1` on CUDA; the default on CPU and Metal) keeps its
 history private and prefills every turn in full: the draft head's attention state has
-no snapshot to attach.
+no snapshot to attach. So does a Qwen4 load with its MTP head (`IZWI_QWEN4_MTP=on`).
 
 Use separate conversations, or independent `/v1/chat/completions` requests, for
 concurrent answers. Sends to the same conversation remain ordered. The playground
