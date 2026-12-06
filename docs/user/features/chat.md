@@ -309,7 +309,7 @@ export IZWI_QWEN38_PREFIX_REUSE=0
 `IZWI_ENABLE_PREFIX_CACHING=0` turns it off for every model. A Qwen3.8 load with its MTP
 draft head (`IZWI_QWEN38_MTP=1` on CUDA; the default on CPU and Metal) keeps its
 history private and prefills every turn in full: the draft head's attention state has
-no snapshot to attach.
+no snapshot to attach. So does a Qwen4 load with its MTP head (`IZWI_QWEN4_MTP=on`).
 
 Use separate conversations, or independent `/v1/chat/completions` requests, for
 concurrent answers. Sends to the same conversation remain ordered. The playground

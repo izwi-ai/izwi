@@ -267,7 +267,11 @@ by default (effort `high`) and calls tools. An image takes one token per
 vision tower (0.8 GiB, counted in the memory above) loads with the first image.
 A conversation can hold 262,144
 tokens; `IZWI_QWEN4_MAX_CONTEXT_TOKENS` raises that up to the checkpoint's
-1,048,576, at the cost of more state per conversation.
+1,048,576, at the cost of more state per conversation. The model's MTP head
+(in the download) can be served for speculative decoding with
+`IZWI_QWEN4_MTP=on` (one drafted token a round) or `2` (two): a conversation
+decoding alone then takes up to two or three tokens a step, replies are the
+same with or without it, and the model then reuses no chat history.
 
 `Qwen3.8-27B-FP8` uses the separate `Qwen38Chat` architecture/model family.
 Qwen3.5 compatibility or backend evidence is not applied to it implicitly.

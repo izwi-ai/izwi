@@ -51,8 +51,9 @@ The reference is `qwen4_moe` in Hugging Face Transformers.
 - **Vision tower.** A ViT over 16x16 patches (27 blocks, 2-D axial rotary
   positions, no deepstack features) whose merger folds each 2x2 block of
   patches into one 2048-wide token. See [Image input](#image-input).
-- **Not loaded.** The MTP head is in the checkpoint; the trunk does not hold
-  it.
+- **MTP head.** One QSA layer and one MoE layer that predict the token after
+  next from the trunk's streams and the next token's embedding. It is served
+  only when asked for; see [Speculative decoding](#speculative-decoding).
 
 ## Chat protocol
 
@@ -109,7 +110,7 @@ hold each price equal to what its trunk holds.
 | Norms, gates, routers, residual mixers | F32 | F32 |
 | Token embeddings, n-gram table | mapped from the files | mapped from the files |
 | Vision tower | F32, on the first image | 16-bit matrices, F32 norms and biases, on the first image |
-| MTP head | not loaded | not loaded |
+| MTP head (`IZWI_QWEN4_MTP`) | as the trunk's own layers (its two input projections in the attention class's form) | as the trunk's own layers |
 
 The host trunk requantizes each projection class to Q8_0 at load behind a
 precision check of sampled rows against the original bytes; a class that
@@ -144,6 +145,42 @@ though the tower loads on the first image.
   sets it, up to the checkpoint's 1,048,576.
 
 The device trunk's CUDA path is type-checked, not run on a GPU.
+
+## Speculative decoding
+
+`IZWI_QWEN4_MTP` (`off` by default; `on` or `1` drafts one token a round,
+`2` drafts two) serves the checkpoint's MTP head. `draft.rs` holds the
+switch and the rounds; `mtp.rs` and `device/mtp.rs` hold the head on each
+trunk.
+
+- **Layout.** The head's QSA layer and its lane follow the trunk's in the
+  paged domain (model layers 50 and 51 on the published geometry), so its
+  keys share the trunk's pages and reservation.
+- **One append.** The head's row at position *i* reads the trunk's streams
+  at *i* and the embedding of token *i* + 1. Every span the trunk runs is
+  left open (`trunk::OpenPass`): the head writes its rows into the same
+  prepared append once the token after each row is known, and only then
+  does the append commit. A prefill span reads the next prompt token; the
+  prompt's last span samples the first reply token there and then (the
+  first decode quantum emits it); a replay reads the next journal token; a
+  decode step samples before it commits. Each write leaves the head's
+  greedy proposal for the token after the pending one.
+- **Rounds.** A sequence decoding alone runs the pending token and its
+  drafts (the second chained from the head's own streams, its row attended
+  past the cache's end and dropped) as one recorded step. The state's
+  sampler picks from each row's logits in turn while the pick equals the
+  next draft; the trunk keeps those rows and the state after the last
+  (DeltaNet, convolution and n-gram histories are recorded per row), and the
+  head writes its rows for them in the same append. Greedy, seeded sampling,
+  grammars and logprobs are what single steps give, up to the summation
+  order of a wider attention span on the device trunk.
+- **Rows.** Batched rows decode one token each and write their head rows, so
+  a row can speculate again when it decodes alone.
+- **Cost.** The head's weights (priced by the census), two more paged layers
+  per token, and the head's row for every prompt token. A load that serves
+  the head shares no prefix: its row at a position depends on the next
+  token. `mtp` in the runtime diagnostics counts rounds, drafted and kept
+  tokens, and head rows.
 
 ## Image input
 
@@ -189,7 +226,12 @@ allocation, chats alone and concurrently, prefill spans and prefix
 sharing, and chats with images (counted, read, concurrent, refused when
 they do not pair off, never sharing a prefix); `chat_tests.rs` covers
 batched rows, staged quanta with a rollback, replay after release, and an
-image prompt split across spans and replayed. Logit parity against the
+image prompt split across spans and replayed. With the MTP head served it
+covers replies through speculative rounds equal to single steps (greedy and
+sampled, one and two drafts), drafts kept up to the first disagreement with
+the next draft equal to what single steps leave, batched rows, and replay;
+`mtp.rs` and `device/tests.rs` hold the head to the reference goldens on
+both trunks. Logit parity against the
 reference on a tiny model is in `tests.rs` (goldens from
 `scripts/fixtures/generate_qwen4_golden.py`); `vision.rs` holds the tower's
 features and an image prompt's positions and logits to the same goldens.
@@ -200,8 +242,8 @@ fused kernels' references (a checkpoint with the published head sizes and
 FP8 block shape, built from the census), and bitwise row-invariant for
 batched steps. With the `metal` feature the same checks run on Metal
 (within F16 rounding through the fused kernels, exactly in F32 through the
-fallbacks), along with the tower and chats with and without an image on the
-device trunk:
+fallbacks), along with the tower, chats with and without an image, and
+speculative rounds on the device trunk:
 
 ```bash
 cargo test -p izwi-core --features metal --lib qwen4
