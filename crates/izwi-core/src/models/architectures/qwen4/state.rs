@@ -143,6 +143,18 @@ impl Qwen4SequenceState {
         }
     }
 
+    /// A copy of everything but the tensor state, which is left empty.
+    pub(crate) fn clone_without_tensors(&self) -> Self {
+        Self {
+            position: self.position,
+            deltanet: Vec::new(),
+            ple: Vec::new(),
+            ngram: self.ngram.clone(),
+            positions: self.positions.clone(),
+            drained: self.drained,
+        }
+    }
+
     /// Zero recurrent, convolution and PLE state (a sequence with no history).
     pub fn reset_tensor_state(&mut self, config: &Qwen4Config) {
         let fresh = Self::new(config, PositionPlan::text());

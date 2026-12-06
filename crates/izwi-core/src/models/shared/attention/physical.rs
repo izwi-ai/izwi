@@ -1511,6 +1511,13 @@ impl PhysicalPagedKvCache {
         self.commit_prepared_prefix(prepared, 0)
     }
 
+    /// Fence and discard a prepared append that only some layers wrote (a
+    /// speculative draft row of a drafter's own layers, say). The cursor and
+    /// the receipts are unchanged; only a failed fence is an error.
+    pub(crate) fn abort_partial(&mut self, prepared: PreparedPhysicalPagedStep) -> Result<()> {
+        prepared.completions.drain()
+    }
+
     pub(crate) fn commit_shared_completion(
         &mut self,
         start_pos: usize,
@@ -2140,6 +2147,19 @@ mod tests {
         assert_eq!(cache.context_len(), 0);
         assert!(cache.take_completed_writes().is_empty());
         assert!(cache.prepare_append(0, 3).is_ok());
+    }
+
+    #[test]
+    fn a_partly_written_append_aborts_without_advancing() {
+        let mut cache = prefix_test_cache(40);
+        let mut prepared = cache.prepare_append(0, 2).unwrap();
+        submit_prepared_writes(&cache, &mut prepared, 1);
+
+        cache.abort_partial(prepared).unwrap();
+
+        assert_eq!(cache.context_len(), 0);
+        assert!(cache.take_completed_writes().is_empty());
+        assert!(cache.prepare_append(0, 2).is_ok());
     }
 
     #[test]

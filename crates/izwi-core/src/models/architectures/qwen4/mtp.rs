@@ -12,10 +12,14 @@
 //! `hnorm` is one zero-centred RMSNorm over all `streams * hidden` values,
 //! `enorm` one over the embedding; the layer has no n-gram memory and its
 //! mixer injects nothing. The head's own `x` (before its mixer) is the `h`
-//! of the next draft when drafts chain. Row `i` sits at position `i` in the
-//! head's own paged cache: one QSA layer's keys and values and its index-key
-//! lane ([`mtp_kv_layers`]), which trails the trunk's cache by one token
-//! because row `i` needs token `i + 1`.
+//! of the next draft when drafts chain.
+//!
+//! Row `i` sits at position `i` in two paged layers of the sequence's own
+//! cache ([`mtp_kv_layers`], after the trunk's), written in the same append
+//! as the trunk's row `i`: the trunk's forward stays open
+//! (`trunk::OpenPass`) until the token after it is known, the head writes
+//! its rows into the open append, and both commit together. A chained
+//! draft's row is written past the cache's end and dropped ([`Qwen4MtpHead::draft_step`]).
 
 use candle_core::Device;
 
@@ -31,10 +35,9 @@ use super::rope::{PositionPlan, Qwen4Rope};
 use crate::error::{Error, Result};
 use crate::models::shared::attention::physical::{PhysicalPagedKvCache, PreparedPhysicalPagedStep};
 
-/// The head's paged layers, in physical order: its keys and values, then
-/// its index-key lane, as `(model_layer, kv_heads, key_dim, value_dim)`.
-/// Their model layers follow every layer of the trunk's cache
-/// ([`super::trunk::kv_layers`]), so the two never share a number.
+/// The head's two paged layers: its keys and values, then its index-key
+/// lane, as `(model_layer, kv_heads, key_dim, value_dim)`. Their model
+/// layers follow every layer of the trunk's.
 pub fn mtp_kv_layers(config: &Qwen4Config) -> Vec<(u32, usize, usize, usize)> {
     let q = &config.qsa;
     let first = (config.layer_count() + config.qsa_layer_count()) as u32;
@@ -45,12 +48,24 @@ pub fn mtp_kv_layers(config: &Qwen4Config) -> Vec<(u32, usize, usize, usize)> {
     ]
 }
 
-/// Where the head's attention reads and writes in its cache.
-pub const MTP_SLOTS: QsaSlots = QsaSlots { kv: 0, lane: 1 };
+/// Where the head's attention reads and writes: the last two physical
+/// layers of a cache that serves it.
+pub fn mtp_slots(config: &Qwen4Config) -> QsaSlots {
+    let q = config.qsa_layer_count();
+    QsaSlots {
+        kv: 2 * q,
+        lane: 2 * q + 1,
+    }
+}
 
-/// The head's cache must bind exactly [`mtp_kv_layers`].
-pub fn validate_mtp_cache(config: &Qwen4Config, cache: &PhysicalPagedKvCache) -> Result<()> {
-    cache.validate_sparse_model_layers(&mtp_kv_layers(config))
+/// Refuses a geometry that does not serve the head.
+pub(crate) fn check_serving(config: &Qwen4Config) -> Result<()> {
+    if !config.serves_mtp || config.mtp_layers != 1 {
+        return Err(Error::InvalidInput(
+            "the Qwen4 MTP head runs only on a load that serves it".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// One sequence's rows through the head.
@@ -61,8 +76,8 @@ pub struct MtpSegment<'a> {
     pub embeds: &'a [f32],
     /// The sequence's positions (the trunk's plan: row `i` is at `at(i)`).
     pub positions: &'a PositionPlan,
-    /// The head's cache; the rows go at its end.
-    pub cache: &'a mut PhysicalPagedKvCache,
+    /// The sequence's cache; the rows go at its end, into its open append.
+    pub cache: &'a PhysicalPagedKvCache,
 }
 
 /// What the head returns for every row of a forward, in segment order.
@@ -99,18 +114,14 @@ impl std::fmt::Debug for Qwen4MtpHead {
 }
 
 impl Qwen4MtpHead {
-    /// Loads `mtp.*` with the trunk's per-class weight forms.
+    /// Loads `mtp.*` with the trunk's per-class weight forms for a geometry
+    /// that serves the head.
     pub fn load(
         checkpoint: &Qwen4Checkpoint,
         config: &Qwen4Config,
         forms: &ClassForms,
     ) -> Result<Self> {
-        if config.mtp_layers != 1 {
-            return Err(Error::InvalidInput(format!(
-                "Qwen4 MTP drafting needs one MTP layer; the checkpoint has {}",
-                config.mtp_layers
-            )));
-        }
+        check_serving(config)?;
         let h = config.hidden;
         let l = mtp_layer_prefix(0);
         let dense = forms.form(ProjectionClass::Attention);
@@ -149,7 +160,7 @@ impl Qwen4MtpHead {
                 checkpoint,
                 config,
                 &l,
-                MTP_SLOTS,
+                mtp_slots(config),
                 forms.form(ProjectionClass::Attention),
                 forms.form(ProjectionClass::Attention),
             )?,
@@ -208,17 +219,26 @@ impl Qwen4MtpHead {
         Ok(r)
     }
 
-    /// Runs `segments` through the head and appends their rows to each
-    /// segment's cache; a failed forward appends nothing.
-    pub fn forward(
+    /// Runs `segments` through the head, writing each segment's rows into
+    /// its open append `prepared` (one per segment, as many rows as the
+    /// append). The caller commits or aborts the appends.
+    pub(crate) fn forward(
         &self,
-        segments: &mut [MtpSegment<'_>],
+        segments: &[MtpSegment<'_>],
+        prepared: &mut [PreparedPhysicalPagedStep],
         rope: &Qwen4Rope,
         phase: KernelPhase,
     ) -> Result<MtpRows> {
+        check_serving(&self.config)?;
         let (h, width) = (self.config.hidden, self.config.stream_width());
-        for segment in segments.iter() {
-            validate_mtp_cache(&self.config, segment.cache)?;
+        if segments.len() != prepared.len() {
+            return Err(Error::InvalidInput(
+                "a Qwen4 MTP forward needs one open append per segment".into(),
+            ));
+        }
+        let mut x = Vec::new();
+        let mut spans = Vec::with_capacity(segments.len());
+        for segment in segments {
             let n = segment.embeds.len() / h;
             if n == 0 || segment.embeds.len() != n * h || segment.streams.len() != n * width {
                 return Err(Error::InvalidInput(format!(
@@ -227,57 +247,7 @@ impl Qwen4MtpHead {
                     segment.embeds.len()
                 )));
             }
-            let end = segment.cache.context_len() + n;
-            if end > segment.cache.capacity_tokens() || end > self.config.max_position_embeddings {
-                return Err(Error::InvalidInput(format!(
-                    "Qwen4 MTP rows up to {end} exceed the head's cache of {}",
-                    segment.cache.capacity_tokens()
-                )));
-            }
-        }
-        let mut prepared = Vec::with_capacity(segments.len());
-        for segment in segments.iter() {
-            let n = segment.embeds.len() / h;
-            match segment.cache.prepare_append(segment.cache.context_len(), n) {
-                Ok(step) => prepared.push(step),
-                Err(err) => {
-                    for (segment, step) in segments.iter_mut().zip(prepared) {
-                        let _ = segment.cache.abort_prepared(step);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        let result = self.forward_prepared(segments, &mut prepared, rope, phase);
-        match result {
-            Ok(rows) => {
-                for (segment, step) in segments.iter_mut().zip(prepared) {
-                    segment.cache.commit_prepared(step)?;
-                }
-                Ok(rows)
-            }
-            Err(err) => {
-                for (segment, step) in segments.iter_mut().zip(prepared) {
-                    let _ = segment.cache.abort_prepared(step);
-                }
-                Err(err)
-            }
-        }
-    }
-
-    fn forward_prepared(
-        &self,
-        segments: &[MtpSegment<'_>],
-        prepared: &mut [PreparedPhysicalPagedStep],
-        rope: &Qwen4Rope,
-        phase: KernelPhase,
-    ) -> Result<MtpRows> {
-        let h = self.config.hidden;
-        let mut x = Vec::new();
-        let mut spans = Vec::with_capacity(segments.len());
-        for segment in segments {
-            let n = segment.embeds.len() / h;
-            let start = x.len() / self.config.stream_width();
+            let start = x.len() / width;
             x.extend(self.fuse(segment.streams, segment.embeds, n, phase)?);
             spans.push(start..start + n);
         }
@@ -306,6 +276,35 @@ impl Qwen4MtpHead {
         let hidden = self.mixer.mix(&x, rows, phase)?.input;
         Ok(MtpRows { streams: x, hidden })
     }
+
+    /// One chained draft row of a sequence at its cache's end: `streams`
+    /// (`[1, streams * hidden]`, the head's own) and the embedding of the
+    /// draft it follows. The row is attended and dropped; the cache is
+    /// unchanged.
+    pub fn draft_step(
+        &self,
+        streams: &[f32],
+        embeds: &[f32],
+        positions: &PositionPlan,
+        cache: &mut PhysicalPagedKvCache,
+        rope: &Qwen4Rope,
+    ) -> Result<MtpRows> {
+        let mut prepared = [cache.prepare_append(cache.context_len(), 1)?];
+        let rows = self.forward(
+            &[MtpSegment {
+                streams,
+                embeds,
+                positions,
+                cache,
+            }],
+            &mut prepared,
+            rope,
+            KernelPhase::Step,
+        );
+        let [prepared] = prepared;
+        cache.abort_partial(prepared)?;
+        rows
+    }
 }
 
 #[cfg(test)]
@@ -314,9 +313,9 @@ mod tests {
     use crate::models::architectures::qwen4::rope::PositionPlan;
     use crate::models::architectures::qwen4::state::Qwen4SequenceState;
     use crate::models::architectures::qwen4::tests::{
-        golden_dir, relative_max, test_caches, test_caches_with, tiny, Golden,
+        golden_dir, relative_max, test_caches, tiny_serving_mtp, Golden,
     };
-    use crate::models::architectures::qwen4::trunk::Segment;
+    use crate::models::architectures::qwen4::trunk::{close, Segment};
 
     fn argmax(row: &[f32]) -> u32 {
         row.iter()
@@ -331,128 +330,95 @@ mod tests {
             .0 as u32
     }
 
-    /// The head over the golden prompt's streams, then one chained draft
-    /// from its own streams, against the reference (`--mtp` golden).
+    /// The trunk over the golden prompt with the head's rows in the same
+    /// append, then one chained draft from the head's streams, against the
+    /// reference (`--mtp` golden).
     #[test]
     fn the_head_drafts_as_the_reference_and_chains() {
         let golden = Golden::load();
         let mtp_golden = Golden::load_file("golden_mtp.safetensors");
-        let (config, trunk) = tiny();
+        let (config, trunk) = tiny_serving_mtp();
         let checkpoint = Qwen4Checkpoint::open(&golden_dir(), &config).unwrap();
         let head =
             Qwen4MtpHead::load(&checkpoint, &config, &trunk.precision_report().forms).unwrap();
         let tokens = golden.tokens("text.input_ids");
-        let n = tokens.len();
+        let (n, h, vocab) = (tokens.len(), config.hidden, config.vocab);
         let mut caches = test_caches(&config, 64, 1);
         let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
-        let (hidden, streams) = trunk
-            .forward_streams(
-                &mut [Segment {
-                    tokens: &tokens,
-                    embeds: None,
-                    state: &mut state,
-                    cache: &mut caches[0],
-                }],
-                KernelPhase::Span,
-                None,
-            )
-            .unwrap();
-        let h = config.hidden;
+        let positions = PositionPlan::text();
+        let mut segments = [Segment {
+            tokens: &tokens,
+            embeds: None,
+            state: &mut state,
+            cache: &mut caches[0],
+        }];
+        let mut pass = trunk.open(&mut segments, KernelPhase::Span, false).unwrap();
         let logits = trunk
-            .logits(&hidden[(n - 1) * h..], 1, KernelPhase::Step)
+            .logits(&pass.hidden[(n - 1) * h..], 1, KernelPhase::Step)
             .unwrap();
         let next = argmax(&logits);
         assert_eq!(next, mtp_golden.tokens("mtp.next_token")[0]);
-
-        let positions = PositionPlan::text();
-        let mut heads = test_caches_with(
-            &mtp_kv_layers(&config),
-            64,
-            1,
-            &Device::Cpu,
-            candle_core::DType::F32,
-        );
         let mut following = tokens[1..].to_vec();
         following.push(next);
         let embeds = trunk.embed_rows(&following).unwrap();
+        let streams = std::mem::take(&mut pass.streams);
         let rows = head
             .forward(
-                &mut [MtpSegment {
+                &[MtpSegment {
                     streams: &streams,
                     embeds: &embeds,
                     positions: &positions,
-                    cache: &mut heads[0],
+                    cache: segments[0].cache,
                 }],
+                pass.prepared_mut(),
                 trunk.rope(),
                 KernelPhase::Span,
             )
             .unwrap();
-        assert_eq!(heads[0].context_len(), n);
+        close(&mut segments, pass, None).unwrap();
+        assert_eq!(caches[0].context_len(), n);
         let drafted = trunk.logits(&rows.hidden, n, KernelPhase::Span).unwrap();
         let error = relative_max(&drafted, &mtp_golden.f32("mtp.logits"));
         assert!(error < 1e-4, "MTP logits {error}");
 
-        let chain = argmax(&drafted[(n - 1) * config.vocab..]);
+        let chain = argmax(&drafted[(n - 1) * vocab..]);
         assert_eq!(chain, mtp_golden.tokens("mtp.chain_token")[0]);
         let width = config.stream_width();
-        let rows = head
-            .forward(
-                &mut [MtpSegment {
-                    streams: &rows.streams[(n - 1) * width..],
-                    embeds: &trunk.embed_rows(&[chain]).unwrap(),
-                    positions: &positions,
-                    cache: &mut heads[0],
-                }],
+        let chained = head
+            .draft_step(
+                &rows.streams[(n - 1) * width..],
+                &trunk.embed_rows(&[chain]).unwrap(),
+                &positions,
+                &mut caches[0],
                 trunk.rope(),
-                KernelPhase::Step,
             )
             .unwrap();
-        let chained = trunk.logits(&rows.hidden, 1, KernelPhase::Step).unwrap();
+        assert_eq!(caches[0].context_len(), n);
+        let chained = trunk.logits(&chained.hidden, 1, KernelPhase::Step).unwrap();
         let error = relative_max(&chained, &mtp_golden.f32("mtp.chain_logits"));
         assert!(error < 1e-4, "chained MTP logits {error}");
     }
 
+    /// A pass the head did not write cannot commit on a cache that serves
+    /// it, and a head refuses a geometry that does not serve it.
     #[test]
-    fn a_head_refuses_a_trunk_cache_and_leaves_its_own_untouched_on_error() {
-        let (config, trunk) = tiny();
-        let checkpoint = Qwen4Checkpoint::open(&golden_dir(), &config).unwrap();
-        let head =
-            Qwen4MtpHead::load(&checkpoint, &config, &trunk.precision_report().forms).unwrap();
-        let positions = PositionPlan::text();
-        let streams = vec![0.5f32; config.stream_width()];
-        let embeds = trunk.embed_rows(&[3]).unwrap();
-        let mut wrong = test_caches(&config, 16, 1);
-        assert!(head
-            .forward(
-                &mut [MtpSegment {
-                    streams: &streams,
-                    embeds: &embeds,
-                    positions: &positions,
-                    cache: &mut wrong[0],
-                }],
-                trunk.rope(),
-                KernelPhase::Step,
-            )
-            .is_err());
-        let mut own = test_caches_with(
-            &mtp_kv_layers(&config),
-            16,
-            1,
-            &Device::Cpu,
-            candle_core::DType::F32,
-        );
-        assert!(head
-            .forward(
-                &mut [MtpSegment {
-                    streams: &streams[..config.hidden],
-                    embeds: &embeds,
-                    positions: &positions,
-                    cache: &mut own[0],
-                }],
-                trunk.rope(),
-                KernelPhase::Step,
-            )
-            .is_err());
-        assert_eq!(own[0].context_len(), 0);
+    fn the_head_and_the_trunk_commit_together() {
+        let (config, trunk) = tiny_serving_mtp();
+        let mut caches = test_caches(&config, 16, 1);
+        let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
+        let mut segments = [Segment {
+            tokens: &[3, 4],
+            embeds: None,
+            state: &mut state,
+            cache: &mut caches[0],
+        }];
+        let pass = trunk.open(&mut segments, KernelPhase::Span, false).unwrap();
+        assert!(close(&mut segments, pass, None).is_err());
+        assert_eq!(caches[0].context_len(), 0);
+        assert_eq!(state.position, 0);
+
+        let plain = Qwen4Config::load(&golden_dir()).unwrap();
+        let checkpoint = Qwen4Checkpoint::open(&golden_dir(), &plain).unwrap();
+        assert!(Qwen4MtpHead::load(&checkpoint, &plain, &trunk.precision_report().forms).is_err());
     }
 }

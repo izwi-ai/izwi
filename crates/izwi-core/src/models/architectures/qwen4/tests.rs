@@ -193,6 +193,15 @@ pub(crate) fn tiny_in(precision: Qwen4CpuPrecision) -> (Qwen4Config, Qwen4Trunk)
     (config, trunk)
 }
 
+/// The tiny trunk (F32) on a geometry that serves the MTP head.
+pub(crate) fn tiny_serving_mtp() -> (Qwen4Config, Qwen4Trunk) {
+    let dir = golden_dir();
+    let config = Qwen4Config::load(&dir).unwrap().serving_mtp().unwrap();
+    let checkpoint = Qwen4Checkpoint::open(&dir, &config).unwrap();
+    let trunk = Qwen4Trunk::load(&checkpoint, &config, Qwen4CpuPrecision::F32).unwrap();
+    (config, trunk)
+}
+
 /// Worst absolute difference relative to the reference's largest magnitude.
 pub(crate) fn relative_max(ours: &[f32], reference: &[f32]) -> f32 {
     assert_eq!(ours.len(), reference.len());
@@ -502,4 +511,78 @@ fn the_q8_0_form_keeps_the_first_layer_near_the_reference() {
         .unwrap();
     let error = relative_l2(&trace[0], &golden.f32("text.hidden.1"));
     assert!(error < 0.02, "layer 0: {error}");
+}
+
+/// One forward of `tokens` at the end of `cache` (committed), returning
+/// the last row's logits.
+fn step_logits(
+    trunk: &Qwen4Trunk,
+    tokens: &[u32],
+    state: &mut Qwen4SequenceState,
+    cache: &mut PhysicalPagedKvCache,
+) -> Vec<f32> {
+    let phase = if tokens.len() == 1 {
+        KernelPhase::Step
+    } else {
+        KernelPhase::Span
+    };
+    let hidden = trunk
+        .forward(
+            &mut [Segment {
+                tokens,
+                embeds: None,
+                state,
+                cache,
+            }],
+            phase,
+            None,
+        )
+        .unwrap();
+    let h = trunk.config().hidden;
+    trunk
+        .logits(&hidden[hidden.len() - h..], 1, KernelPhase::Step)
+        .unwrap()
+}
+
+/// A recorded step over three tokens past the dense context, keeping any
+/// prefix, leaves the sequence where single steps of that prefix would:
+/// the same state, the same KV, the same logits for the token after.
+#[test]
+fn a_recorded_span_keeps_any_prefix_as_single_steps_would() {
+    use super::trunk::close;
+    let (config, trunk) = tiny();
+    let prompt = (0..12u32).map(|t| (t * 29 + 3) % 300).collect::<Vec<_>>();
+    let span = [41u32, 7, 266];
+    for kept in 1..=span.len() {
+        let mut caches = test_caches(&config, 32, 2);
+        let (ours, theirs) = caches.split_at_mut(1);
+        let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
+        step_logits(&trunk, &prompt, &mut state, &mut ours[0]);
+        let mut segments = [Segment {
+            tokens: &span,
+            embeds: None,
+            state: &mut state,
+            cache: &mut ours[0],
+        }];
+        let pass = trunk.open(&mut segments, KernelPhase::Step, true).unwrap();
+        close(&mut segments, pass, Some(kept)).unwrap();
+        assert_eq!(ours[0].context_len(), prompt.len() + kept);
+
+        let mut reference = Qwen4SequenceState::new(&config, PositionPlan::text());
+        step_logits(&trunk, &prompt, &mut reference, &mut theirs[0]);
+        for token in &span[..kept] {
+            step_logits(&trunk, &[*token], &mut reference, &mut theirs[0]);
+        }
+        assert_eq!(state.position, reference.position);
+        assert_eq!(state.ngram, reference.ngram);
+        assert!(
+            state.deltanet == reference.deltanet,
+            "DeltaNet state after {kept}"
+        );
+        assert!(state.ple == reference.ple, "PLE history after {kept}");
+        let after = step_logits(&trunk, &[19], &mut state, &mut ours[0]);
+        let expected = step_logits(&trunk, &[19], &mut reference, &mut theirs[0]);
+        let error = relative_max(&after, &expected);
+        assert!(error < 1e-5, "logits after keeping {kept}: {error}");
+    }
 }

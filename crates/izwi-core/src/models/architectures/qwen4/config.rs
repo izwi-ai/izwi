@@ -359,6 +359,10 @@ pub struct Qwen4Config {
     /// FP8 block of the routed experts (rows, columns).
     pub fp8_block: (usize, usize),
     pub mtp_layers: usize,
+    /// Whether the load serves the MTP head (its two paged layers follow
+    /// the trunk's, see `trunk::kv_layers`). A serving choice, never read
+    /// from `config.json`; see [`Self::serving_mtp`].
+    pub serves_mtp: bool,
     pub vision: Option<Qwen4VisionConfig>,
     pub vision_tokens: Option<VisionTokens>,
 }
@@ -551,6 +555,7 @@ impl Qwen4Config {
             ple,
             fp8_block: (quant.weight_block_size[0], quant.weight_block_size[1]),
             mtp_layers: t.num_mtp_layers.or(t.mtp_num_hidden_layers).unwrap_or(0),
+            serves_mtp: false,
             vision,
             vision_tokens,
         };
@@ -661,6 +666,19 @@ impl Qwen4Config {
 
     pub fn layer_count(&self) -> usize {
         self.layers.len()
+    }
+
+    /// This geometry serving the MTP head; the checkpoint must have exactly
+    /// one MTP layer.
+    pub fn serving_mtp(mut self) -> Result<Self> {
+        if self.mtp_layers != 1 {
+            return Err(config_error(format!(
+                "MTP drafting needs one MTP layer; the checkpoint has {}",
+                self.mtp_layers
+            )));
+        }
+        self.serves_mtp = true;
+        Ok(self)
     }
 
     /// Width of the residual stream: `streams x hidden`.

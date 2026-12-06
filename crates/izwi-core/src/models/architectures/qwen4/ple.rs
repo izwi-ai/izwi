@@ -129,6 +129,33 @@ impl Ple {
         history: &mut Vec<f32>,
         phase: KernelPhase,
     ) -> Result<Vec<f32>> {
+        self.run(x, e, n, history, phase, None)
+    }
+
+    /// [`Self::forward`], also returning the history after each row but the
+    /// last (a speculative span's rollback points).
+    pub fn forward_recording(
+        &self,
+        x: &[f32],
+        e: &[f32],
+        n: usize,
+        history: &mut Vec<f32>,
+        phase: KernelPhase,
+    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        let mut snapshots = Vec::with_capacity(n.saturating_sub(1));
+        let out = self.run(x, e, n, history, phase, Some(&mut snapshots))?;
+        Ok((out, snapshots))
+    }
+
+    fn run(
+        &self,
+        x: &[f32],
+        e: &[f32],
+        n: usize,
+        history: &mut Vec<f32>,
+        phase: KernelPhase,
+        snapshots: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<Vec<f32>> {
         let (s, h) = (self.streams, self.hidden);
         let width = s * h;
         if x.len() != n * width
@@ -186,6 +213,12 @@ impl Ple {
                 *value += silu(sum);
             }
         });
+        if let Some(snapshots) = snapshots {
+            // The history after row t is the `past` rows that end with it.
+            for t in 0..n.saturating_sub(1) {
+                snapshots.push(padded[(t + 1) * width..(t + 1 + past) * width].to_vec());
+            }
+        }
         history.clear();
         history.extend_from_slice(&padded[n * width..]);
         Ok(out)

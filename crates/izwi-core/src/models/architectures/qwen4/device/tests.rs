@@ -12,12 +12,12 @@ use serde_json::{json, Value};
 use super::super::checkpoint::{expected_census, Qwen4Checkpoint, Stored};
 use super::super::config::Qwen4Config;
 use super::super::linear::KernelPhase;
-use super::super::mtp::{mtp_kv_layers, MtpSegment, Qwen4MtpHead};
+use super::super::mtp::{MtpSegment, Qwen4MtpHead};
 use super::super::rope::PositionPlan;
 use super::super::state::{Qwen4SequenceState, StateBuffer};
 use super::super::synthetic::TempDir;
-use super::super::tests::{golden_dir, test_caches_on, test_caches_with};
-use super::super::trunk::{Qwen4CpuPrecision, Qwen4Trunk, Segment};
+use super::super::tests::{golden_dir, test_caches_on};
+use super::super::trunk::{close, Qwen4CpuPrecision, Qwen4Trunk, Segment};
 use super::{DeviceForms, DeviceMtpHead, DeviceMtpSegment, DeviceTrunk};
 use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 
@@ -454,56 +454,49 @@ mod metal {
     }
 }
 
-/// The MTP head's draft logits for a 23-token prompt (every row, the
-/// sparse path past 11 tokens), then for one chained draft from its own
-/// streams: `[n + 1][vocab]`.
+/// The MTP head's draft logits for a 23-token prompt (every row, written in
+/// the trunk's append; the sparse path past 11 tokens), then for one
+/// chained draft from its own streams: `[n + 1][vocab]`.
 fn host_mtp_run(dir: &Path, tokens: &[u32], following: &[u32], chain: u32) -> Run {
-    let config = Qwen4Config::load(dir).unwrap();
+    let config = Qwen4Config::load(dir).unwrap().serving_mtp().unwrap();
     let checkpoint = Qwen4Checkpoint::open(dir, &config).unwrap();
     let trunk = Qwen4Trunk::load(&checkpoint, &config, Qwen4CpuPrecision::F32).unwrap();
     let head = Qwen4MtpHead::load(&checkpoint, &config, &trunk.precision_report().forms).unwrap();
     let n = tokens.len();
     let mut cache = test_caches_on(&config, n + 8, 1, &Device::Cpu, DType::F32).remove(0);
-    let mut heads =
-        test_caches_with(&mtp_kv_layers(&config), n + 8, 1, &Device::Cpu, DType::F32).remove(0);
     let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
     let positions = PositionPlan::text();
-    let (_, streams) = trunk
-        .forward_streams(
-            &mut [Segment {
-                tokens,
-                embeds: None,
-                state: &mut state,
-                cache: &mut cache,
-            }],
-            KernelPhase::Span,
-            None,
-        )
-        .unwrap();
+    let mut segments = [Segment {
+        tokens,
+        embeds: None,
+        state: &mut state,
+        cache: &mut cache,
+    }];
+    let mut pass = trunk.open(&mut segments, KernelPhase::Span, false).unwrap();
+    let streams = std::mem::take(&mut pass.streams);
     let rows = head
         .forward(
-            &mut [MtpSegment {
+            &[MtpSegment {
                 streams: &streams,
                 embeds: &trunk.embed_rows(following).unwrap(),
                 positions: &positions,
-                cache: &mut heads,
+                cache: segments[0].cache,
             }],
+            pass.prepared_mut(),
             trunk.rope(),
             KernelPhase::Span,
         )
         .unwrap();
+    close(&mut segments, pass, None).unwrap();
     let logits = trunk.logits(&rows.hidden, n, KernelPhase::Span).unwrap();
     let width = config.stream_width();
     let chained = head
-        .forward(
-            &mut [MtpSegment {
-                streams: &rows.streams[(n - 1) * width..],
-                embeds: &trunk.embed_rows(&[chain]).unwrap(),
-                positions: &positions,
-                cache: &mut heads,
-            }],
+        .draft_step(
+            &rows.streams[(n - 1) * width..],
+            &trunk.embed_rows(&[chain]).unwrap(),
+            &positions,
+            &mut cache,
             trunk.rope(),
-            KernelPhase::Step,
         )
         .unwrap();
     let mut out = logits
@@ -522,8 +515,9 @@ fn device_mtp_run(
     following: &[u32],
     chain: u32,
 ) -> Run {
-    let (config, trunk) = load_device(dir, device, forms);
+    let config = Qwen4Config::load(dir).unwrap().serving_mtp().unwrap();
     let checkpoint = Qwen4Checkpoint::open(dir, &config).unwrap();
+    let trunk = DeviceTrunk::load(&checkpoint, &config, device, forms).unwrap();
     let head = DeviceMtpHead::load(&checkpoint, &trunk).unwrap();
     let kv = if device.is_cpu() {
         DType::F32
@@ -532,49 +526,43 @@ fn device_mtp_run(
     };
     let n = tokens.len();
     let mut cache = test_caches_on(&config, n + 8, 1, device, kv).remove(0);
-    let mut heads = test_caches_with(&mtp_kv_layers(&config), n + 8, 1, device, kv).remove(0);
     let mut state = Qwen4SequenceState::new(&config, PositionPlan::text());
     let positions = PositionPlan::text();
-    let (_, streams) = trunk
-        .forward_streams(
-            &mut [Segment {
-                tokens,
-                embeds: None,
-                state: &mut state,
-                cache: &mut cache,
-            }],
-            KernelPhase::Span,
-        )
-        .unwrap();
     let rope = super::super::rope::Qwen4Rope::new(&config);
+    let mut segments = [Segment {
+        tokens,
+        embeds: None,
+        state: &mut state,
+        cache: &mut cache,
+    }];
+    let mut pass = trunk.open(&mut segments, KernelPhase::Span, false).unwrap();
+    let streams = pass.streams.clone();
     let rows = head
         .forward(
             &streams,
             &trunk.embed_rows(following).unwrap(),
-            &mut [DeviceMtpSegment {
+            &[DeviceMtpSegment {
                 rows: n,
                 positions: &positions,
-                cache: &mut heads,
+                cache: segments[0].cache,
             }],
+            pass.prepared_mut(),
             &rope,
             KernelPhase::Span,
         )
         .unwrap();
+    close(&mut segments, pass, None).unwrap();
     let logits = host_values(&trunk.logits(&rows.hidden, KernelPhase::Span).unwrap());
     let chained = head
-        .forward(
+        .draft_step(
             &rows.streams.narrow(0, n - 1, 1).unwrap(),
             &trunk.embed_rows(&[chain]).unwrap(),
-            &mut [DeviceMtpSegment {
-                rows: 1,
-                positions: &positions,
-                cache: &mut heads,
-            }],
+            &positions,
+            &mut cache,
             &rope,
-            KernelPhase::Step,
         )
         .unwrap();
-    assert_eq!(heads.context_len(), n + 1);
+    assert_eq!(cache.context_len(), n);
     let mut out = logits
         .chunks_exact(config.vocab)
         .map(<[f32]>::to_vec)

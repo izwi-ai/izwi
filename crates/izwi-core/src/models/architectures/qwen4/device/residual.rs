@@ -247,6 +247,31 @@ impl DevicePle {
         history: &mut StateBuffer,
         phase: KernelPhase,
     ) -> Result<Tensor> {
+        self.run(x, e, history, phase, None)
+    }
+
+    /// [`Self::forward`], also returning the history after each row but the
+    /// last (a speculative span's rollback points).
+    pub fn forward_recording(
+        &self,
+        x: &Tensor,
+        e: &Tensor,
+        history: &mut StateBuffer,
+        phase: KernelPhase,
+    ) -> Result<(Tensor, Vec<StateBuffer>)> {
+        let mut snapshots = Vec::new();
+        let out = self.run(x, e, history, phase, Some(&mut snapshots))?;
+        Ok((out, snapshots))
+    }
+
+    fn run(
+        &self,
+        x: &Tensor,
+        e: &Tensor,
+        history: &mut StateBuffer,
+        phase: KernelPhase,
+        snapshots: Option<&mut Vec<StateBuffer>>,
+    ) -> Result<Tensor> {
         let (n, width) = x.dims2()?;
         let (s, h) = (self.streams, self.hidden);
         let past = self.history_len();
@@ -300,6 +325,14 @@ impl DevicePle {
             });
         }
         let conv = conv.ok_or_else(|| Error::InferenceError("a PLE conv has no taps".into()))?;
+        if let Some(snapshots) = snapshots {
+            // The history after row t is the `past` rows that end with it.
+            for t in 0..n.saturating_sub(1) {
+                snapshots.push(StateBuffer::Device(
+                    padded.narrow(0, t + 1, past)?.flatten_all()?.copy()?,
+                ));
+            }
+        }
         *history = StateBuffer::Device(padded.narrow(0, n, past)?.flatten_all()?.copy()?);
         Ok((gated + conv.silu()?)?)
     }

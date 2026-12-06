@@ -1,13 +1,14 @@
 //! The MTP head on the device: the host head's maths (`../mtp.rs`) in the
 //! trunk's dtype, its residual streams F32, its experts on the trunk's MoE
-//! kernels (with the load's grouped-kernel verdict).
+//! kernels (with the load's grouped-kernel verdict). Like the host head it
+//! writes its rows into the trunk's open appends.
 
 use candle_core::{DType, Device, Tensor};
 
 use super::super::checkpoint::{mtp_layer_prefix, Qwen4Checkpoint, MTP_PREFIX};
 use super::super::config::Qwen4Config;
 use super::super::linear::KernelPhase;
-use super::super::mtp::{validate_mtp_cache, MTP_SLOTS};
+use super::super::mtp::{check_serving, mtp_slots};
 use super::super::rope::{PositionPlan, Qwen4Rope};
 use super::linear::DeviceLinear;
 use super::moe::DeviceMoe;
@@ -22,10 +23,9 @@ pub struct DeviceMtpSegment<'a> {
     pub rows: usize,
     /// The sequence's positions (row `i` of its cache is at `at(i)`).
     pub positions: &'a PositionPlan,
-    /// The head's cache; the rows go at its end.
-    pub cache: &'a mut PhysicalPagedKvCache,
+    /// The sequence's cache; the rows go at its end, into its open append.
+    pub cache: &'a PhysicalPagedKvCache,
 }
-
 /// What the head returns for every row, in segment order, on the device.
 #[derive(Debug, Clone)]
 pub struct DeviceMtpRows {
@@ -64,12 +64,7 @@ impl DeviceMtpHead {
     /// Loads `mtp.*` on `trunk`'s device in its forms.
     pub fn load(checkpoint: &Qwen4Checkpoint, trunk: &DeviceTrunk) -> Result<Self> {
         let config = trunk.config();
-        if config.mtp_layers != 1 {
-            return Err(Error::InvalidInput(format!(
-                "Qwen4 MTP drafting needs one MTP layer; the checkpoint has {}",
-                config.mtp_layers
-            )));
-        }
+        check_serving(config)?;
         let (device, dtype) = (trunk.device(), trunk.forms().dtype);
         let (h, width) = (config.hidden, config.stream_width());
         let l = mtp_layer_prefix(0);
@@ -106,7 +101,7 @@ impl DeviceMtpHead {
             )?,
             attn_residual: residual(&format!("{l}.attn_hyper_connection"), true)?,
             mlp_residual: residual(&format!("{l}.mlp_hyper_connection"), true)?,
-            attention: DeviceQsa::load(checkpoint, config, &l, MTP_SLOTS, device, dtype)?,
+            attention: DeviceQsa::load(checkpoint, config, &l, mtp_slots(config), device, dtype)?,
             moe,
             mixer: residual(&format!("{MTP_PREFIX}.hyper_connection_mixer"), false)?,
             config: config.clone(),
@@ -150,20 +145,23 @@ impl DeviceMtpHead {
     }
 
     /// Runs the rows (`streams` `[rows, streams * hidden]` F32 on the
-    /// device, `embeds` `[rows, hidden]` on the host) through the head and
-    /// appends each segment's rows to its cache; a failed forward appends
-    /// nothing.
-    pub fn forward(
+    /// device, `embeds` `[rows, hidden]` on the host) through the head,
+    /// writing each segment's rows into its open append `prepared` (one per
+    /// segment). The caller commits or aborts the appends.
+    pub(crate) fn forward(
         &self,
         streams: &Tensor,
         embeds: &[f32],
-        segments: &mut [DeviceMtpSegment<'_>],
+        segments: &[DeviceMtpSegment<'_>],
+        prepared: &mut [PreparedPhysicalPagedStep],
         rope: &Qwen4Rope,
         phase: KernelPhase,
     ) -> Result<DeviceMtpRows> {
+        check_serving(&self.config)?;
         let (h, width) = (self.config.hidden, self.config.stream_width());
         let rows = segments.iter().map(|s| s.rows).sum::<usize>();
         if rows == 0
+            || segments.len() != prepared.len()
             || segments.iter().any(|s| s.rows == 0)
             || streams.dims2()? != (rows, width)
             || embeds.len() != rows * h
@@ -174,59 +172,7 @@ impl DeviceMtpHead {
                 embeds.len()
             )));
         }
-        for segment in segments.iter() {
-            validate_mtp_cache(&self.config, segment.cache)?;
-            let end = segment.cache.context_len() + segment.rows;
-            if end > segment.cache.capacity_tokens() || end > self.config.max_position_embeddings {
-                return Err(Error::InvalidInput(format!(
-                    "Qwen4 MTP rows up to {end} exceed the head's cache of {}",
-                    segment.cache.capacity_tokens()
-                )));
-            }
-        }
-        let mut prepared = Vec::with_capacity(segments.len());
-        for segment in segments.iter() {
-            match segment
-                .cache
-                .prepare_append(segment.cache.context_len(), segment.rows)
-            {
-                Ok(step) => prepared.push(step),
-                Err(err) => {
-                    for (segment, step) in segments.iter_mut().zip(prepared) {
-                        let _ = segment.cache.abort_prepared(step);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        let result = self.forward_prepared(streams, embeds, segments, &mut prepared, rope, phase);
-        match result {
-            Ok(rows) => {
-                for (segment, step) in segments.iter_mut().zip(prepared) {
-                    segment.cache.commit_prepared(step)?;
-                }
-                Ok(rows)
-            }
-            Err(err) => {
-                for (segment, step) in segments.iter_mut().zip(prepared) {
-                    let _ = segment.cache.abort_prepared(step);
-                }
-                Err(err)
-            }
-        }
-    }
-
-    fn forward_prepared(
-        &self,
-        streams: &Tensor,
-        embeds: &[f32],
-        segments: &[DeviceMtpSegment<'_>],
-        prepared: &mut [PreparedPhysicalPagedStep],
-        rope: &Qwen4Rope,
-        phase: KernelPhase,
-    ) -> Result<DeviceMtpRows> {
-        let rows = embeds.len() / self.config.hidden;
-        let embeds = Tensor::from_vec(embeds.to_vec(), (rows, self.config.hidden), &self.device)?;
+        let embeds = Tensor::from_vec(embeds.to_vec(), (rows, h), &self.device)?;
         let mut x = self.fuse(streams, &embeds, phase)?;
         let rope_rows = RopeRows::new(
             rope,
@@ -248,7 +194,7 @@ impl DeviceMtpHead {
                     rows,
                     start: segment.cache.context_len(),
                     plan: segment.positions,
-                    cache: &*segment.cache,
+                    cache: segment.cache,
                     prepared,
                 }
             })
@@ -274,5 +220,35 @@ impl DeviceMtpHead {
         x = self.mlp_residual.combine(&x, &out, &inject)?;
         let hidden = self.mixer.mix(&x, phase)?.input;
         Ok(DeviceMtpRows { streams: x, hidden })
+    }
+
+    /// One chained draft row of a sequence at its cache's end (`streams`
+    /// `[1, streams * hidden]`, the head's own, and the embedding of the
+    /// draft it follows). The row is attended and dropped; the cache is
+    /// unchanged.
+    pub fn draft_step(
+        &self,
+        streams: &Tensor,
+        embeds: &[f32],
+        positions: &PositionPlan,
+        cache: &mut PhysicalPagedKvCache,
+        rope: &Qwen4Rope,
+    ) -> Result<DeviceMtpRows> {
+        let mut prepared = [cache.prepare_append(cache.context_len(), 1)?];
+        let rows = self.forward(
+            streams,
+            embeds,
+            &[DeviceMtpSegment {
+                rows: 1,
+                positions,
+                cache,
+            }],
+            &mut prepared,
+            rope,
+            KernelPhase::Step,
+        );
+        let [prepared] = prepared;
+        cache.abort_partial(prepared)?;
+        rows
     }
 }

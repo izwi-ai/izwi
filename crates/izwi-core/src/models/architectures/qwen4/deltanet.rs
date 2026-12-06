@@ -461,6 +461,41 @@ impl DeltaNet {
         let gated = self.core.forward(&mixed, &z, &b, &a, n, state, phase)?;
         self.out_proj.forward(&gated, n, phase)
     }
+
+    /// [`Self::forward`] with the recurrence run one token at a time (as
+    /// single steps run it), also returning the state after each row but
+    /// the last (a speculative span's rollback points).
+    pub fn forward_recording(
+        &self,
+        h: &[f32],
+        n: usize,
+        state: &mut DeltaNetState,
+        phase: KernelPhase,
+    ) -> Result<(Vec<f32>, Vec<DeltaNetState>)> {
+        let geo = &self.core.geo;
+        let (c, vw, hv) = (geo.conv_channels(), geo.value_width(), geo.value_heads);
+        let mixed = self.in_proj_qkv.forward(h, n, phase)?;
+        let z = self.in_proj_z.forward(h, n, phase)?;
+        let b = self.in_proj_b.forward(h, n, phase)?;
+        let a = self.in_proj_a.forward(h, n, phase)?;
+        let mut gated = Vec::with_capacity(n * vw);
+        let mut snapshots = Vec::with_capacity(n.saturating_sub(1));
+        for t in 0..n {
+            gated.extend(self.core.forward(
+                &mixed[t * c..(t + 1) * c],
+                &z[t * vw..(t + 1) * vw],
+                &b[t * hv..(t + 1) * hv],
+                &a[t * hv..(t + 1) * hv],
+                1,
+                state,
+                KernelPhase::Step,
+            )?);
+            if t + 1 < n {
+                snapshots.push(state.clone());
+            }
+        }
+        Ok((self.out_proj.forward(&gated, n, phase)?, snapshots))
+    }
 }
 
 #[cfg(test)]

@@ -220,38 +220,12 @@ impl DeviceDeltaNet {
                 }
                 _ => None,
             };
-            let y = match (chunked, &self.fused, &self.core) {
-                (Some(y), _, _) => {
+            let y = match chunked {
+                Some(y) => {
                     self.chunked_spans.fetch_add(1, Ordering::Relaxed);
                     y
                 }
-                (None, Some(fused), _) => self.fused_rows(fused, &mixed, &z, &b, &a, state)?,
-                (None, None, Some(core)) => {
-                    let host = |t: &Tensor| -> Result<Vec<f32>> {
-                        Ok(t.to_dtype(DType::F32)?
-                            .flatten_all()?
-                            .to_device(&Device::Cpu)?
-                            .to_vec1()?)
-                    };
-                    let n = span.len();
-                    let gated = core.forward(
-                        &host(&mixed)?,
-                        &host(&z)?,
-                        &host(&b)?,
-                        &host(&a)?,
-                        n,
-                        state,
-                        phase,
-                    )?;
-                    Tensor::from_vec(gated, (n, vw), &Device::Cpu)?
-                        .to_dtype(self.dtype)?
-                        .to_device(input.device())?
-                }
-                (None, None, None) => {
-                    return Err(Error::InferenceError(
-                        "a DeltaNet layer has no kernels".into(),
-                    ))
-                }
+                None => self.recurrent_rows(&mixed, &z, &b, &a, state, phase)?,
             };
             outputs.push(y);
         }
@@ -261,6 +235,82 @@ impl DeviceDeltaNet {
             Tensor::cat(&outputs, 0)?
         };
         self.out_proj.forward(&gated, phase, self.dtype)
+    }
+
+    /// [`Self::forward`] of one sequence's rows with the recurrence run one
+    /// token at a time (as single steps run it), also returning the state
+    /// after each row but the last (a speculative span's rollback points).
+    pub fn forward_recording(
+        &self,
+        input: &Tensor,
+        state: &mut DeltaNetState,
+        phase: KernelPhase,
+    ) -> Result<(Tensor, Vec<DeltaNetState>)> {
+        let geo = &self.geo;
+        let (c, vw, hv) = (geo.conv_channels(), geo.value_width(), geo.value_heads);
+        let proj = self.in_proj.forward(input, phase, self.dtype)?;
+        let n = proj.dim(0)?;
+        let mut outputs = Vec::with_capacity(n);
+        let mut snapshots = Vec::with_capacity(n.saturating_sub(1));
+        for t in 0..n {
+            let row = proj.narrow(0, t, 1)?;
+            let part = |at: usize, width: usize| row.narrow(1, at, width)?.contiguous();
+            outputs.push(self.recurrent_rows(
+                &part(0, c)?,
+                &part(c, vw)?,
+                &part(c + vw, hv)?,
+                &part(c + vw + hv, hv)?,
+                state,
+                KernelPhase::Step,
+            )?);
+            if t + 1 < n {
+                snapshots.push(state.clone());
+            }
+        }
+        let gated = Tensor::cat(&outputs, 0)?;
+        Ok((self.out_proj.forward(&gated, phase, self.dtype)?, snapshots))
+    }
+
+    /// One sequence's rows through the recurrent kernels (or the host core):
+    /// `[n, value_width]` in the trunk's dtype.
+    fn recurrent_rows(
+        &self,
+        mixed: &Tensor,
+        z: &Tensor,
+        b: &Tensor,
+        a: &Tensor,
+        state: &mut DeltaNetState,
+        phase: KernelPhase,
+    ) -> Result<Tensor> {
+        match (&self.fused, &self.core) {
+            (Some(fused), _) => self.fused_rows(fused, mixed, z, b, a, state),
+            (None, Some(core)) => {
+                let host = |t: &Tensor| -> Result<Vec<f32>> {
+                    Ok(t.to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_device(&Device::Cpu)?
+                        .to_vec1()?)
+                };
+                let n = mixed.dim(0)?;
+                let gated = core.forward(
+                    &host(mixed)?,
+                    &host(z)?,
+                    &host(b)?,
+                    &host(a)?,
+                    n,
+                    state,
+                    phase,
+                )?;
+                Ok(
+                    Tensor::from_vec(gated, (n, self.geo.value_width()), &Device::Cpu)?
+                        .to_dtype(self.dtype)?
+                        .to_device(mixed.device())?,
+                )
+            }
+            (None, None) => Err(Error::InferenceError(
+                "a DeltaNet layer has no kernels".into(),
+            )),
+        }
     }
 
     /// One sequence's span through `kernels`: `[n, value_width]`, or `None`

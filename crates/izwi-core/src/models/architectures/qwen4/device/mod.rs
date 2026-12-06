@@ -46,7 +46,10 @@ use super::linear::KernelPhase;
 use super::ngram::NgramHasher;
 use super::rope::Qwen4Rope;
 use super::state::Qwen4SequenceState;
-use super::trunk::{advance, prepare_segments, qsa_slots, settle, validate_cache, Segment};
+use super::trunk::{
+    advance, close, open_pass, qsa_slots, recorded_rows, validate_cache, Forwarded, OpenPass,
+    Segment,
+};
 use crate::error::{Error, Result};
 use crate::models::shared::attention::physical::{PhysicalPagedKvCache, PreparedPhysicalPagedStep};
 
@@ -75,6 +78,8 @@ struct LayerPass<'p, 's> {
     spans: &'p [std::ops::Range<usize>],
     segments: &'p [Segment<'s>],
     next: &'p mut [Qwen4SequenceState],
+    /// A recorded forward's per-row states (empty otherwise).
+    rows_states: &'p mut [Qwen4SequenceState],
     prepared: &'p mut [PreparedPhysicalPagedStep],
     rope_rows: &'p RopeRows,
     phase: KernelPhase,
@@ -314,13 +319,28 @@ impl DeviceTrunk {
         segments: &mut [Segment<'_>],
         phase: KernelPhase,
     ) -> Result<(Tensor, Tensor)> {
-        let mut prepared = prepare_segments(&self.config, segments)?;
-        let result = self.forward_prepared(segments, &mut prepared, phase);
-        let out = settle(segments, prepared, result)?;
+        let pass = self.open(segments, phase, false)?;
+        let out = (pass.hidden.clone(), pass.streams.clone());
+        close(segments, pass, None)?;
+        Ok(out)
+    }
+
+    /// Runs `segments` without committing them (see [`OpenPass`]); `record`
+    /// keeps the state after each row of a one-segment forward, which runs
+    /// its recurrences token by token as single steps do.
+    pub fn open(
+        &self,
+        segments: &mut [Segment<'_>],
+        phase: KernelPhase,
+        record: bool,
+    ) -> Result<OpenPass<Tensor>> {
+        let pass = open_pass(&self.config, segments, record, |segments, prepared| {
+            self.forward_prepared(segments, prepared, phase, record)
+        })?;
         let rows = segments.iter().map(|s| s.tokens.len()).sum::<usize>();
         self.counters.forwards.fetch_add(1, Ordering::Relaxed);
         self.counters.rows.fetch_add(rows as u64, Ordering::Relaxed);
-        Ok(out)
+        Ok(pass)
     }
 
     /// The grouped expert kernels the load's checks chose (the warp kernels
@@ -403,8 +423,13 @@ impl DeviceTrunk {
         segments: &[Segment<'_>],
         prepared: &mut [PreparedPhysicalPagedStep],
         phase: KernelPhase,
-    ) -> Result<((Tensor, Tensor), Vec<Qwen4SequenceState>)> {
+        record: bool,
+    ) -> Result<Forwarded<Tensor>> {
         let mut next = segments.iter().map(|s| s.state.clone()).collect::<Vec<_>>();
+        let mut recorded = match (record, segments.first()) {
+            (true, Some(segment)) => recorded_rows(segment),
+            _ => Vec::new(),
+        };
         let spans = segments
             .iter()
             .scan(0usize, |at, s| {
@@ -426,6 +451,7 @@ impl DeviceTrunk {
             spans: &spans,
             segments,
             next: &mut next,
+            rows_states: &mut recorded,
             prepared,
             rope_rows: &rope_rows,
             phase,
@@ -446,8 +472,13 @@ impl DeviceTrunk {
             x = self.run_layer(layer, x, &mut pass, &ple_embeddings)?;
         }
         let hidden = self.final_mixer.mix(&x, phase)?.input;
-        advance(segments, &mut next);
-        Ok(((hidden, x), next))
+        advance(segments, &mut next, &mut recorded);
+        Ok(Forwarded {
+            hidden,
+            streams: x,
+            next,
+            rows: recorded,
+        })
     }
 
     /// One decoder layer over every row of the pass.
@@ -463,18 +494,34 @@ impl DeviceTrunk {
         if let Some((slot, ple, _)) = &layer.ple {
             let mut outputs = Vec::with_capacity(pass.spans.len());
             for (index, span) in pass.spans.iter().enumerate() {
-                outputs.push(ple.forward(
-                    &x.narrow(0, span.start, span.len())?,
-                    &ple_embeddings[*slot][index],
-                    &mut pass.next[index].ple[*slot],
-                    phase,
-                )?);
+                let rows = x.narrow(0, span.start, span.len())?;
+                let e = &ple_embeddings[*slot][index];
+                let history = &mut pass.next[index].ple[*slot];
+                outputs.push(if pass.rows_states.is_empty() {
+                    ple.forward(&rows, e, history, phase)?
+                } else {
+                    let (out, snapshots) = ple.forward_recording(&rows, e, history, phase)?;
+                    for (row, snapshot) in pass.rows_states.iter_mut().zip(snapshots) {
+                        debug_assert_eq!(row.ple.len(), *slot);
+                        row.ple.push(snapshot);
+                    }
+                    out
+                });
             }
             x = (x + cat_rows(outputs)?)?;
         }
         let mixed = layer.attn_residual.mix(&x, phase)?;
         let input = mixed.input.to_dtype(dtype)?;
         let out = match &layer.mixer {
+            DeviceMixer::DeltaNet { slot, net } if !pass.rows_states.is_empty() => {
+                let (out, snapshots) =
+                    net.forward_recording(&input, &mut pass.next[0].deltanet[*slot], phase)?;
+                for (row, snapshot) in pass.rows_states.iter_mut().zip(snapshots) {
+                    debug_assert_eq!(row.deltanet.len(), *slot);
+                    row.deltanet.push(snapshot);
+                }
+                out
+            }
             DeviceMixer::DeltaNet { slot, net } => {
                 let mut states = pass
                     .next

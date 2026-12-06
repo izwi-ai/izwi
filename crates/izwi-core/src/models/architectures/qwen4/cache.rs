@@ -20,7 +20,7 @@ use candle_core::{DType, Device, Tensor};
 
 use super::config::Qwen4Config;
 use super::state::{Qwen4SequenceState, StateBuffer, StateHome};
-use super::trunk::kv_layers;
+use super::trunk::{is_lane, kv_layers};
 use crate::backends::state::{
     PhysicalStateSequenceId, PhysicalStateTransactionId, StateComponentValue, TensorStateArena,
 };
@@ -139,13 +139,12 @@ pub(crate) fn tensor_state_domains(
 /// keys), then their index-key lanes (raw rows, never attended by the paged
 /// kernels).
 pub(crate) fn paged_layers(config: &Qwen4Config) -> Result<Vec<PagedAttentionLayerSpec>> {
-    let qsa_count = config.qsa_layer_count();
     let rotary_dim = as_u32(config.rotary_dim, "rotary dimension")?;
     kv_layers(config)
         .into_iter()
         .enumerate()
         .map(|(physical, (model_layer, kv_heads, key, value))| {
-            let lane = physical >= qsa_count;
+            let lane = is_lane(config, physical);
             Ok(PagedAttentionLayerSpec {
                 model_layer,
                 query_heads: if lane {
@@ -178,7 +177,9 @@ pub(crate) fn state_contract(
     prefix_caching: bool,
 ) -> Result<InferenceStateContract> {
     let preferred = as_u32(preferred_page_tokens.max(1), "page size")?;
-    let (paged_prefix, tensor_prefix) = if prefix_caching {
+    // A served MTP head's row at a position reads the next token, so its
+    // pages are not a function of the prefix alone: nothing is shared.
+    let (paged_prefix, tensor_prefix) = if prefix_caching && !config.serves_mtp {
         (
             PrefixPolicy::CommittedPages {
                 positions: PositionSemantics::Absolute,
