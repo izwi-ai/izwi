@@ -200,6 +200,17 @@ of the Qwen3-ASR model code in Hugging Face Transformers
 Team and the Alibaba Qwen team, Apache License, Version 2.0) and of the
 chat template published with the checkpoint.
 
+The Cohere Transcribe 2 ASR family
+(crates/izwi-core/src/models/architectures/cohere_transcribe2) runs Cohere's
+Cohere Transcribe 2.0 and 2.0 Nano checkpoints
+(https://huggingface.co/CohereLabs/cohere-transcribe-2.0 and
+https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano), which izwi
+downloads unmodified. Cohere licenses them under the Apache License,
+Version 2.0. The family's feature extraction, Conformer encoder, decoder and
+prompt contract are Rust ports of the Cohere ASR v2 model code in Hugging
+Face Transformers (https://github.com/huggingface/transformers, Copyright
+The HuggingFace Team and Cohere, Apache License, Version 2.0).
+
 The Audio8 text-to-speech family
 (crates/izwi-core/src/models/architectures/audio8) runs Edge0's
 Audio8-TTS-Realistic-Air (https://huggingface.co/Edge0/Audio8-TTS-Realistic-Air,

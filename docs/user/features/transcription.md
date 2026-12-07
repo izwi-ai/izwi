@@ -56,7 +56,7 @@ izwi transcribe <audio-file>
 | `--output`, `-o` | Output file | stdout |
 | `--word-timestamps` | Include word timing | — |
 | `--speaker-labels` | Tag speakers and return the speaker turns (Nemotron 3.5 Transcribe); implies `verbose_json` | — |
-| `--numbers`, `--keep-fillers`, `--collapse-repeats` | Transcript style (Rumble 2 Flash) | model default |
+| `--numbers`, `--keep-fillers`, `--collapse-repeats` | Transcript style (Rumble 2 Flash; Cohere Transcribe 2.0 takes `--collapse-repeats` for a clean transcript) | model default |
 
 The CLI uploads the file as multipart form data. The server accepts up to 25 MiB per file by default; set `IZWI_OPENAI_AUDIO_UPLOAD_LIMIT_MB` on the server to raise it.
 
@@ -434,6 +434,8 @@ when one is set; `route_capabilities.transcript_style` on
 | `Qwen3-ASR-0.6B-GGUF` | 1.0 GB | Good | Fast |
 | `Qwen3-ASR-1.7B-GGUF` | 2.5 GB | Better | Medium |
 | `Rumble-2-Flash` | 1.0 GB | Reson8's 0.5B multilingual ASR with language detection and transcript style options | Fast |
+| `Cohere-Transcribe-2.0` | 4.3 GB | Cohere's 2B ASR for 14 languages with language detection and verbatim or clean transcripts | Medium |
+| `Cohere-Transcribe-2.0-Nano` | 0.9 GB | The compact 0.45B model of the same family | Fast |
 | `VibeVoice-ASR` | 16.2 GB | Long-form Microsoft ASR checkpoint | Medium |
 | `Nemotron-3.5-ASR-Streaming-0.6B` | 2.37 GB | 40-locale NVIDIA FastConformer-RNNT; native offline transcription with prompt-conditioned language control | Medium |
 | `Granite-Speech-4.1-2B` | 4.6 GB | IBM ASR with punctuated, capitalized transcripts | Medium |
