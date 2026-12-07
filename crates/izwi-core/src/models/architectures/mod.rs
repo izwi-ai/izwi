@@ -7,6 +7,7 @@
 
 pub mod audio8;
 pub mod chatterbox;
+pub mod cohere_transcribe2;
 pub mod fish_drama3;
 pub mod fish_s2;
 pub mod gemma3;

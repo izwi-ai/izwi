@@ -1,0 +1,334 @@
+//! CPU tests on the synthetic checkpoint: the loader and its folds, padded
+//! batches, the decode cache, the stream gauge and whole-request
+//! transcription.
+
+use candle_core::Tensor;
+
+use crate::backends::DeviceProfile;
+
+use super::decoder::DecodeState;
+use super::frontend::CohereTranscribe2Features;
+use super::model::{
+    CohereTranscribe2AsrModel, CohereTranscribe2GenerationOptions, CohereTranscribe2RequestOptions,
+};
+use super::prompt::CohereTranscribe2TranscriptMode;
+use super::synthetic::{synthetic_token_id, SyntheticCohereTranscribe2Checkpoint};
+
+fn load(checkpoint: &SyntheticCohereTranscribe2Checkpoint) -> CohereTranscribe2AsrModel {
+    CohereTranscribe2AsrModel::load(checkpoint.path(), DeviceProfile::cpu()).unwrap()
+}
+
+/// A deterministic clip: two tones and a little noise.
+fn clip(samples: usize, seed: usize) -> Vec<f32> {
+    (0..samples)
+        .map(|index| {
+            let t = index as f32 / 16_000.0;
+            (2.0 * std::f32::consts::PI * (180.0 + 40.0 * seed as f32) * t).sin() * 0.25
+                + (2.0 * std::f32::consts::PI * 950.0 * t).sin() * 0.1
+                + (((index * 7919 + seed * 104_729) % 211) as f32 / 211.0 - 0.5) * 0.05
+        })
+        .collect()
+}
+
+fn features(
+    model: &CohereTranscribe2AsrModel,
+    samples: usize,
+    seed: usize,
+) -> CohereTranscribe2Features {
+    model
+        .prepare_features(&clip(samples, seed), 16_000)
+        .unwrap()
+}
+
+fn values(tensor: &Tensor) -> Vec<f32> {
+    tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+}
+
+fn max_abs_difference(left: &[f32], right: &[f32]) -> f32 {
+    assert_eq!(left.len(), right.len());
+    left.iter()
+        .zip(right)
+        .map(|(l, r)| (l - r).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn the_synthetic_checkpoint_loads_and_transcribes_deterministically() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    assert_eq!(model.sequence_tokens(), 24);
+    assert_eq!(model.encoder().blocks(), 3);
+    let options = CohereTranscribe2RequestOptions {
+        language: Some("en".into()),
+        mode: CohereTranscribe2TranscriptMode::Verbatim,
+    };
+    let generation = CohereTranscribe2GenerationOptions::default();
+    let audio = clip(16_000 * 2, 1);
+    let first = model
+        .transcribe(&audio, 16_000, &options, &generation)
+        .unwrap();
+    let second = model
+        .transcribe(&audio, 16_000, &options, &generation)
+        .unwrap();
+    assert_eq!(first.text, second.text);
+    assert_eq!(first.language.as_deref(), Some("en"));
+    let diagnostics = first.diagnostics.unwrap();
+    assert_eq!(diagnostics["pieces"], 1);
+    assert!(diagnostics["generated_tokens"].as_u64().unwrap() <= 18);
+
+    let detected = model
+        .transcribe(
+            &audio,
+            16_000,
+            &CohereTranscribe2RequestOptions::default(),
+            &generation,
+        )
+        .unwrap();
+    assert_eq!(detected.language, None);
+}
+
+#[test]
+fn requests_the_model_cannot_serve_are_refused() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let generation = CohereTranscribe2GenerationOptions::default();
+    let error = model
+        .transcribe(
+            &clip(8_000, 0),
+            8_000,
+            &CohereTranscribe2RequestOptions::default(),
+            &generation,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("16000 Hz"), "{error}");
+    let error = model
+        .transcribe(
+            &clip(8_000, 0),
+            16_000,
+            &CohereTranscribe2RequestOptions {
+                language: Some("sw".into()),
+                ..Default::default()
+            },
+            &generation,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("supported languages"), "{error}");
+    // A language the model lists but this checkpoint's prompt does not.
+    let error = model
+        .transcribe(
+            &clip(8_000, 0),
+            16_000,
+            &CohereTranscribe2RequestOptions {
+                language: Some("de".into()),
+                ..Default::default()
+            },
+            &generation,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no prompt token"), "{error}");
+}
+
+#[test]
+fn a_truncated_or_relaid_checkpoint_fails_by_tensor_name() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write_with(|tensors| {
+        tensors.remove("encoder.layers.1.conv.batch_norm.running_var");
+    });
+    let error = CohereTranscribe2AsrModel::load(checkpoint.path(), DeviceProfile::cpu())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("layers.1.conv.batch_norm.running_var"),
+        "{error}"
+    );
+}
+
+/// A row encodes to the same values alone and padded beside a longer row,
+/// and decodes to the same tokens.
+#[test]
+fn a_padded_batch_matches_each_row_alone() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let long = features(&model, 16_000 * 3, 1);
+    let short = features(&model, 16_000 + 1_234, 2);
+    let tiny = features(&model, 4_000, 3);
+    let taps = [0, 1];
+
+    let batched = model.encode(&[&long, &short, &tiny], &taps).unwrap();
+    assert_eq!(batched.frames, [38, 14, 4]);
+    let (_, time, width) = batched.hidden.dims3().unwrap();
+    assert_eq!(time, 38);
+    for (row, alone) in [&long, &short, &tiny].into_iter().enumerate() {
+        let solo = model.encode(&[alone], &taps).unwrap();
+        let frames = solo.frames[0];
+        assert_eq!(frames, batched.frames[row]);
+        let pairs = std::iter::once((&solo.hidden, &batched.hidden))
+            .chain(solo.taps.iter().zip(batched.taps.iter()));
+        for (solo_tensor, batched_tensor) in pairs {
+            let padded = batched_tensor
+                .narrow(0, row, 1)
+                .unwrap()
+                .narrow(1, 0, frames)
+                .unwrap();
+            let difference = max_abs_difference(&values(solo_tensor), &values(&padded));
+            assert!(difference < 2e-5, "row {row} differs by {difference}");
+        }
+        assert_eq!(solo.hidden.dims3().unwrap().2, width);
+    }
+
+    let prompt = model
+        .build_prompt(&CohereTranscribe2RequestOptions::default())
+        .unwrap();
+    let memory = model.cross_memory(&batched).unwrap();
+    let batched_rows = model
+        .decode_greedy(&memory, &[&prompt, &prompt, &prompt], 18)
+        .unwrap();
+    for (row, alone) in [&long, &short, &tiny].into_iter().enumerate() {
+        let solo = model.encode(&[alone], &[]).unwrap();
+        let memory = model.cross_memory(&solo).unwrap();
+        let solo_rows = model.decode_greedy(&memory, &[&prompt], 18).unwrap();
+        assert_eq!(solo_rows[0].ids, batched_rows[row].ids, "row {row}");
+        assert_eq!(solo_rows[0].finished, batched_rows[row].finished);
+    }
+}
+
+/// Decoding token by token on the cache gives the logits of running the
+/// whole prefix at once.
+#[test]
+fn cached_steps_match_one_pass_over_the_prefix() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let clip = features(&model, 16_000 * 2, 4);
+    let encoded = model.encode(&[&clip], &[]).unwrap();
+    let memory = model.cross_memory(&encoded).unwrap();
+    let prompt = model
+        .build_prompt(&CohereTranscribe2RequestOptions::default())
+        .unwrap();
+    let mut sequence = prompt.ids.clone();
+    sequence.extend([20, 31, 14, 45, 22]);
+
+    let mut whole = DecodeState::default();
+    let reference = model
+        .decoder()
+        .step(&sequence, &mut whole, &memory)
+        .unwrap();
+    assert_eq!(whole.tokens(), sequence.len());
+
+    let mut stepped = DecodeState::default();
+    let mut logits = model
+        .decoder()
+        .step(&sequence[..6], &mut stepped, &memory)
+        .unwrap();
+    for token in &sequence[6..] {
+        logits = model
+            .decoder()
+            .step(&[*token], &mut stepped, &memory)
+            .unwrap();
+    }
+    let difference = max_abs_difference(&values(&reference), &values(&logits));
+    assert!(difference < 2e-5, "cached decode differs by {difference}");
+}
+
+/// Multiplying the residual stream by a power of two (and its epsilons and
+/// raw readers to match) changes no output bit.
+#[test]
+fn a_regauged_stream_gives_identical_outputs() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let stored = CohereTranscribe2AsrModel::load_with_stream_scale(
+        checkpoint.path(),
+        DeviceProfile::cpu(),
+        Some(1.0),
+    )
+    .unwrap();
+    let regauged = CohereTranscribe2AsrModel::load_with_stream_scale(
+        checkpoint.path(),
+        DeviceProfile::cpu(),
+        Some(64.0),
+    )
+    .unwrap();
+    assert!(stored.gauge().is_stored());
+    assert_eq!(regauged.gauge().scale(), 64.0);
+    let clip = features(&stored, 16_000 * 2, 5);
+    let prompt = stored
+        .build_prompt(&CohereTranscribe2RequestOptions::default())
+        .unwrap();
+
+    let stored_encoded = stored.encode(&[&clip], &[1]).unwrap();
+    let regauged_encoded = regauged.encode(&[&clip], &[1]).unwrap();
+    // The normalised output is the same bits; the raw stream is 64 times
+    // larger, exactly.
+    assert_eq!(
+        values(&stored_encoded.hidden),
+        values(&regauged_encoded.hidden)
+    );
+    let scaled_tap = values(&stored_encoded.taps[0])
+        .into_iter()
+        .map(|value| value * 64.0)
+        .collect::<Vec<_>>();
+    assert_eq!(scaled_tap, values(&regauged_encoded.taps[0]));
+
+    let stored_memory = stored.cross_memory(&stored_encoded).unwrap();
+    let regauged_memory = regauged.cross_memory(&regauged_encoded).unwrap();
+    let mut stored_state = DecodeState::default();
+    let mut regauged_state = DecodeState::default();
+    let stored_logits = stored
+        .decoder()
+        .step(&prompt.ids, &mut stored_state, &stored_memory)
+        .unwrap();
+    let regauged_logits = regauged
+        .decoder()
+        .step(&prompt.ids, &mut regauged_state, &regauged_memory)
+        .unwrap();
+    assert_eq!(values(&stored_logits), values(&regauged_logits));
+}
+
+#[test]
+fn long_audio_is_transcribed_in_pieces_and_joined() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let audio = clip(16_000 * 80, 6);
+    let transcription = model
+        .transcribe(
+            &audio,
+            16_000,
+            &CohereTranscribe2RequestOptions {
+                language: Some("en".into()),
+                mode: CohereTranscribe2TranscriptMode::Clean,
+            },
+            &CohereTranscribe2GenerationOptions {
+                max_new_tokens: Some(4),
+            },
+        )
+        .unwrap();
+    let diagnostics = transcription.diagnostics.unwrap();
+    assert_eq!(diagnostics["pieces"], 3);
+    assert_eq!(diagnostics["transcript_mode"], "clean");
+    assert!(diagnostics["generated_tokens"].as_u64().unwrap() <= 12);
+}
+
+#[test]
+fn the_prompt_uses_the_checkpoints_own_token_ids() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let prompt = model
+        .build_prompt(&CohereTranscribe2RequestOptions {
+            language: Some("ja".into()),
+            mode: CohereTranscribe2TranscriptMode::Clean,
+        })
+        .unwrap();
+    assert_eq!(
+        prompt.ids,
+        [
+            model.tokenizer().specials().decoder_start,
+            synthetic_token_id("<|startofcontext|>"),
+            synthetic_token_id("<|startoftranscript|>"),
+            synthetic_token_id("<|pnc|>"),
+            synthetic_token_id("<|clean|>"),
+            synthetic_token_id("<|ja|>"),
+        ]
+    );
+    assert!(prompt.joins_without_space());
+}

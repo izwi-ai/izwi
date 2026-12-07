@@ -1,0 +1,475 @@
+//! Cohere Transcribe 2's Transformer decoder.
+//!
+//! Token embedding (no scaling, no position table), then per layer, each
+//! behind an RMSNorm: causal self-attention (grouped-query, per-head q/k
+//! RMSNorm before RoPE), cross-attention over the bridged encoder output
+//! (per-head q/k RMSNorm, no RoPE) and a bias-free SwiGLU feed-forward. A
+//! final RMSNorm feeds the output head, which is tied to the token table.
+//!
+//! The encoder output passes one bias-free linear (the checkpoint's
+//! `encoder_bridge`) once per audio; each layer's cross-attention keys
+//! (normalised) and values are computed from it once and reused by every
+//! step.
+//!
+//! Rows decode in lockstep: a step takes the same number of new tokens for
+//! every row, at the same positions.
+
+use candle_core::{DType, Device, Tensor};
+use candle_nn::VarBuilder;
+
+use crate::error::{Error, Result};
+use crate::kernels::qk_norm_rope::{qk_norm_rope, QkNormRopeSpec, RopeLayout};
+use crate::kernels::residual_norm::rms_norm;
+use crate::kernels::swiglu::swiglu;
+
+use super::checkpoint::DECODER_PREFIX;
+use super::config::{CohereTranscribe2Config, CohereTranscribe2DecoderConfig};
+use super::encoder::RopeTables;
+use super::gauge::StreamGauge;
+use super::linear::Dense;
+
+/// The cross-attention memory of a batch: per layer, the normalised keys
+/// `[rows, heads, head_dim, frames]` and the values `[rows, heads, frames,
+/// head_dim]`.
+pub(crate) struct CrossMemory {
+    layers: Vec<(Tensor, Tensor)>,
+    /// Additive key mask `[rows, 1, 1, frames]` of a padded batch.
+    mask: Option<Tensor>,
+    rows: usize,
+}
+
+impl CrossMemory {
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+}
+
+/// The self-attention cache of a batch decoding in lockstep: per layer, keys
+/// `[rows, kv_heads, head_dim, tokens]` and values `[rows, kv_heads, tokens,
+/// head_dim]`.
+#[derive(Default)]
+pub(crate) struct DecodeState {
+    layers: Vec<(Tensor, Tensor)>,
+    tokens: usize,
+}
+
+impl DecodeState {
+    /// Positions decoded so far.
+    pub(crate) fn tokens(&self) -> usize {
+        self.tokens
+    }
+}
+
+struct Layer {
+    self_qkv: Dense,
+    self_out: Dense,
+    self_q_gain: Tensor,
+    self_k_gain: Tensor,
+    cross_q: Dense,
+    cross_k: Dense,
+    cross_v: Dense,
+    cross_out: Dense,
+    cross_q_gain: Tensor,
+    cross_k_gain: Tensor,
+    gate_up: Dense,
+    down: Dense,
+    /// F32 gains of the self-attention, cross-attention and feed-forward
+    /// pre-norms.
+    gains: [Tensor; 3],
+}
+
+impl Layer {
+    fn load(
+        vb: VarBuilder,
+        config: &CohereTranscribe2DecoderConfig,
+        gauge: StreamGauge,
+    ) -> Result<Self> {
+        let hidden = config.hidden_size;
+        let query = config.num_attention_heads * config.head_dim;
+        let key_value = config.num_key_value_heads * config.head_dim;
+        let weight = |path: &str, out: usize, input: usize| -> Result<Tensor> {
+            Ok(vb.pp(path).get((out, input), "weight")?)
+        };
+        let gain = |path: &str, size: usize| -> Result<Tensor> {
+            Ok(vb.pp(path).get(size, "weight")?.to_dtype(DType::F32)?)
+        };
+        let writer = gauge.writer_scale();
+        Ok(Self {
+            self_qkv: Dense::new(
+                &Tensor::cat(
+                    &[
+                        weight("self_attention.q_proj", query, hidden)?,
+                        weight("self_attention.k_proj", key_value, hidden)?,
+                        weight("self_attention.v_proj", key_value, hidden)?,
+                    ],
+                    0,
+                )?,
+                None,
+            )?,
+            self_out: Dense::new(
+                &(weight("self_attention.o_proj", hidden, query)? * writer)?,
+                None,
+            )?,
+            self_q_gain: gain("self_attention.q_norm", config.head_dim)?,
+            self_k_gain: gain("self_attention.k_norm", config.head_dim)?,
+            cross_q: Dense::new(&weight("cross_attention.q_proj", query, hidden)?, None)?,
+            cross_k: Dense::new(&weight("cross_attention.k_proj", query, hidden)?, None)?,
+            cross_v: Dense::new(&weight("cross_attention.v_proj", query, hidden)?, None)?,
+            cross_out: Dense::new(
+                &(weight("cross_attention.o_proj", hidden, query)? * writer)?,
+                None,
+            )?,
+            cross_q_gain: gain("cross_attention.q_norm", config.head_dim)?,
+            cross_k_gain: gain("cross_attention.k_norm", config.head_dim)?,
+            gate_up: Dense::new(
+                &Tensor::cat(
+                    &[
+                        weight("ffn.gate_proj", config.intermediate_size, hidden)?,
+                        weight("ffn.up_proj", config.intermediate_size, hidden)?,
+                    ],
+                    0,
+                )?,
+                None,
+            )?,
+            down: Dense::new(
+                &(weight("ffn.down_proj", hidden, config.intermediate_size)? * writer)?,
+                None,
+            )?,
+            gains: [
+                gain("self_norm", hidden)?,
+                gain("cross_norm", hidden)?,
+                gain("ffn_norm", hidden)?,
+            ],
+        })
+    }
+
+    fn resident_bytes(&self) -> usize {
+        [
+            &self.self_qkv,
+            &self.self_out,
+            &self.cross_q,
+            &self.cross_k,
+            &self.cross_v,
+            &self.cross_out,
+            &self.gate_up,
+            &self.down,
+        ]
+        .iter()
+        .map(|dense| dense.resident_bytes())
+        .sum()
+    }
+}
+
+pub(crate) struct Decoder {
+    /// The token table `[vocab, hidden]` in the stream's gauge, F32.
+    embedding: Tensor,
+    /// The tied output head, on the stored table.
+    head: Dense,
+    bridge: Dense,
+    layers: Vec<Layer>,
+    final_gain: Tensor,
+    rope: RopeTables,
+    self_spec: QkNormRopeSpec,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    hidden: usize,
+    vocab: usize,
+    /// The epsilon of the norms that read the residual stream.
+    stream_eps: f32,
+    /// The epsilon of the q/k norms.
+    head_eps: f32,
+    scale: f64,
+    max_positions: usize,
+    device: Device,
+}
+
+impl Decoder {
+    /// Loads from a builder rooted at the file's top level. `max_positions`
+    /// bounds a sequence (prompt included).
+    pub(crate) fn load(
+        config: &CohereTranscribe2Config,
+        vb: VarBuilder,
+        gauge: StreamGauge,
+        max_positions: usize,
+    ) -> Result<Self> {
+        let decoder = &config.decoder_config;
+        let device = vb.device().clone();
+        let root = vb.pp(DECODER_PREFIX);
+        let hidden = decoder.hidden_size;
+        let table = root
+            .pp("embedding.token_embedding")
+            .get((decoder.vocab_size, hidden), "weight")?;
+        let mut layers = Vec::with_capacity(decoder.num_hidden_layers);
+        for layer in 0..decoder.num_hidden_layers {
+            layers.push(Layer::load(
+                root.pp("layers").pp(layer.to_string()),
+                decoder,
+                gauge,
+            )?);
+        }
+        let max_positions = max_positions.min(decoder.max_position_embeddings).max(1);
+        Ok(Self {
+            embedding: (table.to_dtype(DType::F32)? * gauge.writer_scale())?,
+            head: Dense::new(&table, None)?,
+            bridge: Dense::new(
+                &root
+                    .pp("encoder_bridge")
+                    .get((hidden, decoder.encoder_hidden_size), "weight")?,
+                None,
+            )?,
+            layers,
+            final_gain: root
+                .pp("final_norm")
+                .get(hidden, "weight")?
+                .to_dtype(DType::F32)?,
+            rope: RopeTables::new(
+                decoder.head_dim,
+                decoder.rope_parameters.rope_theta,
+                max_positions,
+                &device,
+            )?,
+            self_spec: QkNormRopeSpec {
+                heads: decoder.num_attention_heads,
+                kv_heads: decoder.num_key_value_heads,
+                head_dim: decoder.head_dim,
+                rotary_dims: decoder.head_dim,
+                layout: RopeLayout::HalfSplit,
+                q_offset: 0,
+                q_stride: decoder.head_dim,
+                k_offset: decoder.num_attention_heads * decoder.head_dim,
+                v_offset: (decoder.num_attention_heads + decoder.num_key_value_heads)
+                    * decoder.head_dim,
+                eps: decoder.rms_norm_eps as f32,
+            },
+            heads: decoder.num_attention_heads,
+            kv_heads: decoder.num_key_value_heads,
+            head_dim: decoder.head_dim,
+            hidden,
+            vocab: decoder.vocab_size,
+            stream_eps: gauge.stream_eps(decoder.rms_norm_eps),
+            head_eps: decoder.rms_norm_eps as f32,
+            scale: (decoder.head_dim as f64).powf(-0.5),
+            max_positions,
+            device,
+        })
+    }
+
+    pub(crate) fn max_positions(&self) -> usize {
+        self.max_positions
+    }
+
+    pub(crate) fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.embedding.elem_count() * 4
+            + self.head.resident_bytes()
+            + self.bridge.resident_bytes()
+            + self.layers.iter().map(Layer::resident_bytes).sum::<usize>()
+    }
+
+    /// The per-head RMSNorm of `[rows, heads * head_dim]` projections.
+    fn head_norm(&self, projected: &Tensor, gain: &Tensor) -> Result<Tensor> {
+        let (rows, _) = projected.dims2()?;
+        let heads = projected.reshape((rows * self.heads, self.head_dim))?;
+        Ok(rms_norm(&heads, gain, self.head_eps, DType::F32)?)
+    }
+
+    /// Bridges the encoder output `[rows, frames, width]` and computes each
+    /// layer's cross-attention keys and values. `frames` is each row's own
+    /// frame count; keys past it are masked.
+    pub(crate) fn cross_memory(&self, hidden: &Tensor, frames: &[usize]) -> Result<CrossMemory> {
+        let (rows, time, width) = hidden.dims3()?;
+        if frames.len() != rows || frames.iter().any(|count| *count == 0 || *count > time) {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 cross memory: {rows} rows of {time} frames with counts {frames:?}"
+            )));
+        }
+        let memory = self
+            .bridge
+            .forward(&hidden.reshape((rows * time, width))?)?;
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let keys = self
+                .head_norm(&layer.cross_k.forward(&memory)?, &layer.cross_k_gain)?
+                .reshape((rows, time, self.heads, self.head_dim))?
+                .permute((0, 2, 3, 1))?
+                .contiguous()?;
+            let values = layer
+                .cross_v
+                .forward(&memory)?
+                .reshape((rows, time, self.heads, self.head_dim))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            layers.push((keys, values));
+        }
+        let mask = if frames.iter().all(|count| *count == time) {
+            None
+        } else {
+            let mut mask = vec![0.0_f32; rows * time];
+            for (row, count) in frames.iter().enumerate() {
+                mask[row * time + count..(row + 1) * time].fill(f32::NEG_INFINITY);
+            }
+            Some(Tensor::from_vec(mask, (rows, 1, 1, time), &self.device)?)
+        };
+        Ok(CrossMemory { layers, mask, rows })
+    }
+
+    /// Runs `tokens` (`rows` sequences of the same length, row-major) after
+    /// the positions `state` holds and returns the logits of each row's last
+    /// new position, `[rows, vocab]` F32.
+    pub(crate) fn step(
+        &self,
+        tokens: &[u32],
+        state: &mut DecodeState,
+        memory: &CrossMemory,
+    ) -> Result<Tensor> {
+        let rows = memory.rows;
+        if tokens.is_empty() || !tokens.len().is_multiple_of(rows) {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 decode step: {} tokens for {rows} rows",
+                tokens.len()
+            )));
+        }
+        let new = tokens.len() / rows;
+        let start = state.tokens;
+        if start + new > self.max_positions {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 decode step reaches position {}, past the {}-position limit",
+                start + new,
+                self.max_positions
+            )));
+        }
+        if let Some(token) = tokens.iter().find(|token| **token as usize >= self.vocab) {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 token {token} is outside the vocabulary"
+            )));
+        }
+        if state.layers.is_empty() && start != 0 {
+            return Err(Error::InferenceError(
+                "Cohere Transcribe 2 decode state lost its cache".into(),
+            ));
+        }
+        let count = rows * new;
+        let ids = Tensor::from_vec(tokens.to_vec(), count, &self.device)?;
+        let positions = Tensor::from_vec(
+            (0..rows)
+                .flat_map(|_| start as u32..(start + new) as u32)
+                .collect::<Vec<_>>(),
+            count,
+            &self.device,
+        )?;
+        // Causal mask among the new tokens; cached positions are all
+        // visible. `[1, 1, groups * new, start + new]`, tiled over the
+        // query heads that share one key head.
+        let groups = self.heads / self.kv_heads;
+        let causal = if new > 1 {
+            let total = start + new;
+            let mut mask = vec![0.0_f32; groups * new * total];
+            for group in 0..groups {
+                for query in 0..new {
+                    let row = (group * new + query) * total;
+                    mask[row + start + query + 1..row + total].fill(f32::NEG_INFINITY);
+                }
+            }
+            Some(Tensor::from_vec(
+                mask,
+                (1, 1, groups * new, total),
+                &self.device,
+            )?)
+        } else {
+            None
+        };
+
+        let mut stream = self.embedding.index_select(&ids, 0)?;
+        let first_step = state.layers.is_empty();
+        for (index, layer) in self.layers.iter().enumerate() {
+            // Self-attention.
+            let normed = rms_norm(&stream, &layer.gains[0], self.stream_eps, DType::F32)?;
+            let packed = layer.self_qkv.forward(&normed)?;
+            let (q, k, v) = qk_norm_rope(
+                &packed,
+                &layer.self_q_gain,
+                &layer.self_k_gain,
+                &self.rope.cos,
+                &self.rope.sin,
+                &positions,
+                self.self_spec,
+            )?;
+            let new_keys = k
+                .reshape((rows, new, self.kv_heads, self.head_dim))?
+                .permute((0, 2, 3, 1))?;
+            let new_values = v
+                .reshape((rows, new, self.kv_heads, self.head_dim))?
+                .transpose(1, 2)?;
+            let (keys, values) = if first_step {
+                (new_keys.contiguous()?, new_values.contiguous()?)
+            } else {
+                let (keys, values) = &state.layers[index];
+                (
+                    Tensor::cat(&[keys, &new_keys], 3)?,
+                    Tensor::cat(&[values, &new_values], 2)?,
+                )
+            };
+            // Query heads grouped under their key head:
+            // [rows, kv_heads, groups * new, head_dim].
+            let queries = q
+                .reshape((rows, new, self.kv_heads, groups, self.head_dim))?
+                .permute((0, 2, 3, 1, 4))?
+                .reshape((rows, self.kv_heads, groups * new, self.head_dim))?;
+            let mut scores = (queries.matmul(&keys)? * self.scale)?;
+            if let Some(mask) = &causal {
+                scores = scores.broadcast_add(mask)?;
+            }
+            let mixed = candle_nn::ops::softmax_last_dim(&scores)?
+                .matmul(&values)?
+                .reshape((rows, self.kv_heads, groups, new, self.head_dim))?
+                .permute((0, 3, 1, 2, 4))?
+                .reshape((count, self.heads * self.head_dim))?;
+            stream = (stream + layer.self_out.forward(&mixed)?)?;
+            if first_step {
+                state.layers.push((keys, values));
+            } else {
+                state.layers[index] = (keys, values);
+            }
+
+            // Cross-attention.
+            let normed = rms_norm(&stream, &layer.gains[1], self.stream_eps, DType::F32)?;
+            let queries = self
+                .head_norm(&layer.cross_q.forward(&normed)?, &layer.cross_q_gain)?
+                .reshape((rows, new, self.heads, self.head_dim))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let (keys, values) = &memory.layers[index];
+            let mut scores = (queries.matmul(keys)? * self.scale)?;
+            if let Some(mask) = &memory.mask {
+                scores = scores.broadcast_add(mask)?;
+            }
+            let mixed = candle_nn::ops::softmax_last_dim(&scores)?
+                .matmul(values)?
+                .transpose(1, 2)?
+                .reshape((count, self.heads * self.head_dim))?;
+            stream = (stream + layer.cross_out.forward(&mixed)?)?;
+
+            // Feed-forward.
+            let normed = rms_norm(&stream, &layer.gains[2], self.stream_eps, DType::F32)?;
+            let gated = swiglu(&layer.gate_up.forward(&normed)?, DType::F32)?;
+            stream = (stream + layer.down.forward(&gated)?)?;
+        }
+        state.tokens = start + new;
+
+        // Only each row's last new position reaches the head.
+        let last = if new == 1 {
+            stream
+        } else {
+            stream
+                .reshape((rows, new, self.hidden))?
+                .narrow(1, new - 1, 1)?
+                .reshape((rows, self.hidden))?
+        };
+        let normed = rms_norm(&last, &self.final_gain, self.stream_eps, DType::F32)?;
+        self.head.forward(&normed)
+    }
+}
