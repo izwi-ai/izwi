@@ -412,6 +412,54 @@ when one is set; `route_capabilities.transcript_style` on
   transcription stage.
 - It does not translate, take keyword lists or label speakers.
 
+## Cohere Transcribe 2.0
+
+`Cohere-Transcribe-2.0` (2B parameters) and `Cohere-Transcribe-2.0-Nano`
+(0.45B) are Cohere's speech recognition models. The 2.0 model needs about
+9.5 GB of memory on a CPU, 5.5 GB on a Mac and 8.5 GB on an NVIDIA GPU; Nano
+needs 3 GB on a CPU and 2 GB on a Mac or an NVIDIA GPU.
+
+```bash
+izwi pull Cohere-Transcribe-2.0-Nano
+izwi transcribe meeting.wav --model Cohere-Transcribe-2.0-Nano
+```
+
+### Languages
+
+Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese,
+Korean, Polish, Portuguese, Spanish and Vietnamese. Name the language by its
+code (`ar`, `zh`, `nl`, `en`, `fr`, `de`, `el`, `it`, `ja`, `ko`, `pl`, `pt`,
+`es`, `vi`) or its English name; any other language returns `400`. Without
+`language`, or with `auto`, the model detects it. The response does not
+report the detected language. Naming the language can change how the model
+writes some details, such as numbers.
+
+### Verbatim and clean transcripts
+
+The models write a transcript in one of two ways:
+
+| Mode | How to ask | Result |
+|------|------------|--------|
+| Verbatim (default) | nothing | What was said, word for word, fillers and repeats included |
+| Clean | API: `verbatim=false` or `filler=false`. CLI: `--collapse-repeats`. App: **Clean transcript** | Fillers, repeated words and false starts left out |
+
+```bash
+curl -X POST http://localhost:8080/v1/audio/transcriptions \
+  -F file=@meeting.wav -F model=Cohere-Transcribe-2.0-Nano \
+  -F verbatim=false
+```
+
+The models cannot choose how numbers are written, so `digits` (CLI:
+`--numbers`) returns `400`. They take no prompt, keyword list or translation
+target.
+
+### Long recordings
+
+One pass covers up to 35 seconds. Longer audio is cut at quiet points just
+under that length, each piece is transcribed, and the pieces are joined.
+
+---
+
 ## Supported Audio Formats
 
 | Format | Extension | Notes |
