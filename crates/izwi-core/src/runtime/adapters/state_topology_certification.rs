@@ -281,6 +281,10 @@ fn certified_topology(
         // Rumble retains decoder pages for rows of up to 30 s; longer audio
         // leases them for one atomic invocation per chunk.
         (RumbleAsr, Asr) => RetainedPagedAndInvocationPaged,
+        // Cohere Transcribe 2 leases decoder pages for one atomic invocation
+        // per piece of up to 35 s; its cross-attention memory is stage
+        // workspace.
+        (CohereTranscribe2Asr, Asr) => InvocationPaged,
         // Nemotron 3.5 Transcribe rows commit attention pages, the Mamba SSM
         // state and the convolution history as one transaction; each stage
         // leases its activations as per-row scratch.

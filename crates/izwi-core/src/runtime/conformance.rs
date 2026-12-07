@@ -13,9 +13,9 @@ use crate::backends::BackendKind;
 use crate::catalog::{CudaSupportLevel, ModelFamily, ModelVariant};
 
 #[cfg(test)]
-pub(crate) const EXPECTED_CATALOG_VARIANT_COUNT: usize = 64;
+pub(crate) const EXPECTED_CATALOG_VARIANT_COUNT: usize = 66;
 #[cfg(test)]
-pub(crate) const EXPECTED_CATALOG_CAPABILITY_BINDING_COUNT: usize = 93;
+pub(crate) const EXPECTED_CATALOG_CAPABILITY_BINDING_COUNT: usize = 95;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConformanceExecutionClass {
@@ -456,8 +456,18 @@ mod tests {
                 .iter()
                 .filter(|case| case.retained_state == Stateless)
                 .count(),
-            9
+            11
         );
+        // Cohere Transcribe 2 decodes inside one invocation: nothing is
+        // retained, and the invocation holds its paged decoder state.
+        for variant in [
+            ModelVariant::CohereTranscribe2,
+            ModelVariant::CohereTranscribe2Nano,
+        ] {
+            let case = manifest_case(&manifest, variant, CapabilityKind::Asr);
+            assert_eq!(case.retained_state, Stateless);
+            assert_eq!(case.workspace, InvocationStateRequired);
+        }
 
         assert_eq!(
             manifest_case(&manifest, ModelVariant::Qwen3827BFp8, CapabilityKind::Chat,)

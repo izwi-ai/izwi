@@ -428,6 +428,9 @@ pub(crate) const CAPABILITY_TABLE: &[CapabilityRow] = {
         .sequence()
         .resumable()
         .chunked(),
+        // One atomic invocation per piece of up to 35 s on leased decoder
+        // pages; longer audio is chunked inside the dispatch.
+        row(F::CohereTranscribe2Asr, C::Asr, Loaded::Scalar, Invocation).chunked(),
         // Nemotron 3.5 Transcribe runs every request (up to an hour, one
         // pass) as a retained row: resumable prefill spans that encode the
         // perception windows they need, then decode batched across rows, on

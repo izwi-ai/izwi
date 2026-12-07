@@ -25,6 +25,11 @@ use crate::kv::v2::{InvocationStateBackingKindV2, InvocationWorkspaceLeaseSetV2}
 use crate::kv::{InferenceStateCapability, InferenceStateContractProvider};
 use crate::model::ModelVariant;
 use crate::models::architectures::chatterbox::ChatterboxTtsModel;
+use crate::models::architectures::cohere_transcribe2::{
+    CohereTranscribe2AsrModel, CohereTranscribe2GenerationOptions,
+    CohereTranscribe2PhysicalStateSpec, CohereTranscribe2RequestOptions,
+    CohereTranscribe2Transcription, COHERE_TRANSCRIBE2_MAX_CHUNK_SECONDS,
+};
 use crate::models::architectures::fish_drama3::FishDrama3Model;
 use crate::models::architectures::fish_s2::FishS2TtsModel;
 use crate::models::architectures::audio8::Audio8TtsModel;
@@ -402,6 +407,17 @@ fn load_rumble_asr_model(
     Ok(NativeAsrModel::Rumble(RumbleAsrModel::load(
         model_dir, variant, device,
     )?))
+}
+
+fn load_cohere_transcribe2_asr_model(
+    model_dir: &Path,
+    _variant: ModelVariant,
+    device: DeviceProfile,
+    _granite: &crate::config::GraniteSpeechOptions,
+) -> Result<NativeAsrModel> {
+    Ok(NativeAsrModel::CohereTranscribe2(
+        CohereTranscribe2AsrModel::load(model_dir, device)?,
+    ))
 }
 
 fn load_nemotron_transcribe_asr_model(
@@ -833,6 +849,11 @@ const ASR_LOADER_REGISTRY: &[AsrLoaderRegistration] = &[
         loader: load_rumble_asr_model,
     },
     AsrLoaderRegistration {
+        name: "cohere_transcribe2_asr",
+        family: ModelFamily::CohereTranscribe2Asr,
+        loader: load_cohere_transcribe2_asr_model,
+    },
+    AsrLoaderRegistration {
         name: "nemotron_transcribe_asr",
         family: ModelFamily::NemotronTranscribeAsr,
         loader: load_nemotron_transcribe_asr_model,
@@ -1049,6 +1070,7 @@ fn resolve_asr_loader_registration(
         ModelFamily::GraniteSpeechAsr => ModelFamily::GraniteSpeechAsr,
         ModelFamily::GraniteSpeech5Asr => ModelFamily::GraniteSpeech5Asr,
         ModelFamily::RumbleAsr => ModelFamily::RumbleAsr,
+        ModelFamily::CohereTranscribe2Asr => ModelFamily::CohereTranscribe2Asr,
         ModelFamily::NemotronTranscribeAsr => ModelFamily::NemotronTranscribeAsr,
         ModelFamily::SovTranscribeAsr => ModelFamily::SovTranscribeAsr,
         _ => return None,
@@ -1202,6 +1224,9 @@ pub enum NativeAsrModel {
     GraniteSpeech(GraniteSpeechAsrModel),
     GraniteSpeech5(GraniteSpeech5AsrModel),
     Rumble(RumbleAsrModel),
+    /// Cohere Transcribe 2: one atomic invocation per piece of up to 35 s,
+    /// decoder self-attention on leased pages.
+    CohereTranscribe2(CohereTranscribe2AsrModel),
     /// Nemotron 3.5 Transcribe: retained continuous rows (its own state
     /// contract and row handler), never the scalar transcribe paths.
     NemotronTranscribe(crate::models::architectures::nemotron_transcribe::NemotronTranscribeModel),
@@ -1231,6 +1256,7 @@ impl InferenceStateContractProvider for NativeAsrModel {
             | Self::GraniteSpeech(_)
             | Self::GraniteSpeech5(_)
             | Self::Rumble(_)
+            | Self::CohereTranscribe2(_)
             | Self::NemotronTranscribe(_)
             | Self::SovTranscribe(_) => Ok(InferenceStateCapability::Stateless),
         }
@@ -2249,6 +2275,22 @@ impl NativeAsrModel {
                     None,
                 )
             }
+            Self::CohereTranscribe2(_) => {
+                let cache = leases
+                    .lease_exact_kind_mut(InvocationStateBackingKindV2::PagedAttention)?
+                    .paged_cache_mut()?;
+                self.transcribe_cohere_transcribe2_physical(
+                    audio,
+                    sample_rate,
+                    &CohereTranscribe2RequestOptions {
+                        language: language.map(str::to_string),
+                        ..CohereTranscribe2RequestOptions::default()
+                    },
+                    options,
+                    cache,
+                    None,
+                )
+            }
             Self::Parakeet(_) => {
                 let state = leases
                     .lease_exact_kind_mut(InvocationStateBackingKindV2::Tensor)?
@@ -2270,6 +2312,57 @@ impl NativeAsrModel {
                 )
             }
         }
+    }
+
+    pub(crate) fn cohere_transcribe2_physical_state_spec(
+        &self,
+        stage_graphs: &[&[StageDescriptor]],
+    ) -> Result<CohereTranscribe2PhysicalStateSpec> {
+        match self {
+            Self::CohereTranscribe2(model) => model.physical_state_spec(stage_graphs),
+            _ => Err(Error::ModelLoadError(
+                "another ASR model cannot author Cohere Transcribe 2's physical state".to_string(),
+            )),
+        }
+    }
+
+    /// One Cohere Transcribe 2 invocation (a piece of up to 35 s) on its
+    /// lifecycle-owned paged cache; with `on_delta`, text streams as it
+    /// decodes.
+    pub(crate) fn transcribe_cohere_transcribe2_physical(
+        &self,
+        audio: &[f32],
+        sample_rate: u32,
+        request: &CohereTranscribe2RequestOptions,
+        options: NativeAsrGenerationOptions,
+        cache: &mut PhysicalPagedKvCache,
+        on_delta: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<NativeAsrTranscription> {
+        let Self::CohereTranscribe2(model) = self else {
+            return Err(Error::InferenceError(
+                "Cohere Transcribe 2 physical ASR pages were routed to a different model"
+                    .to_string(),
+            ));
+        };
+        let CohereTranscribe2Transcription {
+            text,
+            language,
+            diagnostics,
+        } = model.transcribe_physical(
+            audio,
+            sample_rate,
+            request,
+            &CohereTranscribe2GenerationOptions {
+                max_new_tokens: Some(options.max_new_tokens),
+            },
+            cache,
+            on_delta,
+        )?;
+        Ok(NativeAsrTranscription {
+            text,
+            language,
+            diagnostics,
+        })
     }
 
     pub(crate) fn rumble_physical_state_spec(
@@ -3121,6 +3214,10 @@ impl NativeAsrModel {
             Self::Rumble(_) => Err(Error::InferenceError(
                 "Rumble ASR requires a lifecycle-owned physical invocation cache".into(),
             )),
+            Self::CohereTranscribe2(_) => Err(Error::InferenceError(
+                "Cohere Transcribe 2 ASR requires a lifecycle-owned physical invocation cache"
+                    .into(),
+            )),
             Self::GraniteSpeech(model) => model.transcribe_with_callback_and_prompt(
                 audio,
                 sample_rate,
@@ -3199,6 +3296,10 @@ impl NativeAsrModel {
             )),
             Self::Rumble(_) => Err(Error::InferenceError(
                 "Rumble ASR requires a lifecycle-owned physical invocation cache".into(),
+            )),
+            Self::CohereTranscribe2(_) => Err(Error::InferenceError(
+                "Cohere Transcribe 2 ASR requires a lifecycle-owned physical invocation cache"
+                    .into(),
             )),
             Self::Qwen3(model) => {
                 let Qwen3AsrTranscriptionOutput {
@@ -3522,6 +3623,7 @@ impl NativeAsrModel {
             Self::GraniteSpeech(model) => model.supports_continuous_decode_batch(),
             Self::GraniteSpeech5(model) => model.supports_continuous_decode_batch(),
             Self::Rumble(model) => model.supports_continuous_decode_batch(),
+            Self::CohereTranscribe2(_) => false,
             Self::NemotronTranscribe(_) | Self::SovTranscribe(_) => true,
             Self::WhisperTurbo(model) => model.supports_continuous_decode_batch(),
         }
@@ -3790,6 +3892,7 @@ impl NativeAsrModel {
             Self::GraniteSpeech(model) => model.max_audio_seconds_hint(),
             Self::GraniteSpeech5(model) => model.max_audio_seconds_hint(),
             Self::Rumble(model) => model.max_audio_seconds_hint(),
+            Self::CohereTranscribe2(model) => model.max_audio_seconds_hint(),
             Self::NemotronTranscribe(_) => {
                 Some(crate::models::architectures::nemotron_transcribe::MAX_AUDIO_SECONDS)
             }
@@ -3841,6 +3944,12 @@ impl NativeAsrModel {
                 max_audio_seconds: Some(RUMBLE_MAX_AUDIO_SECONDS),
                 max_chunk_seconds: None,
             },
+            // Up to 35 s a pass, as the reference splitter allows; longer
+            // audio is cut by the generic chunk planner.
+            Self::CohereTranscribe2(_) => AsrInvocationWindow {
+                max_audio_seconds: Some(COHERE_TRANSCRIBE2_MAX_CHUNK_SECONDS),
+                max_chunk_seconds: Some(COHERE_TRANSCRIBE2_MAX_CHUNK_SECONDS),
+            },
             Self::Qwen3(_)
             | Self::Parakeet(_)
             | Self::Nemotron(_)
@@ -3867,6 +3976,8 @@ impl NativeAsrModel {
             Self::GraniteSpeech(model) => Some(model.audio_token_rate()),
             Self::GraniteSpeech5(model) => Some(model.audio_token_rate()),
             Self::Rumble(model) => Some(model.audio_token_rate()),
+            // The decoder reads audio through cross-attention only.
+            Self::CohereTranscribe2(_) => None,
             // One token per 80 ms (eight 10 ms mel frames).
             Self::NemotronTranscribe(_) => Some(12.5),
             // 375 tokens per 30 s window (four 20 ms encoder frames each).
@@ -3952,11 +4063,12 @@ impl NativeAsrModel {
             Self::VibeVoice(_) => Err(Error::InvalidInput(
                 "Incremental decode state is not available for this ASR model".to_string(),
             )),
-            Self::GraniteSpeech(_) | Self::GraniteSpeech5(_) | Self::Rumble(_) => {
-                Err(Error::InvalidInput(
-                    "Incremental decode state is not available for this ASR model".to_string(),
-                ))
-            }
+            Self::GraniteSpeech(_)
+            | Self::GraniteSpeech5(_)
+            | Self::Rumble(_)
+            | Self::CohereTranscribe2(_) => Err(Error::InvalidInput(
+                "Incremental decode state is not available for this ASR model".to_string(),
+            )),
         }
     }
 
@@ -8906,6 +9018,7 @@ fn model_family_name(family: ModelFamily) -> &'static str {
         ModelFamily::GraniteSpeechAsr => "granite_speech_asr",
         ModelFamily::GraniteSpeech5Asr => "granite_speech5_asr",
         ModelFamily::RumbleAsr => "rumble_asr",
+        ModelFamily::CohereTranscribe2Asr => "cohere_transcribe2_asr",
         ModelFamily::NemotronTranscribeAsr => "nemotron_transcribe_asr",
         ModelFamily::SovTranscribeAsr => "sov_transcribe_asr",
         ModelFamily::SortformerDiarization => "sortformer_diarization",
@@ -8938,6 +9051,7 @@ fn native_asr_model_kind(model: &NativeAsrModel) -> &'static str {
         NativeAsrModel::GraniteSpeech(_) => "granite_speech_asr",
         NativeAsrModel::GraniteSpeech5(_) => "granite_speech5_asr",
         NativeAsrModel::Rumble(_) => "rumble_asr",
+        NativeAsrModel::CohereTranscribe2(_) => "cohere_transcribe2_asr",
         NativeAsrModel::NemotronTranscribe(_) => "nemotron_transcribe_asr",
         NativeAsrModel::SovTranscribe(_) => "sov_transcribe_asr",
     }

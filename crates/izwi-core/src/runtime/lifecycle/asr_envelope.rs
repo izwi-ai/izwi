@@ -308,6 +308,27 @@ pub(crate) fn envelope_geometry(variant: ModelVariant) -> Option<AsrEnvelopeGeom
             forced_alignment: None,
             encoder_rel_pos: None,
         },
+        // Cohere Transcribe 2's Conformer after its ×8 subsampling: 12.5
+        // positions per second, attended over the whole piece of up to 35 s.
+        // The decoder reads them through cross-attention, with up to 512
+        // target positions.
+        _ if variant.family() == ModelFamily::CohereTranscribe2Asr => AsrEnvelopeGeometry {
+            max_chunk_secs: 35.0,
+            encoder_positions_per_sec: 12.5,
+            encoder_window_secs: None,
+            encoder: if variant == ModelVariant::CohereTranscribe2Nano {
+                stack(768, 2304, 8)
+            } else {
+                stack(1280, 3840, 8)
+            },
+            audio_tokens_per_sec: 0.0,
+            prompt_tokens: 512,
+            decoder: stack(1024, 3072, 8),
+            vocab: 16_384,
+            conv_stem: None,
+            forced_alignment: None,
+            encoder_rel_pos: None,
+        },
         // Rumble's audio tower after its ×8 convolution stem: 13 positions
         // per second in 8 s attention windows, into a 14-layer decoder over
         // a 99,630-token vocabulary.
@@ -406,6 +427,9 @@ pub(crate) fn minimum_sequence_tokens(variant: ModelVariant) -> Option<u64> {
     let tokens = match variant {
         // The decoder's whole target window (prompt and output).
         ModelVariant::WhisperLargeV3Turbo => geometry.prompt_tokens as usize,
+        _ if variant.family() == ModelFamily::CohereTranscribe2Asr => {
+            geometry.prompt_tokens as usize
+        }
         // Single-pass planning reserves the default generation budget.
         ModelVariant::Qwen3Asr06BGguf | ModelVariant::Qwen3Asr17BGguf => {
             asr_sequence_ceiling(PROMPT, rate, PLANNED_CHUNK_SECS, 768)
@@ -941,8 +965,10 @@ pub(crate) fn cuda_decode_row_bytes(variant: ModelVariant) -> Result<Option<u64>
 mod tests {
     use super::*;
 
-    const ENVELOPE_VARIANTS: [ModelVariant; 12] = [
+    const ENVELOPE_VARIANTS: [ModelVariant; 14] = [
         ModelVariant::Rumble2Flash,
+        ModelVariant::CohereTranscribe2,
+        ModelVariant::CohereTranscribe2Nano,
         ModelVariant::WhisperLargeV3Turbo,
         ModelVariant::Qwen3Asr06BGguf,
         ModelVariant::Qwen3Asr17BGguf,

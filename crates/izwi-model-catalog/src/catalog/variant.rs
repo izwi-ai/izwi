@@ -42,6 +42,10 @@ pub enum ModelFamily {
     /// text trunk, with its own vocabulary and prompt contract (transcript
     /// style control tokens). Its own family.
     RumbleAsr,
+    /// Cohere Transcribe 2: a Conformer encoder with rotary positions and a
+    /// small cross-attending Transformer decoder behind a six-token prompt
+    /// (language and transcript mode). Transcribe 2.0 and 2.0 Nano.
+    CohereTranscribe2Asr,
     /// Nemotron 3.5 Transcribe: a Parallel Expert Encoder (Transformer ASR
     /// encoder and a streaming Sortformer) over a Nemotron-H Mamba2/MoE
     /// decoder; one pass over up to an hour of audio.
@@ -100,7 +104,9 @@ impl ModelFamily {
             | Self::Lfm25Audio
             | Self::Lfm3Audio
             | Self::Voxtral => true,
-            Self::ParakeetAsr | Self::NemotronAsr => false,
+            // Cohere's card reports 0.00% and 0.61% of non-speech clips
+            // transcribed as text for the two sizes.
+            Self::ParakeetAsr | Self::NemotronAsr | Self::CohereTranscribe2Asr => false,
             Self::Qwen3Tts
             | Self::KokoroTts
             | Self::VoxtralTts
@@ -192,9 +198,13 @@ impl ModelFamily {
     /// last sample, with no planning margin: the window is a fixed feature
     /// window the model checks itself, and a full one always fits the
     /// model's own sequence. Rumble's 30 s window is such a window, and so is
-    /// Whisper's 30 s mel window.
+    /// Whisper's 30 s mel window; Cohere Transcribe 2 takes up to 35 s a
+    /// pass.
     pub fn asr_single_pass_fills_invocation_window(self) -> bool {
-        matches!(self, Self::RumbleAsr | Self::WhisperAsr)
+        matches!(
+            self,
+            Self::RumbleAsr | Self::WhisperAsr | Self::CohereTranscribe2Asr
+        )
     }
 
     /// Whether long-form chunks should fill the model's audio window too.
@@ -224,6 +234,7 @@ impl ModelFamily {
             Self::WhisperAsr
                 | Self::Qwen3Asr
                 | Self::RumbleAsr
+                | Self::CohereTranscribe2Asr
                 | Self::VibeVoiceAsr
                 | Self::ParakeetAsr
                 | Self::NemotronAsr
@@ -496,6 +507,7 @@ impl ModelVariant {
             GraniteSpeech412B | GraniteSpeech412BPlus => ModelFamily::GraniteSpeechAsr,
             GraniteSpeech502B | GraniteSpeech502BGguf => ModelFamily::GraniteSpeech5Asr,
             Rumble2Flash => ModelFamily::RumbleAsr,
+            CohereTranscribe2 | CohereTranscribe2Nano => ModelFamily::CohereTranscribe2Asr,
             Nemotron35Transcribe30BA4BFp8 => ModelFamily::NemotronTranscribeAsr,
             SovTranscribe1 => ModelFamily::SovTranscribeAsr,
             DiarStreamingSortformer4SpkV21 | Nemotron3Diarization => {
@@ -542,6 +554,7 @@ impl ModelVariant {
             | ModelFamily::GraniteSpeechAsr
             | ModelFamily::GraniteSpeech5Asr
             | ModelFamily::RumbleAsr
+            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::NemotronTranscribeAsr
             | ModelFamily::SovTranscribeAsr => ModelTask::Asr,
             ModelFamily::SortformerDiarization => ModelTask::Diarization,
@@ -670,6 +683,20 @@ fn is_rumble(normalized: &str) -> bool {
     normalized.contains("rumble")
 }
 
+/// The Cohere Transcribe 2 variant a normalized id names: the Nano when it
+/// says so, else the 2B model. `None` for other ids, Cohere's first
+/// Transcribe (`cohere-transcribe-03-2026`) included.
+fn resolve_cohere_transcribe2_variant(normalized: &str) -> Option<ModelVariant> {
+    if !(normalized.contains("cohere") && normalized.contains("transcribe2")) {
+        return None;
+    }
+    Some(if normalized.contains("nano") {
+        ModelVariant::CohereTranscribe2Nano
+    } else {
+        ModelVariant::CohereTranscribe2
+    })
+}
+
 pub fn resolve_asr_model_variant(input: Option<&str>) -> ModelVariant {
     use ModelVariant::*;
 
@@ -694,6 +721,8 @@ pub fn resolve_asr_model_variant(input: Option<&str>) -> ModelVariant {
                 Nemotron35AsrStreaming06B
             } else if is_rumble(&normalized) {
                 Rumble2Flash
+            } else if let Some(cohere) = resolve_cohere_transcribe2_variant(&normalized) {
+                cohere
             } else if let Some(granite_speech) = resolve_granite_speech_variant(&normalized) {
                 granite_speech
             } else if normalized.contains("vibevoice") && normalized.contains("asr") {
@@ -920,6 +949,10 @@ fn resolve_by_heuristic(normalized: &str) -> Option<ModelVariant> {
 
     if is_rumble(normalized) {
         return Some(Rumble2Flash);
+    }
+
+    if let Some(cohere) = resolve_cohere_transcribe2_variant(normalized) {
+        return Some(cohere);
     }
 
     if let Some(qwen_asr) = resolve_qwen3_asr_variant(normalized) {
@@ -1865,6 +1898,43 @@ mod tests {
         let granite = ModelVariant::GraniteSpeech412BPlus;
         assert!(granite.runs_speaker_attributed_asr_capability());
         assert!(!granite.supports_asr_speaker_tags());
+    }
+
+    #[test]
+    fn cohere_transcribe2_names_resolve_to_their_size() {
+        for (input, expected) in [
+            ("Cohere-Transcribe-2.0", ModelVariant::CohereTranscribe2),
+            (
+                "CohereLabs/cohere-transcribe-2.0",
+                ModelVariant::CohereTranscribe2,
+            ),
+            ("cohere-transcribe-2.0", ModelVariant::CohereTranscribe2),
+            (
+                "Cohere-Transcribe-2.0-Nano",
+                ModelVariant::CohereTranscribe2Nano,
+            ),
+            (
+                "CohereLabs/cohere-transcribe-2.0-nano",
+                ModelVariant::CohereTranscribe2Nano,
+            ),
+            (
+                "cohere transcribe 2.0 nano",
+                ModelVariant::CohereTranscribe2Nano,
+            ),
+        ] {
+            assert_eq!(parse_model_variant(input).unwrap(), expected, "{input}");
+            assert_eq!(resolve_asr_model_variant(Some(input)), expected, "{input}");
+        }
+        // The first Cohere Transcribe is a different architecture.
+        assert!(parse_model_variant("cohere-transcribe-03-2026").is_err());
+        let family = ModelFamily::CohereTranscribe2Asr;
+        assert_eq!(ModelVariant::CohereTranscribe2.family(), family);
+        assert_eq!(ModelVariant::CohereTranscribe2Nano.family(), family);
+        assert!(!family.hallucinates_on_non_speech());
+        assert!(!family.dispatches_long_form_asr_by_chunk());
+        assert!(family.asr_streams_within_chunk());
+        assert!(!family.asr_fixed_encoder_window());
+        assert!(family.asr_single_pass_fills_invocation_window());
     }
 
     #[test]

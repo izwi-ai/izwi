@@ -95,6 +95,7 @@ impl ModelLifecycleController {
             | ModelFamily::GraniteSpeechAsr
             | ModelFamily::GraniteSpeech5Asr
             | ModelFamily::RumbleAsr
+            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::NemotronTranscribeAsr
             | ModelFamily::SovTranscribeAsr
             | ModelFamily::Qwen3ForcedAligner => {

@@ -74,6 +74,10 @@ use crate::catalog::ModelFamily;
 use crate::engine::ResourceAmount;
 use crate::error::{Error, Result};
 use crate::model::ModelVariant;
+use crate::models::architectures::cohere_transcribe2::{
+    cohere_transcribe2_selected_weight_form, cohere_transcribe2_tensor_use,
+    ensure_cohere_transcribe2_artifacts, CohereTranscribe2TensorUse, CohereTranscribe2WeightForm,
+};
 use crate::models::architectures::granite_speech::asr::{
     ensure_granite_speech_artifacts, granite_load_representation,
     granite_speech_encoder_graph_device_bytes,
@@ -203,6 +207,7 @@ pub(super) fn is_asr_variant(variant: ModelVariant) -> bool {
         ModelFamily::GraniteSpeechAsr
             | ModelFamily::GraniteSpeech5Asr
             | ModelFamily::RumbleAsr
+            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::NemotronTranscribeAsr
             | ModelFamily::SovTranscribeAsr
     )
@@ -296,6 +301,9 @@ pub(super) fn residency_plan(
         }
         _ if variant.family() == ModelFamily::SovTranscribeAsr => {
             sov_transcribe_plan(model_path, backend)
+        }
+        _ if variant.family() == ModelFamily::CohereTranscribe2Asr => {
+            cohere_transcribe2_plan(model_path, device, backend)
         }
         _ if variant.family() == ModelFamily::RumbleAsr => {
             // The decoder's CUDA graphs allocate their memory on first use;
@@ -2038,6 +2046,68 @@ fn price_rumble(
     for (name, tensor) in &tensors {
         if name.starts_with(TEXT) && !grouped.contains(*name) {
             ledger.var(tensor, Source::Mapped, &[text_dtype])?;
+        }
+    }
+    AsrResidencyPlan::from_ledger(ledger, 0)
+}
+
+/// Cohere Transcribe 2's plan for the checkpoint in `model_path`, or `None`
+/// while its files are missing (the loader reports those).
+fn cohere_transcribe2_plan(
+    model_path: &Path,
+    device: &DeviceProfile,
+    backend: BackendKind,
+) -> Result<Option<AsrResidencyPlan>> {
+    let Ok(weights) = ensure_cohere_transcribe2_artifacts(model_path) else {
+        return Ok(None);
+    };
+    let Some(files) = census_of(std::slice::from_ref(&weights))? else {
+        return Ok(None);
+    };
+    let weights = cohere_transcribe2_selected_weight_form(device)?;
+    price_cohere_transcribe2(&files, backend, weights).map(Some)
+}
+
+/// Cohere Transcribe 2 (`CohereTranscribe2AsrModel::load`): one `VarBuilder`
+/// over the mapped BF16 checkpoint (`staged::metal_synced_safetensors`) that
+/// reads every tensor at F32. Norm gains, convolution kernels and biases stay
+/// F32. A dense projection is joined with its neighbours or rescaled where the
+/// loader does that, then kept transposed in F32, or converted on the host to
+/// F16 and uploaded once (`F16WeightLinear`). The token table is kept twice in
+/// F32, as the embedding and as the transposed output head. The timestamp
+/// heads, the front end's tables and BatchNorm's counters are not read.
+/// BatchNorm's statistics, folded into the depthwise kernels, and the rotary
+/// tables are not priced (under 1 MiB).
+fn price_cohere_transcribe2(
+    files: &[CensusFile],
+    backend: BackendKind,
+    weights: CohereTranscribe2WeightForm,
+) -> Result<AsrResidencyPlan> {
+    let mut ledger = Ledger::synced(backend);
+    for (name, tensor) in &by_name(files) {
+        match cohere_transcribe2_tensor_use(name, &tensor.shape) {
+            CohereTranscribe2TensorUse::Unread | CohereTranscribe2TensorUse::Folded => {}
+            CohereTranscribe2TensorUse::TokenTable => {
+                ledger.var(tensor, Source::Mapped, &[DType::F32, DType::F32])?;
+                ledger.derived(tensor.elements(), DType::F32, &[])?;
+            }
+            CohereTranscribe2TensorUse::Projection { rewritten } => match weights {
+                CohereTranscribe2WeightForm::F32 if rewritten => {
+                    ledger.var(tensor, Source::Mapped, &[DType::F32; 3])?
+                }
+                CohereTranscribe2WeightForm::F32 => {
+                    ledger.var(tensor, Source::Mapped, &[DType::F32; 2])?
+                }
+                CohereTranscribe2WeightForm::F16 => {
+                    ledger.host_converted_through(tensor, Some(DType::F32), DType::F16)?
+                }
+            },
+            CohereTranscribe2TensorUse::Plain { rewritten: true } => {
+                ledger.var(tensor, Source::Mapped, &[DType::F32; 2])?
+            }
+            CohereTranscribe2TensorUse::Plain { rewritten: false } => {
+                ledger.var(tensor, Source::Mapped, &[DType::F32])?
+            }
         }
     }
     AsrResidencyPlan::from_ledger(ledger, 0)
@@ -4054,6 +4124,14 @@ pub(super) mod tests {
             ),
             (ModelVariant::GraniteSpeech502BGguf, Box::new(granite5_gguf)),
             (ModelVariant::Rumble2Flash, Box::new(rumble)),
+            (
+                ModelVariant::CohereTranscribe2,
+                Box::new(|b| cohere_transcribe2("cohere_transcribe_2_0", b)),
+            ),
+            (
+                ModelVariant::CohereTranscribe2Nano,
+                Box::new(|b| cohere_transcribe2("cohere_transcribe_2_0_nano", b)),
+            ),
             (ModelVariant::VibeVoiceAsr, Box::new(vibevoice)),
             (ModelVariant::VoxtralMini4BRealtime2602, Box::new(voxtral)),
             (ModelVariant::Lfm25Audio15BGguf, Box::new(lfm25_audio)),
@@ -4114,6 +4192,53 @@ pub(super) mod tests {
             .unwrap()
             .logical_resident_bytes;
         assert_eq!(reload, cpu);
+    }
+
+    fn cohere_transcribe2_census(name: &str) -> Vec<CensusFile> {
+        match name {
+            "cohere_transcribe_2_0" => census!("cohere_transcribe_2_0.json"),
+            _ => census!("cohere_transcribe_2_0_nano.json"),
+        }
+    }
+
+    /// Cohere Transcribe 2 as each backend's loader resolves it by default.
+    fn cohere_transcribe2(name: &str, backend: BackendKind) -> AsrResidencyPlan {
+        let weights = cohere_transcribe2_selected_weight_form(&profile(backend)).unwrap();
+        price_cohere_transcribe2(&cohere_transcribe2_census(name), backend, weights).unwrap()
+    }
+
+    /// Both published checkpoints priced as the loader holds them: F32 on the
+    /// CPU and CUDA, F16 projections on Metal, the token table twice, and
+    /// nothing for the tensors the loader leaves unread.
+    #[test]
+    fn cohere_transcribe2_prices_its_published_census_per_backend() {
+        let _env = env_lock();
+        for (name, count) in [
+            ("cohere_transcribe_2_0", 1827),
+            ("cohere_transcribe_2_0_nano", 939),
+        ] {
+            let files = cohere_transcribe2_census(name);
+            let tensors = by_name(&files);
+            assert_eq!(tensors.len(), count);
+            let (mut projections, mut plain, mut table) = (0u64, 0u64, 0u64);
+            for (name, tensor) in &tensors {
+                let elements = tensor.elements();
+                match cohere_transcribe2_tensor_use(name, &tensor.shape) {
+                    CohereTranscribe2TensorUse::Unread | CohereTranscribe2TensorUse::Folded => {}
+                    CohereTranscribe2TensorUse::TokenTable => table += elements,
+                    CohereTranscribe2TensorUse::Projection { .. } => projections += elements,
+                    CohereTranscribe2TensorUse::Plain { .. } => plain += elements,
+                }
+            }
+            assert_eq!(table, 16_384 * 1024);
+            assert!(projections > 50 * plain, "{name}: the projections dominate");
+            let cpu = cohere_transcribe2(name, BackendKind::Cpu).logical_resident_bytes;
+            assert_eq!(cpu, 4 * (projections + plain + 2 * table));
+            let cuda = cohere_transcribe2(name, BackendKind::Cuda).logical_resident_bytes;
+            assert_eq!(cuda, cpu);
+            let metal = cohere_transcribe2(name, BackendKind::Metal).logical_resident_bytes;
+            assert_eq!(metal, 2 * projections + 4 * (plain + 2 * table));
+        }
     }
 
     fn vibevoice(backend: BackendKind) -> AsrResidencyPlan {

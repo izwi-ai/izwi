@@ -80,6 +80,10 @@ const GRANITE_SPEECH_ASR_VARIANTS: &[ModelVariant] = &[
     ModelVariant::GraniteSpeech412BPlus,
 ];
 const RUMBLE_ASR_VARIANTS: &[ModelVariant] = &[ModelVariant::Rumble2Flash];
+const COHERE_TRANSCRIBE2_ASR_VARIANTS: &[ModelVariant] = &[
+    ModelVariant::CohereTranscribe2,
+    ModelVariant::CohereTranscribe2Nano,
+];
 const GRANITE_SPEECH5_ASR_VARIANTS: &[ModelVariant] = &[
     ModelVariant::GraniteSpeech502B,
     ModelVariant::GraniteSpeech502BGguf,
@@ -217,6 +221,11 @@ pub const MODEL_FAMILY_REGISTRATIONS: &[FamilyRegistration] = &[
         family: ModelFamily::RumbleAsr,
         module_path: "crate::models::architectures::rumble",
         variants: RUMBLE_ASR_VARIANTS,
+    },
+    FamilyRegistration {
+        family: ModelFamily::CohereTranscribe2Asr,
+        module_path: "crate::models::architectures::cohere_transcribe2",
+        variants: COHERE_TRANSCRIBE2_ASR_VARIANTS,
     },
     FamilyRegistration {
         family: ModelFamily::NemotronTranscribeAsr,

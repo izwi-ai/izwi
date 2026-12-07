@@ -322,6 +322,7 @@ impl ModelVariant {
             | ModelFamily::GraniteSpeechAsr
             | ModelFamily::GraniteSpeech5Asr
             | ModelFamily::RumbleAsr
+            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::SortformerDiarization
             | ModelFamily::Lfm2Chat
             | ModelFamily::Lfm3Chat
@@ -430,6 +431,7 @@ impl ModelVariant {
             | ModelFamily::GraniteSpeechAsr
             | ModelFamily::GraniteSpeech5Asr
             | ModelFamily::RumbleAsr
+            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::NemotronTranscribeAsr
             | ModelFamily::SovTranscribeAsr
             | ModelFamily::Lfm25Audio
@@ -592,6 +594,10 @@ impl ModelVariant {
                 CudaSupportLevel::CandleCudaGeneric,
                 "Rumble ASR runs its audio tower and projector on dense Candle CUDA tensor kernels in F32 and its Qwen3 text trunk in BF16 over paged KV once the native loader is selected; the mel front end runs on the host",
             ),
+            ModelFamily::CohereTranscribe2Asr => CudaSupportInfo::new(
+                CudaSupportLevel::CandleCudaGeneric,
+                "Cohere Transcribe 2 runs its Conformer encoder and cross-attending decoder on dense Candle CUDA tensor kernels in F32, with the decoder's self-attention over paged KV, once the native loader is selected; the mel front end runs on the host; source review is not runtime validation",
+            ),
             ModelFamily::NemotronTranscribeAsr => CudaSupportInfo::new(
                 CudaSupportLevel::CandleCudaGeneric,
                 "Nemotron 3.5 Transcribe runs on Candle CUDA tensor kernels: its ModelOpt FP8 projections stay resident as raw E4M3 on the compact FP8 kernels (BF16 activations, W8A16, SM80+), runs the Mamba2 selective scan in an Izwi CUDA kernel with F32 state, routes the sigmoid MoE in F32 on the host and attends over paged KV; the mel front end, window plan and Sortformer cache bookkeeping run on the host; source review is not runtime validation",
@@ -725,6 +731,10 @@ impl ModelVariant {
             ModelFamily::RumbleAsr => CudaQuantizationInfo::new(
                 CudaQuantizationSupportLevel::Dense,
                 "Rumble ships dense BF16 safetensors; CUDA dtype policy, not quantization, controls memory/performance tradeoffs",
+            ),
+            ModelFamily::CohereTranscribe2Asr => CudaQuantizationInfo::new(
+                CudaQuantizationSupportLevel::Dense,
+                "Cohere Transcribe 2 ships dense BF16 safetensors; CUDA dtype policy, not quantization, controls memory/performance tradeoffs",
             ),
             ModelFamily::ChatterboxTts => CudaQuantizationInfo::new(
                 CudaQuantizationSupportLevel::Dense,

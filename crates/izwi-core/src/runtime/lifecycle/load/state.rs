@@ -944,6 +944,32 @@ impl ModelLifecycleController {
                         )
                         .await?;
                     state_publications.insert(CapabilityKind::Asr, publication);
+                } else if publication_route == LoadedAsrStatePublicationRoute::CohereTranscribe2 {
+                    // One atomic invocation per piece of up to 35 s on
+                    // leased decoder pages of the model's sequence limit.
+                    if !managed_kv_backend_compiled(backend) {
+                        return Err(Error::ModelLoadError(format!(
+                            "loaded model {variant} requires physical ASR invocation state, but the {backend:?} build has no direct paged-attention runtime"
+                        )));
+                    }
+                    let contracts = bundle_draft.execution_contracts(CapabilityKind::Asr)?;
+                    let stage_graphs = contracts
+                        .iter()
+                        .map(|contract| contract.stages.as_ref())
+                        .collect::<Vec<_>>();
+                    let physical_spec =
+                        loaded.cohere_transcribe2_physical_state_spec(&stage_graphs)?;
+                    let publication = self
+                        .load_invocation_workspace_publication(
+                            model_instance_id,
+                            &contracts,
+                            physical_spec.descriptor,
+                            &physical_spec.invocation,
+                            None,
+                            HashMap::new(),
+                        )
+                        .await?;
+                    state_publications.insert(CapabilityKind::Asr, publication);
                 } else if publication_route == LoadedAsrStatePublicationRoute::Rumble {
                     // Audio of up to 30 s decodes as a retained row on
                     // managed decoder pages; longer audio runs one atomic
