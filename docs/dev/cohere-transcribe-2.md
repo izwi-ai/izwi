@@ -157,8 +157,16 @@ GiB:
   transcripts equal the reference's on CPU, on Metal in F32 and on Metal in
   F16, and padded batches of four equal the solo rows on CPU and Metal.
   Word times for the 55 transcripts that equal the reference runtime's the
-  times belong to (1,843 words) are all within one 80 ms encoder frame of the reference on CPU and
-  Metal: 1,810 placed times and 1,835 CTC times are exact.
+  times belong to (1,843 words) are all within one 80 ms encoder frame of
+  the reference on CPU and Metal: 1,810 placed times and 1,835 CTC times
+  are exact.
+- On the published 2.0 checkpoint (sha256 of the weights equal to the
+  published object), on Metal in F16: all 56 transcripts equal the
+  reference's (16.7 times real time on an M1 Pro), padded batches of four
+  equal the solo rows, and the word times of the 54 comparable transcripts
+  (1,801 words) are within one frame (1,779 placed and 1,797 CTC times
+  exact). Live through a release server on Metal: load within the priced
+  residency, a transcript and its word times.
 - Live, through a release server on CPU and on Metal (M1 Pro), 2.0 Nano:
   load within the priced residency, the same 56 transcripts through
   `/v1/audio/transcriptions`, language detection, the three refusals
@@ -169,6 +177,6 @@ GiB:
   transcription job and unload. About 30 times real time on Metal and 11 on
   the CPU for the reference clips.
 
-Not verified: the 2.0 checkpoint has not been loaded (its plan and census
-are checked against the published header only), and nothing has run on an
-NVIDIA GPU.
+Not verified: the 2.0 checkpoint on a CPU (its F32 form needs 9.5 GiB; the
+16 GB development Mac swapped and the run was stopped), `force_align`
+against the model card's examples, and anything on an NVIDIA GPU.
