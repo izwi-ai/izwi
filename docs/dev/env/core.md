@@ -57,6 +57,7 @@ Booleans (`flag`) accept `true`, `1`, `yes`, `on` or `false`, `0`, `no`, `off`, 
 | `IZWI_CHATTERBOX_WATERMARK` | flag | `true` | model load | Marks every Chatterbox utterance with Resemble AI's imperceptible PerTh watermark, as upstream does; false loads the model without the watermarker or its checkpoint. |
 | `IZWI_CHAT_DTYPE` | choice | checkpoint/backend default | model load | Overrides the Qwen3 dense chat model dtype (e.g. f32, f16, bf16); takes precedence over IZWI_QWEN_DTYPE. |
 | `IZWI_CHUNKED_PREFILL_THRESHOLD` | integer | 0 (backend automatic chunk) | startup | Sets the chunked-prefill chunk size in tokens; 0 or invalid ignored, leaving the backend's automatic chunk. |
+| `IZWI_COHERE_TRANSCRIBE2_WEIGHTS` | choice | Metal: f16; CPU and CUDA: f32 | model load | Overrides how Cohere Transcribe 2 keeps its dense projection weights (f32 or f16). F16 weights run with F32 activations and load on the checkpoint's declared residual-stream scale, which moves the weights that write to the stream into F16's normal range without changing a mantissa bit. |
 | `IZWI_CORS` | flag | `false` | startup | Enables CORS on the HTTP server. |
 | `IZWI_CORS_ORIGINS` | list | `*` | startup | Comma-separated list of allowed CORS origins (entries trimmed, empties dropped). |
 | `IZWI_CPU_MEMORY_BUDGET_BYTES` | bytes | derived from probed host memory | startup | Caps the CPU backend memory budget in bytes for admission; must be a positive integer or runtime construction fails. |

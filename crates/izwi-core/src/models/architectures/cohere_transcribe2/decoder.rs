@@ -26,8 +26,8 @@ use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use super::checkpoint::DECODER_PREFIX;
 use super::config::{CohereTranscribe2Config, CohereTranscribe2DecoderConfig};
 use super::encoder::RopeTables;
-use super::gauge::StreamGauge;
 use super::linear::Dense;
+use super::precision::{LoadPrecision, WeightForm};
 
 /// The cross-attention memory of a batch: per layer, the normalised keys
 /// `[rows, heads, head_dim, frames]` and the values `[rows, heads, frames,
@@ -83,7 +83,7 @@ impl Layer {
     fn load(
         vb: VarBuilder,
         config: &CohereTranscribe2DecoderConfig,
-        gauge: StreamGauge,
+        precision: LoadPrecision,
     ) -> Result<Self> {
         let hidden = config.hidden_size;
         let query = config.num_attention_heads * config.head_dim;
@@ -94,9 +94,10 @@ impl Layer {
         let gain = |path: &str, size: usize| -> Result<Tensor> {
             Ok(vb.pp(path).get(size, "weight")?.to_dtype(DType::F32)?)
         };
-        let writer = gauge.writer_scale();
+        let writer = precision.gauge.writer_scale();
         Ok(Self {
             self_qkv: Dense::new(
+                precision.weights,
                 &Tensor::cat(
                     &[
                         weight("self_attention.q_proj", query, hidden)?,
@@ -108,21 +109,36 @@ impl Layer {
                 None,
             )?,
             self_out: Dense::new(
+                precision.weights,
                 &(weight("self_attention.o_proj", hidden, query)? * writer)?,
                 None,
             )?,
             self_q_gain: gain("self_attention.q_norm", config.head_dim)?,
             self_k_gain: gain("self_attention.k_norm", config.head_dim)?,
-            cross_q: Dense::new(&weight("cross_attention.q_proj", query, hidden)?, None)?,
-            cross_k: Dense::new(&weight("cross_attention.k_proj", query, hidden)?, None)?,
-            cross_v: Dense::new(&weight("cross_attention.v_proj", query, hidden)?, None)?,
+            cross_q: Dense::new(
+                precision.weights,
+                &weight("cross_attention.q_proj", query, hidden)?,
+                None,
+            )?,
+            cross_k: Dense::new(
+                precision.weights,
+                &weight("cross_attention.k_proj", query, hidden)?,
+                None,
+            )?,
+            cross_v: Dense::new(
+                precision.weights,
+                &weight("cross_attention.v_proj", query, hidden)?,
+                None,
+            )?,
             cross_out: Dense::new(
+                precision.weights,
                 &(weight("cross_attention.o_proj", hidden, query)? * writer)?,
                 None,
             )?,
             cross_q_gain: gain("cross_attention.q_norm", config.head_dim)?,
             cross_k_gain: gain("cross_attention.k_norm", config.head_dim)?,
             gate_up: Dense::new(
+                precision.weights,
                 &Tensor::cat(
                     &[
                         weight("ffn.gate_proj", config.intermediate_size, hidden)?,
@@ -133,6 +149,7 @@ impl Layer {
                 None,
             )?,
             down: Dense::new(
+                precision.weights,
                 &(weight("ffn.down_proj", hidden, config.intermediate_size)? * writer)?,
                 None,
             )?,
@@ -191,7 +208,7 @@ impl Decoder {
     pub(crate) fn load(
         config: &CohereTranscribe2Config,
         vb: VarBuilder,
-        gauge: StreamGauge,
+        precision: LoadPrecision,
         max_positions: usize,
     ) -> Result<Self> {
         let decoder = &config.decoder_config;
@@ -206,14 +223,15 @@ impl Decoder {
             layers.push(Layer::load(
                 root.pp("layers").pp(layer.to_string()),
                 decoder,
-                gauge,
+                precision,
             )?);
         }
         let max_positions = max_positions.min(decoder.max_position_embeddings).max(1);
         Ok(Self {
-            embedding: (table.to_dtype(DType::F32)? * gauge.writer_scale())?,
-            head: Dense::new(&table, None)?,
+            embedding: (table.to_dtype(DType::F32)? * precision.gauge.writer_scale())?,
+            head: Dense::new(WeightForm::F32, &table, None)?,
             bridge: Dense::new(
+                precision.weights,
                 &root
                     .pp("encoder_bridge")
                     .get((hidden, decoder.encoder_hidden_size), "weight")?,
@@ -248,7 +266,7 @@ impl Decoder {
             head_dim: decoder.head_dim,
             hidden,
             vocab: decoder.vocab_size,
-            stream_eps: gauge.stream_eps(decoder.rms_norm_eps),
+            stream_eps: precision.gauge.stream_eps(decoder.rms_norm_eps),
             head_eps: decoder.rms_norm_eps as f32,
             scale: (decoder.head_dim as f64).powf(-0.5),
             max_positions,

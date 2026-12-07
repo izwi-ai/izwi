@@ -38,8 +38,8 @@ use crate::kernels::swiglu::swiglu;
 use super::checkpoint::{ENCODER_PREFIX, SUBSAMPLING_PREFIX};
 use super::config::{CohereTranscribe2Config, CohereTranscribe2EncoderConfig};
 use super::frontend::CohereTranscribe2Features;
-use super::gauge::StreamGauge;
 use super::linear::Dense;
+use super::precision::LoadPrecision;
 
 /// PyTorch's default BatchNorm epsilon; the checkpoint stores none.
 const BATCH_NORM_EPS: f64 = 1e-5;
@@ -96,11 +96,12 @@ impl FeedForward {
         width: usize,
         hidden: usize,
         residual_scale: f64,
-        gauge: StreamGauge,
+        precision: LoadPrecision,
     ) -> Result<Self> {
         let weight = |name: &str, out: usize, input: usize| vb.pp(name).get((out, input), "weight");
         let bias = |name: &str, out: usize| vb.pp(name).get(out, "bias");
         let gate_up = Dense::new(
+            precision.weights,
             &Tensor::cat(
                 &[
                     weight("gate_proj", hidden, width)?,
@@ -114,8 +115,9 @@ impl FeedForward {
             )?),
         )?;
         // The residual scale and the stream gauge are powers of two.
-        let scale = residual_scale * gauge.writer_scale();
+        let scale = residual_scale * precision.gauge.writer_scale();
         let down = Dense::new(
+            precision.weights,
             &(weight("down_proj", width, hidden)? * scale)?,
             Some(&(bias("down_proj", width)? * scale)?),
         )?;
@@ -147,13 +149,14 @@ impl SelfAttention {
     fn load(
         vb: VarBuilder,
         config: &CohereTranscribe2EncoderConfig,
-        gauge: StreamGauge,
+        precision: LoadPrecision,
     ) -> Result<Self> {
         let width = config.hidden_size;
         let heads = config.num_attention_heads;
         let head_dim = width / heads;
         let weight = |name: &str| vb.pp(name).get((width, width), "weight");
         let qkv = Dense::new(
+            precision.weights,
             &Tensor::cat(
                 &[
                     weight("linear_q")?,
@@ -165,8 +168,9 @@ impl SelfAttention {
             None,
         )?;
         let out = Dense::new(
-            &(weight("linear_out")? * gauge.writer_scale())?,
-            Some(&(vb.pp("linear_out").get(width, "bias")? * gauge.writer_scale())?),
+            precision.weights,
+            &(weight("linear_out")? * precision.gauge.writer_scale())?,
+            Some(&(vb.pp("linear_out").get(width, "bias")? * precision.gauge.writer_scale())?),
         )?;
         let gain = |name: &str| -> Result<Tensor> {
             Ok(vb.pp(name).get(head_dim, "weight")?.to_dtype(DType::F32)?)
@@ -252,13 +256,14 @@ impl ConvModule {
     fn load(
         vb: VarBuilder,
         config: &CohereTranscribe2EncoderConfig,
-        gauge: StreamGauge,
+        precision: LoadPrecision,
     ) -> Result<Self> {
         let width = config.hidden_size;
         let kernel = config.conv_kernel_size;
         let pointwise = |name: &str, out: usize, scale: f64| -> Result<Dense> {
             let vb = vb.pp(name);
             Dense::new(
+                precision.weights,
                 &(vb.get((out, width, 1), "weight")?.squeeze(2)? * scale)?,
                 Some(&(vb.get(out, "bias")? * scale)?),
             )
@@ -285,7 +290,7 @@ impl ConvModule {
             pointwise1: pointwise("pointwise_conv1", 2 * width, 1.0)?,
             depthwise_weight,
             depthwise_bias,
-            pointwise2: pointwise("pointwise_conv2", width, gauge.writer_scale())?,
+            pointwise2: pointwise("pointwise_conv2", width, precision.gauge.writer_scale())?,
             width,
             padding: (kernel - 1) / 2,
         })
@@ -336,7 +341,7 @@ impl Block {
     fn load(
         vb: VarBuilder,
         config: &CohereTranscribe2EncoderConfig,
-        gauge: StreamGauge,
+        precision: LoadPrecision,
     ) -> Result<Self> {
         let width = config.hidden_size;
         let gain = |name: &str| -> Result<Tensor> {
@@ -348,13 +353,13 @@ impl Block {
                 width,
                 config.intermediate_size,
                 config.feed_forward_residual_scale,
-                gauge,
+                precision,
             )
         };
         Ok(Self {
             feed_forward1: feed_forward("feed_forward1")?,
-            attention: SelfAttention::load(vb.pp("self_attn"), config, gauge)?,
-            conv: ConvModule::load(vb.pp("conv"), config, gauge)?,
+            attention: SelfAttention::load(vb.pp("self_attn"), config, precision)?,
+            conv: ConvModule::load(vb.pp("conv"), config, precision)?,
             feed_forward2: feed_forward("feed_forward2")?,
             gains: [
                 gain("norm_feed_forward1")?,
@@ -443,7 +448,11 @@ struct Subsampling {
 }
 
 impl Subsampling {
-    fn load(vb: VarBuilder, config: &CohereTranscribe2Config, gauge: StreamGauge) -> Result<Self> {
+    fn load(
+        vb: VarBuilder,
+        config: &CohereTranscribe2Config,
+        precision: LoadPrecision,
+    ) -> Result<Self> {
         let encoder = &config.encoder_config;
         let channels = encoder.subsampling_conv_channels;
         let kernel = encoder.subsampling_conv_kernel_size;
@@ -457,6 +466,7 @@ impl Subsampling {
                 f32(depthwise.get((channels, 1, kernel, kernel), "weight")?)?,
                 f32(depthwise.get(channels, "bias")?)?,
                 Dense::new(
+                    precision.weights,
                     &pointwise
                         .get((channels, channels, 1, 1), "weight")?
                         .reshape((channels, channels))?,
@@ -471,8 +481,10 @@ impl Subsampling {
             conv0_bias: f32(conv.pp("0").get(channels, "bias")?)?.reshape((1, channels, 1, 1))?,
             stages,
             out: Dense::new(
-                &(out.get((encoder.hidden_size, flat), "weight")? * gauge.writer_scale())?,
-                Some(&(out.get(encoder.hidden_size, "bias")? * gauge.writer_scale())?),
+                precision.weights,
+                &(out.get((encoder.hidden_size, flat), "weight")?
+                    * precision.gauge.writer_scale())?,
+                Some(&(out.get(encoder.hidden_size, "bias")? * precision.gauge.writer_scale())?),
             )?,
             channels,
         })
@@ -598,18 +610,18 @@ impl Encoder {
     pub(crate) fn load(
         config: &CohereTranscribe2Config,
         vb: VarBuilder,
-        gauge: StreamGauge,
+        precision: LoadPrecision,
     ) -> Result<Self> {
         let encoder = &config.encoder_config;
         let device = vb.device().clone();
-        let subsampling = Subsampling::load(vb.pp(SUBSAMPLING_PREFIX), config, gauge)?;
+        let subsampling = Subsampling::load(vb.pp(SUBSAMPLING_PREFIX), config, precision)?;
         let root = vb.pp(ENCODER_PREFIX);
         let mut blocks = Vec::with_capacity(encoder.num_hidden_layers);
         for layer in 0..encoder.num_hidden_layers {
             blocks.push(Block::load(
                 root.pp("layers").pp(layer.to_string()),
                 encoder,
-                gauge,
+                precision,
             )?);
         }
         let head_dim = config.encoder_head_dim();
@@ -624,7 +636,7 @@ impl Encoder {
             rope: RopeTables::new(head_dim, theta, ROPE_TABLE_POSITIONS, &device)?,
             head_dim,
             theta,
-            eps: gauge.stream_eps(encoder.rms_norm_eps),
+            eps: precision.gauge.stream_eps(encoder.rms_norm_eps),
             width: encoder.hidden_size,
             bins: encoder.num_mel_bins,
             device,

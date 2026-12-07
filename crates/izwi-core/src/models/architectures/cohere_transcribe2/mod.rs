@@ -19,9 +19,11 @@ mod frontend;
 mod gauge;
 mod linear;
 mod model;
+mod precision;
 mod prompt;
 #[cfg(test)]
 mod reference_tests;
+mod state;
 #[cfg(test)]
 mod synthetic;
 #[cfg(test)]
@@ -29,6 +31,8 @@ mod tests;
 mod tokenizer;
 
 pub use checkpoint::ensure_cohere_transcribe2_artifacts;
+#[cfg(test)]
+pub(crate) use checkpoint::COHERE_TRANSCRIBE2_CONFIG_ARTIFACTS;
 pub use config::{
     cohere_transcribe2_encoder_frames, CohereTranscribe2AlignmentHeadConfig,
     CohereTranscribe2Config, CohereTranscribe2DecoderConfig, CohereTranscribe2EncoderConfig,
@@ -43,11 +47,16 @@ pub use model::{
     CohereTranscribe2AsrModel, CohereTranscribe2GenerationOptions, CohereTranscribe2RequestOptions,
     CohereTranscribe2Transcription,
 };
+pub(crate) use precision::{
+    cohere_transcribe2_selected_weight_form, cohere_transcribe2_tensor_use,
+    TensorUse as CohereTranscribe2TensorUse, WeightForm as CohereTranscribe2WeightForm,
+};
 pub use prompt::{
     resolve_cohere_transcribe2_language, CohereTranscribe2Prompt, CohereTranscribe2PromptOptions,
     CohereTranscribe2TranscriptMode, COHERE_TRANSCRIBE2_LANGUAGES,
     COHERE_TRANSCRIBE2_PROMPT_TOKENS,
 };
+pub(crate) use state::CohereTranscribe2PhysicalStateSpec;
 pub use tokenizer::{CohereTranscribe2SpecialTokens, CohereTranscribe2Tokenizer};
 
 #[cfg(test)]

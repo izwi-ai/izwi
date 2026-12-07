@@ -336,6 +336,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Sets the chunked-prefill chunk size in tokens; 0 or invalid ignored, leaving the backend's automatic chunk.",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_WEIGHTS",
+        Choice,
+        "Metal: f16; CPU and CUDA: f32",
+        Load,
+        "Overrides how Cohere Transcribe 2 keeps its dense projection weights (f32 or f16). F16 weights run with F32 activations and load on the checkpoint's declared residual-stream scale, which moves the weights that write to the stream into F16's normal range without changing a mantissa bit.",
+    ),
+    CoreEnvVar::new(
         "IZWI_CORS",
         Flag,
         "false",

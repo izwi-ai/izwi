@@ -8,11 +8,29 @@ use crate::backends::DeviceProfile;
 
 use super::decoder::DecodeState;
 use super::frontend::CohereTranscribe2Features;
+use super::gauge::StreamGauge;
 use super::model::{
     CohereTranscribe2AsrModel, CohereTranscribe2GenerationOptions, CohereTranscribe2RequestOptions,
 };
+use super::precision::{LoadPrecision, WeightForm};
 use super::prompt::CohereTranscribe2TranscriptMode;
 use super::synthetic::{synthetic_token_id, SyntheticCohereTranscribe2Checkpoint};
+
+fn load_with(
+    checkpoint: &SyntheticCohereTranscribe2Checkpoint,
+    weights: WeightForm,
+    scale: f64,
+) -> CohereTranscribe2AsrModel {
+    CohereTranscribe2AsrModel::load_with_precision(
+        checkpoint.path(),
+        DeviceProfile::cpu(),
+        Some(LoadPrecision {
+            weights,
+            gauge: StreamGauge::scaled(scale).unwrap(),
+        }),
+    )
+    .unwrap()
+}
 
 fn load(checkpoint: &SyntheticCohereTranscribe2Checkpoint) -> CohereTranscribe2AsrModel {
     CohereTranscribe2AsrModel::load(checkpoint.path(), DeviceProfile::cpu()).unwrap()
@@ -237,18 +255,8 @@ fn cached_steps_match_one_pass_over_the_prefix() {
 #[test]
 fn a_regauged_stream_gives_identical_outputs() {
     let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
-    let stored = CohereTranscribe2AsrModel::load_with_stream_scale(
-        checkpoint.path(),
-        DeviceProfile::cpu(),
-        Some(1.0),
-    )
-    .unwrap();
-    let regauged = CohereTranscribe2AsrModel::load_with_stream_scale(
-        checkpoint.path(),
-        DeviceProfile::cpu(),
-        Some(64.0),
-    )
-    .unwrap();
+    let stored = load_with(&checkpoint, WeightForm::F32, 1.0);
+    let regauged = load_with(&checkpoint, WeightForm::F32, 64.0);
     assert!(stored.gauge().is_stored());
     assert_eq!(regauged.gauge().scale(), 64.0);
     let clip = features(&stored, 16_000 * 2, 5);
@@ -389,4 +397,70 @@ fn the_paged_route_matches_the_lockstep_route() {
             .transcribe_physical(&audio, 16_000, &options, &generation, &mut cache, None)
             .is_err());
     }
+}
+
+/// F16 weights on the regauged stream halve the dense projections and
+/// leave the transcript alone.
+#[test]
+fn f16_weights_keep_the_transcript_and_halve_the_projections() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let full = load_with(&checkpoint, WeightForm::F32, 1.0);
+    let half = load_with(&checkpoint, WeightForm::F16, 64.0);
+    assert_eq!(half.weight_form(), WeightForm::F16);
+    assert!(half.resident_bytes() < full.resident_bytes());
+    let clip = features(&full, 16_000 * 2, 3);
+    let full_encoded = full.encode(&[&clip], &[]).unwrap();
+    let half_encoded = half.encode(&[&clip], &[]).unwrap();
+    // The encoder output is normalised, so it is the same in either gauge.
+    let difference =
+        max_abs_difference(&values(&full_encoded.hidden), &values(&half_encoded.hidden));
+    assert!(
+        difference < 2e-2,
+        "F16 weights moved the encoder output by {difference}"
+    );
+    let options = CohereTranscribe2RequestOptions::default();
+    let generation = CohereTranscribe2GenerationOptions::default();
+    let audio = clip_audio();
+    assert_eq!(
+        half.transcribe(&audio, 16_000, &options, &generation)
+            .unwrap()
+            .text,
+        full.transcribe(&audio, 16_000, &options, &generation)
+            .unwrap()
+            .text
+    );
+}
+
+fn clip_audio() -> Vec<f32> {
+    clip(16_000 * 2, 3)
+}
+
+#[test]
+fn a_request_style_maps_to_the_models_two_modes() {
+    use crate::engine::AsrTranscriptStyle;
+
+    let style = |digits, filler, verbatim| AsrTranscriptStyle {
+        digits,
+        filler,
+        verbatim,
+    };
+    let mode = |style: &AsrTranscriptStyle| {
+        CohereTranscribe2RequestOptions::from_request(Some("en"), style).map(|options| options.mode)
+    };
+    let verbatim = CohereTranscribe2TranscriptMode::Verbatim;
+    let clean = CohereTranscribe2TranscriptMode::Clean;
+    assert_eq!(mode(&style(None, None, None)).unwrap(), verbatim);
+    assert_eq!(
+        mode(&style(None, Some(true), Some(true))).unwrap(),
+        verbatim
+    );
+    assert_eq!(mode(&style(None, Some(false), None)).unwrap(), clean);
+    assert_eq!(mode(&style(None, None, Some(false))).unwrap(), clean);
+    assert!(mode(&style(Some(true), None, None)).is_err());
+    assert!(mode(&style(None, Some(true), Some(false))).is_err());
+    assert!(
+        CohereTranscribe2RequestOptions::from_request(Some("sw"), &style(None, None, None))
+            .is_err()
+    );
+    assert!(CohereTranscribe2RequestOptions::from_request(None, &style(None, None, None)).is_ok());
 }

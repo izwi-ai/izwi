@@ -12,8 +12,11 @@ use serde_json::json;
 use tracing::info;
 
 use crate::backends::DeviceProfile;
+use crate::engine::{AsrTranscriptStyle, StageDescriptor};
 use crate::error::{Error, Result};
 use crate::kernels::greedy::greedy;
+use crate::kv::v2::InferenceStateContract;
+use crate::models::shared::attention::paged::default_kv_page_size;
 use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use crate::models::shared::weights::staged;
 use crate::tokenizer::IncrementalDecoder;
@@ -32,10 +35,15 @@ use super::frontend::{
     COHERE_TRANSCRIBE2_SAMPLE_RATE,
 };
 use super::gauge::StreamGauge;
+use super::precision::{cohere_transcribe2_load_precision, LoadPrecision, WeightForm};
 use super::prompt::{
-    build_cohere_transcribe2_prompt, join_cohere_transcribe2_chunks, CohereTranscribe2Prompt,
-    CohereTranscribe2PromptOptions, CohereTranscribe2TranscriptMode,
-    COHERE_TRANSCRIBE2_PROMPT_TOKENS,
+    build_cohere_transcribe2_prompt, join_cohere_transcribe2_chunks,
+    resolve_cohere_transcribe2_language, CohereTranscribe2Prompt, CohereTranscribe2PromptOptions,
+    CohereTranscribe2TranscriptMode, COHERE_TRANSCRIBE2_PROMPT_TOKENS,
+};
+use super::state::{
+    cohere_transcribe2_invocation_contract, cohere_transcribe2_physical_state_spec,
+    CohereTranscribe2PhysicalStateSpec,
 };
 use super::tokenizer::CohereTranscribe2Tokenizer;
 
@@ -54,6 +62,34 @@ pub struct CohereTranscribe2RequestOptions {
 }
 
 impl CohereTranscribe2RequestOptions {
+    /// A request's language and transcript style as this model takes them.
+    /// The model has one style switch: `verbatim: false` or `filler: false`
+    /// asks for the clean transcript (fillers, repetitions and false starts
+    /// removed); it cannot choose how numbers are written.
+    pub fn from_request(language: Option<&str>, style: &AsrTranscriptStyle) -> Result<Self> {
+        if style.digits.is_some() {
+            return Err(Error::InvalidInput(
+                "Cohere Transcribe 2 has no `digits` setting; its transcript style is `verbatim` or `filler`".into(),
+            ));
+        }
+        let clean = style.verbatim == Some(false) || style.filler == Some(false);
+        if clean && (style.verbatim == Some(true) || style.filler == Some(true)) {
+            return Err(Error::InvalidInput(
+                "Cohere Transcribe 2 transcribes verbatim or clean: `verbatim` and `filler` cannot disagree".into(),
+            ));
+        }
+        let options = Self {
+            language: language.map(str::to_string),
+            mode: if clean {
+                CohereTranscribe2TranscriptMode::Clean
+            } else {
+                CohereTranscribe2TranscriptMode::Verbatim
+            },
+        };
+        resolve_cohere_transcribe2_language(options.language.as_deref())?;
+        Ok(options)
+    }
+
     pub fn prompt_options(&self) -> CohereTranscribe2PromptOptions {
         CohereTranscribe2PromptOptions {
             language: self.language.clone(),
@@ -99,20 +135,20 @@ pub struct CohereTranscribe2AsrModel {
     encoder: Encoder,
     decoder: Decoder,
     gauge: StreamGauge,
+    weights: WeightForm,
     max_length: usize,
 }
 
 impl CohereTranscribe2AsrModel {
     pub fn load(model_dir: &Path, device: DeviceProfile) -> Result<Self> {
-        Self::load_with_stream_scale(model_dir, device, None)
+        Self::load_with_precision(model_dir, device, None)
     }
 
-    /// Loads with the residual stream's gauge forced to `scale` (1 is the
-    /// checkpoint as stored); `None` takes the backend's default.
-    pub(crate) fn load_with_stream_scale(
+    /// Loads with `forced` in place of the backend's default precision.
+    pub(crate) fn load_with_precision(
         model_dir: &Path,
         device: DeviceProfile,
-        scale: Option<f64>,
+        forced: Option<LoadPrecision>,
     ) -> Result<Self> {
         let started = Instant::now();
         let weights = ensure_cohere_transcribe2_artifacts(model_dir)?;
@@ -129,13 +165,14 @@ impl CohereTranscribe2AsrModel {
         check_cohere_transcribe2_census(&cohere_transcribe2_tensor_plan(&config), &header)?;
         let tokenizer = CohereTranscribe2Tokenizer::load(model_dir, &config, &processor)?;
         let frontend = CohereTranscribe2Frontend::new(&processor)?;
-        // The declared scale is read so that a malformed one fails the load
-        // on every backend.
-        let _declared = header.residual_stream_scale()?;
-        let gauge = match scale {
-            Some(scale) => StreamGauge::scaled(scale)?,
-            None => StreamGauge::stored(),
+        // The declared scale is read on every backend, so that a malformed
+        // one fails the load everywhere.
+        let declared = header.residual_stream_scale()?;
+        let precision = match forced {
+            Some(forced) => forced,
+            None => cohere_transcribe2_load_precision(&device, declared)?,
         };
+        let gauge = precision.gauge;
         if generation.max_length <= COHERE_TRANSCRIBE2_PROMPT_TOKENS {
             return Err(Error::ModelLoadError(format!(
                 "Cohere Transcribe 2 generation config: max_length {} leaves no room after the prompt",
@@ -151,15 +188,16 @@ impl CohereTranscribe2AsrModel {
                 &device.device,
             )?
         };
-        let encoder = Encoder::load(&config, vb.clone(), gauge)?;
-        let decoder = Decoder::load(&config, vb, gauge, generation.max_length)?;
+        let encoder = Encoder::load(&config, vb.clone(), precision)?;
+        let decoder = Decoder::load(&config, vb, precision, generation.max_length)?;
         info!(
-            "Loaded Cohere Transcribe 2 from {:?} on {:?} in {:.1} s ({} encoder blocks, {:.2} GiB resident, stream gauge {})",
+            "Loaded Cohere Transcribe 2 from {:?} on {:?} in {:.1} s ({} encoder blocks, {:.2} GiB resident, {} weights, stream gauge {})",
             model_dir,
             device.kind,
             started.elapsed().as_secs_f64(),
             encoder.blocks(),
             (encoder.resident_bytes() + decoder.resident_bytes()) as f64 / (1u64 << 30) as f64,
+            precision.weights.as_str(),
             gauge.scale()
         );
         Ok(Self {
@@ -174,6 +212,7 @@ impl CohereTranscribe2AsrModel {
             max_length: generation.max_length.min(decoder.max_positions()),
             decoder,
             gauge,
+            weights: precision.weights,
         })
     }
 
@@ -215,6 +254,33 @@ impl CohereTranscribe2AsrModel {
 
     pub(crate) fn gauge(&self) -> StreamGauge {
         self.gauge
+    }
+
+    /// The form the dense projections are kept in.
+    pub(crate) fn weight_form(&self) -> WeightForm {
+        self.weights
+    }
+
+    /// The decoder's self-attention KV with invocation scope, in F32.
+    pub(crate) fn invocation_contract(&self) -> Result<InferenceStateContract> {
+        cohere_transcribe2_invocation_contract(
+            &self.config.decoder_config,
+            DType::F32,
+            default_kv_page_size(),
+        )
+    }
+
+    /// The state for the loaded ASR capability's stage graphs: one paged
+    /// decoder cache of [`Self::sequence_tokens`] per invocation.
+    pub(crate) fn physical_state_spec(
+        &self,
+        stage_graphs: &[&[StageDescriptor]],
+    ) -> Result<CohereTranscribe2PhysicalStateSpec> {
+        cohere_transcribe2_physical_state_spec(
+            stage_graphs,
+            self.invocation_contract()?,
+            self.sequence_tokens(),
+        )
     }
 
     /// Weight bytes this load keeps resident.
@@ -383,14 +449,16 @@ impl CohereTranscribe2AsrModel {
             )));
         }
         let prompt = self.build_prompt(options)?;
-        let budget = self.max_new_tokens(generation);
-        if cache.capacity_tokens() < COHERE_TRANSCRIBE2_PROMPT_TOKENS + budget {
+        if cache.capacity_tokens() <= COHERE_TRANSCRIBE2_PROMPT_TOKENS {
             return Err(Error::InferenceError(format!(
-                "Cohere Transcribe 2 invocation cache holds {} positions, the decode needs {}",
-                cache.capacity_tokens(),
-                COHERE_TRANSCRIBE2_PROMPT_TOKENS + budget
+                "Cohere Transcribe 2 invocation cache holds {} positions, fewer than the prompt needs",
+                cache.capacity_tokens()
             )));
         }
+        // A load that fitted a shorter decoder context narrows the budget.
+        let budget = self
+            .max_new_tokens(generation)
+            .min(cache.capacity_tokens() - COHERE_TRANSCRIBE2_PROMPT_TOKENS);
         let started = Instant::now();
         let features = self.frontend.extract(audio)?;
         let features_ms = started.elapsed().as_secs_f64() * 1e3;
