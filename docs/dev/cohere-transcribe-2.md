@@ -37,7 +37,8 @@ The module names no other family's module and no other family names it;
 | `frontend.rs` | Log-mel features and the family's own long-audio cuts |
 | `encoder.rs`, `decoder.rs` | The two stacks and their load-time folds |
 | `linear.rs`, `precision.rs`, `gauge.rs` | Dense layers in F32 or F16, the per-backend choice, the stream gauge |
-| `prompt.rs`, `tokenizer.rs` | The six-token prompt, languages, token ids |
+| `prompt.rs`, `tokenizer.rs` | The six-token prompt, languages, token ids, the word splitter |
+| `heads.rs`, `alignment.rs` | The CTC and boundary heads; forced alignment and boundary placement |
 | `model.rs` | Load, batched encode, greedy decode, the lockstep and paged routes |
 | `state.rs` | The invocation state a load publishes |
 
@@ -105,6 +106,32 @@ The family also has a lockstep batched route (`transcribe_pieces`): rows are
 padded to the longest, padded frames are masked and re-zeroed, and a padded
 batch gives each row's solo transcript. The engine does not use it yet.
 
+## Word timestamps
+
+A request for word timestamps (`asr_native_word_timestamps`; both variants
+report `supports_native_word_timestamps`) taps two encoder block outputs
+while the encoder runs and times the decoded text after the decode:
+
+1. The transcript is split into words as the main tokenizer's normaliser
+   writes it (at `▁`; per token for Chinese and Japanese). Each word is
+   NFKC-normalised, case-folded and encoded with the alignment tokenizer
+   (14,964 pieces and a blank).
+2. The CTC head (one linear layer on the output of block
+   `word_timestamp_layer`, 8) gives per-frame log-probabilities; a forced
+   alignment in f32 with torchaudio's tie-breaks gives each word a frame
+   span. When the labels do not fit the frames, the frames are split in two
+   once.
+3. The boundary head (dilated convolutions with GroupNorm on the output of
+   block `word_boundary_layer`: 24, Nano 18) scores each 20 ms step as a
+   boundary; a search within 48 steps of each CTC boundary, 0.05 a step from
+   it and at least 6 steps a word, places the final times.
+
+Both heads stay F32 on every backend; their inputs are read on the load's
+stream gauge. The words go out as `timestamp_words` in the diagnostics,
+timed from the piece's start, and the chunk merger places them on the
+input's timeline. `force_align` times a given text against up to 35 s of
+audio; no route calls it yet.
+
 ## Memory
 
 `price_cohere_transcribe2` in `runtime/lifecycle/asr_memory.rs` prices the
@@ -115,7 +142,7 @@ GiB:
 | Backend | 2.0 | 2.0 Nano |
 |---------|-----|----------|
 | CPU | 9.5 GiB | 3.0 GiB |
-| Metal | 5.5 GiB | 2.0 GiB |
+| Metal | 5.5 GiB | 2.5 GiB |
 | CUDA | 8.5 GiB | 2.0 GiB |
 
 ## What is verified
@@ -129,11 +156,15 @@ GiB:
   default): the publisher's 28 reference clips in both modes. All 56
   transcripts equal the reference's on CPU, on Metal in F32 and on Metal in
   F16, and padded batches of four equal the solo rows on CPU and Metal.
+  Word times for the 55 transcripts that equal the reference runtime's the
+  times belong to (1,843 words) are all within one 80 ms encoder frame of the reference on CPU and
+  Metal: 1,810 placed times and 1,835 CTC times are exact.
 - Live, through a release server on CPU and on Metal (M1 Pro), 2.0 Nano:
   load within the priced residency, the same 56 transcripts through
   `/v1/audio/transcriptions`, language detection, the three refusals
   (`digits`, an unsupported language, conflicting style options),
-  `verbose_json`, a 110 s file in five chunks, a 0.3 s clip, silence (empty
+  `verbose_json`, word timestamps on a clip and across the five chunks of a
+  110 s file, that file's transcript, a 0.3 s clip, silence (empty
   transcript), SSE streaming, eight requests four at a time, a durable
   transcription job and unload. About 30 times real time on Metal and 11 on
   the CPU for the reference clips.

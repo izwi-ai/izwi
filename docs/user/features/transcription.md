@@ -14,7 +14,7 @@ Izwi's transcription feature converts spoken audio into written text. Capabiliti
 - **High accuracy** — State-of-the-art speech recognition
 - **Multiple formats** — Support for WAV, MP3, M4A, FLAC, and more
 - **Language detection** — Automatic language identification
-- **Timestamps** — Optional word-level timing through a forced aligner, or from the model itself (Nemotron 3.5 Transcribe)
+- **Timestamps** — Optional word-level timing through a forced aligner, or from the model itself (Cohere Transcribe 2.0, Nemotron 3.5 Transcribe)
 - **Summaries** — Optional AI summaries for persisted speech-text jobs
 - **Local processing** — Complete privacy, no cloud
 
@@ -108,7 +108,7 @@ The Transcription workspace has three modes:
 
 | Mode | Best for | Notes |
 |------|----------|-------|
-| **Transcription** | Single-speaker or general ASR | Streaming is enabled by default. Word timestamps disable streaming and require a ready `Qwen3-ForcedAligner-0.6B` aligner, except with `Nemotron-3.5-Transcribe-30B-A4B-FP8`, which times words itself. With `Granite-Speech-5.0-2B`, its GGUF release or `Nemotron-3.5-Transcribe-30B-A4B-FP8`, **Translate to** and **Keywords** appear; a translation has no timestamps. |
+| **Transcription** | Single-speaker or general ASR | Streaming is enabled by default. Word timestamps disable streaming and require a ready `Qwen3-ForcedAligner-0.6B` aligner, except with `Cohere-Transcribe-2.0`, `Cohere-Transcribe-2.0-Nano` and `Nemotron-3.5-Transcribe-30B-A4B-FP8`, which time words themselves. With `Granite-Speech-5.0-2B`, its GGUF release or `Nemotron-3.5-Transcribe-30B-A4B-FP8`, **Translate to** and **Keywords** appear; a translation has no timestamps. |
 | **Speaker Attributed ASR** | Speaker-turn transcripts written by the ASR model | Requires `Granite-Speech-4.1-2B-Plus` (the default) or `Nemotron-3.5-Transcribe-30B-A4B-FP8`, accepts speaker expectation hints, and disables streaming/timestamps. |
 | **Diarization** | Speaker-separated timelines with start/end times | Uses the diarization pipeline and optional ASR/aligner models, or `Nemotron-3.5-Transcribe-30B-A4B-FP8` alone (**Single model**). |
 
@@ -417,7 +417,7 @@ when one is set; `route_capabilities.transcript_style` on
 `Cohere-Transcribe-2.0` (2B parameters) and `Cohere-Transcribe-2.0-Nano`
 (0.45B) are Cohere's speech recognition models. The 2.0 model needs about
 9.5 GB of memory on a CPU, 5.5 GB on a Mac and 8.5 GB on an NVIDIA GPU; Nano
-needs 3 GB on a CPU and 2 GB on a Mac or an NVIDIA GPU.
+needs 3 GB on a CPU, 2.5 GB on a Mac and 2 GB on an NVIDIA GPU.
 
 ```bash
 izwi pull Cohere-Transcribe-2.0-Nano
@@ -453,6 +453,22 @@ The models cannot choose how numbers are written, so `digits` (CLI:
 `--numbers`) returns `400`. They take no prompt, keyword list or translation
 target.
 
+### Word timestamps
+
+Both models time words themselves, so a word-timestamp request needs no
+forced aligner:
+
+```bash
+curl -X POST http://localhost:8080/v1/audio/transcriptions \
+  -F file=@meeting.wav -F model=Cohere-Transcribe-2.0-Nano \
+  -F response_format=verbose_json -F "timestamp_granularities[]=word"
+```
+
+Each word of the transcript, punctuation attached, gets a start and an end
+to the hundredth of a second. Chinese and Japanese text is timed per
+token (a character or a short run of characters) rather than per
+space-separated word.
+
 ### Long recordings
 
 One pass covers up to 35 seconds. Longer audio is cut at quiet points just
@@ -482,7 +498,7 @@ under that length, each piece is transcribed, and the pieces are joined.
 | `Qwen3-ASR-0.6B-GGUF` | 1.0 GB | Good | Fast |
 | `Qwen3-ASR-1.7B-GGUF` | 2.5 GB | Better | Medium |
 | `Rumble-2-Flash` | 1.0 GB | Reson8's 0.5B multilingual ASR with language detection and transcript style options | Fast |
-| `Cohere-Transcribe-2.0` | 4.3 GB | Cohere's 2B ASR for 14 languages with language detection and verbatim or clean transcripts | Medium |
+| `Cohere-Transcribe-2.0` | 4.3 GB | Cohere's 2B ASR for 14 languages with language detection, verbatim or clean transcripts and its own word timestamps | Medium |
 | `Cohere-Transcribe-2.0-Nano` | 0.9 GB | The compact 0.45B model of the same family | Fast |
 | `VibeVoice-ASR` | 16.2 GB | Long-form Microsoft ASR checkpoint | Medium |
 | `Nemotron-3.5-ASR-Streaming-0.6B` | 2.37 GB | 40-locale NVIDIA FastConformer-RNNT; native offline transcription with prompt-conditioned language control | Medium |

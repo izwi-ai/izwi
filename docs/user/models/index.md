@@ -182,7 +182,7 @@ For built-in speaker IDs, see [Voice Presets](/models/voice-presets).
 | `Qwen3-ASR-0.6B-GGUF` | Smaller Qwen3 ASR |
 | `Qwen3-ASR-1.7B-GGUF` | Higher-accuracy Qwen3 ASR |
 | `Rumble-2-Flash` | Reson8's compact 0.5B multilingual ASR (45 languages, language detection); takes transcript style options: numbers as digits or words, fillers kept or dropped, repeated words kept or collapsed |
-| `Cohere-Transcribe-2.0` | Cohere's 2B ASR for 14 languages (Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese) with language detection; writes a verbatim transcript or a clean one without fillers, repeats and false starts |
+| `Cohere-Transcribe-2.0` | Cohere's 2B ASR for 14 languages (Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese) with language detection; writes a verbatim transcript or a clean one without fillers, repeats and false starts, and times words itself |
 | `Cohere-Transcribe-2.0-Nano` | The compact 0.45B model of the same family, with the same languages and transcript modes |
 | `VibeVoice-ASR` | Microsoft long-form ASR checkpoint |
 | `Nemotron-3.5-ASR-Streaming-0.6B` | NVIDIA multilingual FastConformer-RNNT `.nemo`; native artifact/config/tokenizer and streaming-state support |
