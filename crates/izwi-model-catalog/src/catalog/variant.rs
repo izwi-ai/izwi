@@ -210,9 +210,12 @@ impl ModelFamily {
     /// Whether long-form chunks should fill the model's audio window too.
     /// A fixed-window encoder costs one full pass per chunk however much audio
     /// the chunk holds, so a chunk cut short of the window buys nothing and
-    /// adds passes. Whisper's long-form plan packs its 30 s window.
+    /// adds passes. Whisper's long-form plan packs its 30 s window. Cohere
+    /// Transcribe 2's reference splitter cuts long audio at a quiet point
+    /// between 30 and 35 s, the piece length the model is published for, so
+    /// its chunks aim there as well.
     pub fn asr_long_form_chunks_fill_invocation_window(self) -> bool {
-        matches!(self, Self::WhisperAsr)
+        matches!(self, Self::WhisperAsr | Self::CohereTranscribe2Asr)
     }
 
     /// Whether a long file with no requested language takes the language its

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use candle_core::DType;
+use candle_core::{DType, Device};
 use candle_nn::VarBuilder;
 use serde_json::json;
 use tracing::info;
@@ -35,6 +35,7 @@ use super::frontend::{
     COHERE_TRANSCRIBE2_SAMPLE_RATE,
 };
 use super::gauge::StreamGauge;
+use super::linear::WeightSource;
 use super::precision::{cohere_transcribe2_load_precision, LoadPrecision, WeightForm};
 use super::prompt::{
     build_cohere_transcribe2_prompt, join_cohere_transcribe2_chunks,
@@ -188,8 +189,24 @@ impl CohereTranscribe2AsrModel {
                 &device.device,
             )?
         };
-        let encoder = Encoder::load(&config, vb.clone(), precision)?;
-        let decoder = Decoder::load(&config, vb, precision, generation.max_length)?;
+        // F16 projections are read and converted on the host; see
+        // `WeightSource`.
+        let dense = match precision.weights {
+            WeightForm::F16 if !device.device.is_cpu() => {
+                // SAFETY: as above.
+                unsafe {
+                    VarBuilder::from_mmaped_safetensors(
+                        std::slice::from_ref(&weights),
+                        DType::F32,
+                        &Device::Cpu,
+                    )?
+                }
+            }
+            _ => vb.clone(),
+        };
+        let source = WeightSource::new(vb, dense);
+        let encoder = Encoder::load(&config, source.clone(), precision)?;
+        let decoder = Decoder::load(&config, source, precision, generation.max_length)?;
         info!(
             "Loaded Cohere Transcribe 2 from {:?} on {:?} in {:.1} s ({} encoder blocks, {:.2} GiB resident, {} weights, stream gauge {})",
             model_dir,

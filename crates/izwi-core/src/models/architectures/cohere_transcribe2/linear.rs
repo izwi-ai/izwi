@@ -2,12 +2,60 @@
 //!
 //! Every layer takes and returns F32 rows: `[rows, in]` to `[rows, out]`.
 
-use candle_core::{DType, Module, Tensor};
+use candle_core::{DType, Device, Module, Shape, Tensor};
+use candle_nn::VarBuilder;
 
 use crate::error::{Error, Result};
 use crate::kernels::f16_weight_linear::F16WeightLinear;
 
 use super::precision::WeightForm;
+
+/// Where a load reads its tensors.
+///
+/// Tensors kept in F32 are read on the model's device. Dense projections
+/// kept in F16 are read on the host instead, joined and rescaled there, and
+/// uploaded once in F16: read on the device, their F32 forms would stay in
+/// the device's buffer pool after the load.
+#[derive(Clone)]
+pub(crate) struct WeightSource<'a> {
+    plain: VarBuilder<'a>,
+    dense: VarBuilder<'a>,
+}
+
+impl<'a> WeightSource<'a> {
+    /// `plain` is on the model's device; `dense` is where projection
+    /// weights and biases are read.
+    pub(crate) fn new(plain: VarBuilder<'a>, dense: VarBuilder<'a>) -> Self {
+        Self { plain, dense }
+    }
+
+    pub(crate) fn pp<S: ToString>(&self, name: S) -> Self {
+        let name = name.to_string();
+        Self {
+            plain: self.plain.pp(&name),
+            dense: self.dense.pp(&name),
+        }
+    }
+
+    /// The model's device.
+    pub(crate) fn device(&self) -> &Device {
+        self.plain.device()
+    }
+
+    /// A tensor kept in F32, on the model's device.
+    pub(crate) fn get<S: Into<Shape>>(&self, shape: S, name: &str) -> candle_core::Result<Tensor> {
+        self.plain.get(shape, name)
+    }
+
+    /// A projection's weight or bias, for [`Dense::new`].
+    pub(crate) fn dense<S: Into<Shape>>(
+        &self,
+        shape: S,
+        name: &str,
+    ) -> candle_core::Result<Tensor> {
+        self.dense.get(shape, name)
+    }
+}
 
 /// `y = x W^T + b`.
 #[derive(Debug, Clone)]
@@ -29,8 +77,13 @@ enum DenseWeight {
 
 impl Dense {
     /// A layer from a `[out, in]` weight and an `[out]` bias in any float
-    /// dtype, kept on the weight's device in `form`.
-    pub(crate) fn new(form: WeightForm, weight: &Tensor, bias: Option<&Tensor>) -> Result<Self> {
+    /// dtype and on any device, kept on `device` in `form`.
+    pub(crate) fn new(
+        device: &Device,
+        form: WeightForm,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+    ) -> Result<Self> {
         let (out_features, in_features) = weight.dims2()?;
         if let Some(bias) = bias {
             if bias.dims() != [out_features] {
@@ -42,11 +95,18 @@ impl Dense {
         }
         let (weight, bias) = match form {
             WeightForm::F32 => (
-                DenseWeight::F32(weight.to_dtype(DType::F32)?.t()?.contiguous()?),
-                bias.map(|bias| bias.to_dtype(DType::F32)).transpose()?,
+                DenseWeight::F32(
+                    weight
+                        .to_device(device)?
+                        .to_dtype(DType::F32)?
+                        .t()?
+                        .contiguous()?,
+                ),
+                bias.map(|bias| bias.to_device(device)?.to_dtype(DType::F32))
+                    .transpose()?,
             ),
             WeightForm::F16 => (
-                DenseWeight::F16(F16WeightLinear::new(weight, bias, weight.device())?),
+                DenseWeight::F16(F16WeightLinear::new(weight, bias, device)?),
                 None,
             ),
         };

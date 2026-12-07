@@ -15,7 +15,6 @@
 //! every row, at the same positions.
 
 use candle_core::{DType, Device, Tensor};
-use candle_nn::VarBuilder;
 
 use crate::error::{Error, Result};
 use crate::kernels::qk_norm_rope::{qk_norm_rope, QkNormRopeSpec, RopeLayout};
@@ -26,7 +25,7 @@ use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use super::checkpoint::DECODER_PREFIX;
 use super::config::{CohereTranscribe2Config, CohereTranscribe2DecoderConfig};
 use super::encoder::RopeTables;
-use super::linear::Dense;
+use super::linear::{Dense, WeightSource};
 use super::precision::{LoadPrecision, WeightForm};
 
 /// The cross-attention memory of a batch: per layer, the normalised keys
@@ -81,7 +80,7 @@ struct Layer {
 
 impl Layer {
     fn load(
-        vb: VarBuilder,
+        vb: WeightSource,
         config: &CohereTranscribe2DecoderConfig,
         precision: LoadPrecision,
     ) -> Result<Self> {
@@ -89,7 +88,7 @@ impl Layer {
         let query = config.num_attention_heads * config.head_dim;
         let key_value = config.num_key_value_heads * config.head_dim;
         let weight = |path: &str, out: usize, input: usize| -> Result<Tensor> {
-            Ok(vb.pp(path).get((out, input), "weight")?)
+            Ok(vb.pp(path).dense((out, input), "weight")?)
         };
         let gain = |path: &str, size: usize| -> Result<Tensor> {
             Ok(vb.pp(path).get(size, "weight")?.to_dtype(DType::F32)?)
@@ -97,6 +96,7 @@ impl Layer {
         let writer = precision.gauge.writer_scale();
         Ok(Self {
             self_qkv: Dense::new(
+                vb.device(),
                 precision.weights,
                 &Tensor::cat(
                     &[
@@ -109,6 +109,7 @@ impl Layer {
                 None,
             )?,
             self_out: Dense::new(
+                vb.device(),
                 precision.weights,
                 &(weight("self_attention.o_proj", hidden, query)? * writer)?,
                 None,
@@ -116,21 +117,25 @@ impl Layer {
             self_q_gain: gain("self_attention.q_norm", config.head_dim)?,
             self_k_gain: gain("self_attention.k_norm", config.head_dim)?,
             cross_q: Dense::new(
+                vb.device(),
                 precision.weights,
                 &weight("cross_attention.q_proj", query, hidden)?,
                 None,
             )?,
             cross_k: Dense::new(
+                vb.device(),
                 precision.weights,
                 &weight("cross_attention.k_proj", query, hidden)?,
                 None,
             )?,
             cross_v: Dense::new(
+                vb.device(),
                 precision.weights,
                 &weight("cross_attention.v_proj", query, hidden)?,
                 None,
             )?,
             cross_out: Dense::new(
+                vb.device(),
                 precision.weights,
                 &(weight("cross_attention.o_proj", hidden, query)? * writer)?,
                 None,
@@ -138,6 +143,7 @@ impl Layer {
             cross_q_gain: gain("cross_attention.q_norm", config.head_dim)?,
             cross_k_gain: gain("cross_attention.k_norm", config.head_dim)?,
             gate_up: Dense::new(
+                vb.device(),
                 precision.weights,
                 &Tensor::cat(
                     &[
@@ -149,6 +155,7 @@ impl Layer {
                 None,
             )?,
             down: Dense::new(
+                vb.device(),
                 precision.weights,
                 &(weight("ffn.down_proj", hidden, config.intermediate_size)? * writer)?,
                 None,
@@ -207,7 +214,7 @@ impl Decoder {
     /// bounds a sequence (prompt included).
     pub(crate) fn load(
         config: &CohereTranscribe2Config,
-        vb: VarBuilder,
+        vb: WeightSource,
         precision: LoadPrecision,
         max_positions: usize,
     ) -> Result<Self> {
@@ -229,12 +236,13 @@ impl Decoder {
         let max_positions = max_positions.min(decoder.max_position_embeddings).max(1);
         Ok(Self {
             embedding: (table.to_dtype(DType::F32)? * precision.gauge.writer_scale())?,
-            head: Dense::new(WeightForm::F32, &table, None)?,
+            head: Dense::new(&device, WeightForm::F32, &table, None)?,
             bridge: Dense::new(
+                vb.device(),
                 precision.weights,
                 &root
                     .pp("encoder_bridge")
-                    .get((hidden, decoder.encoder_hidden_size), "weight")?,
+                    .dense((hidden, decoder.encoder_hidden_size), "weight")?,
                 None,
             )?,
             layers,

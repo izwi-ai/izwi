@@ -24,7 +24,6 @@
 //! the kernels' summation order.
 
 use candle_core::{DType, Device, Tensor};
-use candle_nn::VarBuilder;
 
 use crate::error::{Error, Result};
 use crate::kernels::depthwise_conv::{
@@ -38,7 +37,7 @@ use crate::kernels::swiglu::swiglu;
 use super::checkpoint::{ENCODER_PREFIX, SUBSAMPLING_PREFIX};
 use super::config::{CohereTranscribe2Config, CohereTranscribe2EncoderConfig};
 use super::frontend::CohereTranscribe2Features;
-use super::linear::Dense;
+use super::linear::{Dense, WeightSource};
 use super::precision::LoadPrecision;
 
 /// PyTorch's default BatchNorm epsilon; the checkpoint stores none.
@@ -92,15 +91,17 @@ struct FeedForward {
 
 impl FeedForward {
     fn load(
-        vb: VarBuilder,
+        vb: WeightSource,
         width: usize,
         hidden: usize,
         residual_scale: f64,
         precision: LoadPrecision,
     ) -> Result<Self> {
-        let weight = |name: &str, out: usize, input: usize| vb.pp(name).get((out, input), "weight");
-        let bias = |name: &str, out: usize| vb.pp(name).get(out, "bias");
+        let weight =
+            |name: &str, out: usize, input: usize| vb.pp(name).dense((out, input), "weight");
+        let bias = |name: &str, out: usize| vb.pp(name).dense(out, "bias");
         let gate_up = Dense::new(
+            vb.device(),
             precision.weights,
             &Tensor::cat(
                 &[
@@ -117,6 +118,7 @@ impl FeedForward {
         // The residual scale and the stream gauge are powers of two.
         let scale = residual_scale * precision.gauge.writer_scale();
         let down = Dense::new(
+            vb.device(),
             precision.weights,
             &(weight("down_proj", width, hidden)? * scale)?,
             Some(&(bias("down_proj", width)? * scale)?),
@@ -147,15 +149,16 @@ struct SelfAttention {
 
 impl SelfAttention {
     fn load(
-        vb: VarBuilder,
+        vb: WeightSource,
         config: &CohereTranscribe2EncoderConfig,
         precision: LoadPrecision,
     ) -> Result<Self> {
         let width = config.hidden_size;
         let heads = config.num_attention_heads;
         let head_dim = width / heads;
-        let weight = |name: &str| vb.pp(name).get((width, width), "weight");
+        let weight = |name: &str| vb.pp(name).dense((width, width), "weight");
         let qkv = Dense::new(
+            vb.device(),
             precision.weights,
             &Tensor::cat(
                 &[
@@ -168,9 +171,10 @@ impl SelfAttention {
             None,
         )?;
         let out = Dense::new(
+            vb.device(),
             precision.weights,
             &(weight("linear_out")? * precision.gauge.writer_scale())?,
-            Some(&(vb.pp("linear_out").get(width, "bias")? * precision.gauge.writer_scale())?),
+            Some(&(vb.pp("linear_out").dense(width, "bias")? * precision.gauge.writer_scale())?),
         )?;
         let gain = |name: &str| -> Result<Tensor> {
             Ok(vb.pp(name).get(head_dim, "weight")?.to_dtype(DType::F32)?)
@@ -254,7 +258,7 @@ struct ConvModule {
 
 impl ConvModule {
     fn load(
-        vb: VarBuilder,
+        vb: WeightSource,
         config: &CohereTranscribe2EncoderConfig,
         precision: LoadPrecision,
     ) -> Result<Self> {
@@ -263,9 +267,10 @@ impl ConvModule {
         let pointwise = |name: &str, out: usize, scale: f64| -> Result<Dense> {
             let vb = vb.pp(name);
             Dense::new(
+                vb.device(),
                 precision.weights,
-                &(vb.get((out, width, 1), "weight")?.squeeze(2)? * scale)?,
-                Some(&(vb.get(out, "bias")? * scale)?),
+                &(vb.dense((out, width, 1), "weight")?.squeeze(2)? * scale)?,
+                Some(&(vb.dense(out, "bias")? * scale)?),
             )
         };
         let norm = vb.pp("batch_norm");
@@ -339,7 +344,7 @@ struct Block {
 
 impl Block {
     fn load(
-        vb: VarBuilder,
+        vb: WeightSource,
         config: &CohereTranscribe2EncoderConfig,
         precision: LoadPrecision,
     ) -> Result<Self> {
@@ -449,7 +454,7 @@ struct Subsampling {
 
 impl Subsampling {
     fn load(
-        vb: VarBuilder,
+        vb: WeightSource,
         config: &CohereTranscribe2Config,
         precision: LoadPrecision,
     ) -> Result<Self> {
@@ -466,11 +471,12 @@ impl Subsampling {
                 f32(depthwise.get((channels, 1, kernel, kernel), "weight")?)?,
                 f32(depthwise.get(channels, "bias")?)?,
                 Dense::new(
+                    vb.device(),
                     precision.weights,
                     &pointwise
-                        .get((channels, channels, 1, 1), "weight")?
+                        .dense((channels, channels, 1, 1), "weight")?
                         .reshape((channels, channels))?,
-                    Some(&pointwise.get(channels, "bias")?),
+                    Some(&pointwise.dense(channels, "bias")?),
                 )?,
             ));
         }
@@ -481,10 +487,11 @@ impl Subsampling {
             conv0_bias: f32(conv.pp("0").get(channels, "bias")?)?.reshape((1, channels, 1, 1))?,
             stages,
             out: Dense::new(
+                vb.device(),
                 precision.weights,
-                &(out.get((encoder.hidden_size, flat), "weight")?
+                &(out.dense((encoder.hidden_size, flat), "weight")?
                     * precision.gauge.writer_scale())?,
-                Some(&(out.get(encoder.hidden_size, "bias")? * precision.gauge.writer_scale())?),
+                Some(&(out.dense(encoder.hidden_size, "bias")? * precision.gauge.writer_scale())?),
             )?,
             channels,
         })
@@ -609,7 +616,7 @@ impl Encoder {
     /// Loads from a builder rooted at the file's top level.
     pub(crate) fn load(
         config: &CohereTranscribe2Config,
-        vb: VarBuilder,
+        vb: WeightSource,
         precision: LoadPrecision,
     ) -> Result<Self> {
         let encoder = &config.encoder_config;
