@@ -19,6 +19,7 @@ import {
 } from "@/components/creation/CreationParts";
 import { getModelDisplayName } from "@/features/models/catalog/modelMetadata";
 import { cn } from "@/lib/utils";
+import { isCohereTranscribe2Variant } from "@/types";
 import {
   prepareSpeechTextUploadBlob,
   resolveSourceAudioFilename,
@@ -160,6 +161,9 @@ export function NewTranscriptionModal({
   const [numbersAsDigits, setNumbersAsDigits] = useState(true);
   const [keepFillers, setKeepFillers] = useState(false);
   const [keepRepeats, setKeepRepeats] = useState(true);
+  // Cohere Transcribe 2 has one style switch instead of the three above.
+  const [cleanTranscript, setCleanTranscript] = useState(false);
+  const singleStyleSwitch = isCohereTranscribe2Variant(selectedModel ?? "");
   const [includeTimestamps, setIncludeTimestamps] = useState(false);
   const [streamingEnabled, setStreamingEnabled] = useState(true);
   const [generateSummary, setGenerateSummary] = useState(false);
@@ -348,13 +352,17 @@ export function NewTranscriptionModal({
           ? parseKeywords(keywordsText)
           : [];
         // Only the options moved off the model's default are sent.
-        const transcriptStyle = selectedModelSupportsTranscriptStyle
-          ? {
-              ...(numbersAsDigits ? {} : { digits: false }),
-              ...(keepFillers ? { filler: true } : {}),
-              ...(keepRepeats ? {} : { verbatim: false }),
-            }
-          : {};
+        const transcriptStyle = !selectedModelSupportsTranscriptStyle
+          ? {}
+          : singleStyleSwitch
+            ? cleanTranscript
+              ? { verbatim: false }
+              : {}
+            : {
+                ...(numbersAsDigits ? {} : { digits: false }),
+                ...(keepFillers ? { filler: true } : {}),
+                ...(keepRepeats ? {} : { verbatim: false }),
+              };
         const request = {
           audio_file: uploadedBlob,
           audio_filename: uploadFilename,
@@ -535,6 +543,8 @@ export function NewTranscriptionModal({
       numbersAsDigits,
       keepFillers,
       keepRepeats,
+      singleStyleSwitch,
+      cleanTranscript,
       translating,
       translationTarget,
       onClose,
@@ -815,7 +825,21 @@ export function NewTranscriptionModal({
             </CreationField>
           ) : null}
 
-          {!isSpeakerAttributedAsrMode && selectedModelSupportsTranscriptStyle ? (
+          {!isSpeakerAttributedAsrMode &&
+          selectedModelSupportsTranscriptStyle &&
+          singleStyleSwitch ? (
+            <CreationOption
+              title="Clean transcript"
+              description="Leave out fillers, repeated words and false starts. Off writes what was said, word for word."
+              checked={cleanTranscript}
+              onCheckedChange={setCleanTranscript}
+              disabled={isSubmitting}
+            />
+          ) : null}
+
+          {!isSpeakerAttributedAsrMode &&
+          selectedModelSupportsTranscriptStyle &&
+          !singleStyleSwitch ? (
             <>
               <CreationOption
                 title="Numbers as digits"

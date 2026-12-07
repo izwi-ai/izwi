@@ -63,6 +63,12 @@ export function getModelProviderLabel(variant: string): string {
   if (variant.startsWith("Rumble-") || variant.startsWith("Reson8/")) {
     return "Reson8";
   }
+  if (
+    variant.startsWith("Cohere-Transcribe-") ||
+    variant.startsWith("CohereLabs/")
+  ) {
+    return "Cohere";
+  }
   if (variant.startsWith("LFM2") || variant.startsWith("LFM3")) {
     return "Liquid AI";
   }
@@ -694,6 +700,36 @@ export const MODEL_DETAILS: Record<string, ModelDetail> = {
     category: "asr",
     capabilities: ["Transcription", "Language detection", "Multilingual", "16 kHz"],
     size: "1.02 GB",
+  },
+  "Cohere-Transcribe-2.0": {
+    shortName: "Cohere Transcribe 2.0",
+    fullName: "Cohere Transcribe 2.0",
+    description:
+      "Cohere Transcribe 2.0, a 2B speech recognition model for 14 languages with verbatim or clean transcripts and automatic language detection",
+    category: "asr",
+    capabilities: [
+      "Transcription",
+      "Language detection",
+      "Clean transcripts",
+      "14 languages",
+      "16 kHz",
+    ],
+    size: "4.30 GB",
+  },
+  "Cohere-Transcribe-2.0-Nano": {
+    shortName: "Cohere Transcribe 2.0 Nano",
+    fullName: "Cohere Transcribe 2.0 Nano",
+    description:
+      "Cohere Transcribe 2.0 Nano, the compact 0.45B model of the family: 14 languages, verbatim or clean transcripts and automatic language detection",
+    category: "asr",
+    capabilities: [
+      "Transcription",
+      "Language detection",
+      "Clean transcripts",
+      "14 languages",
+      "16 kHz",
+    ],
+    size: "916 MB",
   },
   "Granite-Speech-5.0-2B": {
     shortName: "Granite Speech 5.0",

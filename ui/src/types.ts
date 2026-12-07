@@ -208,6 +208,17 @@ function isRumbleAsrVariant(variant: string): boolean {
   return normalized === "rumble-2-flash" || normalized === "reson8/rumble-2-flash";
 }
 
+/** Cohere Transcribe 2.0 and 2.0 Nano, by catalog name or repository id. */
+export function isCohereTranscribe2Variant(variant: string): boolean {
+  const normalized = variant.trim().toLowerCase();
+  return (
+    normalized === "cohere-transcribe-2.0" ||
+    normalized === "coherelabs/cohere-transcribe-2.0" ||
+    normalized === "cohere-transcribe-2.0-nano" ||
+    normalized === "coherelabs/cohere-transcribe-2.0-nano"
+  );
+}
+
 function isQwenAsrVariant(variant: string): boolean {
   const normalized = variant.trim().toLowerCase();
   return (
@@ -315,11 +326,12 @@ export const VIEW_CONFIGS: Record<ViewMode, ViewConfig> = {
     id: "transcription",
     label: "Transcription",
     description:
-      "Speech-to-text with Qwen3-ASR, Rumble, Granite Speech, Nemotron ASR, Nemotron 3.5 Transcribe, SOV-Transcribe-1, VibeVoice-ASR, Whisper, Parakeet-TDT, Voxtral, LFM2.5 Audio, and LFM3 Audio models",
+      "Speech-to-text with Qwen3-ASR, Rumble, Cohere Transcribe, Granite Speech, Nemotron ASR, Nemotron 3.5 Transcribe, SOV-Transcribe-1, VibeVoice-ASR, Whisper, Parakeet-TDT, Voxtral, LFM2.5 Audio, and LFM3 Audio models",
     icon: "FileText",
     modelFilter: (variant) =>
       isQwenAsrVariant(variant) ||
       isRumbleAsrVariant(variant) ||
+      isCohereTranscribe2Variant(variant) ||
       isGraniteSpeechAsrVariant(variant) ||
       isGraniteSpeech5AsrVariant(variant) ||
       isNemotronAsrVariant(variant) ||
@@ -333,7 +345,7 @@ export const VIEW_CONFIGS: Record<ViewMode, ViewConfig> = {
       isLfm3AudioVariant(variant),
     emptyStateTitle: "No ASR Model Loaded",
     emptyStateDescription:
-      "Download and load a Qwen3-ASR, Rumble, Granite Speech, Nemotron ASR, Nemotron 3.5 Transcribe, SOV-Transcribe-1, VibeVoice-ASR, Whisper, Parakeet-TDT, Voxtral, LFM2.5 Audio, or LFM3 Audio model for speech transcription",
+      "Download and load a Qwen3-ASR, Rumble, Cohere Transcribe, Granite Speech, Nemotron ASR, Nemotron 3.5 Transcribe, SOV-Transcribe-1, VibeVoice-ASR, Whisper, Parakeet-TDT, Voxtral, LFM2.5 Audio, or LFM3 Audio model for speech transcription",
   },
   chat: {
     id: "chat",
