@@ -87,6 +87,10 @@ pub struct Qwen35TextModel {
 struct Qwen35RopeTable {
     cos: Tensor,
     sin: Tensor,
+    /// CUDA text decode: each row's position (U32 `[rows]`) for the graph's
+    /// fused q/k norm + RoPE, which the standard decode then shares with
+    /// the graph. `None` elsewhere.
+    positions: Option<Tensor>,
 }
 
 #[derive(Clone)]
@@ -912,9 +916,18 @@ impl Qwen35TextModel {
         shape: (usize, usize),
         dtype: DType,
     ) -> Result<Option<Qwen35RopeTable>> {
-        let table = attention.rope_table(positions, shape, &self.device, dtype)?;
-        if table.is_some() {
+        let mut table = attention.rope_table(positions, shape, &self.device, dtype)?;
+        if let Some(table) = table.as_mut() {
             self.telemetry.record_rope_host_upload();
+            // Decode rows with the graph's q/k inputs (CUDA) take its fused
+            // norm + RoPE, which reads each text row's scalar position.
+            let text_decode = shape.1 == 1
+                && positions.iter().all(|p| p[0] == p[1] && p[0] == p[2])
+                && positions.iter().all(|p| u32::try_from(p[0]).is_ok());
+            if attention.graph_qk.is_some() && text_decode {
+                let rows = positions.iter().map(|p| p[0] as u32).collect::<Vec<_>>();
+                table.positions = Some(Tensor::from_vec(rows, shape.0, &self.device)?);
+            }
         }
         Ok(table)
     }
@@ -1776,33 +1789,56 @@ impl Qwen35FullAttention {
     ) -> Result<Tensor> {
         let batch_size = q_out.dim(0)?;
         let first = caches[0];
-        let q_proj = q_out.reshape((batch_size, 1, self.num_heads, self.head_dim * 2))?;
-        let query_states = q_proj.narrow(3, 0, self.head_dim)?;
-        let key_states = k_out.reshape((batch_size, 1, self.num_kv_heads, self.head_dim))?;
-        let value_states = v_out.reshape((batch_size, 1, self.num_kv_heads, self.head_dim))?;
-        let query_states = self.q_norm.forward(&query_states.contiguous()?)?;
-        let key_states = self.k_norm.forward(&key_states.contiguous()?)?;
-        // One rotation for every row: the table is `(batch, 1, rope_dim / 2)`,
-        // so each row keeps its own position.
-        let (query_states, key_states) = self.apply_rope(
-            &query_states,
-            &key_states,
-            rope.map(|table| (&table.cos, &table.sin)),
-        )?;
-        let queries = query_states
-            .reshape((batch_size, self.num_heads, self.head_dim))?
-            .contiguous()?;
-        let keys = key_states
-            .reshape((batch_size, self.num_kv_heads, self.head_dim))?
-            .contiguous()?;
-        let values = value_states
-            .reshape((batch_size, self.num_kv_heads, self.head_dim))?
-            .contiguous()?;
         let storage_dtype = first.arena().config().dtype;
-        let output_dtype = queries.dtype();
-        let queries = queries.to_dtype(storage_dtype)?;
-        let keys = keys.to_dtype(storage_dtype)?;
-        let values = values.to_dtype(storage_dtype)?;
+        // CUDA: the graph's fused q/k norm + RoPE, so this step and the
+        // graph's step round identically (the graph's warm check compares
+        // them, and an ulp here grows through the layers past its bound).
+        let fused = self
+            .graph_qk
+            .as_ref()
+            .zip(rope.and_then(|table| table.positions.as_ref()))
+            .filter(|_| {
+                matches!(storage_dtype, DType::F16 | DType::BF16)
+                    && (q_out.dtype() == DType::F32 || q_out.dtype() == storage_dtype)
+            });
+        let (queries, keys, values, output_dtype) = if let Some((qk, positions)) = fused {
+            let (queries, keys, values) =
+                qk.norm_rope_rows(q_out, k_out, v_out, positions, storage_dtype, batch_size)?;
+            for _ in 0..batch_size {
+                record_rope_kernel();
+            }
+            (queries, keys, values, q_out.dtype())
+        } else {
+            let q_proj = q_out.reshape((batch_size, 1, self.num_heads, self.head_dim * 2))?;
+            let query_states = q_proj.narrow(3, 0, self.head_dim)?;
+            let key_states = k_out.reshape((batch_size, 1, self.num_kv_heads, self.head_dim))?;
+            let value_states = v_out.reshape((batch_size, 1, self.num_kv_heads, self.head_dim))?;
+            let query_states = self.q_norm.forward(&query_states.contiguous()?)?;
+            let key_states = self.k_norm.forward(&key_states.contiguous()?)?;
+            // One rotation for every row: the table is `(batch, 1, rope_dim / 2)`,
+            // so each row keeps its own position.
+            let (query_states, key_states) = self.apply_rope(
+                &query_states,
+                &key_states,
+                rope.map(|table| (&table.cos, &table.sin)),
+            )?;
+            let queries = query_states
+                .reshape((batch_size, self.num_heads, self.head_dim))?
+                .contiguous()?;
+            let keys = key_states
+                .reshape((batch_size, self.num_kv_heads, self.head_dim))?
+                .contiguous()?;
+            let values = value_states
+                .reshape((batch_size, self.num_kv_heads, self.head_dim))?
+                .contiguous()?;
+            let output_dtype = queries.dtype();
+            (
+                queries.to_dtype(storage_dtype)?,
+                keys.to_dtype(storage_dtype)?,
+                values.to_dtype(storage_dtype)?,
+                output_dtype,
+            )
+        };
         let binding = first.layer_binding(physical_layer)?;
         let completion = first.arena().write_slots(
             binding,
@@ -1930,7 +1966,11 @@ impl Qwen35FullAttention {
             device,
             dtype,
         )?;
-        Ok(Some(Qwen35RopeTable { cos, sin }))
+        Ok(Some(Qwen35RopeTable {
+            cos,
+            sin,
+            positions: None,
+        }))
     }
 
     fn should_try_rope_kernel(&self, dtype: DType) -> bool {

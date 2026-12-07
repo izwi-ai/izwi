@@ -124,6 +124,52 @@ impl GraphQk {
             k_gain: attention.k_norm_gain.clone(),
         })
     }
+
+    /// The graph's q/k norm + RoPE for `rows` eager decode rows, so the
+    /// standard decode rounds exactly as the graph does and the warm check
+    /// compares like with like. `positions` is U32 `[rows]` (text decode:
+    /// the three M-RoPE components are equal). Each row's rotated key and
+    /// value land in a one-slot scratch page for the caller's arena write.
+    /// Returns `(queries, keys, values)`, each `[rows, heads, head_dim]` in
+    /// the cache dtype `dtype`.
+    pub(super) fn norm_rope_rows(
+        &self,
+        q_out: &Tensor,
+        k_out: &Tensor,
+        v_out: &Tensor,
+        positions: &Tensor,
+        dtype: DType,
+        rows: usize,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let (heads, kv_heads, d) = (
+            self.spec.num_heads,
+            self.spec.num_kv_heads,
+            self.spec.head_dim,
+        );
+        let device = q_out.device();
+        let keys = Tensor::zeros((rows, 1, kv_heads, d), dtype, device)?;
+        let values = Tensor::zeros((rows, 1, kv_heads, d), dtype, device)?;
+        let slots = Tensor::from_vec((0..rows as u32).collect::<Vec<_>>(), rows, device)?;
+        let queries = rope::qk_norm_rope_kv_rows(
+            &q_out.reshape((rows, heads * d * 2))?,
+            &k_out.reshape((rows, kv_heads * d))?,
+            &v_out.reshape((rows, kv_heads * d))?,
+            &self.q_gain,
+            &self.k_gain,
+            &self.inv_freq,
+            &self.spec,
+            positions,
+            &slots,
+            &keys,
+            &values,
+            rows,
+        )?;
+        Ok((
+            queries.reshape((rows, heads, d))?,
+            keys.reshape((rows, kv_heads, d))?,
+            values.reshape((rows, kv_heads, d))?,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1627,6 +1673,89 @@ fn graph_error(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The standard decode's q/k route ([`GraphQk::norm_rope_rows`]) against
+    /// the graph's own launch into a paged cache: the queries, and the keys
+    /// and values each row's slot receives, must be the same bytes, so the
+    /// arena holds what the graph would have written.
+    fn assert_eager_rows_match_the_graph(device: &Device) {
+        let spec = QkNormRopeSpec {
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 16,
+            rope_dim: 8,
+            eps: 1e-6,
+        };
+        let (rows, d) = (3, spec.head_dim);
+        let ramp = |n: usize, scale: f32| {
+            let data = (0..n)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * scale)
+                .collect::<Vec<_>>();
+            Tensor::from_vec(data, n, device).unwrap()
+        };
+        let qk = GraphQk {
+            spec,
+            inv_freq: ramp(spec.rope_dim / 2, 0.01).abs().unwrap(),
+            q_gain: ramp(d, 0.02),
+            k_gain: ramp(d, 0.03),
+        };
+        let q_out = ramp(rows * spec.num_heads * 2 * d, 0.05);
+        let k_out = ramp(rows * spec.num_kv_heads * d, 0.07);
+        let v_out = ramp(rows * spec.num_kv_heads * d, 0.11);
+        let positions = Tensor::from_vec(vec![5u32, 17, 300], rows, device).unwrap();
+
+        // The graph: rows written into slots 6, 1 and 3 of a 2-page cache.
+        let cache = (2, 4, spec.num_kv_heads, d);
+        let cache_keys = Tensor::zeros(cache, DType::F16, device).unwrap();
+        let cache_values = Tensor::zeros(cache, DType::F16, device).unwrap();
+        let slots = [6u32, 1, 3];
+        let graph_queries = rope::qk_norm_rope_kv_rows(
+            &q_out,
+            &k_out,
+            &v_out,
+            &qk.q_gain,
+            &qk.k_gain,
+            &qk.inv_freq,
+            &spec,
+            &positions,
+            &Tensor::from_vec(slots.to_vec(), rows, device).unwrap(),
+            &cache_keys,
+            &cache_values,
+            rows,
+        )
+        .unwrap();
+
+        let (queries, keys, values) = qk
+            .norm_rope_rows(&q_out, &k_out, &v_out, &positions, DType::F16, rows)
+            .unwrap();
+        let host = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<half::f16>().unwrap();
+        assert_eq!(host(&queries), host(&graph_queries), "queries");
+        let slot_rows = |cache: &Tensor| {
+            let flat = cache.reshape((8, spec.num_kv_heads * d)).unwrap();
+            let picked = slots
+                .iter()
+                .map(|slot| flat.get(*slot as usize).unwrap())
+                .collect::<Vec<_>>();
+            host(&Tensor::stack(&picked, 0).unwrap())
+        };
+        assert_eq!(host(&keys), slot_rows(&cache_keys), "keys");
+        assert_eq!(host(&values), slot_rows(&cache_values), "values");
+        assert!(host(&keys).iter().any(|x| x.to_f32() != 0.0));
+    }
+
+    #[test]
+    fn eager_qk_rows_match_the_graph_write() {
+        assert_eager_rows_match_the_graph(&Device::Cpu);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_eager_qk_rows_match_the_graph_write() {
+        let Some(device) = crate::kernels::cuda::cuda_test_device() else {
+            return;
+        };
+        assert_eager_rows_match_the_graph(&device);
+    }
 
     #[test]
     fn graph_decode_is_on_unless_switched_off() {
