@@ -2287,6 +2287,7 @@ impl NativeAsrModel {
                         ..CohereTranscribe2RequestOptions::default()
                     },
                     options,
+                    false,
                     cache,
                     None,
                 )
@@ -2328,13 +2329,15 @@ impl NativeAsrModel {
 
     /// One Cohere Transcribe 2 invocation (a piece of up to 35 s) on its
     /// lifecycle-owned paged cache; with `on_delta`, text streams as it
-    /// decodes.
+    /// decodes, and with `word_timestamps` its diagnostics time each word.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn transcribe_cohere_transcribe2_physical(
         &self,
         audio: &[f32],
         sample_rate: u32,
         request: &CohereTranscribe2RequestOptions,
         options: NativeAsrGenerationOptions,
+        word_timestamps: bool,
         cache: &mut PhysicalPagedKvCache,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<NativeAsrTranscription> {
@@ -2354,6 +2357,7 @@ impl NativeAsrModel {
             request,
             &CohereTranscribe2GenerationOptions {
                 max_new_tokens: Some(options.max_new_tokens),
+                word_timestamps,
             },
             cache,
             on_delta,

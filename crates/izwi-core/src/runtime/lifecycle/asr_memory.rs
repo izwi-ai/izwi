@@ -4231,7 +4231,8 @@ pub(super) mod tests {
                 }
             }
             assert_eq!(table, 16_384 * 1024);
-            assert!(projections > 50 * plain, "{name}: the projections dominate");
+            // The timestamp heads are the bulk of what stays F32.
+            assert!(projections > 10 * plain, "{name}: the projections dominate");
             let cpu = cohere_transcribe2(name, BackendKind::Cpu).logical_resident_bytes;
             assert_eq!(cpu, 4 * (projections + plain + 2 * table));
             let cuda = cohere_transcribe2(name, BackendKind::Cuda).logical_resident_bytes;

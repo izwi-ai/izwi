@@ -21,6 +21,9 @@ use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use crate::models::shared::weights::staged;
 use crate::tokenizer::IncrementalDecoder;
 
+use super::alignment::{
+    is_chinese_or_japanese_script, time_words, AlignmentInputs, TimedWord, WordTimes,
+};
 use super::checkpoint::{
     check_cohere_transcribe2_census, cohere_transcribe2_tensor_plan,
     ensure_cohere_transcribe2_artifacts, read_safetensors_header,
@@ -35,6 +38,7 @@ use super::frontend::{
     COHERE_TRANSCRIBE2_SAMPLE_RATE,
 };
 use super::gauge::StreamGauge;
+use super::heads::AlignmentHeads;
 use super::linear::WeightSource;
 use super::precision::{cohere_transcribe2_load_precision, LoadPrecision, WeightForm};
 use super::prompt::{
@@ -46,7 +50,7 @@ use super::state::{
     cohere_transcribe2_invocation_contract, cohere_transcribe2_physical_state_spec,
     CohereTranscribe2PhysicalStateSpec,
 };
-use super::tokenizer::CohereTranscribe2Tokenizer;
+use super::tokenizer::{CohereTranscribe2Tokenizer, CohereTranscribe2WordSplitter};
 
 /// Pieces of one long request encoded and decoded together.
 const LONG_AUDIO_BATCH_ROWS: usize = 4;
@@ -104,6 +108,28 @@ pub struct CohereTranscribe2GenerationOptions {
     /// Generated tokens per piece; `None` is the checkpoint's limit (its
     /// `max_length` less the prompt).
     pub max_new_tokens: Option<usize>,
+    /// Time each word from the encoder pass (`timestamp_words` in the
+    /// diagnostics).
+    pub word_timestamps: bool,
+}
+
+/// A word with its start and end in seconds.
+pub type CohereTranscribe2TimedWord = TimedWord;
+
+/// The `timestamp_words` diagnostics schema the API reads word times from.
+fn timestamp_words_json(words: &[TimedWord]) -> serde_json::Value {
+    serde_json::Value::Array(
+        words
+            .iter()
+            .map(|word| {
+                json!({
+                    "word": word.word,
+                    "start_time_seconds": word.start,
+                    "end_time_seconds": word.end,
+                })
+            })
+            .collect(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +161,8 @@ pub struct CohereTranscribe2AsrModel {
     frontend: CohereTranscribe2Frontend,
     encoder: Encoder,
     decoder: Decoder,
+    heads: AlignmentHeads,
+    splitter: CohereTranscribe2WordSplitter,
     gauge: StreamGauge,
     weights: WeightForm,
     max_length: usize,
@@ -206,6 +234,8 @@ impl CohereTranscribe2AsrModel {
         };
         let source = WeightSource::new(vb, dense);
         let encoder = Encoder::load(&config, source.clone(), precision)?;
+        let heads = AlignmentHeads::load(&config, &source, precision)?;
+        let splitter = CohereTranscribe2WordSplitter::load(model_dir, &config, &processor)?;
         let decoder = Decoder::load(&config, source, precision, generation.max_length)?;
         info!(
             "Loaded Cohere Transcribe 2 from {:?} on {:?} in {:.1} s ({} encoder blocks, {:.2} GiB resident, {} weights, stream gauge {})",
@@ -213,7 +243,8 @@ impl CohereTranscribe2AsrModel {
             device.kind,
             started.elapsed().as_secs_f64(),
             encoder.blocks(),
-            (encoder.resident_bytes() + decoder.resident_bytes()) as f64 / (1u64 << 30) as f64,
+            (encoder.resident_bytes() + decoder.resident_bytes() + heads.resident_bytes()) as f64
+                / (1u64 << 30) as f64,
             precision.weights.as_str(),
             gauge.scale()
         );
@@ -228,6 +259,8 @@ impl CohereTranscribe2AsrModel {
             encoder,
             max_length: generation.max_length.min(decoder.max_positions()),
             decoder,
+            heads,
+            splitter,
             gauge,
             weights: precision.weights,
         })
@@ -302,7 +335,7 @@ impl CohereTranscribe2AsrModel {
 
     /// Weight bytes this load keeps resident.
     pub fn resident_bytes(&self) -> usize {
-        self.encoder.resident_bytes() + self.decoder.resident_bytes()
+        self.encoder.resident_bytes() + self.decoder.resident_bytes() + self.heads.resident_bytes()
     }
 
     pub fn max_audio_seconds_hint(&self) -> Option<f32> {
@@ -350,6 +383,109 @@ impl CohereTranscribe2AsrModel {
         taps: &[usize],
     ) -> Result<EncoderOutput> {
         self.encoder.encode(rows, taps)
+    }
+
+    /// The encoder blocks a pass must tap for `generation`: the timestamp
+    /// heads' two when words are timed.
+    fn taps(&self, generation: &CohereTranscribe2GenerationOptions) -> Vec<usize> {
+        if generation.word_timestamps {
+            self.heads.taps().to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The word times of `text` on row `row` of an encoder pass that tapped
+    /// [`AlignmentHeads::taps`]. `language` is the forced language; without
+    /// one, a transcript mostly in Chinese characters or kana is timed per
+    /// token.
+    pub(crate) fn word_times(
+        &self,
+        text: &str,
+        language: Option<&str>,
+        features: &CohereTranscribe2Features,
+        encoded: &EncoderOutput,
+        row: usize,
+    ) -> Result<WordTimes> {
+        let [ctc_stream, boundary_stream] = encoded.taps.as_slice() else {
+            return Err(Error::InferenceError(
+                "Cohere Transcribe 2 word times need the timestamp heads' encoder taps".into(),
+            ));
+        };
+        let frames = *encoded.frames.get(row).ok_or_else(|| {
+            Error::InferenceError(format!("Cohere Transcribe 2 encoder pass has no row {row}"))
+        })?;
+        let no_space = match language {
+            Some(language) => matches!(language, "ja" | "zh"),
+            None => is_chinese_or_japanese_script(text),
+        };
+        let words = self.splitter.words(text, no_space)?;
+        // The classes the transcript uses, then the blank: the only columns
+        // of the head read back.
+        let mut columns = words
+            .iter()
+            .flat_map(|(_, labels)| labels.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            return Ok(WordTimes::default());
+        }
+        columns.push(self.splitter.blank());
+        let words = words
+            .into_iter()
+            .map(|(word, labels)| {
+                let labels = labels
+                    .into_iter()
+                    .map(|label| columns.binary_search(&label).unwrap_or(0))
+                    .collect();
+                (word, labels)
+            })
+            .collect::<Vec<_>>();
+        let subsampling = self.heads.subsampling();
+        let ctc_frames = features.frames.div_ceil(subsampling).min(frames);
+        let ctc_log_probs = self
+            .heads
+            .ctc_log_probs(&ctc_stream.get(row)?.narrow(0, 0, ctc_frames)?, &columns)?;
+        let boundary_logits = self
+            .heads
+            .boundary_logits(&boundary_stream.get(row)?.narrow(0, 0, frames)?, features)?;
+        let extractor = &self.processor.feature_extractor;
+        time_words(&AlignmentInputs {
+            words: &words,
+            ctc_log_probs: &ctc_log_probs,
+            classes: columns.len(),
+            boundary_logits: Some(&boundary_logits),
+            mel_frames: features.frames,
+            subsampling,
+            hop_seconds: extractor.hop_length as f64 / extractor.sampling_rate as f64,
+            window_frames: self.processor.word_boundary_window_frames,
+            penalty: self.processor.word_boundary_penalty,
+            min_duration_frames: self.processor.word_boundary_min_duration_frames,
+        })
+    }
+
+    /// Times the words of a given `text` on `audio` of at most 35 s with
+    /// the timestamp heads alone: one encoder pass, no decode.
+    pub fn force_align(
+        &self,
+        audio: &[f32],
+        sample_rate: u32,
+        text: &str,
+        language: Option<&str>,
+    ) -> Result<Vec<CohereTranscribe2TimedWord>> {
+        if audio.len() > self.frontend.max_chunk_samples() {
+            return Err(Error::InvalidInput(format!(
+                "Cohere Transcribe 2 aligns at most {COHERE_TRANSCRIBE2_MAX_CHUNK_SECONDS} s per pass, got {:.1} s",
+                audio.len() as f64 / f64::from(sample_rate.max(1))
+            )));
+        }
+        let language = resolve_cohere_transcribe2_language(language)?;
+        let features = self.prepare_features(audio, sample_rate)?;
+        let encoded = self.encode(&[&features], &self.heads.taps())?;
+        Ok(self
+            .word_times(text.trim(), language, &features, &encoded, 0)?
+            .words)
     }
 
     /// Each layer's cross-attention keys and values for an encoded batch.
@@ -434,6 +570,28 @@ impl CohereTranscribe2AsrModel {
             .collect()
     }
 
+    /// Transcribes one piece of at most 35 s on the lockstep route and
+    /// times its words: the transcript and the word times.
+    #[cfg(test)]
+    pub(crate) fn transcribe_piece_with_words(
+        &self,
+        features: &CohereTranscribe2Features,
+        prompt: &CohereTranscribe2Prompt,
+        generation: &CohereTranscribe2GenerationOptions,
+    ) -> Result<(String, WordTimes)> {
+        let encoded = self.encode(&[features], &self.heads.taps())?;
+        let memory = self.cross_memory(&encoded)?;
+        let row = self
+            .decode_greedy(&memory, &[prompt], self.max_new_tokens(generation))?
+            .pop()
+            .ok_or_else(|| {
+                Error::InferenceError("Cohere Transcribe 2 decode lost its row".into())
+            })?;
+        let text = self.tokenizer.decode(&row.ids)?;
+        let timed = self.word_times(&text, prompt.language, features, &encoded, 0)?;
+        Ok((text, timed))
+    }
+
     /// Transcribes one piece of at most 35 s with the decoder's
     /// self-attention keys and values in `cache`, an empty paged cache of
     /// [`Self::sequence_tokens`] positions the engine leases for the
@@ -480,7 +638,7 @@ impl CohereTranscribe2AsrModel {
         let features = self.frontend.extract(audio)?;
         let features_ms = started.elapsed().as_secs_f64() * 1e3;
         let encode_started = Instant::now();
-        let encoded = self.encode(&[&features], &[])?;
+        let encoded = self.encode(&[&features], &self.taps(generation))?;
         let memory = self.cross_memory(&encoded)?;
         let encode_ms = encode_started.elapsed().as_secs_f64() * 1e3;
 
@@ -530,21 +688,30 @@ impl CohereTranscribe2AsrModel {
                 }
             }
         }
+        let decode_ms = decode_started.elapsed().as_secs_f64() * 1e3;
+        let mut diagnostics = json!({
+            "pieces": 1,
+            "generated_tokens": ids.len(),
+            "pieces_at_token_limit": usize::from(!finished),
+            "min_greedy_margin": if min_margin.is_finite() { Some(min_margin) } else { None },
+            "transcript_mode": prompt.mode.as_str(),
+            "language": prompt.language,
+            "encoder_frames": encoded.frames.first().copied(),
+            "features_ms": features_ms,
+            "encode_ms": encode_ms,
+            "decode_ms": decode_ms,
+        });
+        if generation.word_timestamps {
+            let timing_started = Instant::now();
+            let timed = self.word_times(&text, prompt.language, &features, &encoded, 0)?;
+            diagnostics["timestamp_words"] = timestamp_words_json(&timed.words);
+            diagnostics["word_timestamps_note"] = json!(timed.note);
+            diagnostics["word_timestamps_ms"] = json!(timing_started.elapsed().as_secs_f64() * 1e3);
+        }
         Ok(CohereTranscribe2Transcription {
             text,
             language: prompt.language.map(str::to_string),
-            diagnostics: Some(json!({
-                "pieces": 1,
-                "generated_tokens": ids.len(),
-                "pieces_at_token_limit": usize::from(!finished),
-                "min_greedy_margin": if min_margin.is_finite() { Some(min_margin) } else { None },
-                "transcript_mode": prompt.mode.as_str(),
-                "language": prompt.language,
-                "encoder_frames": encoded.frames.first().copied(),
-                "features_ms": features_ms,
-                "encode_ms": encode_ms,
-                "decode_ms": decode_started.elapsed().as_secs_f64() * 1e3,
-            })),
+            diagnostics: Some(diagnostics),
         })
     }
 

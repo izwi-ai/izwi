@@ -144,3 +144,117 @@ impl CohereTranscribe2Tokenizer {
         self.inner.finish_incremental_decode(decoder)
     }
 }
+
+/// Splits a transcript into the words the timestamp heads time and gives
+/// each word its CTC labels.
+///
+/// Words are the pieces of the text tokenizer's normalised text between
+/// word-start markers; text written without spaces (Chinese and Japanese)
+/// is timed per token instead. A word's labels come from the alignment
+/// tokenizer (`alignment_tokenizer/tokenizer.json`), which drops
+/// punctuation, after NFKC and case folding, as in the head's training.
+pub(crate) struct CohereTranscribe2WordSplitter {
+    text: tokenizers::Tokenizer,
+    labels: tokenizers::Tokenizer,
+    /// The word-start marker, `▁`.
+    marker: String,
+    /// The marker's id in the alignment vocabulary: the CTC blank.
+    blank: u32,
+}
+
+impl CohereTranscribe2WordSplitter {
+    pub(crate) fn load(
+        model_dir: &Path,
+        config: &CohereTranscribe2Config,
+        processor: &CohereTranscribe2ProcessorConfig,
+    ) -> Result<Self> {
+        let read = |path: std::path::PathBuf| {
+            tokenizers::Tokenizer::from_file(&path).map_err(|error| {
+                Error::TokenizationError(format!("Failed to parse {}: {error}", path.display()))
+            })
+        };
+        let text = read(model_dir.join("tokenizer.json"))?;
+        let labels = read(model_dir.join("alignment_tokenizer").join("tokenizer.json"))?;
+        let marker = processor.prompt_template[0].clone();
+        let blank = labels.token_to_id(&marker).ok_or_else(|| {
+            Error::TokenizationError(format!(
+                "Cohere Transcribe 2 alignment tokenizer has no {marker} token"
+            ))
+        })?;
+        if blank != config.ctc_blank_id() {
+            return Err(Error::TokenizationError(format!(
+                "Cohere Transcribe 2 alignment tokenizer maps the blank to {blank}, but the CTC head's is {}",
+                config.ctc_blank_id()
+            )));
+        }
+        Ok(Self {
+            text,
+            labels,
+            marker,
+            blank,
+        })
+    }
+
+    /// The CTC blank's class.
+    pub(crate) fn blank(&self) -> u32 {
+        self.blank
+    }
+
+    fn fail(error: impl std::fmt::Display) -> Error {
+        Error::TokenizationError(format!("Cohere Transcribe 2 word split: {error}"))
+    }
+
+    /// The words of `text` in order. `no_space` splits per token.
+    fn split(&self, text: &str, no_space: bool) -> Result<Vec<String>> {
+        use tokenizers::{Decoder, NormalizedString, Normalizer};
+        if no_space {
+            let encoding = self.text.encode(text, false).map_err(Self::fail)?;
+            return encoding
+                .get_tokens()
+                .iter()
+                .map(|token| match self.text.get_decoder() {
+                    Some(decoder) => decoder.decode(vec![token.clone()]).map_err(Self::fail),
+                    None => Ok(token.clone()),
+                })
+                .collect();
+        }
+        let mut normalized = NormalizedString::from(text);
+        if let Some(normalizer) = self.text.get_normalizer() {
+            normalizer.normalize(&mut normalized).map_err(Self::fail)?;
+        }
+        let normalized = normalized.get().replace(' ', &self.marker);
+        // Each piece starts at a marker; the marker reads as one space,
+        // which a word drops.
+        let mut words = Vec::new();
+        let mut rest = normalized.as_str();
+        while !rest.is_empty() {
+            let after = rest.strip_prefix(self.marker.as_str()).unwrap_or(rest);
+            let length = after.find(self.marker.as_str()).unwrap_or(after.len());
+            words.push(after[..length].to_string());
+            rest = &after[length..];
+        }
+        Ok(words)
+    }
+
+    /// Each word of `text` with its CTC labels (none for a word of
+    /// punctuation only).
+    pub(crate) fn words(&self, text: &str, no_space: bool) -> Result<Vec<(String, Vec<u32>)>> {
+        use tokenizers::NormalizedString;
+        self.split(text, no_space)?
+            .into_iter()
+            .map(|word| {
+                let mut folded = NormalizedString::from(word.as_str());
+                folded.nfkc();
+                let folded = super::alignment::case_fold(folded.get());
+                let encoding = self.labels.encode(folded, false).map_err(Self::fail)?;
+                let labels = encoding
+                    .get_ids()
+                    .iter()
+                    .copied()
+                    .filter(|label| *label != self.blank)
+                    .collect();
+                Ok((word, labels))
+            })
+            .collect()
+    }
+}

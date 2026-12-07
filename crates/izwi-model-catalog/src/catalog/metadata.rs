@@ -1252,7 +1252,7 @@ impl ModelVariant {
             // 2.15B and 0.46B parameters: F32 on CPU and CUDA, F16
             // projections on Metal.
             Self::CohereTranscribe2 => [9.5, 5.5, 8.5],
-            Self::CohereTranscribe2Nano => [3.0, 2.0, 2.0],
+            Self::CohereTranscribe2Nano => [3.0, 2.5, 2.0],
             Self::VibeVoiceAsr => [32.5, 17.5, 16.0],
             Self::VoxtralMini4BRealtime2602 => [18.5, 10.0, 9.0],
             Self::Lfm25Audio15BGguf => [2.5, 2.5, 1.5],
@@ -1475,7 +1475,12 @@ impl ModelVariant {
     /// Whether this model times words itself (a CTC timestamp head), so a
     /// word-timestamp request needs no forced aligner.
     pub fn supports_native_word_timestamps(&self) -> bool {
-        matches!(self, Self::Nemotron35Transcribe30BA4BFp8)
+        matches!(
+            self,
+            Self::Nemotron35Transcribe30BA4BFp8
+                | Self::CohereTranscribe2
+                | Self::CohereTranscribe2Nano
+        )
     }
 
     /// Whether this is a forced aligner model

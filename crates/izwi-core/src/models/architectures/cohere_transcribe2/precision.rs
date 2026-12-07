@@ -100,8 +100,8 @@ pub(crate) fn cohere_transcribe2_selected_weight_form(
 /// What the loader does with one tensor of the file, for pricing a load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TensorUse {
-    /// Not read: the front end's tables (computed here), BatchNorm's batch
-    /// counters, and the timestamp heads.
+    /// Not read: the front end's tables (computed here) and BatchNorm's
+    /// batch counters.
     Unread,
     /// Read and folded into another tensor (BatchNorm's statistics).
     Folded,
@@ -117,11 +117,15 @@ pub(crate) enum TensorUse {
 
 /// How the loader uses the tensor `name` of shape `shape`.
 pub(crate) fn cohere_transcribe2_tensor_use(name: &str, shape: &[usize]) -> TensorUse {
-    if name.starts_with("aux_ctc.")
-        || name.starts_with("preprocessor.")
-        || name.ends_with(".num_batches_tracked")
-    {
+    if name.starts_with("preprocessor.") || name.ends_with(".num_batches_tracked") {
         return TensorUse::Unread;
+    }
+    // The timestamp heads stay F32 on every backend; their linear weights
+    // are transposed (and the stream readers rescaled) at load.
+    if name.starts_with("aux_ctc.") {
+        let linear =
+            name.ends_with(".weight") && shape[2.min(shape.len())..].iter().all(|dim| *dim == 1);
+        return TensorUse::Plain { rewritten: linear };
     }
     if name.contains(".batch_norm.") {
         return TensorUse::Folded;
@@ -179,7 +183,15 @@ mod tests {
         let class = cohere_transcribe2_tensor_use;
         assert_eq!(
             class("aux_ctc.boundary_head.blocks.0.pw.weight", &[256, 256, 1]),
-            TensorUse::Unread
+            TensorUse::Plain { rewritten: true }
+        );
+        assert_eq!(
+            class("aux_ctc.boundary_head.blocks.0.conv.weight", &[256, 256, 5]),
+            TensorUse::Plain { rewritten: false }
+        );
+        assert_eq!(
+            class("aux_ctc.boundary_head.sub", &[8, 256]),
+            TensorUse::Plain { rewritten: false }
         );
         assert_eq!(
             class("preprocessor.featurizer.fb", &[1, 80, 257]),

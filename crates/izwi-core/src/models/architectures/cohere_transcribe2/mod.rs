@@ -11,12 +11,14 @@
 //! this one; a test below keeps it so. Shared code comes from
 //! `models::shared`, `kernels`, `backends` and the KV state contracts.
 
+mod alignment;
 mod checkpoint;
 mod config;
 mod decoder;
 mod encoder;
 mod frontend;
 mod gauge;
+mod heads;
 mod linear;
 mod model;
 mod precision;
@@ -45,7 +47,7 @@ pub use frontend::{
 };
 pub use model::{
     CohereTranscribe2AsrModel, CohereTranscribe2GenerationOptions, CohereTranscribe2RequestOptions,
-    CohereTranscribe2Transcription,
+    CohereTranscribe2TimedWord, CohereTranscribe2Transcription,
 };
 pub(crate) use precision::{
     cohere_transcribe2_selected_weight_form, cohere_transcribe2_tensor_use,

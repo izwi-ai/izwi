@@ -308,6 +308,7 @@ fn long_audio_is_transcribed_in_pieces_and_joined() {
             },
             &CohereTranscribe2GenerationOptions {
                 max_new_tokens: Some(4),
+                word_timestamps: false,
             },
         )
         .unwrap();

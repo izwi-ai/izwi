@@ -993,6 +993,7 @@ impl NativeExecutor {
                                         sr,
                                         &cohere_transcribe2_request,
                                         chunk_generation_options.clone(),
+                                        request.asr_native_word_timestamps,
                                         cache,
                                         partial,
                                     )
@@ -1241,6 +1242,7 @@ impl NativeExecutor {
                                         sample_rate,
                                         &cohere_transcribe2_request,
                                         segment_generation_options.clone(),
+                                        request.asr_native_word_timestamps,
                                         cache,
                                         Some(&mut emit),
                                     )
@@ -1371,6 +1373,7 @@ impl NativeExecutor {
                             sample_rate,
                             &cohere_transcribe2_request,
                             segment_generation_options.clone(),
+                            request.asr_native_word_timestamps,
                             cache,
                             None,
                         )
