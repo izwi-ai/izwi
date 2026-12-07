@@ -332,3 +332,61 @@ fn the_prompt_uses_the_checkpoints_own_token_ids() {
     );
     assert!(prompt.joins_without_space());
 }
+
+/// The engine's route (one row, self-attention in a paged cache) emits what
+/// the lockstep route does, and streams text that adds up to it.
+#[test]
+fn the_paged_route_matches_the_lockstep_route() {
+    use crate::models::shared::attention::physical::test_physical_caches_on;
+
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let decoder = &model.config().decoder_config;
+    let generation = CohereTranscribe2GenerationOptions::default();
+    for (seed, mode) in [
+        (1, CohereTranscribe2TranscriptMode::Verbatim),
+        (2, CohereTranscribe2TranscriptMode::Clean),
+    ] {
+        let audio = clip(16_000 + 4_000 * seed, seed);
+        let options = CohereTranscribe2RequestOptions {
+            language: Some("en".into()),
+            mode,
+        };
+        let expected = model
+            .transcribe(&audio, 16_000, &options, &generation)
+            .unwrap();
+        let mut cache = test_physical_caches_on(
+            &model.device().device,
+            decoder.num_hidden_layers,
+            decoder.num_key_value_heads,
+            decoder.head_dim,
+            model.sequence_tokens(),
+            1,
+        )
+        .pop()
+        .unwrap();
+        let mut streamed = String::new();
+        let mut on_delta = |delta: &str| streamed.push_str(delta);
+        let paged = model
+            .transcribe_physical(
+                &audio,
+                16_000,
+                &options,
+                &generation,
+                &mut cache,
+                Some(&mut on_delta),
+            )
+            .unwrap();
+        assert_eq!(paged.text, expected.text);
+        assert_eq!(paged.language, expected.language);
+        assert_eq!(streamed, paged.text);
+        assert_eq!(
+            paged.diagnostics.as_ref().unwrap()["generated_tokens"],
+            expected.diagnostics.as_ref().unwrap()["generated_tokens"]
+        );
+        // A used cache is refused rather than decoded over.
+        assert!(model
+            .transcribe_physical(&audio, 16_000, &options, &generation, &mut cache, None)
+            .is_err());
+    }
+}

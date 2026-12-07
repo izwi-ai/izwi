@@ -14,7 +14,9 @@ use tracing::info;
 use crate::backends::DeviceProfile;
 use crate::error::{Error, Result};
 use crate::kernels::greedy::greedy;
+use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use crate::models::shared::weights::staged;
+use crate::tokenizer::IncrementalDecoder;
 
 use super::checkpoint::{
     check_cohere_transcribe2_census, cohere_transcribe2_tensor_plan,
@@ -347,6 +349,118 @@ impl CohereTranscribe2AsrModel {
             .into_iter()
             .map(|row| Ok((self.tokenizer.decode(&row.ids)?, row)))
             .collect()
+    }
+
+    /// Transcribes one piece of at most 35 s with the decoder's
+    /// self-attention keys and values in `cache`, an empty paged cache of
+    /// [`Self::sequence_tokens`] positions the engine leases for the
+    /// invocation. `on_delta` receives the text as it decodes. Longer audio
+    /// is cut by the caller.
+    pub(crate) fn transcribe_physical(
+        &self,
+        audio: &[f32],
+        sample_rate: u32,
+        options: &CohereTranscribe2RequestOptions,
+        generation: &CohereTranscribe2GenerationOptions,
+        cache: &mut PhysicalPagedKvCache,
+        mut on_delta: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<CohereTranscribe2Transcription> {
+        if sample_rate != COHERE_TRANSCRIBE2_SAMPLE_RATE {
+            return Err(Error::InvalidInput(format!(
+                "Cohere Transcribe 2 takes {COHERE_TRANSCRIBE2_SAMPLE_RATE} Hz audio, got {sample_rate} Hz"
+            )));
+        }
+        if audio.len() > self.frontend.max_chunk_samples() {
+            return Err(Error::InvalidInput(format!(
+                "Cohere Transcribe 2 takes at most {COHERE_TRANSCRIBE2_MAX_CHUNK_SECONDS} s per invocation, got {:.1} s",
+                audio.len() as f64 / f64::from(sample_rate)
+            )));
+        }
+        if cache.context_len() != 0 {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 invocation cache already holds {} positions",
+                cache.context_len()
+            )));
+        }
+        let prompt = self.build_prompt(options)?;
+        let budget = self.max_new_tokens(generation);
+        if cache.capacity_tokens() < COHERE_TRANSCRIBE2_PROMPT_TOKENS + budget {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 invocation cache holds {} positions, the decode needs {}",
+                cache.capacity_tokens(),
+                COHERE_TRANSCRIBE2_PROMPT_TOKENS + budget
+            )));
+        }
+        let started = Instant::now();
+        let features = self.frontend.extract(audio)?;
+        let features_ms = started.elapsed().as_secs_f64() * 1e3;
+        let encode_started = Instant::now();
+        let encoded = self.encode(&[&features], &[])?;
+        let memory = self.cross_memory(&encoded)?;
+        let encode_ms = encode_started.elapsed().as_secs_f64() * 1e3;
+
+        let decode_started = Instant::now();
+        let end = self.tokenizer.specials().end_of_text;
+        let mut ids = Vec::new();
+        let mut finished = false;
+        let mut min_margin = f32::INFINITY;
+        let mut incremental = IncrementalDecoder::new(true);
+        let mut streamed = String::new();
+        let mut logits = self.decoder.step_physical(&prompt.ids, cache, &memory)?;
+        for generated in 0..=budget {
+            let (id, margin) = greedy(&logits)?.pop().ok_or_else(|| {
+                Error::InferenceError("Cohere Transcribe 2 decode lost its row".into())
+            })?;
+            min_margin = min_margin.min(margin);
+            if id == end {
+                finished = true;
+                break;
+            }
+            if generated == budget {
+                break;
+            }
+            ids.push(id);
+            if let Some(on_delta) = on_delta.as_deref_mut() {
+                let delta = self.tokenizer.decode_incrementally(&mut incremental, id)?;
+                // The transcript is trimmed, so leading space never streams.
+                let delta = if streamed.is_empty() {
+                    delta.trim_start()
+                } else {
+                    delta.as_str()
+                };
+                if !delta.is_empty() {
+                    streamed.push_str(delta);
+                    on_delta(delta);
+                }
+            }
+            logits = self.decoder.step_physical(&[id], cache, &memory)?;
+        }
+        let text = self.tokenizer.decode(&ids)?;
+        if let Some(on_delta) = on_delta {
+            // Whatever the incremental decoder held back, so that the
+            // stream adds up to the transcript.
+            if let Some(tail) = text.strip_prefix(streamed.as_str()) {
+                if !tail.is_empty() {
+                    on_delta(tail);
+                }
+            }
+        }
+        Ok(CohereTranscribe2Transcription {
+            text,
+            language: prompt.language.map(str::to_string),
+            diagnostics: Some(json!({
+                "pieces": 1,
+                "generated_tokens": ids.len(),
+                "pieces_at_token_limit": usize::from(!finished),
+                "min_greedy_margin": if min_margin.is_finite() { Some(min_margin) } else { None },
+                "transcript_mode": prompt.mode.as_str(),
+                "language": prompt.language,
+                "encoder_frames": encoded.frames.first().copied(),
+                "features_ms": features_ms,
+                "encode_ms": encode_ms,
+                "decode_ms": decode_started.elapsed().as_secs_f64() * 1e3,
+            })),
+        })
     }
 
     /// Transcribes one request's audio of any length. Audio of up to 35 s

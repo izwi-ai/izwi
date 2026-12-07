@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::kernels::qk_norm_rope::{qk_norm_rope, QkNormRopeSpec, RopeLayout};
 use crate::kernels::residual_norm::rms_norm;
 use crate::kernels::swiglu::swiglu;
+use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 
 use super::checkpoint::DECODER_PREFIX;
 use super::config::{CohereTranscribe2Config, CohereTranscribe2DecoderConfig};
@@ -327,44 +328,17 @@ impl Decoder {
         memory: &CrossMemory,
     ) -> Result<Tensor> {
         let rows = memory.rows;
-        if tokens.is_empty() || !tokens.len().is_multiple_of(rows) {
-            return Err(Error::InferenceError(format!(
-                "Cohere Transcribe 2 decode step: {} tokens for {rows} rows",
-                tokens.len()
-            )));
-        }
-        let new = tokens.len() / rows;
         let start = state.tokens;
-        if start + new > self.max_positions {
-            return Err(Error::InferenceError(format!(
-                "Cohere Transcribe 2 decode step reaches position {}, past the {}-position limit",
-                start + new,
-                self.max_positions
-            )));
-        }
-        if let Some(token) = tokens.iter().find(|token| **token as usize >= self.vocab) {
-            return Err(Error::InferenceError(format!(
-                "Cohere Transcribe 2 token {token} is outside the vocabulary"
-            )));
-        }
         if state.layers.is_empty() && start != 0 {
             return Err(Error::InferenceError(
                 "Cohere Transcribe 2 decode state lost its cache".into(),
             ));
         }
-        let count = rows * new;
-        let ids = Tensor::from_vec(tokens.to_vec(), count, &self.device)?;
-        let positions = Tensor::from_vec(
-            (0..rows)
-                .flat_map(|_| start as u32..(start + new) as u32)
-                .collect::<Vec<_>>(),
-            count,
-            &self.device,
-        )?;
+        let new = self.new_tokens(tokens, rows, start)?;
+        let groups = self.heads / self.kv_heads;
         // Causal mask among the new tokens; cached positions are all
         // visible. `[1, 1, groups * new, start + new]`, tiled over the
         // query heads that share one key head.
-        let groups = self.heads / self.kv_heads;
         let causal = if new > 1 {
             let total = start + new;
             let mut mask = vec![0.0_f32; groups * new * total];
@@ -382,22 +356,8 @@ impl Decoder {
         } else {
             None
         };
-
-        let mut stream = self.embedding.index_select(&ids, 0)?;
         let first_step = state.layers.is_empty();
-        for (index, layer) in self.layers.iter().enumerate() {
-            // Self-attention.
-            let normed = rms_norm(&stream, &layer.gains[0], self.stream_eps, DType::F32)?;
-            let packed = layer.self_qkv.forward(&normed)?;
-            let (q, k, v) = qk_norm_rope(
-                &packed,
-                &layer.self_q_gain,
-                &layer.self_k_gain,
-                &self.rope.cos,
-                &self.rope.sin,
-                &positions,
-                self.self_spec,
-            )?;
+        let logits = self.run_layers(tokens, rows, start, memory, |index, q, k, v| {
             let new_keys = k
                 .reshape((rows, new, self.kv_heads, self.head_dim))?
                 .permute((0, 2, 3, 1))?;
@@ -427,13 +387,128 @@ impl Decoder {
                 .matmul(&values)?
                 .reshape((rows, self.kv_heads, groups, new, self.head_dim))?
                 .permute((0, 3, 1, 2, 4))?
-                .reshape((count, self.heads * self.head_dim))?;
-            stream = (stream + layer.self_out.forward(&mixed)?)?;
+                .reshape((rows * new, self.heads, self.head_dim))?;
             if first_step {
                 state.layers.push((keys, values));
             } else {
                 state.layers[index] = (keys, values);
             }
+            Ok(mixed)
+        })?;
+        state.tokens = start + new;
+        Ok(logits)
+    }
+
+    /// [`Self::step`] for one row whose self-attention keys and values live
+    /// in the engine's paged cache: `tokens` follow the positions `cache`
+    /// holds. The cache advances only when the whole step succeeds.
+    pub(crate) fn step_physical(
+        &self,
+        tokens: &[u32],
+        cache: &mut PhysicalPagedKvCache,
+        memory: &CrossMemory,
+    ) -> Result<Tensor> {
+        if memory.rows != 1 {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 paged decode step takes one row, got {}",
+                memory.rows
+            )));
+        }
+        if cache.layer_count() != self.layers.len() {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 paged cache has {} layers, the decoder {}",
+                cache.layer_count(),
+                self.layers.len()
+            )));
+        }
+        let start = cache.context_len();
+        let new = self.new_tokens(tokens, 1, start)?;
+        let mut prepared = cache.prepare_append(start, new)?;
+        let logits = self.run_layers(tokens, 1, start, memory, |index, q, k, v| {
+            cache.write_and_attend(index, &mut prepared, q, k, v, self.scale as f32)
+        });
+        match logits {
+            Ok(logits) => {
+                cache.commit_prepared(prepared)?;
+                Ok(logits)
+            }
+            Err(error) => {
+                cache.abort_prepared(prepared)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// The number of new positions per row, after checking the step fits.
+    fn new_tokens(&self, tokens: &[u32], rows: usize, start: usize) -> Result<usize> {
+        if rows == 0 || tokens.is_empty() || !tokens.len().is_multiple_of(rows) {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 decode step: {} tokens for {rows} rows",
+                tokens.len()
+            )));
+        }
+        let new = tokens.len() / rows;
+        if start + new > self.max_positions {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 decode step reaches position {}, past the {}-position limit",
+                start + new,
+                self.max_positions
+            )));
+        }
+        if let Some(token) = tokens.iter().find(|token| **token as usize >= self.vocab) {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 token {token} is outside the vocabulary"
+            )));
+        }
+        Ok(new)
+    }
+
+    /// The layers over `rows` sequences' new tokens starting at position
+    /// `start`. `self_attend(layer, q, k, v)` takes the normalised, rotated
+    /// queries `[tokens, heads, head_dim]` and keys and the values
+    /// `[tokens, kv_heads, head_dim]` (token-major, row after row), stores
+    /// the keys and values and returns the attended `[tokens, heads,
+    /// head_dim]`.
+    fn run_layers(
+        &self,
+        tokens: &[u32],
+        rows: usize,
+        start: usize,
+        memory: &CrossMemory,
+        mut self_attend: impl FnMut(usize, &Tensor, &Tensor, &Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let new = tokens.len() / rows;
+        let count = rows * new;
+        let ids = Tensor::from_vec(tokens.to_vec(), count, &self.device)?;
+        let positions = Tensor::from_vec(
+            (0..rows)
+                .flat_map(|_| start as u32..(start + new) as u32)
+                .collect::<Vec<_>>(),
+            count,
+            &self.device,
+        )?;
+        let mut stream = self.embedding.index_select(&ids, 0)?;
+        for (index, layer) in self.layers.iter().enumerate() {
+            // Self-attention.
+            let normed = rms_norm(&stream, &layer.gains[0], self.stream_eps, DType::F32)?;
+            let packed = layer.self_qkv.forward(&normed)?;
+            let (q, k, v) = qk_norm_rope(
+                &packed,
+                &layer.self_q_gain,
+                &layer.self_k_gain,
+                &self.rope.cos,
+                &self.rope.sin,
+                &positions,
+                self.self_spec,
+            )?;
+            let mixed = self_attend(
+                index,
+                &q.reshape((count, self.heads, self.head_dim))?,
+                &k.reshape((count, self.kv_heads, self.head_dim))?,
+                &v.reshape((count, self.kv_heads, self.head_dim))?,
+            )?
+            .reshape((count, self.heads * self.head_dim))?;
+            stream = (stream + layer.self_out.forward(&mixed)?)?;
 
             // Cross-attention.
             let normed = rms_norm(&stream, &layer.gains[1], self.stream_eps, DType::F32)?;
@@ -458,8 +533,6 @@ impl Decoder {
             let gated = swiglu(&layer.gate_up.forward(&normed)?, DType::F32)?;
             stream = (stream + layer.down.forward(&gated)?)?;
         }
-        state.tokens = start + new;
-
         // Only each row's last new position reaches the head.
         let last = if new == 1 {
             stream
