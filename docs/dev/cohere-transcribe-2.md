@@ -177,6 +177,19 @@ GiB:
   transcription job and unload. About 30 times real time on Metal and 11 on
   the CPU for the reference clips.
 
+- On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
+  transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91
+  times, one clip at a time), padded batches of four equal the solo rows,
+  and the word times are within one frame with the same counts as above
+  (Nano 1,810 placed and 1,835 CTC times exact of 1,843; 2.0 1,779 and
+  1,797 of 1,801). Live through the production CUDA image: the same server
+  checks as on Metal pass for both models, and word times stay monotonic
+  across the five chunks of the 110 s file. The observed weight residency
+  equals the priced one (2.0: 8.06 GiB). The driver's memory pool holds
+  more than that after a load (2.0: 10.4 GiB, Nano: 2.3 GiB), because it
+  keeps the pages the BF16-to-F32 conversion freed; later requests reuse
+  them, and an unload returns them.
+
 Not verified: the 2.0 checkpoint on a CPU (its F32 form needs 9.5 GiB; the
-16 GB development Mac swapped and the run was stopped), `force_align`
-against the model card's examples, and anything on an NVIDIA GPU.
+16 GB development Mac swapped and the run was stopped), and `force_align`
+against the model card's examples.
