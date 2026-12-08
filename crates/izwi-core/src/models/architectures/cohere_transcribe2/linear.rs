@@ -73,6 +73,9 @@ enum DenseWeight {
     F32(Tensor),
     /// The weight in F16 with its F32 bias.
     F16(F16WeightLinear),
+    /// The weight `[out, in]`, contiguous, in F32 on CUDA: its products run
+    /// in TF32 on tensor cores.
+    Tf32(Tensor),
 }
 
 impl Dense {
@@ -93,8 +96,21 @@ impl Dense {
                 )));
             }
         }
+        let f32_bias = || {
+            bias.map(|bias| bias.to_device(device)?.to_dtype(DType::F32))
+                .transpose()
+        };
         let (weight, bias) = match form {
-            WeightForm::F32 => (
+            WeightForm::Tf32 if crate::kernels::cuda::tf32_gemm::serves(device, DType::F32) => (
+                DenseWeight::Tf32(
+                    weight
+                        .to_device(device)?
+                        .to_dtype(DType::F32)?
+                        .contiguous()?,
+                ),
+                f32_bias()?,
+            ),
+            WeightForm::F32 | WeightForm::Tf32 => (
                 DenseWeight::F32(
                     weight
                         .to_device(device)?
@@ -129,7 +145,7 @@ impl Dense {
     /// Bytes this layer keeps resident.
     pub(crate) fn resident_bytes(&self) -> usize {
         let weight = match &self.weight {
-            DenseWeight::F32(weight) => weight.elem_count() * 4,
+            DenseWeight::F32(weight) | DenseWeight::Tf32(weight) => weight.elem_count() * 4,
             DenseWeight::F16(linear) => linear.resident_bytes(),
         };
         weight + self.bias.as_ref().map_or(0, |bias| bias.elem_count() * 4)
@@ -139,6 +155,16 @@ impl Dense {
         let product = match &self.weight {
             DenseWeight::F32(weight) => rows.matmul(weight)?,
             DenseWeight::F16(linear) => linear.forward(rows)?,
+            DenseWeight::Tf32(weight) => {
+                let mut shape = rows.dims().to_vec();
+                let flat =
+                    rows.reshape((rows.elem_count() / self.in_features, self.in_features))?;
+                let product = crate::kernels::cuda::tf32_gemm::matmul_t(&flat, weight)?;
+                if let Some(last) = shape.last_mut() {
+                    *last = self.out_features;
+                }
+                product.reshape(shape)?
+            }
         };
         match &self.bias {
             Some(bias) => Ok(product.broadcast_add(bias)?),

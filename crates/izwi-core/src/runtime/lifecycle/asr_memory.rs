@@ -2092,10 +2092,14 @@ fn price_cohere_transcribe2(
                 ledger.derived(tensor.elements(), DType::F32, &[])?;
             }
             CohereTranscribe2TensorUse::Projection { rewritten } => match weights {
-                CohereTranscribe2WeightForm::F32 if rewritten => {
+                // TF32 products keep the F32 weight untransposed, which is
+                // one copy fewer than priced here.
+                CohereTranscribe2WeightForm::F32 | CohereTranscribe2WeightForm::Tf32
+                    if rewritten =>
+                {
                     ledger.var(tensor, Source::Mapped, &[DType::F32; 3])?
                 }
-                CohereTranscribe2WeightForm::F32 => {
+                CohereTranscribe2WeightForm::F32 | CohereTranscribe2WeightForm::Tf32 => {
                     ledger.var(tensor, Source::Mapped, &[DType::F32; 2])?
                 }
                 CohereTranscribe2WeightForm::F16 => {

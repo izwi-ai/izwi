@@ -102,7 +102,7 @@ impl FeedForward {
         let bias = |name: &str, out: usize| vb.pp(name).dense(out, "bias");
         let gate_up = Dense::new(
             vb.device(),
-            precision.weights,
+            precision.encoder_weights(),
             &Tensor::cat(
                 &[
                     weight("gate_proj", hidden, width)?,
@@ -119,7 +119,7 @@ impl FeedForward {
         let scale = residual_scale * precision.gauge.writer_scale();
         let down = Dense::new(
             vb.device(),
-            precision.weights,
+            precision.encoder_weights(),
             &(weight("down_proj", width, hidden)? * scale)?,
             Some(&(bias("down_proj", width)? * scale)?),
         )?;
@@ -159,7 +159,7 @@ impl SelfAttention {
         let weight = |name: &str| vb.pp(name).dense((width, width), "weight");
         let qkv = Dense::new(
             vb.device(),
-            precision.weights,
+            precision.encoder_weights(),
             &Tensor::cat(
                 &[
                     weight("linear_q")?,
@@ -172,7 +172,7 @@ impl SelfAttention {
         )?;
         let out = Dense::new(
             vb.device(),
-            precision.weights,
+            precision.encoder_weights(),
             &(weight("linear_out")? * precision.gauge.writer_scale())?,
             Some(&(vb.pp("linear_out").dense(width, "bias")? * precision.gauge.writer_scale())?),
         )?;
@@ -268,7 +268,7 @@ impl ConvModule {
             let vb = vb.pp(name);
             Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.encoder_weights(),
                 &(vb.dense((out, width, 1), "weight")?.squeeze(2)? * scale)?,
                 Some(&(vb.dense(out, "bias")? * scale)?),
             )
@@ -472,7 +472,7 @@ impl Subsampling {
                 f32(depthwise.get(channels, "bias")?)?,
                 Dense::new(
                     vb.device(),
-                    precision.weights,
+                    precision.encoder_weights(),
                     &pointwise
                         .dense((channels, channels, 1, 1), "weight")?
                         .reshape((channels, channels))?,
@@ -488,7 +488,7 @@ impl Subsampling {
             stages,
             out: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.encoder_weights(),
                 &(out.dense((encoder.hidden_size, flat), "weight")?
                     * precision.gauge.writer_scale())?,
                 Some(&(out.dense(encoder.hidden_size, "bias")? * precision.gauge.writer_scale())?),

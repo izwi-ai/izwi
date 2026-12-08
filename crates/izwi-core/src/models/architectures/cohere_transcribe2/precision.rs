@@ -28,12 +28,19 @@ pub(crate) enum WeightForm {
     F32,
     /// F16 weight, F32 activations, accumulation and output.
     F16,
+    /// F32 weight whose products run on tensor cores in TF32 where the
+    /// device has them (CUDA): operands are rounded to a 10-bit mantissa
+    /// inside the multiply, which holds the checkpoint's BF16 weights
+    /// exactly, and accumulation and output stay F32. Elsewhere it is
+    /// [`Self::F32`]. Only the encoder's projections take it
+    /// ([`LoadPrecision::encoder_weights`]).
+    Tf32,
 }
 
 impl WeightForm {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::F32 => "f32",
+            Self::F32 | Self::Tf32 => "f32",
             Self::F16 => "f16",
         }
     }
@@ -41,7 +48,7 @@ impl WeightForm {
     /// Bytes per weight element.
     pub(crate) fn element_bytes(self) -> usize {
         match self {
-            Self::F32 => 4,
+            Self::F32 | Self::Tf32 => 4,
             Self::F16 => 2,
         }
     }
@@ -54,7 +61,28 @@ pub(crate) struct LoadPrecision {
     pub(crate) gauge: StreamGauge,
 }
 
+/// Turns the encoder's TF32 products off on CUDA (`0`): its F32 projections
+/// then multiply in full FP32, without tensor cores.
+pub(crate) const COHERE_TRANSCRIBE2_ENCODER_TF32_ENV: &str = "IZWI_COHERE_TRANSCRIBE2_ENCODER_TF32";
+
+fn encoder_tf32_requested() -> bool {
+    static REQUESTED: crate::env::ReadOnce<bool> = crate::env::ReadOnce::new(|| {
+        crate::env::flag_or(COHERE_TRANSCRIBE2_ENCODER_TF32_ENV, true)
+    });
+    REQUESTED.get()
+}
+
 impl LoadPrecision {
+    /// The form of the encoder's projections: the load's, with F32 weights
+    /// multiplied in TF32 unless the switch is off. The decoder and the
+    /// heads keep [`Self::weights`]: their products are a few rows a step.
+    pub(crate) fn encoder_weights(&self) -> WeightForm {
+        match self.weights {
+            WeightForm::F32 if encoder_tf32_requested() => WeightForm::Tf32,
+            other => other,
+        }
+    }
+
     /// F32 weights on the stream as stored.
     pub(crate) fn stored() -> Self {
         Self {
@@ -160,7 +188,7 @@ pub(crate) fn cohere_transcribe2_load_precision(
 ) -> Result<LoadPrecision> {
     let weights = cohere_transcribe2_selected_weight_form(device)?;
     let gauge = match weights {
-        WeightForm::F32 => StreamGauge::stored(),
+        WeightForm::F32 | WeightForm::Tf32 => StreamGauge::stored(),
         WeightForm::F16 => StreamGauge::scaled(declared_scale)?,
     };
     Ok(LoadPrecision { weights, gauge })

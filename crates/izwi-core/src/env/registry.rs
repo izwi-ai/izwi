@@ -336,6 +336,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Sets the chunked-prefill chunk size in tokens; 0 or invalid ignored, leaving the backend's automatic chunk.",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_ENCODER_TF32",
+        Flag,
+        "true",
+        Load,
+        "Runs the F32 projections of Cohere Transcribe 2's encoder on CUDA tensor cores in TF32 (F32 tensors, inputs rounded to a 10-bit mantissa inside the multiply, which holds the checkpoint's BF16 weights exactly).",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_WEIGHTS",
         Choice,
         "Metal: f16; CPU and CUDA: f32",
