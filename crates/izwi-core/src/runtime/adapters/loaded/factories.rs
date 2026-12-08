@@ -206,6 +206,9 @@ pub(super) struct ScalarExecutionAdapterFactory;
 pub(super) struct WhisperPhysicalAsrAdapterFactory;
 
 #[derive(Debug, Clone, Copy)]
+pub(super) struct CohereTranscribe2PhysicalAsrAdapterFactory;
+
+#[derive(Debug, Clone, Copy)]
 pub(super) struct VibeVoicePhysicalAsrAdapterFactory;
 
 #[derive(Debug, Clone, Copy)]
@@ -1007,6 +1010,41 @@ impl LoadedExecutionAdapterFactory for WhisperPhysicalAsrAdapterFactory {
     }
 }
 
+impl LoadedExecutionAdapterFactory for CohereTranscribe2PhysicalAsrAdapterFactory {
+    fn id(&self) -> &'static str {
+        LoadedAdapterKind::CohereTranscribe2Asr.factory_id()
+    }
+
+    fn batch_mode(&self) -> NativeBatchMode {
+        NativeBatchMode::Continuous
+    }
+
+    fn supports(&self, metadata: AdapterMetadata, backend_kind: BackendKind) -> bool {
+        table_selects(
+            LoadedAdapterKind::CohereTranscribe2Asr,
+            metadata,
+            backend_kind,
+        )
+    }
+
+    fn create(
+        &self,
+        context: LoadedAdapterFactoryContext,
+        metadata: AdapterMetadata,
+    ) -> Result<Arc<dyn LoadedExecutionAdapter>> {
+        Ok(Arc::new(
+            CohereTranscribe2AsrExecutionAdapter::new(
+                context.execution_group_id,
+                context.model_instance_id,
+                metadata,
+                context.backend_kind,
+                context.max_tensor_batch_size,
+            )
+            .with_decode_batch_size(context.max_decode_batch_size),
+        ))
+    }
+}
+
 impl LoadedExecutionAdapterFactory for ScalarExecutionAdapterFactory {
     fn id(&self) -> &'static str {
         LoadedAdapterKind::Scalar.factory_id()
@@ -1043,6 +1081,7 @@ pub(in crate::runtime::adapters) fn built_in_loaded_adapter_factories() -> Vec<A
         Arc::new(ContinuousPhysicalChatAdapterFactory),
         Arc::new(ContinuousPhysicalAsrAdapterFactory),
         Arc::new(WhisperPhysicalAsrAdapterFactory),
+        Arc::new(CohereTranscribe2PhysicalAsrAdapterFactory),
         Arc::new(VibeVoicePhysicalAsrAdapterFactory),
         Arc::new(GraniteSpeechPhysicalAsrAdapterFactory),
         Arc::new(GraniteSpeech5PhysicalAsrAdapterFactory),

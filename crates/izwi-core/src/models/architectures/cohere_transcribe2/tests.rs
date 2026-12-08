@@ -536,7 +536,9 @@ fn retained_rows_against_the_atomic_route(one_encoder_pass: bool) {
             mode,
         };
         let generation = CohereTranscribe2GenerationOptions {
-            max_new_tokens: None,
+            // One row stops at a budget: it must end in the step that
+            // emits the budget's last token, as the atomic route does.
+            max_new_tokens: (seed == 2).then_some(3),
             word_timestamps,
         };
         let mut cache = caches.pop().unwrap();

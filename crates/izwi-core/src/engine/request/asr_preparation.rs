@@ -657,6 +657,7 @@ impl EngineCoreRequest {
         match &*prepared.artifact {
             PreparedAsrEncoderArtifactValue::Qwen3(value) => Ok(Some(value.clone())),
             PreparedAsrEncoderArtifactValue::Whisper(_)
+            | PreparedAsrEncoderArtifactValue::CohereTranscribe2(_)
             | PreparedAsrEncoderArtifactValue::VibeVoice(_)
             | PreparedAsrEncoderArtifactValue::GraniteSpeech(_)
             | PreparedAsrEncoderArtifactValue::GraniteSpeech5(_)
@@ -719,6 +720,7 @@ impl EngineCoreRequest {
         match &*prepared.artifact {
             PreparedAsrEncoderArtifactValue::Whisper(value) => Ok(Some(value.clone())),
             PreparedAsrEncoderArtifactValue::Qwen3(_)
+            | PreparedAsrEncoderArtifactValue::CohereTranscribe2(_)
             | PreparedAsrEncoderArtifactValue::VibeVoice(_)
             | PreparedAsrEncoderArtifactValue::GraniteSpeech(_)
             | PreparedAsrEncoderArtifactValue::GraniteSpeech5(_)
@@ -728,6 +730,63 @@ impl EngineCoreRequest {
             | PreparedAsrEncoderArtifactValue::Nemotron(_)
             | PreparedAsrEncoderArtifactValue::Voxtral(_) => Err(Error::InvalidInput(
                 "foreign encoder artifact was requested through the Whisper accessor".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn install_prepared_cohere_transcribe2_window(
+        &mut self,
+        model_variant: ModelVariant,
+        artifact: Arc<CohereTranscribe2PreparedWindow>,
+    ) -> Result<()> {
+        if model_variant.family() != crate::catalog::ModelFamily::CohereTranscribe2Asr
+            || self.task_type != TaskType::ASR
+            || self.model_variant != Some(model_variant)
+            || self.uses_asr_long_form_atomic()
+        {
+            return Err(Error::InvalidInput(format!(
+                "ASR request {} Cohere Transcribe 2 artifact does not match its normal routed model",
+                self.id
+            )));
+        }
+        let source_fingerprint = self.refresh_asr_execution_source_fingerprint(model_variant)?;
+        if self.prepared_asr_encoder_artifact.is_some() {
+            return Err(Error::InvalidInput(format!(
+                "ASR request {} already owns an encoder artifact",
+                self.id
+            )));
+        }
+        self.prepared_asr_encoder_artifact = Some(PreparedAsrEncoderArtifact {
+            model_variant,
+            artifact: DeviceOwned::new(PreparedAsrEncoderArtifactValue::CohereTranscribe2(
+                artifact,
+            )),
+            source_fingerprint,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn prepared_cohere_transcribe2_window_for_executor(
+        &self,
+    ) -> Result<Option<Arc<CohereTranscribe2PreparedWindow>>> {
+        let Some(prepared) = self.prepared_asr_encoder_artifact.as_ref() else {
+            return Ok(None);
+        };
+        if self.model_variant != Some(prepared.model_variant)
+            || self.asr_execution_source_fingerprint(prepared.model_variant)?
+                != prepared.source_fingerprint
+            || self.uses_asr_long_form_atomic()
+        {
+            return Err(Error::InvalidInput(format!(
+                "ASR request {} changed after Cohere Transcribe 2 encoder preparation",
+                self.id
+            )));
+        }
+        match &*prepared.artifact {
+            PreparedAsrEncoderArtifactValue::CohereTranscribe2(value) => Ok(Some(value.clone())),
+            _ => Err(Error::InvalidInput(
+                "foreign encoder artifact was requested through the Cohere Transcribe 2 accessor"
+                    .into(),
             )),
         }
     }
@@ -782,6 +841,7 @@ impl EngineCoreRequest {
             PreparedAsrEncoderArtifactValue::VibeVoice(value) => Ok(Some(value.clone())),
             PreparedAsrEncoderArtifactValue::Qwen3(_)
             | PreparedAsrEncoderArtifactValue::Whisper(_)
+            | PreparedAsrEncoderArtifactValue::CohereTranscribe2(_)
             | PreparedAsrEncoderArtifactValue::GraniteSpeech(_)
             | PreparedAsrEncoderArtifactValue::GraniteSpeech5(_)
             | PreparedAsrEncoderArtifactValue::Rumble(_)
@@ -953,6 +1013,7 @@ impl EngineCoreRequest {
             PreparedAsrEncoderArtifactValue::GraniteSpeech(value) => Ok(Some(value.clone())),
             PreparedAsrEncoderArtifactValue::Qwen3(_)
             | PreparedAsrEncoderArtifactValue::Whisper(_)
+            | PreparedAsrEncoderArtifactValue::CohereTranscribe2(_)
             | PreparedAsrEncoderArtifactValue::VibeVoice(_)
             | PreparedAsrEncoderArtifactValue::GraniteSpeech5(_)
             | PreparedAsrEncoderArtifactValue::Rumble(_)
@@ -1035,6 +1096,7 @@ impl EngineCoreRequest {
             PreparedAsrEncoderArtifactValue::Lfm25Audio(value) => Ok(Some(value.clone())),
             PreparedAsrEncoderArtifactValue::Qwen3(_)
             | PreparedAsrEncoderArtifactValue::Whisper(_)
+            | PreparedAsrEncoderArtifactValue::CohereTranscribe2(_)
             | PreparedAsrEncoderArtifactValue::VibeVoice(_)
             | PreparedAsrEncoderArtifactValue::GraniteSpeech(_)
             | PreparedAsrEncoderArtifactValue::GraniteSpeech5(_)

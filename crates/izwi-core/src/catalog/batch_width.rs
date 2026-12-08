@@ -68,6 +68,7 @@ pub(crate) const CUDA_DEFAULT_WIDTH: usize = 8;
 /// | Fish Audio Drama 3 (TTS) | 1 | 1 | 8 | Defaults until its row-invariance and throughput evidence |
 /// | Qwen3-ASR, VibeVoice-ASR, Parakeet, Nemotron ASR (decode only) | 2 | 2 | 32 | Unmeasured past 8. H100 (`e8f189691`): Qwen3-ASR and VibeVoice-ASR scaled 2.4–2.9x from 1 to 8 streams, then stayed flat at the width (Qwen3-ASR ~82 audio-s/s); each decode step runs all rows per launch |
 /// | Whisper (decode only) | 2 | 2 | 32 | Unmeasured. Its ~316 MB decoder was launch-bound at one row per step; rows now share each launch, one flash-attention call per layer for cross attention, and a row decodes the same alone as beside others (CPU tiny-model parity test) |
+/// | Cohere Transcribe 2 (decode only) | 1 | 2 | 32 | CUDA unmeasured. On the CPU its encoder is nearly all of the arithmetic and already uses every core, so two rows a pass were slower than one after another (M1 Pro, 2.0 Nano: a 624 s file in 55 s at two rows, 44 s at one; 12 clips four at a time in 21.6 s against 17.0 s); on Metal two rows served 56 clips in 25 s against 34 s. Its decoder (8 layers, Nano 4) was launch-bound at one row per step inside one invocation per request; retained rows now step together (one paged append and attention per layer for self attention, one static-attention call per layer over each row's own encoder frames), and on the synthetic checkpoint a row's solo-encoded window decodes the atomic route's tokens and word times alone and beside others (`retained_rows_match_the_atomic_route`) |
 /// | Granite Speech 4.1 (decode only) | 2 | 2 | 32 | Unmeasured past one row. Each request held the device for its whole decode; retained rows now step together (one token upload, one RoPE gather, one paged append and attention per layer, one argmax readback for every row), and the real 2B Plus checkpoint emits the atomic route's tokens through spans, scalar steps and a two-row batch on CPU and Metal (`granite_speech_retained_decode_matches_atomic_on_*`) |
 /// | Granite Speech 5.0 (decode only) | 2 | 2 | 32 | Unmeasured past one row. Each request held the device for its whole decode on a 16k-token KV lease; retained rows now step together (one token upload, one RoPE gather, one paged append and attention per layer, one argmax readback for every row), a row decodes bit-identically alone and beside others on the CPU, and the real GGUF checkpoint emits the atomic route's tokens through spans, scalar steps and a three-row batch on Metal (`granite_speech5_retained_decode_matches_atomic_on_metal`) |
 /// | SOV-Transcribe-1 (CUDA only) | — | — | 32 | Unmeasured. Decode reads about 4.8 GB of dense weights per step plus the routed experts; the fused expert kernels read each used expert once for every row of a step and sum each row in a fixed order, so wider steps share the reads and a row decodes the same alone as beside others (CPU synthetic test, every expert path). A 30 s row holds about 190 MiB of KV, so 32 rows fit in the 32,768-token pool |
@@ -98,6 +99,7 @@ pub(crate) const fn certified_decode_width(family: ModelFamily, backend: Backend
             | ModelFamily::ParakeetAsr
             | ModelFamily::NemotronAsr
             | ModelFamily::WhisperAsr
+            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::Voxtral
             | ModelFamily::GraniteSpeechAsr
             | ModelFamily::GraniteSpeech5Asr
@@ -110,6 +112,7 @@ pub(crate) const fn certified_decode_width(family: ModelFamily, backend: Backend
         )
         | (BackendKind::Metal, ModelFamily::Qwen35Chat) => 8,
         (BackendKind::Cpu | BackendKind::Metal, ModelFamily::FishDrama3Tts) => 1,
+        (BackendKind::Cpu, ModelFamily::CohereTranscribe2Asr) => 1,
         _ => PORTABLE_BASELINE_WIDTH,
     }
 }
@@ -181,8 +184,9 @@ pub(crate) const fn tts_engine_width(
 
 /// The continuous decode width an ASR model of `family` loads with before
 /// its memory fit: the ASR engine width clamped to the family's certified
-/// width, never below the non-chat rows its encoder and prefill run at (an
-/// explicit or `max_num_seqs` width therefore applies as it always has).
+/// width, never below the rows its encoder and prefill run at
+/// ([`asr_encoder_width`]: the non-chat rows, so an explicit or
+/// `max_num_seqs` width applies as it always has).
 pub(crate) const fn asr_decode_width(
     family: ModelFamily,
     backend: BackendKind,
@@ -190,13 +194,30 @@ pub(crate) const fn asr_decode_width(
     asr_engine_width: usize,
 ) -> usize {
     let certified = certified_decode_width(family, backend);
+    let floor = asr_encoder_width(family, backend, non_chat_width);
     let widened = if asr_engine_width < certified {
         asr_engine_width
     } else {
         certified
     };
-    if widened > non_chat_width {
+    if widened > floor {
         widened
+    } else {
+        floor
+    }
+}
+
+/// The width an ASR model of `family` runs its encoder preparation at: the
+/// non-chat rows, or the family's certified width where that is below the
+/// portable width (Cohere Transcribe 2 on the CPU serves one row).
+pub(crate) const fn asr_encoder_width(
+    family: ModelFamily,
+    backend: BackendKind,
+    non_chat_width: usize,
+) -> usize {
+    let certified = certified_decode_width(family, backend);
+    if certified < PORTABLE_BASELINE_WIDTH && certified < non_chat_width {
+        certified
     } else {
         non_chat_width
     }
@@ -428,17 +449,19 @@ mod tests {
         assert_eq!(chat_engine_width(BackendKind::Cpu, 8, true), 8);
     }
 
-    /// The ten ASR families whose decode steps every row per launch take
+    /// The eleven ASR families whose decode steps every row per launch take
     /// the CUDA ceiling (Rumble the ASR ceiling past it); every other speech
-    /// family keeps the engine rows, and none changes on CPU or Metal.
+    /// family keeps the engine rows, and none changes on CPU or Metal but
+    /// Cohere Transcribe 2 on the CPU.
     #[test]
     fn batched_asr_decode_families_take_the_cuda_ceiling() {
-        const WIDE: [ModelFamily; 10] = [
+        const WIDE: [ModelFamily; 11] = [
             ModelFamily::Qwen3Asr,
             ModelFamily::VibeVoiceAsr,
             ModelFamily::ParakeetAsr,
             ModelFamily::NemotronAsr,
             ModelFamily::WhisperAsr,
+            ModelFamily::CohereTranscribe2Asr,
             ModelFamily::Voxtral,
             ModelFamily::GraniteSpeechAsr,
             ModelFamily::GraniteSpeech5Asr,
@@ -456,9 +479,16 @@ mod tests {
                 "{family:?}"
             );
             for backend in [BackendKind::Cpu, BackendKind::Metal] {
+                // Cohere Transcribe 2's encoder fills the CPU alone.
+                let portable =
+                    if (family, backend) == (ModelFamily::CohereTranscribe2Asr, BackendKind::Cpu) {
+                        1
+                    } else {
+                        PORTABLE_BASELINE_WIDTH
+                    };
                 assert_eq!(
                     certified_decode_width(family, backend),
-                    PORTABLE_BASELINE_WIDTH,
+                    portable,
                     "{family:?} {backend:?}"
                 );
             }
@@ -587,6 +617,26 @@ mod tests {
         assert_eq!(fit_asr_decode_width(32, 12, row, 3 * GIB), 12);
         assert_eq!(fit_asr_decode_width(8, 8, row, 70 * GIB), 8);
         assert_eq!(fit_asr_decode_width(32, 8, u64::MAX, u64::MAX), 8);
+    }
+
+    #[test]
+    fn cohere_transcribe2_serves_one_row_on_the_cpu() {
+        let family = ModelFamily::CohereTranscribe2Asr;
+        assert_eq!(asr_encoder_width(family, BackendKind::Cpu, 2), 1);
+        assert_eq!(asr_decode_width(family, BackendKind::Cpu, 2, 2), 1);
+        assert_eq!(asr_encoder_width(family, BackendKind::Metal, 2), 2);
+        assert_eq!(asr_decode_width(family, BackendKind::Metal, 2, 2), 2);
+        assert_eq!(asr_encoder_width(family, BackendKind::Cuda, 8), 8);
+        assert_eq!(asr_decode_width(family, BackendKind::Cuda, 8, 64), 32);
+        // Every other ASR family keeps the non-chat rows.
+        assert_eq!(
+            asr_encoder_width(ModelFamily::WhisperAsr, BackendKind::Cpu, 2),
+            2
+        );
+        assert_eq!(
+            asr_decode_width(ModelFamily::WhisperAsr, BackendKind::Cpu, 2, 2),
+            2
+        );
     }
 
     #[test]

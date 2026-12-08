@@ -945,11 +945,9 @@ impl ModelLifecycleController {
                         .await?;
                     state_publications.insert(CapabilityKind::Asr, publication);
                 } else if publication_route == LoadedAsrStatePublicationRoute::CohereTranscribe2 {
-                    // One atomic invocation per piece of up to 35 s on
-                    // leased decoder pages of the model's sequence limit.
                     if !managed_kv_backend_compiled(backend) {
                         return Err(Error::ModelLoadError(format!(
-                            "loaded model {variant} requires physical ASR invocation state, but the {backend:?} build has no direct paged-attention runtime"
+                            "loaded model {variant} requires physical ASR state, but the {backend:?} build has no direct paged-attention runtime"
                         )));
                     }
                     let contracts = bundle_draft.execution_contracts(CapabilityKind::Asr)?;
@@ -959,14 +957,57 @@ impl ModelLifecycleController {
                         .collect::<Vec<_>>();
                     let physical_spec =
                         loaded.cohere_transcribe2_physical_state_spec(&stage_graphs)?;
+                    // As many sequences (cross-attention slots and decoder
+                    // rows) as the other ASR families, never fewer than one
+                    // decode batch. The self-attention pool holds one whole
+                    // 512-position window per row; a piece of a long file
+                    // leases its own pages.
+                    let rows = self.asr_state_rows(bundle_draft)?;
+                    let retained = self
+                        .core_engine
+                        .load_composite_retained_state(
+                            model_instance_id,
+                            &physical_spec.retained,
+                            physical_spec.retained_static_domain,
+                            Some(asr_shared_pool_tokens(
+                                physical_spec.retained_max_tokens,
+                                asr_minimum_tokens(variant),
+                                rows.0,
+                                self.core_engine.config().block_size,
+                            )),
+                            rows,
+                            asr_minimum_tokens(variant),
+                        )
+                        .await?;
+                    let retained_uses = contracts
+                        .iter()
+                        .map(|contract| {
+                            let graph = stage_graph_fingerprint(&contract.stages)?;
+                            let retained_use = if contract.execution_profile.mode
+                                == crate::engine::ExecutionMode::Sequence
+                            {
+                                RetainedStateUseV2::ExternalPagedStatic
+                            } else if contract.execution_profile.mode
+                                == crate::engine::ExecutionMode::Atomic
+                            {
+                                RetainedStateUseV2::Inactive
+                            } else {
+                                return Err(Error::ModelLoadError(
+                                    "Cohere Transcribe 2 graph has an incompatible retained-state profile"
+                                        .into(),
+                                ));
+                            };
+                            Ok((graph, retained_use))
+                        })
+                        .collect::<Result<HashMap<_, _>>>()?;
                     let publication = self
                         .load_invocation_workspace_publication(
                             model_instance_id,
                             &contracts,
                             physical_spec.descriptor,
                             &physical_spec.invocation,
-                            None,
-                            HashMap::new(),
+                            Some(retained.into()),
+                            retained_uses,
                         )
                         .await?;
                     state_publications.insert(CapabilityKind::Asr, publication);

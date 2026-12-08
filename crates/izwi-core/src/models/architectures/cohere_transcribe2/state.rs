@@ -1,14 +1,19 @@
 //! The engine state Cohere Transcribe 2 asks a load to publish.
 //!
-//! One invocation holds one paged domain: the decoder's self-attention keys
-//! and values, [`CohereTranscribe2AsrModel::sequence_tokens`] positions of
-//! them. The cross-attention keys and values are computed from the encoder
-//! output inside the call and are priced as stage workspace, not as a
-//! state domain.
+//! A retained row holds two domains: the decoder's self-attention keys and
+//! values, paged, [`CohereTranscribe2AsrModel::sequence_tokens`] positions
+//! of them; and its cross-attention keys and values, a static-attention
+//! slot installed once from the encoder output. They are separate groups:
+//! the pages advance a token a step, the slot never changes.
+//!
+//! An atomic invocation (a piece of a long file) leases the paged domain
+//! alone; its cross-attention memory is computed inside the call and is
+//! priced as stage workspace.
 
 use candle_core::DType;
 
-use crate::engine::{NativeBatchMode, StageDescriptor, StageWorkSelector};
+use crate::backends::BackendKind;
+use crate::engine::{ConcurrencyClass, NativeBatchMode, StageDescriptor, StageWorkSelector};
 use crate::error::{Error, Result};
 use crate::kv::v2::{
     stage_graph_fingerprint, AttentionMask, AttentionPattern, CapabilityStateDescriptorV2,
@@ -17,14 +22,28 @@ use crate::kv::v2::{
     InvocationWorkspaceSet, KeyEncoding, PageSizeConstraint, PagedAttentionDomainSpec,
     PagedAttentionLayerSpec, PlacementPolicy, PrefixPolicy, RetainedStateCapability, StateClock,
     StateDType, StateDomainHeader, StateDomainId, StateDomainSpec, StateGroupId, StateGroupSpec,
-    StateScope, WorkspaceFormula, CURRENT_INFERENCE_STATE_ABI,
+    StateScope, StaticAttentionDomainSpec, StaticAttentionLayerSpec, WorkspaceFormula,
+    CURRENT_INFERENCE_STATE_ABI,
 };
 
 use super::config::CohereTranscribe2DecoderConfig;
 
-/// The invocation state a load publishes for its atomic ASR graphs.
+pub(crate) const COHERE_TRANSCRIBE2_SELF_STATE_DOMAIN: StateDomainId = StateDomainId::new(1);
+pub(crate) const COHERE_TRANSCRIBE2_CROSS_STATE_DOMAIN: StateDomainId = StateDomainId::new(2);
+const SELF_STATE_GROUP: StateGroupId = StateGroupId::new(1);
+const CROSS_STATE_GROUP: StateGroupId = StateGroupId::new(2);
+
+/// CUDA's static-attention slots hold a multiple of this many tokens.
+const CUDA_STATIC_ATTENTION_TOKEN_ALIGNMENT: u64 = 32;
+
+/// The state a load publishes: the retained contract of its rows and the
+/// invocation contract of its atomic graphs.
 #[derive(Debug, Clone)]
 pub(crate) struct CohereTranscribe2PhysicalStateSpec {
+    pub(crate) retained: InferenceStateContract,
+    /// Decoder positions one retained row may hold.
+    pub(crate) retained_max_tokens: usize,
+    pub(crate) retained_static_domain: StateDomainId,
     pub(crate) descriptor: CapabilityStateDescriptorV2,
     pub(crate) invocation: InferenceStateContract,
 }
@@ -34,27 +53,116 @@ fn narrow(value: usize, what: &str) -> Result<u32> {
         .map_err(|_| Error::ModelLoadError(format!("Cohere Transcribe 2 {what} exceeds u32")))
 }
 
+fn state_dtype(dtype: DType) -> Result<StateDType> {
+    match dtype {
+        DType::F32 => Ok(StateDType::F32),
+        DType::F16 => Ok(StateDType::F16),
+        DType::BF16 => Ok(StateDType::Bf16),
+        other => Err(Error::ModelLoadError(format!(
+            "Cohere Transcribe 2 decoder state does not support {other:?}"
+        ))),
+    }
+}
+
+/// A retained row's state: its paged self-attention KV and its static
+/// cross-attention memory of at most `max_memory_tokens` encoder frames,
+/// kept in `cross_dtype`.
+pub(crate) fn cohere_transcribe2_retained_contract(
+    decoder: &CohereTranscribe2DecoderConfig,
+    cross_dtype: DType,
+    backend: BackendKind,
+    max_memory_tokens: usize,
+    preferred_page_tokens: usize,
+) -> Result<InferenceStateContract> {
+    let invocation =
+        cohere_transcribe2_invocation_contract(decoder, DType::F32, preferred_page_tokens)?;
+    let Some(StateDomainSpec::PagedAttention(mut pages)) = invocation.domains.into_iter().next()
+    else {
+        return Err(Error::ModelLoadError(
+            "Cohere Transcribe 2 invocation contract has no paged domain".into(),
+        ));
+    };
+    let header = |id, clock| StateDomainHeader {
+        id,
+        scope: StateScope::Retained,
+        clock,
+        placement: PlacementPolicy::BackendLocal,
+        prefix: PrefixPolicy::Disabled,
+        checkpoint: CheckpointPolicy::Transactional,
+    };
+    pages.header = header(
+        COHERE_TRANSCRIBE2_SELF_STATE_DOMAIN,
+        StateClock::DecoderTokens,
+    );
+    let heads = narrow(decoder.num_attention_heads, "query head count")?;
+    let head_dim = narrow(decoder.head_dim, "head dimension")?;
+    let cross_layers = (0..decoder.num_hidden_layers)
+        .map(|index| {
+            Ok(StaticAttentionLayerSpec {
+                model_layer: narrow(index, "layer index")?,
+                query_heads: heads,
+                kv_heads: heads,
+                key_head_dim: head_dim,
+                value_head_dim: head_dim,
+                key_encoding: KeyEncoding::Raw,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut capacity = u64::try_from(max_memory_tokens).map_err(|_| {
+        Error::ModelLoadError("Cohere Transcribe 2 encoder context exceeds u64".into())
+    })?;
+    if backend == BackendKind::Cuda {
+        capacity = capacity.div_ceil(CUDA_STATIC_ATTENTION_TOKEN_ALIGNMENT)
+            * CUDA_STATIC_ATTENTION_TOKEN_ALIGNMENT;
+    }
+    if capacity == 0 {
+        return Err(Error::ModelLoadError(
+            "Cohere Transcribe 2 retained state needs a non-zero encoder context".into(),
+        ));
+    }
+    let contract = InferenceStateContract {
+        abi: CURRENT_INFERENCE_STATE_ABI,
+        domains: vec![
+            StateDomainSpec::PagedAttention(pages),
+            StateDomainSpec::StaticAttention(StaticAttentionDomainSpec {
+                header: header(
+                    COHERE_TRANSCRIBE2_CROSS_STATE_DOMAIN,
+                    StateClock::EncoderTokens,
+                ),
+                layers: cross_layers,
+                max_memory_tokens: capacity,
+                accepted_dtypes: vec![state_dtype(cross_dtype)?],
+            }),
+        ],
+        groups: vec![
+            StateGroupSpec {
+                id: SELF_STATE_GROUP,
+                domains: vec![COHERE_TRANSCRIBE2_SELF_STATE_DOMAIN],
+                prefix_shareable: false,
+            },
+            StateGroupSpec {
+                id: CROSS_STATE_GROUP,
+                domains: vec![COHERE_TRANSCRIBE2_CROSS_STATE_DOMAIN],
+                prefix_shareable: false,
+            },
+        ],
+    };
+    contract.validate()?;
+    Ok(contract)
+}
+
 /// The decoder's self-attention KV as one invocation-scoped paged domain.
 pub(crate) fn cohere_transcribe2_invocation_contract(
     decoder: &CohereTranscribe2DecoderConfig,
     dtype: DType,
     preferred_page_tokens: usize,
 ) -> Result<InferenceStateContract> {
-    let storage = match dtype {
-        DType::F32 => StateDType::F32,
-        DType::F16 => StateDType::F16,
-        DType::BF16 => StateDType::Bf16,
-        other => {
-            return Err(Error::ModelLoadError(format!(
-                "Cohere Transcribe 2 decoder KV does not support {other:?}"
-            )))
-        }
-    };
+    let storage = state_dtype(dtype)?;
     let head_dim = narrow(decoder.head_dim, "head dimension")?;
     let query_heads = narrow(decoder.num_attention_heads, "query head count")?;
     let kv_heads = narrow(decoder.num_key_value_heads, "KV head count")?;
     let preferred = narrow(preferred_page_tokens.max(1), "page size")?;
-    let domain = StateDomainId::new(1);
+    let domain = COHERE_TRANSCRIBE2_SELF_STATE_DOMAIN;
     let layers = (0..decoder.num_hidden_layers)
         .map(|index| {
             Ok(PagedAttentionLayerSpec {
@@ -103,103 +211,146 @@ pub(crate) fn cohere_transcribe2_invocation_contract(
     Ok(contract)
 }
 
-/// The state descriptor for `stage_graphs`, each of which must be the one
-/// unbatched scalar ASR stage: a paged cache of `max_tokens` positions per
-/// row, and the stage's workspace as scratch.
+/// The state descriptor for `stage_graphs`. A graph is either the one
+/// unbatched atomic stage (a piece of a long file), which leases a paged
+/// cache of `max_tokens` positions and its workspace as scratch, or the
+/// retained row's three stages (batched encoder preparation, scalar prompt
+/// prefill, continuous decode), which lease scratch only.
 pub(crate) fn cohere_transcribe2_physical_state_spec(
     stage_graphs: &[&[StageDescriptor]],
+    retained: InferenceStateContract,
     invocation: InferenceStateContract,
     max_tokens: usize,
 ) -> Result<CohereTranscribe2PhysicalStateSpec> {
+    let fail = |message: &str| Error::ModelLoadError(format!("Cohere Transcribe 2 {message}"));
     if stage_graphs.is_empty() || max_tokens == 0 {
-        return Err(Error::ModelLoadError(
-            "Cohere Transcribe 2 invocation state requires stages and a non-zero decoder context"
-                .into(),
-        ));
+        return Err(fail("state requires stages and a non-zero decoder context"));
     }
-    // Sequence stages would need retained decoder state, which this family
-    // does not author yet.
-    let invocation_only = |stages: &[StageDescriptor]| {
-        stages.len() == 1
-            && stages[0].batch_mode == NativeBatchMode::None
-            && !matches!(
-                stages[0].selector,
-                StageWorkSelector::SequencePrefill
-                    | StageWorkSelector::SequenceDecode
-                    | StageWorkSelector::PreSequencePreparation
-            )
-    };
-    if !stage_graphs.iter().all(|stages| invocation_only(stages)) {
-        return Err(Error::ModelLoadError(
-            "Cohere Transcribe 2 ASR runs one unbatched invocation stage per graph".into(),
-        ));
-    }
-    let max_tokens = u64::try_from(max_tokens)
-        .map_err(|_| Error::ModelLoadError("Cohere Transcribe 2 context exceeds u64".into()))?;
-    let max_domain_id = invocation
+    let context = u64::try_from(max_tokens).map_err(|_| fail("context exceeds u64"))?;
+    let max_domain_id = retained
         .domains
         .iter()
+        .chain(&invocation.domains)
         .map(|domain| domain.id().get())
         .max()
-        .ok_or_else(|| {
-            Error::ModelLoadError("Cohere Transcribe 2 invocation contract is empty".into())
-        })?;
+        .ok_or_else(|| fail("state contract is empty"))?;
     let mut profiles = Vec::with_capacity(stage_graphs.len());
     for stages in stage_graphs {
-        let stage = &stages[0];
-        let mut domains = invocation
-            .domains
-            .iter()
-            .cloned()
-            .map(|state| {
-                Ok(InvocationWorkspaceDomain::State {
-                    placement: state.header().placement,
+        if stages.is_empty() {
+            return Err(fail("execution graph has no stages"));
+        }
+        for stage in *stages {
+            stage.validate()?;
+            let valid = match stage.selector {
+                StageWorkSelector::Atomic => {
+                    stage.runs_independent_invocations()
+                        && stage.batch_mode == NativeBatchMode::None
+                }
+                StageWorkSelector::PreSequencePreparation => {
+                    stage.batch_mode == NativeBatchMode::Static
+                }
+                StageWorkSelector::SequencePrefill => stage.batch_mode == NativeBatchMode::None,
+                StageWorkSelector::SequenceDecode => match stage.batch_mode {
+                    NativeBatchMode::None => true,
+                    // Rows decode together, each leasing its own workspace.
+                    NativeBatchMode::Continuous => {
+                        let batch_workspace = u64::try_from(stage.max_batch_size)
+                            .ok()
+                            .and_then(|rows| stage.workspace_per_row_bytes.checked_mul(rows));
+                        stage.concurrency == ConcurrencyClass::Batchable
+                            && stage.workspace_base_bytes == 0
+                            && stage.workspace_per_work_unit_bytes == 0
+                            && batch_workspace
+                                .is_some_and(|bytes| stage.max_workspace_bytes >= bytes)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !valid {
+                return Err(fail(&format!(
+                    "stage {:?} does not fit the family's atomic or retained-row graph",
+                    stage.selector
+                )));
+            }
+        }
+        let mut ordered = stages.iter().collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|stage| stage.id);
+        let mut invocation_stages = Vec::with_capacity(ordered.len());
+        for (index, stage) in ordered.into_iter().enumerate() {
+            let atomic = stage.selector == StageWorkSelector::Atomic;
+            let mut domains = Vec::new();
+            let mut groups = Vec::new();
+            if atomic {
+                groups = invocation.groups.clone();
+                for state in &invocation.domains {
+                    domains.push(InvocationWorkspaceDomain::State {
+                        placement: state.header().placement,
+                        formula: WorkspaceFormula {
+                            fixed_bytes: paged_invocation_bytes(state, context)?,
+                            dimensions: vec![],
+                            terms: vec![],
+                        },
+                        state: state.clone(),
+                        capacity: InvocationStateCapacity::decoder_context(context)?,
+                    });
+                }
+            }
+            if stage.max_workspace_bytes > 0 {
+                // A per-row lease holds one row's workspace.
+                let scratch_bytes = if stage.workspace_per_row_bytes > 0 {
+                    stage.workspace_per_row_bytes
+                } else {
+                    stage.max_workspace_bytes
+                };
+                let scratch_id = u32::try_from(index + 1)
+                    .ok()
+                    .and_then(|ordinal| max_domain_id.checked_add(ordinal))
+                    .ok_or_else(|| fail("scratch domain id overflow"))?;
+                domains.push(InvocationWorkspaceDomain::Scratch {
+                    id: StateDomainId::new(scratch_id),
+                    placement: PlacementPolicy::BackendLocal,
+                    alignment_bytes: 64,
+                    zero_on_release: false,
                     formula: WorkspaceFormula {
-                        fixed_bytes: paged_invocation_bytes(&state, max_tokens)?,
+                        fixed_bytes: scratch_bytes,
                         dimensions: vec![],
                         terms: vec![],
                     },
-                    state,
-                    capacity: InvocationStateCapacity::decoder_context(max_tokens)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if stage.max_workspace_bytes > 0 {
-            domains.push(InvocationWorkspaceDomain::Scratch {
-                id: StateDomainId::new(max_domain_id.checked_add(1).ok_or_else(|| {
-                    Error::ModelLoadError("Cohere Transcribe 2 scratch domain id overflow".into())
-                })?),
-                placement: PlacementPolicy::BackendLocal,
-                alignment_bytes: 64,
-                zero_on_release: false,
-                formula: WorkspaceFormula {
-                    fixed_bytes: stage.max_workspace_bytes,
-                    dimensions: vec![],
-                    terms: vec![],
+                });
+            }
+            invocation_stages.push(InvocationStageWorkspace {
+                stage: stage.id,
+                lease_scope: if stage.selector == StageWorkSelector::PreSequencePreparation {
+                    InvocationLeaseScope::PerStageBatch
+                } else {
+                    InvocationLeaseScope::PerRow
                 },
+                groups,
+                domains,
             });
         }
         profiles.push(InvocationWorkspaceProfile {
             stage_graph_fingerprint: stage_graph_fingerprint(stages)?,
-            stages: vec![InvocationStageWorkspace {
-                stage: stage.id,
-                lease_scope: InvocationLeaseScope::PerRow,
-                groups: invocation.groups.clone(),
-                domains,
-            }],
+            stages: invocation_stages,
         });
     }
     profiles.sort_unstable_by_key(|profile| profile.stage_graph_fingerprint);
     profiles.dedup();
     let descriptor = CapabilityStateDescriptorV2 {
         abi: CURRENT_INFERENCE_STATE_ABI,
-        retained: RetainedStateCapability::Stateless,
+        retained: RetainedStateCapability::Managed {
+            contract: retained.clone(),
+        },
         invocation: InvocationWorkspaceSet::Bounded { profiles },
     };
     for stages in stage_graphs {
         descriptor.validate_against_stages(stages)?;
     }
     Ok(CohereTranscribe2PhysicalStateSpec {
+        retained,
+        retained_max_tokens: max_tokens,
+        retained_static_domain: COHERE_TRANSCRIBE2_CROSS_STATE_DOMAIN,
         descriptor,
         invocation,
     })

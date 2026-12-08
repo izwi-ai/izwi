@@ -61,6 +61,8 @@ use crate::models::architectures::rumble::{
 };
 use granite_speech5::{recover_granite_speech5_chunk, ChunkRecoveryLimits};
 
+#[path = "handler_asr/cohere_transcribe2.rs"]
+mod cohere_transcribe2;
 #[path = "handler_asr/continuous.rs"]
 mod continuous;
 #[path = "handler_asr/granite.rs"]
@@ -165,6 +167,7 @@ fn resolve_asr_execution_audio(
         family,
         ModelFamily::Qwen3Asr
             | ModelFamily::WhisperAsr
+            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::VibeVoiceAsr
             | ModelFamily::GraniteSpeechAsr
             | ModelFamily::GraniteSpeech5Asr
@@ -544,6 +547,13 @@ impl NativeExecutor {
         }
         if family == ModelFamily::Qwen3Asr && request.uses_asr_retained_sequence() {
             return self.qwen3_asr_sequence_request(request, scheduled, managed_state.take());
+        }
+        if family == ModelFamily::CohereTranscribe2Asr && request.uses_asr_retained_sequence() {
+            return self.cohere_transcribe2_asr_sequence_request(
+                request,
+                scheduled,
+                managed_state.take(),
+            );
         }
         if family == ModelFamily::WhisperAsr && request.uses_asr_retained_sequence() {
             return self.whisper_asr_sequence_request(request, scheduled, managed_state.take());

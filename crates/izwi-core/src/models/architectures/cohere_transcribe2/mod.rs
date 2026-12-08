@@ -59,13 +59,10 @@ pub use prompt::{
     CohereTranscribe2TranscriptMode, COHERE_TRANSCRIBE2_LANGUAGES,
     COHERE_TRANSCRIBE2_PROMPT_TOKENS,
 };
-// The serving route that uses these lands next.
-#[allow(unused_imports)]
 pub(crate) use retained::{
     CohereTranscribe2AudioPreparationStageSeal, CohereTranscribe2DecodeCheckpoint,
-    CohereTranscribe2DecodeState, CohereTranscribe2DecodeStep, CohereTranscribe2HostFeatures,
-    CohereTranscribe2PreparedWindow, CohereTranscribe2WindowBatchGeometry,
-    CohereTranscribe2WindowGeometry,
+    CohereTranscribe2DecodeState, CohereTranscribe2HostFeatures, CohereTranscribe2PreparedWindow,
+    CohereTranscribe2WindowBatchGeometry, CohereTranscribe2WindowGeometry,
 };
 pub(crate) use state::CohereTranscribe2PhysicalStateSpec;
 pub use tokenizer::{CohereTranscribe2SpecialTokens, CohereTranscribe2Tokenizer};

@@ -1154,6 +1154,22 @@ impl ModelLifecycleController {
                     )));
                 };
                 bundle_draft.seal_whisper_audio_preparation(model)?;
+            } else if variant.family() == crate::catalog::ModelFamily::CohereTranscribe2Asr {
+                let loaded = self
+                    .model_registry
+                    .get_loading_asr(variant)
+                    .await
+                    .ok_or_else(|| {
+                        Error::ModelLoadError(format!(
+                            "instantiated Cohere Transcribe 2 ASR model {variant} is missing before adapter sealing"
+                        ))
+                    })?;
+                let NativeAsrModel::CohereTranscribe2(model) = loaded.as_ref() else {
+                    return Err(Error::ModelLoadError(format!(
+                        "instantiated model {variant} does not expose Cohere Transcribe 2 ASR geometry"
+                    )));
+                };
+                bundle_draft.seal_cohere_transcribe2_audio_preparation(model)?;
             } else if variant.family() == crate::catalog::ModelFamily::VibeVoiceAsr {
                 let loaded = self
                     .model_registry

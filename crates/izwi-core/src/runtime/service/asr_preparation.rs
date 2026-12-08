@@ -635,6 +635,289 @@ impl RuntimeService {
         }
     }
 
+    pub(super) async fn prepare_cohere_transcribe2_asr_shape_for_binding(
+        &self,
+        request: EngineCoreRequest,
+        job: JobLease,
+        residency_lease: Option<&ModelResidencyLease>,
+    ) -> Result<(EngineCoreRequest, JobLease)> {
+        if request.task_type != TaskType::ASR
+            || request
+                .model_variant
+                .is_none_or(|variant| variant.family() != ModelFamily::CohereTranscribe2Asr)
+            || request.prepared_asr_execution_shape().is_some()
+        {
+            return Ok((request, job));
+        }
+        let variant = request
+            .model_variant
+            .expect("validated Cohere Transcribe 2 variant");
+        let model = self
+            .model_registry
+            .get_asr_lease(variant)
+            .await
+            .ok_or_else(|| Error::ModelNotFound(format!("ASR model {variant} is not loaded")))?;
+        let residency = residency_lease.ok_or_else(|| {
+            Error::InferenceError("Cohere Transcribe 2 preparation requires model residency".into())
+        })?;
+        let loaded_bundle = self
+            .model_lifecycle
+            .try_get_ready_bundle(residency.variant());
+        let encoder_contract = loaded_contract_for_residency(
+            residency,
+            loaded_bundle.as_deref(),
+            CapabilityKind::Asr,
+            false,
+            false,
+            self.coordinator.execution_group_id(),
+            self.backend_router.context().backend_kind,
+            Some(ExecutionTargetKind::TokenEngine),
+        )?;
+        let context_limit = self
+            .model_registry
+            .effective_context(variant)
+            .ok_or_else(|| {
+                Error::ModelLoadError(format!(
+                    "Cohere Transcribe 2 model {variant} has no effective context"
+                ))
+            })?;
+        let model_for_shape = model.clone();
+        let (prepared, geometry, features) = self
+            .coordinator
+            .run_host_blocking_stage(&job, move || {
+                let mut request = request;
+                let (samples, sample_rate) = decode_asr_request_audio(&request)?;
+                let capabilities = crate::engine::AsrRouteCapabilities::for_native_model(
+                    &model_for_shape,
+                    variant,
+                    &request,
+                    Some(context_limit),
+                )?;
+                let plan = crate::engine::asr_route_plan(
+                    &samples,
+                    sample_rate,
+                    &capabilities,
+                    request.streaming,
+                );
+                let long_form = plan.requires_chunk_path();
+                let word_timestamps = request.asr_native_word_timestamps;
+                let geometry = (!long_form)
+                    .then(|| {
+                        model_for_shape.cohere_transcribe2_window_preparation_geometry(
+                            samples.len(),
+                            sample_rate,
+                            word_timestamps,
+                        )
+                    })
+                    .transpose()?;
+                // The resample and log-mel run here, on a host worker, so the
+                // device job runs only the upload and the encoder.
+                let features = (!long_form)
+                    .then(|| {
+                        let started = Instant::now();
+                        let features = model_for_shape.prepare_cohere_transcribe2_host_features(
+                            &samples,
+                            sample_rate,
+                            word_timestamps,
+                        );
+                        record_host_features(variant, started);
+                        features
+                    })
+                    .transpose()?;
+                request.install_prepared_asr_audio(variant, samples, sample_rate)?;
+                if long_form {
+                    request.install_prepared_asr_long_form_atomic(plan)?;
+                }
+                Ok((request, geometry, features))
+            })
+            .await?;
+        let retained_host_bytes = u64::try_from(retained_engine_request_input_bytes(&prepared)?)
+            .map_err(|_| {
+                Error::Overloaded("Cohere Transcribe 2 retained input exceeds u64".into())
+            })?;
+        // The features are held beside the request until the encode drops
+        // them.
+        let prepared_host_bytes = features
+            .as_ref()
+            .map(CohereTranscribe2HostFeatures::host_bytes)
+            .transpose()?
+            .unwrap_or(0)
+            .checked_add(retained_host_bytes)
+            .ok_or_else(|| {
+                Error::Overloaded("Cohere Transcribe 2 prepared host bytes overflow".into())
+            })?;
+        job.record_materialized_usage(JobResourceObservation::host(prepared_host_bytes))?;
+        let bridge = self.coordinator.bridge_preparation_admission(job)?;
+        if prepared.uses_asr_long_form_atomic() {
+            let (spec, observation) = match self.coordinator_job_for_request(&prepared) {
+                Ok(value) => value,
+                Err(error) => {
+                    drop(prepared);
+                    drop(bridge);
+                    return Err(error);
+                }
+            };
+            return match self
+                .coordinator
+                .admit_observed_from_preparation(bridge, spec, observation)
+                .await
+            {
+                Ok(job) => Ok((prepared, job)),
+                Err(failure) => {
+                    drop(prepared);
+                    let error = failure.error;
+                    drop(failure.bridge);
+                    Err(error)
+                }
+            };
+        }
+        let geometry = match geometry {
+            Some(geometry) => geometry,
+            None => {
+                drop(prepared);
+                drop(bridge);
+                return Err(Error::InferenceError(
+                    "Cohere Transcribe 2 geometry was lost".into(),
+                ));
+            }
+        };
+        let resources = match asr_encoder_retained_resources(
+            self.backend_router.context().backend_kind,
+            prepared_host_bytes,
+            geometry.retained_artifact_bytes,
+        ) {
+            Ok(resources) => resources,
+            Err(error) => {
+                drop(prepared);
+                drop(bridge);
+                return Err(error);
+            }
+        };
+        let prep_spec = JobSpec {
+            request_id: prepared.id.clone(),
+            lane: CoordinatorLane::Atomic,
+            priority: prepared.priority,
+            workload_class: prepared.workload_class,
+            deadline: prepared.deadline,
+            resources,
+        };
+        let prep_job = match self
+            .coordinator
+            .admit_observed_from_preparation(
+                bridge,
+                prep_spec,
+                JobResourceObservation::host(prepared_host_bytes),
+            )
+            .await
+        {
+            Ok(job) => job,
+            Err(failure) => {
+                drop(prepared);
+                let error = failure.error;
+                drop(failure.bridge);
+                return Err(error);
+            }
+        };
+        let features = features.ok_or_else(|| {
+            Error::InferenceError("Cohere Transcribe 2 normal route lost its host features".into())
+        })?;
+        let outcome = self
+            .cohere_transcribe2_encoder_batcher
+            .submit(CohereTranscribe2EncoderPending {
+                job: prep_job,
+                contract: encoder_contract,
+                model: model.clone(),
+                model_label: variant.dir_name(),
+                features,
+                geometry,
+                retained_host_bytes,
+                cancellation: PreparationCancellation::default(),
+                response: None,
+            })
+            .await?;
+        let (artifact, bridge) = match outcome {
+            PreparationRowOutcome::Committed { artifact, bridge } => (artifact.value, bridge),
+            PreparationRowOutcome::Cancelled => return Err(Error::Cancelled(prepared.id.clone())),
+            PreparationRowOutcome::TimedOut => return Err(Error::Timeout(prepared.id.clone())),
+            PreparationRowOutcome::Failed(error) => return Err(error),
+        };
+        let accelerator_bytes = match artifact.resident_tensor_bytes() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                drop(artifact);
+                drop(prepared);
+                drop(bridge);
+                return Err(error);
+            }
+        };
+        if artifact.cross_memory_tokens() != geometry.cross_memory_tokens
+            || accelerator_bytes != geometry.retained_artifact_bytes
+        {
+            drop(artifact);
+            drop(prepared);
+            drop(bridge);
+            return Err(Error::InferenceError(
+                "Cohere Transcribe 2 encoder artifact geometry drifted after admission".into(),
+            ));
+        }
+        let input_tokens = match CohereTranscribe2RequestOptions::from_request(
+            prepared.asr_language_for_execution(),
+            &prepared.asr_task.style,
+        )
+        .and_then(|options| {
+            model.cohere_transcribe2_incremental_prompt_token_count(&artifact, &options)
+        }) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                drop(artifact);
+                drop(prepared);
+                drop(bridge);
+                return Err(error);
+            }
+        };
+        let mut prepared = prepared;
+        if let Err(error) =
+            prepared.install_prepared_sequence_input_tokens(input_tokens, context_limit)
+        {
+            drop(artifact);
+            drop(prepared);
+            drop(bridge);
+            return Err(error);
+        }
+        if let Err(error) =
+            prepared.install_prepared_cohere_transcribe2_window(variant, Arc::new(artifact))
+        {
+            drop(prepared);
+            drop(bridge);
+            return Err(error);
+        }
+        let (execution, _) = match self.coordinator_job_for_request(&prepared) {
+            Ok(value) => value,
+            Err(error) => {
+                drop(prepared);
+                drop(bridge);
+                return Err(error);
+            }
+        };
+        let observation = JobResourceObservation {
+            host_bytes: retained_host_bytes,
+            accelerator_bytes,
+        };
+        match self
+            .coordinator
+            .admit_observed_from_preparation(bridge, execution, observation)
+            .await
+        {
+            Ok(job) => Ok((prepared, job)),
+            Err(failure) => {
+                drop(prepared);
+                let error = failure.error;
+                drop(failure.bridge);
+                Err(error)
+            }
+        }
+    }
+
     pub(super) async fn prepare_vibevoice_asr_shape_for_binding(
         &self,
         request: EngineCoreRequest,
@@ -2664,6 +2947,9 @@ impl RuntimeService {
             .await?;
         let (request, job) = self
             .prepare_whisper_asr_shape_for_binding(request, job, residency_lease)
+            .await?;
+        let (request, job) = self
+            .prepare_cohere_transcribe2_asr_shape_for_binding(request, job, residency_lease)
             .await?;
         let (request, job) = self
             .prepare_vibevoice_asr_shape_for_binding(request, job, residency_lease)

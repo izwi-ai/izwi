@@ -712,15 +712,9 @@ impl CohereTranscribe2AsrModel {
             ));
         }
         let prompt = self.build_prompt(options)?;
-        if self_kv.capacity_tokens() <= prompt.ids.len() {
-            return Err(Error::InferenceError(format!(
-                "Cohere Transcribe 2 row cache holds {} positions, fewer than the prompt needs",
-                self_kv.capacity_tokens()
-            )));
-        }
-        let budget = self
-            .max_new_tokens(generation)
-            .min(self_kv.capacity_tokens() - prompt.ids.len());
+        // The row's pages arrive a quantum at a time, so the budget is the
+        // model's own: its sequence limit less the prompt.
+        let budget = self.max_new_tokens(generation);
         owner.runtime.install(
             cross_sequence,
             prepared.source_identity,
@@ -911,7 +905,13 @@ impl CohereTranscribe2AsrModel {
                 delta = self
                     .tokenizer()
                     .decode_incrementally(&mut progress.incremental, id)?;
-                forward.push((*row, id));
+                if progress.generated.len() >= state.budget {
+                    // The budget's last token ends the row in the step
+                    // that emits it: the scheduler grants no step after it.
+                    progress.finished = true;
+                } else {
+                    forward.push((*row, id));
+                }
             }
             if progress.finished {
                 // Whatever the incremental decoder held back, so that the

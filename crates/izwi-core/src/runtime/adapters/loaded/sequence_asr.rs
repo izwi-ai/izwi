@@ -1612,3 +1612,256 @@ impl LoadedExecutionAdapter for WhisperAsrExecutionAdapter {
         })
     }
 }
+
+#[derive(Debug)]
+pub(super) struct CohereTranscribe2AsrExecutionAdapter {
+    pub(super) execution_group_id: ExecutionGroupId,
+    pub(super) model_instance_id: ModelInstanceId,
+    pub(super) adapter_instance_id: AdapterInstanceId,
+    pub(super) metadata: AdapterMetadata,
+    pub(super) backend_kind: BackendKind,
+    /// The encoder preparation's width: the engine rows, one on the CPU.
+    pub(super) max_batch_size: usize,
+    /// The continuous decode's width, at least `max_batch_size`.
+    pub(super) decode_batch_size: usize,
+    pub(super) audio_preparation:
+        OnceLock<crate::models::architectures::cohere_transcribe2::CohereTranscribe2AudioPreparationStageSeal>,
+}
+
+impl CohereTranscribe2AsrExecutionAdapter {
+    pub(super) fn new(
+        execution_group_id: ExecutionGroupId,
+        model_instance_id: ModelInstanceId,
+        metadata: AdapterMetadata,
+        backend_kind: BackendKind,
+        max_batch_size: usize,
+    ) -> Self {
+        // One row on the CPU, where the encoder alone fills the cores.
+        let max_batch_size = crate::catalog::asr_encoder_width(
+            crate::catalog::ModelFamily::CohereTranscribe2Asr,
+            backend_kind,
+            max_batch_size.max(1),
+        );
+        Self {
+            execution_group_id,
+            model_instance_id,
+            adapter_instance_id: AdapterInstanceId::new(
+                NEXT_ADAPTER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            ),
+            metadata,
+            backend_kind,
+            max_batch_size,
+            decode_batch_size: max_batch_size,
+            audio_preparation: OnceLock::new(),
+        }
+    }
+
+    /// Decode up to `rows` rows per step; the encoder keeps the width the
+    /// adapter was built with.
+    pub(super) fn with_decode_batch_size(mut self, rows: usize) -> Self {
+        self.decode_batch_size = rows.max(self.max_batch_size);
+        self
+    }
+}
+
+impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
+    fn metadata(&self) -> AdapterMetadata {
+        self.metadata
+    }
+
+    fn adapter_instance_id(&self) -> AdapterInstanceId {
+        self.adapter_instance_id
+    }
+
+    fn adapter_abi_revision(&self) -> AdapterAbiRevision {
+        COHERE_TRANSCRIBE2_ASR_ADAPTER_ABI
+    }
+
+    fn seal_cohere_transcribe2_audio_preparation(
+        &self,
+        model: &crate::models::architectures::cohere_transcribe2::CohereTranscribe2AsrModel,
+    ) -> Result<()> {
+        let seal = model.window_preparation_stage_seal(self.backend_kind, self.max_batch_size)?;
+        if let Some(existing) = self.audio_preparation.get() {
+            return if existing == &seal {
+                Ok(())
+            } else {
+                Err(Error::ModelLoadError(
+                    "Cohere Transcribe 2 audio preparation was resealed with different geometry"
+                        .into(),
+                ))
+            };
+        }
+        self.audio_preparation.set(seal).map_err(|_| {
+            Error::ModelLoadError(
+                "Cohere Transcribe 2 audio preparation seal raced publication".into(),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    fn install_test_preparation_seal(
+        &self,
+        backend: BackendKind,
+        max_batch_size: usize,
+    ) -> Result<()> {
+        self.audio_preparation
+            .set(
+                crate::models::architectures::cohere_transcribe2::CohereTranscribe2AudioPreparationStageSeal {
+                    backend,
+                    dtype: "f32".into(),
+                    // The adapter's own width: one row on the CPU.
+                    max_batch_size: max_batch_size.min(self.max_batch_size),
+                    max_workspace_bytes: 64 * 1024 * 1024,
+                    decode_workspace_per_row_bytes: 8_192,
+                },
+            )
+            .map_err(|_| Error::ModelLoadError("test Cohere Transcribe 2 seal was already installed".into()))
+    }
+
+    fn contract(&self, streaming: StreamingRequirements) -> Result<LoadedExecutionContract> {
+        let metadata = self.metadata();
+        // Both graphs stream text as they decode: the atomic graph per
+        // token, the retained graph per committed step.
+        if streaming.model_native && metadata.streaming_mode == StreamingMode::None {
+            return Err(Error::InvalidInput(format!(
+                "Model {} has no streaming ASR contract",
+                metadata.model_variant
+            )));
+        }
+        if streaming.asr_long_form {
+            let mut execution_profile = scalar_execution_profile(metadata, self.backend_kind);
+            execution_profile.mode = ExecutionMode::Atomic;
+            execution_profile.prefill = PrefillMode::None;
+            execution_profile.incremental_decode = false;
+            execution_profile.cache_mode = CacheMode::None;
+            execution_profile.cache_namespace = None;
+            execution_profile.kv_dtype = "none".to_string();
+            execution_profile.concurrency = ConcurrencyClass::Exclusive;
+            execution_profile.max_batch_size = 1;
+            execution_profile.resolved_from_loaded_model = true;
+            let mut stage = StageDescriptor::from_execution_profile(
+                StageId::new(3),
+                "asr.long_form.atomic",
+                &execution_profile,
+                NativeBatchMode::None,
+            );
+            stage.selector = StageWorkSelector::Atomic;
+            stage.shape_policy = StageShapePolicy::Exact;
+            stage.output_visibility = output_visibility_for(
+                streaming.transport_output,
+                execution_profile.mode,
+                NativeBatchMode::None,
+            );
+            dispatch_long_form_asr_by_chunk(&mut stage, &metadata, "asr.long_form.chunked");
+            stage.validate()?;
+            return Ok(LoadedExecutionContract {
+                execution_group_id: self.execution_group_id,
+                model_instance_id: self.model_instance_id,
+                adapter_instance_id: self.adapter_instance_id(),
+                adapter_abi_revision: self.adapter_abi_revision(),
+                metadata,
+                execution_profile,
+                stages: Arc::from([stage]),
+            });
+        }
+
+        let seal = self.audio_preparation.get().ok_or_else(|| {
+            Error::ModelLoadError(
+                "Cohere Transcribe 2 normal execution graph is unavailable before audio preparation is sealed"
+                    .into(),
+            )
+        })?;
+        if seal.backend != self.backend_kind
+            || seal.max_batch_size != self.max_batch_size
+            || seal.dtype.is_empty()
+            || seal.decode_workspace_per_row_bytes == 0
+        {
+            return Err(Error::ModelLoadError(
+                "Cohere Transcribe 2 audio preparation seal does not match its loaded adapter identity".into(),
+            ));
+        }
+        let mut execution_profile = scalar_execution_profile(metadata, self.backend_kind);
+        execution_profile.mode = ExecutionMode::Sequence;
+        execution_profile.prefill = PrefillMode::Incremental;
+        execution_profile.incremental_decode = true;
+        execution_profile.prefill_batch = NativeBatchMode::None;
+        execution_profile.decode_batch = NativeBatchMode::Continuous;
+        execution_profile.cache_mode = CacheMode::ExternalPaged;
+        execution_profile.cache_namespace = Some(format!(
+            "{}:{}:state-v2",
+            metadata.model_variant,
+            self.backend_kind.as_str()
+        ));
+        execution_profile.kv_dtype = "state_v2_resolved".to_string();
+        execution_profile.cancellation = CancellationGranularity::SequenceStep;
+        execution_profile.concurrency = ConcurrencyClass::Batchable;
+        execution_profile.recompute_safe = true;
+        execution_profile.cache_release_safe = true;
+        execution_profile.prefix_reuse_safe = false;
+        // The encoder batches at the engine rows and the decode at its own
+        // width; the prompt prefill stays scalar.
+        execution_profile.max_batch_size = self.decode_batch_size;
+        execution_profile.resolved_from_loaded_model = true;
+
+        let mut preparation = StageDescriptor::from_execution_profile(
+            StageId::new(0),
+            "asr.encoder.cohere_transcribe2",
+            &execution_profile,
+            NativeBatchMode::Static,
+        );
+        preparation.selector = StageWorkSelector::PreSequencePreparation;
+        preparation.progress = StageProgressKind::Atomic;
+        preparation.membership_safe_point = MembershipSafePoint::OperationBoundary;
+        preparation.shape_policy = StageShapePolicy::Padded;
+        preparation.concurrency = ConcurrencyClass::Batchable;
+        preparation.max_batch_size = seal.max_batch_size;
+        preparation.max_workspace_bytes = seal.max_workspace_bytes;
+        preparation.output_visibility = OutputVisibility::AfterQuantumCommit;
+
+        let mut prefill = StageDescriptor::from_execution_profile(
+            StageId::new(1),
+            "asr.prefill.scalar",
+            &execution_profile,
+            NativeBatchMode::None,
+        );
+        prefill.selector = StageWorkSelector::SequencePrefill;
+        prefill.max_batch_size = 1;
+        prefill.concurrency = ConcurrencyClass::Exclusive;
+        prefill.shape_policy = StageShapePolicy::Exact;
+
+        let mut decode = StageDescriptor::from_execution_profile(
+            StageId::new(2),
+            "asr.decode.cohere_transcribe2.tensor_continuous",
+            &execution_profile,
+            NativeBatchMode::Continuous,
+        );
+        decode.selector = StageWorkSelector::SequenceDecode;
+        decode.max_work_units = u64::try_from(decode.max_batch_size).map_err(|_| {
+            Error::Overloaded("Cohere Transcribe 2 decode width exceeds work accounting".into())
+        })?;
+        let decode_workspace_per_row =
+            continuous_asr_workspace_per_row_bytes(seal.decode_workspace_per_row_bytes)?;
+        decode.workspace_per_row_bytes = decode_workspace_per_row;
+        decode.max_workspace_bytes = decode_workspace_per_row
+            .checked_mul(u64::try_from(self.decode_batch_size).map_err(|_| {
+                Error::Overloaded("Cohere Transcribe 2 decode width exceeds u64".into())
+            })?)
+            .ok_or_else(|| {
+                Error::Overloaded("Cohere Transcribe 2 decode workspace overflow".into())
+            })?;
+        preparation.validate()?;
+        prefill.validate()?;
+        decode.validate()?;
+
+        Ok(LoadedExecutionContract {
+            execution_group_id: self.execution_group_id,
+            model_instance_id: self.model_instance_id,
+            adapter_instance_id: self.adapter_instance_id(),
+            adapter_abi_revision: self.adapter_abi_revision(),
+            metadata,
+            execution_profile,
+            stages: Arc::from([preparation, prefill, decode]),
+        })
+    }
+}

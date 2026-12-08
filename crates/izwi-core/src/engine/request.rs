@@ -26,6 +26,7 @@ use crate::model::ModelVariant;
 use crate::models::architectures::audio8::{Audio8GenerationParams, Audio8PreparedArtifact};
 use crate::models::architectures::chatterbox::retained::ChatterboxPreparedArtifact;
 use crate::models::architectures::chatterbox::ChatterboxGenerationParams;
+use crate::models::architectures::cohere_transcribe2::CohereTranscribe2PreparedWindow;
 use crate::models::architectures::fish_drama3::{
     FishDrama3GenerationParams, FishDrama3PreparedArtifact,
 };
@@ -1040,6 +1041,7 @@ pub(super) struct PreparedAsrEncoderArtifact {
 enum PreparedAsrEncoderArtifactValue {
     Qwen3(Arc<Qwen3AsrPreparedAudio>),
     Whisper(Arc<WhisperPreparedWindow>),
+    CohereTranscribe2(Arc<CohereTranscribe2PreparedWindow>),
     VibeVoice(Arc<VibeVoiceAsrPreparedArtifact>),
     GraniteSpeech(Arc<GraniteSpeechPreparedPromptArtifact>),
     GraniteSpeech5(Arc<GraniteSpeech5PreparedPromptArtifact>),
@@ -1066,6 +1068,7 @@ impl crate::backends::DeviceResident for PreparedAsrEncoderArtifactValue {
         match self {
             Self::Qwen3(value) => Some(value.device_location()),
             Self::Whisper(value) => value.device_location(),
+            Self::CohereTranscribe2(value) => value.device_location(),
             Self::VibeVoice(value) => Some(value.device_location()),
             Self::GraniteSpeech(value) => Some(value.device_location()),
             Self::GraniteSpeech5(value) => Some(value.device_location()),
@@ -1083,6 +1086,7 @@ impl PreparedAsrEncoderArtifactValue {
         match self {
             Self::Qwen3(_) => "qwen3",
             Self::Whisper(_) => "whisper",
+            Self::CohereTranscribe2(_) => "cohere_transcribe2",
             Self::VibeVoice(_) => "vibevoice",
             Self::GraniteSpeech(_) => "granite_speech",
             Self::GraniteSpeech5(_) => "granite_speech5",
@@ -1098,6 +1102,7 @@ impl PreparedAsrEncoderArtifactValue {
         match self {
             Self::Qwen3(value) => Ok((0, value.resident_tensor_bytes()?)),
             Self::Whisper(value) => Ok((0, value.resident_tensor_bytes()?)),
+            Self::CohereTranscribe2(value) => Ok((0, value.resident_tensor_bytes()?)),
             Self::VibeVoice(value) => {
                 Ok((value.resident_host_bytes(), value.resident_tensor_bytes()))
             }
@@ -1124,6 +1129,7 @@ impl PreparedAsrEncoderArtifactValue {
             Self::VibeVoice(value) => value.tokenizer_state_projections(),
             Self::Qwen3(_)
             | Self::Whisper(_)
+            | Self::CohereTranscribe2(_)
             | Self::GraniteSpeech(_)
             | Self::GraniteSpeech5(_)
             | Self::Rumble(_)

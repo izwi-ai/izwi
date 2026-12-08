@@ -23,6 +23,7 @@ pub(crate) enum LoadedAdapterKind {
     ContinuousChat,
     Qwen3AsrContinuous,
     WhisperAsr,
+    CohereTranscribe2Asr,
     VibeVoiceAsr,
     GraniteSpeechAsr,
     GraniteSpeech5Asr,
@@ -60,6 +61,7 @@ impl LoadedAdapterKind {
             Self::ContinuousChat => "builtin.physical_chat.tensor_continuous",
             Self::Qwen3AsrContinuous => "builtin.qwen3_asr.tensor_continuous",
             Self::WhisperAsr => "builtin.whisper_asr.physical_sequence",
+            Self::CohereTranscribe2Asr => "builtin.cohere_transcribe2_asr.physical_sequence",
             Self::VibeVoiceAsr => "builtin.vibevoice_asr.physical_sequence",
             Self::GraniteSpeechAsr => "builtin.granite_speech_asr.physical_sequence",
             Self::GraniteSpeech5Asr => "builtin.granite_speech5_asr.physical_sequence",
@@ -428,9 +430,19 @@ pub(crate) const CAPABILITY_TABLE: &[CapabilityRow] = {
         .sequence()
         .resumable()
         .chunked(),
-        // One atomic invocation per piece of up to 35 s on leased decoder
-        // pages; longer audio is chunked inside the dispatch.
-        row(F::CohereTranscribe2Asr, C::Asr, Loaded::Scalar, Invocation).chunked(),
+        // Audio of up to 35 s encodes in a cross-request batch and decodes
+        // as a retained row, one batched step per token, on its own pages
+        // and cross-attention slot; longer audio runs one atomic invocation
+        // per piece on leased decoder pages, chunked inside the dispatch.
+        row(
+            F::CohereTranscribe2Asr,
+            C::Asr,
+            Loaded::CohereTranscribe2Asr,
+            RetainedAndInvocation,
+        )
+        .sequence()
+        .resumable()
+        .chunked(),
         // Nemotron 3.5 Transcribe runs every request (up to an hour, one
         // pass) as a retained row: resumable prefill spans that encode the
         // perception windows they need, then decode batched across rows, on

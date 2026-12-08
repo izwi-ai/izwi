@@ -289,6 +289,8 @@ impl RuntimeService {
         );
         let qwen_asr_encoder_batcher = Arc::new(QwenAsrEncoderBatcher::new(coordinator.clone()));
         let whisper_encoder_batcher = Arc::new(WhisperEncoderBatcher::new(coordinator.clone()));
+        let cohere_transcribe2_encoder_batcher =
+            Arc::new(CohereTranscribe2EncoderBatcher::new(coordinator.clone()));
         let vibevoice_encoder_batcher = Arc::new(VibeVoiceEncoderBatcher::new(coordinator.clone()));
         let granite_speech_encoder_batcher =
             Arc::new(GraniteSpeechEncoderBatcher::new(coordinator.clone()));
@@ -369,6 +371,7 @@ impl RuntimeService {
             coordinator,
             qwen_asr_encoder_batcher,
             whisper_encoder_batcher,
+            cohere_transcribe2_encoder_batcher,
             vibevoice_encoder_batcher,
             granite_speech_encoder_batcher,
             granite_speech5_encoder_batcher,

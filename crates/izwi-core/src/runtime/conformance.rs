@@ -449,25 +449,15 @@ mod tests {
                 .iter()
                 .filter(|case| case.retained_state == Managed)
                 .count(),
-            84
+            86
         );
         assert_eq!(
             manifest
                 .iter()
                 .filter(|case| case.retained_state == Stateless)
                 .count(),
-            11
+            9
         );
-        // Cohere Transcribe 2 decodes inside one invocation: nothing is
-        // retained, and the invocation holds its paged decoder state.
-        for variant in [
-            ModelVariant::CohereTranscribe2,
-            ModelVariant::CohereTranscribe2Nano,
-        ] {
-            let case = manifest_case(&manifest, variant, CapabilityKind::Asr);
-            assert_eq!(case.retained_state, Stateless);
-            assert_eq!(case.workspace, InvocationStateRequired);
-        }
 
         assert_eq!(
             manifest_case(&manifest, ModelVariant::Qwen3827BFp8, CapabilityKind::Chat,)
@@ -576,6 +566,8 @@ mod tests {
                 CapabilityKind::StreamingTts,
             ),
             (ModelVariant::WhisperLargeV3Turbo, CapabilityKind::Asr),
+            (ModelVariant::CohereTranscribe2, CapabilityKind::Asr),
+            (ModelVariant::CohereTranscribe2Nano, CapabilityKind::Asr),
             (ModelVariant::VibeVoiceAsr, CapabilityKind::Asr),
             (ModelVariant::ParakeetTdt06BV3, CapabilityKind::Asr),
             (ModelVariant::Nemotron35AsrStreaming06B, CapabilityKind::Asr),

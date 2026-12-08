@@ -26,9 +26,13 @@ use crate::kv::{InferenceStateCapability, InferenceStateContractProvider};
 use crate::model::ModelVariant;
 use crate::models::architectures::chatterbox::ChatterboxTtsModel;
 use crate::models::architectures::cohere_transcribe2::{
-    CohereTranscribe2AsrModel, CohereTranscribe2GenerationOptions,
-    CohereTranscribe2PhysicalStateSpec, CohereTranscribe2RequestOptions,
-    CohereTranscribe2Transcription, COHERE_TRANSCRIBE2_MAX_CHUNK_SECONDS,
+    CohereTranscribe2AsrModel, CohereTranscribe2AudioPreparationStageSeal,
+    CohereTranscribe2DecodeCheckpoint, CohereTranscribe2DecodeState,
+    CohereTranscribe2GenerationOptions, CohereTranscribe2HostFeatures,
+    CohereTranscribe2PhysicalStateSpec, CohereTranscribe2PreparedWindow,
+    CohereTranscribe2RequestOptions, CohereTranscribe2Transcription,
+    CohereTranscribe2WindowBatchGeometry, CohereTranscribe2WindowGeometry,
+    COHERE_TRANSCRIBE2_MAX_CHUNK_SECONDS,
 };
 use crate::models::architectures::fish_drama3::FishDrama3Model;
 use crate::models::architectures::fish_s2::FishS2TtsModel;
@@ -1245,6 +1249,16 @@ pub(crate) fn reject_foreign_whisper_prefill(
     ))
 }
 
+pub(crate) fn reject_foreign_cohere_transcribe2_prefill(
+    cross_runtime: Arc<RetainedStaticAttentionRuntimeV2>,
+    cross_sequence: RetainedStaticAttentionSequenceId,
+) -> Result<NativeAsrDecodeState> {
+    cross_runtime.release_sequence(cross_sequence)?;
+    Err(Error::InvalidInput(
+        "prepared Cohere Transcribe 2 window was supplied to another ASR model".into(),
+    ))
+}
+
 impl InferenceStateContractProvider for NativeAsrModel {
     fn inference_state_contract(&self) -> Result<InferenceStateCapability> {
         match self {
@@ -1287,6 +1301,7 @@ pub enum NativeAsrDecodeState {
     GraniteSpeech(GraniteSpeechDecodeState),
     GraniteSpeech5(GraniteSpeech5DecodeState),
     Rumble(RumbleDecodeState),
+    CohereTranscribe2(CohereTranscribe2DecodeState),
     Nemotron(NemotronStreamingState),
 }
 
@@ -1297,6 +1312,7 @@ pub(crate) enum NativeAsrDecodeCheckpoint {
     GraniteSpeech(GraniteSpeechDecodeCheckpoint),
     GraniteSpeech5(GraniteSpeech5DecodeCheckpoint),
     Rumble(RumbleDecodeCheckpoint),
+    CohereTranscribe2(CohereTranscribe2DecodeCheckpoint),
 }
 
 impl NativeAsrDecodeState {
@@ -1326,6 +1342,7 @@ impl NativeAsrDecodeState {
             Self::GraniteSpeech(state) => state.uses_managed_kv(),
             Self::GraniteSpeech5(state) => state.uses_managed_kv(),
             Self::Rumble(state) => state.uses_managed_kv(),
+            Self::CohereTranscribe2(_) => true,
             Self::Nemotron(_) => false,
         }
     }
@@ -1340,6 +1357,7 @@ impl NativeAsrDecodeState {
             Self::GraniteSpeech(state) => state.take_managed_write_completions(),
             Self::GraniteSpeech5(state) => state.take_managed_write_completions(),
             Self::Rumble(state) => state.take_managed_write_completions(),
+            Self::CohereTranscribe2(state) => state.take_managed_write_completions(),
             Self::Nemotron(_) => Vec::new(),
         }
     }
@@ -1352,6 +1370,7 @@ impl NativeAsrDecodeState {
             Self::GraniteSpeech(state) => Some(state.sequence_position()),
             Self::GraniteSpeech5(state) => Some(state.sequence_position()),
             Self::Rumble(state) => Some(state.sequence_position()),
+            Self::CohereTranscribe2(state) => Some(state.self_context_len()),
             Self::Nemotron(_) => None,
         }
     }
@@ -1379,6 +1398,9 @@ impl NativeAsrDecodeState {
             Self::Rumble(state) => state
                 .begin_managed_quantum(cache)
                 .map(NativeAsrDecodeCheckpoint::Rumble),
+            Self::CohereTranscribe2(state) => state
+                .begin_managed_quantum(cache)
+                .map(NativeAsrDecodeCheckpoint::CohereTranscribe2),
             Self::Nemotron(_) => Err(Error::InvalidInput(
                 "managed Qwen3 KV cache was supplied to a non-Qwen3 ASR state".to_string(),
             )),
@@ -1405,6 +1427,7 @@ impl NativeAsrDecodeState {
             | Self::GraniteSpeech(_)
             | Self::GraniteSpeech5(_)
             | Self::Rumble(_)
+            | Self::CohereTranscribe2(_)
             | Self::Nemotron(_) => Err(Error::InvalidInput(
                 "Whisper managed generation was supplied to another ASR state".into(),
             )),
@@ -1437,6 +1460,10 @@ impl NativeAsrDecodeState {
             (Self::Rumble(state), NativeAsrDecodeCheckpoint::Rumble(mut checkpoint)) => {
                 state.rollback_managed_quantum(&mut checkpoint)
             }
+            (
+                Self::CohereTranscribe2(state),
+                NativeAsrDecodeCheckpoint::CohereTranscribe2(mut checkpoint),
+            ) => state.rollback_managed_quantum(&mut checkpoint),
             _ => Err(Error::InvalidInput(
                 "ASR managed checkpoint was supplied to a different decoder state".to_string(),
             )),
@@ -1465,6 +1492,10 @@ impl NativeAsrDecodeState {
             (Self::Rumble(state), NativeAsrDecodeCheckpoint::Rumble(mut checkpoint)) => {
                 state.commit_managed_quantum(&mut checkpoint)
             }
+            (
+                Self::CohereTranscribe2(state),
+                NativeAsrDecodeCheckpoint::CohereTranscribe2(mut checkpoint),
+            ) => state.commit_managed_quantum(&mut checkpoint),
             (Self::Qwen3(_), NativeAsrDecodeCheckpoint::Qwen3(_)) => Ok(()),
             _ => Err(Error::InvalidInput(
                 "ASR managed checkpoint does not match its decoder state".into(),
@@ -1480,6 +1511,7 @@ impl NativeAsrDecodeState {
             | Self::GraniteSpeech(_)
             | Self::GraniteSpeech5(_)
             | Self::Rumble(_)
+            | Self::CohereTranscribe2(_)
             | Self::Nemotron(_) => Err(Error::InvalidInput(
                 "Qwen3 ASR tensor-state reservation was supplied to a non-Qwen3 state".to_string(),
             )),
@@ -1497,6 +1529,7 @@ impl NativeAsrDecodeState {
             | Self::GraniteSpeech(_)
             | Self::GraniteSpeech5(_)
             | Self::Rumble(_)
+            | Self::CohereTranscribe2(_)
             | Self::Nemotron(_) => Err(Error::InvalidInput(
                 "Qwen3 ASR tensor-state arena was supplied to a non-Qwen3 state".to_string(),
             )),
@@ -1515,6 +1548,7 @@ impl NativeAsrDecodeState {
             | Self::GraniteSpeech(_)
             | Self::GraniteSpeech5(_)
             | Self::Rumble(_)
+            | Self::CohereTranscribe2(_)
             | Self::Nemotron(_) => Err(Error::InvalidInput(
                 "Qwen3 ASR tensor-state arena was supplied to a non-Qwen3 state".to_string(),
             )),
@@ -1529,6 +1563,7 @@ impl NativeAsrDecodeState {
             Self::GraniteSpeech(state) => Some(state.prefill_progress()),
             Self::GraniteSpeech5(state) => Some(state.prefill_progress()),
             Self::Rumble(state) => Some(state.prefill_progress()),
+            Self::CohereTranscribe2(state) => Some(state.prefill_progress()),
             Self::Nemotron(_) => None,
         }
     }
@@ -1541,6 +1576,7 @@ impl NativeAsrDecodeState {
             Self::GraniteSpeech(state) => Some(state.prefill_token_count()),
             Self::GraniteSpeech5(state) => Some(state.prefill_token_count()),
             Self::Rumble(state) => Some(state.prefill_token_count()),
+            Self::CohereTranscribe2(state) => Some(state.prefill_token_count()),
             Self::Nemotron(_) => None,
         }
     }
@@ -1562,6 +1598,7 @@ impl NativeAsrDecodeState {
             | Self::GraniteSpeech(_)
             | Self::GraniteSpeech5(_)
             | Self::Rumble(_)
+            | Self::CohereTranscribe2(_)
             | Self::Nemotron(_) => None,
         }
     }
@@ -2312,6 +2349,238 @@ impl NativeAsrModel {
                     acoustic.typed_mut::<InvocationTensorLease>()?,
                 )
             }
+        }
+    }
+
+    pub(crate) fn cohere_transcribe2_window_preparation_geometry(
+        &self,
+        input_samples: usize,
+        sample_rate: u32,
+        word_timestamps: bool,
+    ) -> Result<CohereTranscribe2WindowGeometry> {
+        match self {
+            Self::CohereTranscribe2(model) => {
+                model.window_preparation_geometry(input_samples, sample_rate, word_timestamps)
+            }
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 window geometry was requested from another ASR model".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn cohere_transcribe2_window_preparation_batch_geometry(
+        &self,
+        rows: &[CohereTranscribe2WindowGeometry],
+    ) -> Result<CohereTranscribe2WindowBatchGeometry> {
+        match self {
+            Self::CohereTranscribe2(model) => model.window_preparation_batch_geometry(rows),
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 preparation geometry was requested from another ASR model"
+                    .into(),
+            )),
+        }
+    }
+
+    pub(crate) fn cohere_transcribe2_window_preparation_row_cost_for_batch(
+        &self,
+        index: usize,
+        rows: &[CohereTranscribe2WindowGeometry],
+        batch: &CohereTranscribe2WindowBatchGeometry,
+    ) -> Result<WorkCost> {
+        match self {
+            Self::CohereTranscribe2(model) => {
+                model.window_preparation_row_cost_for_batch(index, rows, batch)
+            }
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 preparation cost was requested from another ASR model".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn cohere_transcribe2_window_preparation_stage_seal(
+        &self,
+        backend: crate::backends::BackendKind,
+        width: usize,
+    ) -> Result<CohereTranscribe2AudioPreparationStageSeal> {
+        match self {
+            Self::CohereTranscribe2(model) => model.window_preparation_stage_seal(backend, width),
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 preparation seal was requested from another ASR model".into(),
+            )),
+        }
+    }
+
+    /// Turns one Cohere Transcribe 2 window's audio into its log-mel on the
+    /// host.
+    pub(crate) fn prepare_cohere_transcribe2_host_features(
+        &self,
+        audio: &[f32],
+        sample_rate: u32,
+        word_timestamps: bool,
+    ) -> Result<CohereTranscribe2HostFeatures> {
+        match self {
+            Self::CohereTranscribe2(model) => {
+                model.prepare_host_features(audio, sample_rate, word_timestamps)
+            }
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 features were requested from another ASR model".into(),
+            )),
+        }
+    }
+
+    /// Encodes Cohere Transcribe 2 windows whose log-mel a host worker
+    /// computed, as one padded and masked batch.
+    pub(crate) fn prepare_cohere_transcribe2_window_batch_from_features(
+        &self,
+        rows: &[&CohereTranscribe2HostFeatures],
+    ) -> Result<Vec<CohereTranscribe2PreparedWindow>> {
+        match self {
+            Self::CohereTranscribe2(model) => model.prepare_window_batch_from_features(rows),
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 window preparation was supplied to another ASR model".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn cohere_transcribe2_incremental_prompt_token_count(
+        &self,
+        prepared: &CohereTranscribe2PreparedWindow,
+        options: &CohereTranscribe2RequestOptions,
+    ) -> Result<usize> {
+        match self {
+            Self::CohereTranscribe2(model) => {
+                model.incremental_prompt_token_count_from_prepared_window(prepared, options)
+            }
+            _ => Err(Error::InvalidInput(
+                "prepared Cohere Transcribe 2 window was supplied to another ASR model".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn start_cohere_transcribe2_resumable_prefill(
+        &self,
+        prepared: &CohereTranscribe2PreparedWindow,
+        options: &CohereTranscribe2RequestOptions,
+        max_new_tokens: Option<usize>,
+        cache: PhysicalPagedKvCache,
+        cross_runtime: Arc<RetainedStaticAttentionRuntimeV2>,
+        cross_sequence: RetainedStaticAttentionSequenceId,
+    ) -> Result<NativeAsrDecodeState> {
+        match self {
+            Self::CohereTranscribe2(model) => Ok(NativeAsrDecodeState::CohereTranscribe2(
+                model.begin_resumable_prefill_from_prepared_window(
+                    prepared,
+                    options,
+                    // A window keeps its timestamp taps only when its
+                    // request times words.
+                    &CohereTranscribe2GenerationOptions {
+                        max_new_tokens,
+                        word_timestamps: prepared.times_words(),
+                    },
+                    cache,
+                    cross_runtime,
+                    cross_sequence,
+                )?,
+            )),
+            _ => reject_foreign_cohere_transcribe2_prefill(cross_runtime, cross_sequence),
+        }
+    }
+
+    pub(crate) fn continue_cohere_transcribe2_resumable_prefill(
+        &self,
+        state: &mut NativeAsrDecodeState,
+        start: usize,
+        end: usize,
+    ) -> Result<bool> {
+        match (self, state) {
+            (Self::CohereTranscribe2(model), NativeAsrDecodeState::CohereTranscribe2(state)) => {
+                model.continue_resumable_prefill(state, start, end)
+            }
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 prefill state was routed to another ASR model".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn decode_cohere_transcribe2_retained_step(
+        &self,
+        state: &mut NativeAsrDecodeState,
+    ) -> Result<NativeAsrDecodeStep> {
+        match (self, state) {
+            (Self::CohereTranscribe2(model), NativeAsrDecodeState::CohereTranscribe2(state)) => {
+                let step = model.decode_step_retained(state)?;
+                Ok(NativeAsrDecodeStep {
+                    delta: step.delta,
+                    text: step.text,
+                    tokens_generated: step.tokens_generated,
+                    finished: step.finished,
+                })
+            }
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 decode state was routed to another ASR model".into(),
+            )),
+        }
+    }
+
+    /// One continuous decode step of retained Cohere Transcribe 2 rows
+    /// together.
+    pub(crate) fn decode_cohere_transcribe2_retained_step_batch(
+        &self,
+        states: &mut [&mut NativeAsrDecodeState],
+    ) -> Result<Vec<NativeAsrDecodeStep>> {
+        let Self::CohereTranscribe2(model) = self else {
+            return Err(Error::InvalidInput(
+                "Cohere Transcribe 2 decode batch was routed to another ASR model".into(),
+            ));
+        };
+        let mut typed = states
+            .iter_mut()
+            .map(|state| match &mut **state {
+                NativeAsrDecodeState::CohereTranscribe2(state) => Ok(state),
+                _ => Err(Error::InvalidInput(
+                    "continuous Cohere Transcribe 2 batch contains a foreign state".into(),
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(model
+            .decode_step_retained_batch(&mut typed)?
+            .into_iter()
+            .map(|step| NativeAsrDecodeStep {
+                delta: step.delta,
+                text: step.text,
+                tokens_generated: step.tokens_generated,
+                finished: step.finished,
+            })
+            .collect())
+    }
+
+    /// Diagnostics of a finished retained Cohere Transcribe 2 row: its word
+    /// times when the request asked for them.
+    pub(crate) fn cohere_transcribe2_terminal_diagnostics(
+        &self,
+        state: &NativeAsrDecodeState,
+    ) -> Result<Option<serde_json::Value>> {
+        match (self, state) {
+            (Self::CohereTranscribe2(model), NativeAsrDecodeState::CohereTranscribe2(state)) => {
+                model.retained_terminal_diagnostics(state).map(Some)
+            }
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 terminal state was routed to another ASR model".into(),
+            )),
+        }
+    }
+
+    /// The language of a retained Cohere Transcribe 2 row, when the request
+    /// named one.
+    pub(crate) fn cohere_transcribe2_retained_language(
+        &self,
+        state: &NativeAsrDecodeState,
+    ) -> Option<String> {
+        match (self, state) {
+            (Self::CohereTranscribe2(model), NativeAsrDecodeState::CohereTranscribe2(state)) => {
+                model.retained_language(state)
+            }
+            _ => None,
         }
     }
 
@@ -3627,7 +3896,7 @@ impl NativeAsrModel {
             Self::GraniteSpeech(model) => model.supports_continuous_decode_batch(),
             Self::GraniteSpeech5(model) => model.supports_continuous_decode_batch(),
             Self::Rumble(model) => model.supports_continuous_decode_batch(),
-            Self::CohereTranscribe2(_) => false,
+            Self::CohereTranscribe2(_) => true,
             Self::NemotronTranscribe(_) | Self::SovTranscribe(_) => true,
             Self::WhisperTurbo(model) => model.supports_continuous_decode_batch(),
         }
@@ -3655,6 +3924,7 @@ impl NativeAsrModel {
                     | Self::NemotronTranscribe(_)
                     | Self::SovTranscribe(_)
                     | Self::WhisperTurbo(_)
+                    | Self::CohereTranscribe2(_)
             )
     }
 
@@ -3671,6 +3941,7 @@ impl NativeAsrModel {
             Self::NemotronTranscribe(model) => Ok(model.decode_workspace_per_row_bytes()),
             Self::SovTranscribe(model) => Ok(model.decode_workspace_per_row_bytes()),
             Self::WhisperTurbo(model) => model.continuous_decode_workspace_per_row_bytes(),
+            Self::CohereTranscribe2(model) => model.continuous_decode_workspace_per_row_bytes(),
             _ => Err(Error::InvalidInput(
                 "Loaded ASR model does not expose continuous tensor decode".to_string(),
             )),

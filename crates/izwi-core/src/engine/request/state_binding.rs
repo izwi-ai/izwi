@@ -341,6 +341,7 @@ impl EngineCoreRequest {
                 ready.model_variant.family(),
                 ModelFamily::Qwen3Asr
                     | ModelFamily::WhisperAsr
+                    | ModelFamily::CohereTranscribe2Asr
                     | ModelFamily::VibeVoiceAsr
                     | ModelFamily::GraniteSpeechAsr
                     | ModelFamily::ParakeetAsr
@@ -363,6 +364,9 @@ impl EngineCoreRequest {
                             ModelFamily::WhisperAsr => {
                                 self.prepared_whisper_window_for_executor()?.is_some()
                             }
+                            ModelFamily::CohereTranscribe2Asr => self
+                                .prepared_cohere_transcribe2_window_for_executor()?
+                                .is_some(),
                             ModelFamily::VibeVoiceAsr => {
                                 self.prepared_vibevoice_artifact_for_executor()?.is_some()
                             }

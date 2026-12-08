@@ -1316,7 +1316,11 @@ fn audio_adapters_remain_scalar_except_for_exact_family_native_opt_ins() {
                                 | crate::catalog::ModelFamily::RumbleAsr
                         );
                     let whisper_asr = execution.metadata().capability == CapabilityKind::Asr
-                        && variant.family() == crate::catalog::ModelFamily::WhisperAsr;
+                        && matches!(
+                            variant.family(),
+                            crate::catalog::ModelFamily::WhisperAsr
+                                | crate::catalog::ModelFamily::CohereTranscribe2Asr
+                        );
                     let lfm_audio_asr = execution.metadata().capability
                         == CapabilityKind::Asr
                         && matches!(
@@ -1393,7 +1397,14 @@ fn audio_adapters_remain_scalar_except_for_exact_family_native_opt_ins() {
                             contract.execution_profile.decode_batch,
                             NativeBatchMode::Continuous
                         );
-                        assert_eq!(contract.execution_profile.max_batch_size, 8);
+                        // Cohere Transcribe 2 serves one row on the CPU.
+                        let one_row = variant.family()
+                            == crate::catalog::ModelFamily::CohereTranscribe2Asr
+                            && backend == BackendKind::Cpu;
+                        assert_eq!(
+                            contract.execution_profile.max_batch_size,
+                            if one_row { 1 } else { 8 }
+                        );
                         assert!(contract.execution_profile.capabilities().native_batch);
                     } else if engine_realtime {
                         assert_eq!(contract.execution_profile.max_batch_size, 8);

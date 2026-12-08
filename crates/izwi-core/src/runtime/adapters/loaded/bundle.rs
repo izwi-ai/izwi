@@ -287,6 +287,18 @@ impl LoadedModelBundleDraft {
         execution.seal_whisper_audio_preparation(model)
     }
 
+    pub(crate) fn seal_cohere_transcribe2_audio_preparation(
+        &self,
+        model: &crate::models::architectures::cohere_transcribe2::CohereTranscribe2AsrModel,
+    ) -> Result<()> {
+        let execution = self.capabilities.get(&CapabilityKind::Asr).ok_or_else(|| {
+            Error::ModelLoadError(
+                "Cohere Transcribe 2 loaded bundle has no ASR capability to seal".into(),
+            )
+        })?;
+        execution.seal_cohere_transcribe2_audio_preparation(model)
+    }
+
     pub(crate) fn seal_vibevoice_asr_preparation(
         &self,
         model: &crate::models::architectures::vibevoice::asr::VibeVoiceAsrModel,

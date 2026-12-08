@@ -11,7 +11,7 @@ use candle_nn::VarBuilder;
 use serde_json::json;
 use tracing::info;
 
-use crate::backends::DeviceProfile;
+use crate::backends::{backend_kind_for_device, DeviceProfile};
 use crate::engine::{AsrTranscriptStyle, StageDescriptor};
 use crate::error::{Error, Result};
 use crate::kernels::greedy::greedy;
@@ -29,7 +29,8 @@ use super::checkpoint::{
     ensure_cohere_transcribe2_artifacts, read_safetensors_header,
 };
 use super::config::{
-    CohereTranscribe2Config, CohereTranscribe2GenerationConfig, CohereTranscribe2ProcessorConfig,
+    cohere_transcribe2_encoder_frames, CohereTranscribe2Config, CohereTranscribe2GenerationConfig,
+    CohereTranscribe2ProcessorConfig,
 };
 use super::decoder::{CrossMemory, DecodeState, Decoder};
 use super::encoder::{Encoder, EncoderOutput};
@@ -48,7 +49,7 @@ use super::prompt::{
 };
 use super::state::{
     cohere_transcribe2_invocation_contract, cohere_transcribe2_physical_state_spec,
-    CohereTranscribe2PhysicalStateSpec,
+    cohere_transcribe2_retained_contract, CohereTranscribe2PhysicalStateSpec,
 };
 use super::tokenizer::{CohereTranscribe2Tokenizer, CohereTranscribe2WordSplitter};
 
@@ -320,20 +321,34 @@ impl CohereTranscribe2AsrModel {
         )
     }
 
-    /// The state for the loaded ASR capability's stage graphs: one paged
-    /// decoder cache of [`Self::sequence_tokens`] per invocation.
+    /// A retained row's state: its paged self-attention KV in F32 and its
+    /// static cross-attention memory of at most a 35 s piece's frames.
+    pub(crate) fn retained_contract(&self) -> Result<InferenceStateContract> {
+        let longest = self.frontend.frames_for(self.frontend.max_chunk_samples());
+        cohere_transcribe2_retained_contract(
+            &self.config.decoder_config,
+            self.decoder.cross_state_dtype(),
+            backend_kind_for_device(&self.device.device),
+            cohere_transcribe2_encoder_frames(longest),
+            default_kv_page_size(),
+        )
+    }
+
+    /// The state for the loaded ASR capability's stage graphs: a retained
+    /// row's pages and cross-attention slot, and one paged decoder cache of
+    /// [`Self::sequence_tokens`] per atomic invocation.
     pub(crate) fn physical_state_spec(
         &self,
         stage_graphs: &[&[StageDescriptor]],
     ) -> Result<CohereTranscribe2PhysicalStateSpec> {
         cohere_transcribe2_physical_state_spec(
             stage_graphs,
+            self.retained_contract()?,
             self.invocation_contract()?,
             self.sequence_tokens(),
         )
     }
 
-    /// Weight bytes this load keeps resident.
     pub fn resident_bytes(&self) -> usize {
         self.encoder.resident_bytes() + self.decoder.resident_bytes() + self.heads.resident_bytes()
     }
