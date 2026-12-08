@@ -304,10 +304,13 @@ GiB:
   32 MiB. Requests 2, 4, 8 and 16 at a time return each clip's solo text
   for both checkpoints, the 14 end-to-end checks pass and the API word
   times match the references (953 and 942 words). Graphed cross-attention
-  runs the split decode where the standard step runs flash attention, and
-  with it one of 2.0's 28 clips differs from its reference transcript one
-  at a time (27 of 28; all 28 before, when one clip differed only under
-  concurrency). 2.0 Nano matches all 28. One at a time a step still takes
+  runs the split decode where the standard step runs flash attention, both
+  over the same BF16 slots. One of 2.0's 28 clips then differs from its
+  reference one at a time: a Japanese clip
+  (`ja_jp-1744__row_000641`) drops one comma, at a token whose greedy
+  margin is 0.0013 with the graphs off and 0.0002 with them on. With the
+  graphs off all 28 match one at a time, and that clip is the one that
+  differed under concurrency before the graphs. 2.0 Nano matches all 28. One at a time a step still takes
   about 0.9 ms: what is left is the token pick and its readback, and the
   scheduler, a step.
 
