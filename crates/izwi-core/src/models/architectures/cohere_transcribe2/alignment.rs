@@ -46,7 +46,7 @@ pub(crate) fn ctc_forced_align(
     blank: usize,
 ) -> Result<Vec<usize>> {
     let fail = |message: String| Err(Error::InferenceError(message));
-    if classes == 0 || log_probs.len() % classes != 0 {
+    if classes == 0 || !log_probs.len().is_multiple_of(classes) {
         return fail("CTC alignment got a ragged log-probability matrix".into());
     }
     let frames = log_probs.len() / classes;
@@ -69,7 +69,7 @@ pub(crate) fn ctc_forced_align(
     }
     let states = 2 * labels + 1;
     let class_of = |state: usize| {
-        if state % 2 == 0 {
+        if state.is_multiple_of(2) {
             blank
         } else {
             targets[state / 2]
@@ -163,7 +163,7 @@ pub(crate) fn place_word_boundaries(
     let mut back: Vec<(usize, Vec<usize>)> = Vec::with_capacity(2 * anchors.len());
     let mut previous: Option<(usize, Vec<f64>, Vec<f64>, Vec<usize>)> = None;
     for boundary in 0..2 * anchors.len() {
-        let anchor = if boundary % 2 == 0 {
+        let anchor = if boundary.is_multiple_of(2) {
             anchors[boundary / 2].0
         } else {
             anchors[boundary / 2].1
@@ -174,7 +174,7 @@ pub(crate) fn place_word_boundaries(
             return None;
         }
         let (low, high) = (low as usize, high as usize);
-        let scores = if boundary % 2 == 0 {
+        let scores = if boundary.is_multiple_of(2) {
             start_scores
         } else {
             end_scores
@@ -499,7 +499,7 @@ mod tests {
                 }
                 return;
             }
-            let (anchor, scores) = if boundary % 2 == 0 {
+            let (anchor, scores) = if boundary.is_multiple_of(2) {
                 (anchors[boundary / 2].0, start)
             } else {
                 (anchors[boundary / 2].1, end)
@@ -509,7 +509,7 @@ mod tests {
                 if distance > window {
                     continue;
                 }
-                let next_floor = if boundary % 2 == 0 {
+                let next_floor = if boundary.is_multiple_of(2) {
                     position + min_duration
                 } else {
                     position

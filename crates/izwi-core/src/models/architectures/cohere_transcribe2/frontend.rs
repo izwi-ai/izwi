@@ -239,6 +239,8 @@ impl CohereTranscribe2Frontend {
     pub fn plan_chunks(&self, samples: &[f32]) -> Vec<Range<usize>> {
         let total = samples.len();
         if total <= self.whole_audio_samples || total <= self.max_chunk_samples {
+            // One piece: the whole clip as a single range.
+            #[allow(clippy::single_range_in_vec_init)]
             return vec![0..total];
         }
         let mut chunks = Vec::new();
@@ -433,6 +435,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::single_range_in_vec_init)]
     fn audio_up_to_thirty_five_seconds_is_one_piece() {
         let frontend = frontend();
         assert_eq!(frontend.plan_chunks(&vec![0.1; 16_000 * 30]), [0..480_000]);

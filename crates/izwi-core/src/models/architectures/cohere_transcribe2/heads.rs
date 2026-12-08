@@ -254,9 +254,6 @@ impl AlignmentHeads {
             .forward(&rows(&hidden)?)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        Ok(logits
-            .chunks_exact(2)
-            .map(|pair| [pair[0], pair[1]])
-            .collect())
+        Ok(logits.as_chunks::<2>().0.to_vec())
     }
 }
