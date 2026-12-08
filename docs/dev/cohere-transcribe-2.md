@@ -240,8 +240,30 @@ GiB:
   same transcript on both backends; streamed requests run as rows. Decode steps on Metal
   average 1.9 of 2 rows under load. No row waited for pages up to 8
   concurrent requests; at 16 on Metal some wait (`managed_cache_capacity`),
-  as Whisper's rows do under the same load. Retained rows have not run on
-  CUDA yet.
+  as Whisper's rows do under the same load.
+
+- Retained rows on an NVIDIA L40S, through the production CUDA image, both
+  checkpoints at 32 decode rows with 16-bit cross-attention slots: the
+  server checks pass (14 of 14), word times through the API are within one
+  frame of the reference (2.0 Nano 953 words, 2.0 942), and no row waited
+  for pages. 2.0 Nano: 56 requests 2 to 16 at a time give the transcripts
+  of one at a time, and a 624 s file takes 1.7 s (2.0: 3.6 s). 2.0: at 8
+  and 16 at a time one clip of 28 sometimes ends "2002" where one at a time
+  gives "2002."; the two tokens are 0.0004 apart, and a batched pass rounds
+  differently from a solo one on CUDA. Whisper's rows show the same once in
+  128 requests under the load below.
+
+  `scripts/bench/run-audio-load.py`, 128 clips of 2 to 30 s sent at once,
+  audio seconds per second:
+
+  | Model | One at a time | 8 in flight | 32 | 64 |
+  |-------|---------------|-------------|----|----|
+  | Cohere Transcribe 2.0 Nano | 222 | 446 | 459 | 461 |
+  | Cohere Transcribe 2.0 | 111 | 184 | 190 | 195 |
+  | Whisper Large v3 Turbo | 212 | 380 | 390 | 397 |
+  | Parakeet TDT 0.6B v3 | 67 | 81 | 91 | 92 |
+
+  Throughput is flat past 8 in flight, the encoder batch's width.
 
 - On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
   transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91
