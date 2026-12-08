@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use candle_core::{DType, Device};
+use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use serde_json::json;
 use tracing::info;
@@ -117,7 +117,7 @@ pub struct CohereTranscribe2GenerationOptions {
 pub type CohereTranscribe2TimedWord = TimedWord;
 
 /// The `timestamp_words` diagnostics schema the API reads word times from.
-fn timestamp_words_json(words: &[TimedWord]) -> serde_json::Value {
+pub(super) fn timestamp_words_json(words: &[TimedWord]) -> serde_json::Value {
     serde_json::Value::Array(
         words
             .iter()
@@ -387,7 +387,7 @@ impl CohereTranscribe2AsrModel {
 
     /// The encoder blocks a pass must tap for `generation`: the timestamp
     /// heads' two when words are timed.
-    fn taps(&self, generation: &CohereTranscribe2GenerationOptions) -> Vec<usize> {
+    pub(super) fn taps(&self, generation: &CohereTranscribe2GenerationOptions) -> Vec<usize> {
         if generation.word_timestamps {
             self.heads.taps().to_vec()
         } else {
@@ -415,6 +415,27 @@ impl CohereTranscribe2AsrModel {
         let frames = *encoded.frames.get(row).ok_or_else(|| {
             Error::InferenceError(format!("Cohere Transcribe 2 encoder pass has no row {row}"))
         })?;
+        self.word_times_of_row(
+            text,
+            language,
+            features,
+            &ctc_stream.get(row)?,
+            &boundary_stream.get(row)?,
+            frames,
+        )
+    }
+
+    /// [`Self::word_times`] on one row's tapped streams, `[time, width]`
+    /// each, of which the first `frames` are the row's own.
+    pub(crate) fn word_times_of_row(
+        &self,
+        text: &str,
+        language: Option<&str>,
+        features: &CohereTranscribe2Features,
+        ctc_stream: &Tensor,
+        boundary_stream: &Tensor,
+        frames: usize,
+    ) -> Result<WordTimes> {
         let no_space = match language {
             Some(language) => matches!(language, "ja" | "zh"),
             None => is_chinese_or_japanese_script(text),
@@ -446,10 +467,10 @@ impl CohereTranscribe2AsrModel {
         let ctc_frames = features.frames.div_ceil(subsampling).min(frames);
         let ctc_log_probs = self
             .heads
-            .ctc_log_probs(&ctc_stream.get(row)?.narrow(0, 0, ctc_frames)?, &columns)?;
+            .ctc_log_probs(&ctc_stream.narrow(0, 0, ctc_frames)?, &columns)?;
         let boundary_logits = self
             .heads
-            .boundary_logits(&boundary_stream.get(row)?.narrow(0, 0, frames)?, features)?;
+            .boundary_logits(&boundary_stream.narrow(0, 0, frames)?, features)?;
         let extractor = &self.processor.feature_extractor;
         time_words(&AlignmentInputs {
             words: &words,

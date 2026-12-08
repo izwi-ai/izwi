@@ -16,11 +16,20 @@
 
 use candle_core::{DType, Device, Tensor};
 
+use crate::backends::state::{StaticAttentionLayerValue, StaticAttentionRaggedRow};
+use crate::engine::{
+    RetainedStaticAttentionBatch, RetainedStaticAttentionRuntimeV2,
+    RetainedStaticAttentionSequenceId,
+};
 use crate::error::{Error, Result};
 use crate::kernels::qk_norm_rope::{qk_norm_rope, QkNormRopeSpec, RopeLayout};
 use crate::kernels::residual_norm::rms_norm;
 use crate::kernels::swiglu::swiglu;
+use crate::models::shared::attention::mixed::{
+    MixedRowLayout, MixedRowSpan, PreparedPhysicalMixedStep,
+};
 use crate::models::shared::attention::physical::PhysicalPagedKvCache;
+use crate::models::shared::memory::accounting::deep_copy_tensor_storage;
 
 use super::checkpoint::DECODER_PREFIX;
 use super::config::{CohereTranscribe2Config, CohereTranscribe2DecoderConfig};
@@ -383,7 +392,9 @@ impl Decoder {
             None
         };
         let first_step = state.layers.is_empty();
-        let logits = self.run_layers(tokens, rows, start, memory, |index, q, k, v| {
+        let positions = lockstep_positions(rows, start, new);
+        let cross = |index: usize, queries: &Tensor| self.attend_memory(memory, index, queries);
+        let logits = self.run_layers(tokens, rows, positions, cross, |index, q, k, v| {
             let new_keys = k
                 .reshape((rows, new, self.kv_heads, self.head_dim))?
                 .permute((0, 2, 3, 1))?;
@@ -450,7 +461,9 @@ impl Decoder {
         let start = cache.context_len();
         let new = self.new_tokens(tokens, 1, start)?;
         let mut prepared = cache.prepare_append(start, new)?;
-        let logits = self.run_layers(tokens, 1, start, memory, |index, q, k, v| {
+        let cross = |index: usize, queries: &Tensor| self.attend_memory(memory, index, queries);
+        let positions = lockstep_positions(1, start, new);
+        let logits = self.run_layers(tokens, 1, positions, cross, |index, q, k, v| {
             cache.write_and_attend(index, &mut prepared, q, k, v, self.scale as f32)
         });
         match logits {
@@ -463,6 +476,212 @@ impl Decoder {
                 Err(error)
             }
         }
+    }
+
+    /// Cross-attention over a lockstep batch's in-call memory: `queries`
+    /// are `[rows * new, heads, head_dim]`, row after row.
+    fn attend_memory(
+        &self,
+        memory: &CrossMemory,
+        index: usize,
+        queries: &Tensor,
+    ) -> Result<Tensor> {
+        let rows = memory.rows;
+        let new = queries.dim(0)? / rows;
+        let queries = queries
+            .reshape((rows, new, self.heads, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let (keys, values) = &memory.layers[index];
+        let mut scores = (queries.matmul(keys)? * self.scale)?;
+        if let Some(mask) = &memory.mask {
+            scores = scores.broadcast_add(mask)?;
+        }
+        Ok(candle_nn::ops::softmax_last_dim(&scores)?
+            .matmul(values)?
+            .transpose(1, 2)?
+            .contiguous()?)
+    }
+
+    /// The dtype a retained row's cross-attention memory is kept in: BF16
+    /// on CUDA, whose static-attention slots are 16-bit, F32 elsewhere.
+    pub(crate) fn cross_state_dtype(&self) -> DType {
+        if self.device.is_cuda() {
+            DType::BF16
+        } else {
+            DType::F32
+        }
+    }
+
+    /// Each row's cross-attention memory for a static-attention slot: per
+    /// layer the normalised keys and the values, `[frames, heads,
+    /// head_dim]` over the row's own frames, in
+    /// [`Self::cross_state_dtype`] and in storage of their own. `hidden` is
+    /// the encoder output `[rows, time, width]`.
+    pub(crate) fn cross_slot_values(
+        &self,
+        hidden: &Tensor,
+        frames: &[usize],
+    ) -> Result<Vec<Vec<StaticAttentionLayerValue>>> {
+        let (rows, time, width) = hidden.dims3()?;
+        if frames.len() != rows || frames.iter().any(|count| *count == 0 || *count > time) {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 cross memory: {rows} rows of {time} frames with counts {frames:?}"
+            )));
+        }
+        let dtype = self.cross_state_dtype();
+        let memory = self
+            .bridge
+            .forward(&hidden.reshape((rows * time, width))?)?;
+        let mut slots = (0..rows)
+            .map(|_| Vec::with_capacity(self.layers.len()))
+            .collect::<Vec<_>>();
+        for (index, layer) in self.layers.iter().enumerate() {
+            let model_layer = u32::try_from(index).map_err(|_| {
+                Error::InferenceError("Cohere Transcribe 2 layer index exceeds u32".into())
+            })?;
+            let keys = self
+                .head_norm(&layer.cross_k.forward(&memory)?, &layer.cross_k_gain)?
+                .reshape((rows, time, self.heads, self.head_dim))?;
+            let values =
+                layer
+                    .cross_v
+                    .forward(&memory)?
+                    .reshape((rows, time, self.heads, self.head_dim))?;
+            for (row, slot) in slots.iter_mut().enumerate() {
+                let own = |tensor: &Tensor| -> Result<Tensor> {
+                    let row = tensor
+                        .get(row)?
+                        .narrow(0, 0, frames[row])?
+                        .to_dtype(dtype)?;
+                    Ok(deep_copy_tensor_storage(&row)?)
+                };
+                slot.push(StaticAttentionLayerValue {
+                    model_layer,
+                    keys: own(&keys)?,
+                    values: own(&values)?,
+                });
+            }
+        }
+        Ok(slots)
+    }
+
+    fn check_retained_cache(&self, cache: &PhysicalPagedKvCache) -> Result<()> {
+        if cache.layer_count() != self.layers.len() {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 paged cache has {} layers, the decoder {}",
+                cache.layer_count(),
+                self.layers.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`Self::step_physical`] for one retained row whose cross-attention
+    /// memory is installed under `sequence` of `cross`: `tokens` follow the
+    /// positions `cache` holds. Returns the last token's logits, `[1,
+    /// vocab]`. The cache advances only when the whole step succeeds.
+    pub(crate) fn step_retained(
+        &self,
+        tokens: &[u32],
+        cache: &mut PhysicalPagedKvCache,
+        cross: &RetainedStaticAttentionRuntimeV2,
+        sequence: RetainedStaticAttentionSequenceId,
+    ) -> Result<Tensor> {
+        self.check_retained_cache(cache)?;
+        if cross.read(sequence)?.is_none() {
+            return Err(Error::InferenceError(
+                "Cohere Transcribe 2 retained cross-attention memory is not installed".into(),
+            ));
+        }
+        let start = cache.context_len();
+        let new = self.new_tokens(tokens, 1, start)?;
+        let span = [StaticAttentionRaggedRow {
+            query_start: 0,
+            query_len: u32::try_from(new).map_err(|_| {
+                Error::InferenceError("Cohere Transcribe 2 step length exceeds u32".into())
+            })?,
+        }];
+        let dtype = self.cross_state_dtype();
+        let scale = self.scale as f32;
+        let cross_attend = |index: usize, queries: &Tensor| -> Result<Tensor> {
+            Ok(cross
+                .attend(
+                    sequence,
+                    index as u32,
+                    &queries.to_dtype(dtype)?,
+                    &span,
+                    scale,
+                )?
+                .to_dtype(DType::F32)?)
+        };
+        let mut prepared = cache.prepare_append(start, new)?;
+        let positions = lockstep_positions(1, start, new);
+        let logits = self.run_layers(tokens, 1, positions, cross_attend, |index, q, k, v| {
+            cache.write_and_attend_row_invariant(index, &mut prepared, q, k, v, scale)
+        });
+        match logits {
+            Ok(logits) => {
+                cache.commit_prepared(prepared)?;
+                Ok(logits)
+            }
+            Err(error) => {
+                cache.abort_prepared(prepared)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// One decode step of several retained rows together: row `i` appends
+    /// `tokens[i]` to `caches[i]` at its context and attends `cross`'s row
+    /// `i`. Each row computes what it computes alone. Returns `[rows,
+    /// vocab]` F32 logits. The caches advance only when the whole step
+    /// succeeds.
+    pub(crate) fn step_retained_batch(
+        &self,
+        tokens: &[u32],
+        caches: &mut [&mut PhysicalPagedKvCache],
+        cross: &RetainedStaticAttentionBatch<'_>,
+    ) -> Result<Tensor> {
+        let rows = tokens.len();
+        if rows == 0 || caches.len() != rows || cross.len() != rows {
+            return Err(Error::InferenceError(format!(
+                "Cohere Transcribe 2 decode batch: {rows} tokens, {} caches and {} memories",
+                caches.len(),
+                cross.len()
+            )));
+        }
+        let mut positions = Vec::with_capacity(rows);
+        let mut spans = Vec::with_capacity(rows);
+        for (cache, token) in caches.iter().zip(tokens) {
+            self.check_retained_cache(cache)?;
+            let start = cache.context_len();
+            self.new_tokens(&[*token], 1, start)?;
+            positions.push(start as u32);
+            spans.push(MixedRowSpan {
+                start_pos: start,
+                q_len: 1,
+            });
+        }
+        let layout = MixedRowLayout::new(spans, rows)?;
+        let dtype = self.cross_state_dtype();
+        let scale = self.scale as f32;
+        let (step, logits) = {
+            let refs = caches.iter().map(|cache| &**cache).collect::<Vec<_>>();
+            let mut step =
+                PreparedPhysicalMixedStep::new(&refs, layout)?.with_row_invariant_decode();
+            let cross_attend = |index: usize, queries: &Tensor| -> Result<Tensor> {
+                Ok(cross
+                    .attend(index as u32, &queries.to_dtype(dtype)?, scale)?
+                    .to_dtype(DType::F32)?)
+            };
+            let logits =
+                self.run_layers(tokens, rows, positions, cross_attend, |index, q, k, v| {
+                    step.write_and_attend(&refs, index, q, k, v, scale, None, None)
+                });
+            (step, logits)
+        };
+        step.finish(caches, logits)
     }
 
     /// The number of new positions per row, after checking the step fits.
@@ -489,30 +708,28 @@ impl Decoder {
         Ok(new)
     }
 
-    /// The layers over `rows` sequences' new tokens starting at position
-    /// `start`. `self_attend(layer, q, k, v)` takes the normalised, rotated
-    /// queries `[tokens, heads, head_dim]` and keys and the values
-    /// `[tokens, kv_heads, head_dim]` (token-major, row after row), stores
-    /// the keys and values and returns the attended `[tokens, heads,
-    /// head_dim]`.
+    /// The layers over `rows` sequences' new tokens, token-major, row after
+    /// row, the same number per row; `positions` is each token's position.
+    /// `self_attend(layer, q, k, v)` takes the normalised, rotated queries
+    /// `[tokens, heads, head_dim]` and keys and the values `[tokens,
+    /// kv_heads, head_dim]`, stores the keys and values and returns the
+    /// attended `[tokens, heads, head_dim]`. `cross_attend(layer, q)` takes
+    /// the normalised queries `[tokens, heads, head_dim]` and returns what
+    /// they attend of the encoder memory, `tokens * heads * head_dim`
+    /// values in the same order. Returns each row's last new position's
+    /// logits, `[rows, vocab]` F32.
     fn run_layers(
         &self,
         tokens: &[u32],
         rows: usize,
-        start: usize,
-        memory: &CrossMemory,
+        positions: Vec<u32>,
+        mut cross_attend: impl FnMut(usize, &Tensor) -> Result<Tensor>,
         mut self_attend: impl FnMut(usize, &Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
         let new = tokens.len() / rows;
         let count = rows * new;
         let ids = Tensor::from_vec(tokens.to_vec(), count, &self.device)?;
-        let positions = Tensor::from_vec(
-            (0..rows)
-                .flat_map(|_| start as u32..(start + new) as u32)
-                .collect::<Vec<_>>(),
-            count,
-            &self.device,
-        )?;
+        let positions = Tensor::from_vec(positions, count, &self.device)?;
         let mut stream = self.embedding.index_select(&ids, 0)?;
         for (index, layer) in self.layers.iter().enumerate() {
             // Self-attention.
@@ -540,18 +757,9 @@ impl Decoder {
             let normed = rms_norm(&stream, &layer.gains[1], self.stream_eps, DType::F32)?;
             let queries = self
                 .head_norm(&layer.cross_q.forward(&normed)?, &layer.cross_q_gain)?
-                .reshape((rows, new, self.heads, self.head_dim))?
-                .transpose(1, 2)?
-                .contiguous()?;
-            let (keys, values) = &memory.layers[index];
-            let mut scores = (queries.matmul(keys)? * self.scale)?;
-            if let Some(mask) = &memory.mask {
-                scores = scores.broadcast_add(mask)?;
-            }
-            let mixed = candle_nn::ops::softmax_last_dim(&scores)?
-                .matmul(values)?
-                .transpose(1, 2)?
-                .reshape((count, self.heads * self.head_dim))?;
+                .reshape((count, self.heads, self.head_dim))?;
+            let mixed =
+                cross_attend(index, &queries)?.reshape((count, self.heads * self.head_dim))?;
             stream = (stream + layer.cross_out.forward(&mixed)?)?;
 
             // Feed-forward.
@@ -571,4 +779,11 @@ impl Decoder {
         let normed = rms_norm(&last, &self.final_gain, self.stream_eps, DType::F32)?;
         self.head.forward(&normed)
     }
+}
+
+/// Positions `start..start + new` for each of `rows` rows.
+fn lockstep_positions(rows: usize, start: usize, new: usize) -> Vec<u32> {
+    (0..rows)
+        .flat_map(|_| start as u32..(start + new) as u32)
+        .collect()
 }

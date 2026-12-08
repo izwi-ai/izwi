@@ -465,3 +465,206 @@ fn a_request_style_maps_to_the_models_two_modes() {
     );
     assert!(CohereTranscribe2RequestOptions::from_request(None, &style(None, None, None)).is_ok());
 }
+
+/// Rows decoded together as retained rows (each with its cross-attention
+/// memory in a static slot, joining and finishing at different steps) give
+/// what each gives through the atomic paged route: text, token count,
+/// streamed text and word times. Encoded one row a pass, the word times
+/// are the atomic route's exactly; encoded in one padded pass they are
+/// within an encoder frame (a padded pass differs from a solo one in the
+/// last bits, and this checkpoint's random boundary scores are nearly
+/// flat).
+#[test]
+fn retained_rows_match_the_atomic_route() {
+    retained_rows_against_the_atomic_route(false);
+    retained_rows_against_the_atomic_route(true);
+}
+
+fn retained_rows_against_the_atomic_route(one_encoder_pass: bool) {
+    use std::sync::Arc;
+
+    use crate::engine::test_retained_static_runtime;
+    use crate::kv::v2::StateDType;
+    use crate::models::shared::attention::physical::test_physical_caches_on;
+
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let decoder = &model.config().decoder_config;
+    // (samples, seed, mode, word times, the step the row joins at)
+    let rows = [
+        (
+            16_000,
+            1,
+            CohereTranscribe2TranscriptMode::Verbatim,
+            true,
+            0,
+        ),
+        (41_000, 2, CohereTranscribe2TranscriptMode::Clean, false, 0),
+        (
+            27_500,
+            3,
+            CohereTranscribe2TranscriptMode::Verbatim,
+            true,
+            3,
+        ),
+    ];
+    let mut caches = test_physical_caches_on(
+        &model.device().device,
+        decoder.num_hidden_layers,
+        decoder.num_key_value_heads,
+        decoder.head_dim,
+        model.sequence_tokens(),
+        2 * rows.len(),
+    );
+    let runtime = Arc::new(test_retained_static_runtime(
+        &model.device().device,
+        StateDType::F32,
+        &(0..decoder.num_hidden_layers as u32).collect::<Vec<_>>(),
+        decoder.num_attention_heads as u32,
+        decoder.head_dim as u32,
+        512,
+        rows.len() as u32,
+    ));
+
+    let mut expected = Vec::new();
+    let mut host = Vec::new();
+    let mut requests = Vec::new();
+    for (samples, seed, mode, word_timestamps, _) in rows {
+        let audio = clip(samples, seed);
+        let options = CohereTranscribe2RequestOptions {
+            language: Some("en".into()),
+            mode,
+        };
+        let generation = CohereTranscribe2GenerationOptions {
+            max_new_tokens: None,
+            word_timestamps,
+        };
+        let mut cache = caches.pop().unwrap();
+        expected.push(
+            model
+                .transcribe_physical(&audio, 16_000, &options, &generation, &mut cache, None)
+                .unwrap(),
+        );
+        host.push(
+            model
+                .prepare_host_features(&audio, 16_000, word_timestamps)
+                .unwrap(),
+        );
+        requests.push((options, generation));
+    }
+    let windows = if !one_encoder_pass {
+        host.iter()
+            .map(|row| {
+                model
+                    .prepare_window_batch_from_features(&[row])
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            })
+            .collect()
+    } else {
+        model
+            .prepare_window_batch_from_features(&host.iter().collect::<Vec<_>>())
+            .unwrap()
+    };
+    assert_eq!(windows.len(), rows.len());
+    assert!(windows[0].cross_memory_tokens() < windows[1].cross_memory_tokens());
+    assert!(windows[0].times_words() && !windows[1].times_words());
+
+    let mut states = Vec::new();
+    for (window, (options, generation)) in windows.iter().zip(&requests) {
+        let sequence = runtime.register_sequence().unwrap();
+        let mut state = model
+            .begin_resumable_prefill_from_prepared_window(
+                window,
+                options,
+                generation,
+                caches.pop().unwrap(),
+                Arc::clone(&runtime),
+                sequence,
+            )
+            .unwrap();
+        assert_eq!(state.prefill_token_count(), 6);
+        // The prompt in two spans, as a scheduler may split it.
+        assert!(!model.continue_resumable_prefill(&mut state, 0, 4).unwrap());
+        assert!(model.continue_resumable_prefill(&mut state, 4, 6).unwrap());
+        state.take_managed_write_completions();
+        states.push(state);
+    }
+    let mut streamed = vec![String::new(); rows.len()];
+    let mut finished: Vec<Option<String>> = vec![None; rows.len()];
+    for step in 0..model.sequence_tokens() + 2 {
+        let mut batch = Vec::new();
+        let mut members = Vec::new();
+        for (index, state) in states.iter_mut().enumerate() {
+            if rows[index].4 <= step && finished[index].is_none() {
+                members.push(index);
+                batch.push(state);
+            }
+        }
+        if batch.is_empty() {
+            if finished.iter().all(Option::is_some) {
+                break;
+            }
+            continue;
+        }
+        let stepped = model.decode_step_retained_batch(&mut batch).unwrap();
+        for (index, step) in members.into_iter().zip(stepped) {
+            streamed[index].push_str(&step.delta);
+            if step.finished {
+                finished[index] = Some(step.text);
+            }
+        }
+        for state in &mut states {
+            state.take_managed_write_completions();
+        }
+    }
+    for (index, state) in states.iter().enumerate() {
+        let text = finished[index].as_ref().expect("every row finishes");
+        let want = &expected[index];
+        assert_eq!(text, &want.text, "row {index}");
+        assert_eq!(&streamed[index], text, "row {index} stream");
+        let diagnostics = model.retained_terminal_diagnostics(state).unwrap();
+        let reference = want.diagnostics.as_ref().unwrap();
+        for key in [
+            "generated_tokens",
+            "pieces_at_token_limit",
+            "encoder_frames",
+        ] {
+            assert_eq!(diagnostics[key], reference[key], "row {index} {key}");
+        }
+        let words = |value: &serde_json::Value| {
+            value
+                .get("timestamp_words")
+                .and_then(|words| words.as_array())
+                .map(|words| {
+                    words
+                        .iter()
+                        .map(|word| {
+                            (
+                                word["word"].as_str().unwrap().to_string(),
+                                word["start_time_seconds"].as_f64().unwrap(),
+                                word["end_time_seconds"].as_f64().unwrap(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+        };
+        let (got, want) = (words(&diagnostics), words(reference));
+        assert_eq!(got.is_some(), rows[index].3, "row {index} times words");
+        if !one_encoder_pass {
+            assert_eq!(got, want, "row {index} word times");
+        } else if let (Some(got), Some(want)) = (got, want) {
+            assert_eq!(got.len(), want.len());
+            for (got, want) in got.iter().zip(&want) {
+                assert_eq!(got.0, want.0);
+                assert!((got.1 - want.1).abs() < 0.0801 && (got.2 - want.2).abs() < 0.0801);
+            }
+        }
+    }
+    // A finished row frees its slot.
+    drop(states);
+    for _ in 0..rows.len() {
+        runtime.register_sequence().unwrap();
+    }
+}
