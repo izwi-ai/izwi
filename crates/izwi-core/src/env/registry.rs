@@ -417,7 +417,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Flag,
         "true",
         Once,
-        "On CUDA, runs each depthwise 1-D convolution (the conformer convolutions of Parakeet, Nemotron ASR, Granite Speech, Sortformer and LFM2.5, and the codec depthwise layers) as one kernel instead of 2K + 2 element-wise launches, after a per-device self-check against that composition (bit-exact expected; off for the device on any difference). Any false value keeps the composition.",
+        "On CUDA, runs each depthwise 1-D convolution (the conformer convolutions of Parakeet, Nemotron ASR, Granite Speech, Sortformer and LFM2.5, and the codec depthwise layers) as one kernel instead of 2K + 2 element-wise launches, after a per-device self-check against that composition (bit-exact expected; off for the device on any difference). F32 depthwise 2-D convolutions (the subsampling stages of Cohere Transcribe 2 and Sortformer) run as one kernel the same way, in place of two padded copies of the input and 2·KH·KW element-wise launches. Any false value keeps the compositions.",
     ),
     CoreEnvVar::new(
         "IZWI_CUDA_DEVICE_ORDINAL",
