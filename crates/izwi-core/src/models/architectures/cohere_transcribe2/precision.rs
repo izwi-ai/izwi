@@ -12,7 +12,8 @@
 //! mantissa bit (see `gauge.rs`); BF16's eight mantissa bits then fit F16's
 //! ten.
 //!
-//! Metal keeps F16 weights by default; CPU and CUDA keep F32.
+//! Metal keeps F16 weights by default; CPU and CUDA keep F32. On CUDA the
+//! encoder's F32 projections multiply in TF32 on tensor cores.
 
 use crate::backends::{DeviceKind, DeviceProfile};
 use crate::error::{Error, Result};

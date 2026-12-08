@@ -104,9 +104,15 @@ pieces.
    a full window. Each row leaves with its cross-attention keys and values
    per decoder layer and, when word timestamps were asked for, its two
    tapped encoder streams.
-2. **Prefill** (`asr.prefill.scalar`). The row's six prompt tokens. Its
-   first span installs the cross-attention memory in a static-attention
-   slot the row owns until it ends.
+2. **Prefill** (`asr.prefill.cohere_transcribe2.tensor_static`, or
+   `asr.prefill.scalar` where the family serves one row). The row's six
+   prompt tokens. Its first span installs the cross-attention memory in a
+   static-attention slot the row owns until it ends. A prefill dispatch
+   takes up to the engine rows and prefills them one after another through
+   the single-row path, so a row computes what it computes alone. The
+   scheduler serves a waiting prefill once every eight decode-only steps;
+   one row per service held decode near five rows on an L40S with 30
+   encoded requests waiting.
 3. **Decode** (`asr.decode.cohere_transcribe2.tensor_continuous`). Every
    live row decodes one token per step in one model call: one embedding
    gather, one paged append and attention per layer for self attention, one
@@ -263,7 +269,21 @@ GiB:
   | Whisper Large v3 Turbo | 212 | 380 | 390 | 397 |
   | Parakeet TDT 0.6B v3 | 67 | 81 | 91 | 92 |
 
-  Throughput is flat past 8 in flight, the encoder batch's width.
+  That run predates batched prefill and the encoder's TF32 products. With
+  both (`IZWI_ASR_PHASE_SYNC=1`, which costs a little), 2.0 Nano / 2.0:
+
+  | In flight | Before | Batched prefill | And TF32 encoder |
+  |-----------|--------|-----------------|------------------|
+  | 1 | 212 / 108 | 210 / 109 | 220 / 124 |
+  | 8 | 421 / 179 | 443 / 187 | 501 / 241 |
+  | 32 | 427 / 184 | 526 / 212 | 613 / 279 |
+
+  At 32 in flight decode steps carry 15 rows (4.6 before). The 624 s file
+  takes 1.49 s (2.0: 2.81 s). With TF32 the 56 reference transcripts and
+  the API word times are unchanged for both checkpoints. Encoder passes
+  still carry about one row in a closed loop (rows arrive as others
+  finish); eight rows a pass cost 1.4 to 2 times less per row. One at a
+  time, decode is over half the time at about 1 ms a step.
 
 - On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
   transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91
