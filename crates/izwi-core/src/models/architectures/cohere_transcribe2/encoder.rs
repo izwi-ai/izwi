@@ -316,14 +316,28 @@ impl ConvModule {
         if let Some(mask) = frame_mask {
             gated = gated.broadcast_mul(mask)?;
         }
-        let convolved = depthwise_conv1d(
-            &gated,
+        let convolved = self.depthwise(&gated)?;
+        let activated = candle_nn::ops::silu(&convolved)?.reshape((batch * frames, self.width))?;
+        self.pointwise2.forward(&activated)
+    }
+
+    /// The depthwise convolution over time of channels-last `gated`.
+    fn depthwise(&self, gated: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if let Some(convolved) = super::metal_kernels::depthwise_conv1d_channels_last(
+            gated,
+            &self.depthwise_weight,
+            &self.depthwise_bias,
+            self.padding,
+        )? {
+            return Ok(convolved);
+        }
+        Ok(depthwise_conv1d(
+            gated,
             &self.depthwise_weight,
             Some(&self.depthwise_bias),
             DepthwiseConv1dSpec::symmetric(self.padding).with_layout(ConvLayout::ChannelsLast),
-        )?;
-        let activated = candle_nn::ops::silu(&convolved)?.reshape((batch * frames, self.width))?;
-        self.pointwise2.forward(&activated)
+        )?)
     }
 
     fn resident_bytes(&self) -> usize {
@@ -535,22 +549,11 @@ impl Subsampling {
             }
         };
         let mut lengths = halve(lengths);
-        let hidden = features
-            .unsqueeze(1)?
-            .conv2d(&self.conv0_weight, 1, 2, 1, 1)?
-            .broadcast_add(&self.conv0_bias)?;
+        let hidden = self.stem(features)?;
         let mut hidden = candle_nn::ops::silu(&masked(hidden, &lengths)?)?;
         for (depthwise_weight, depthwise_bias, pointwise) in &self.stages {
             lengths = halve(&lengths);
-            let convolved = depthwise_conv2d(
-                &hidden,
-                depthwise_weight,
-                Some(depthwise_bias),
-                DepthwiseConv2dSpec {
-                    padding: 1,
-                    stride: 2,
-                },
-            )?;
+            let convolved = Self::depthwise(&hidden, depthwise_weight, depthwise_bias)?;
             let (_, _, time, bins) = convolved.dims4()?;
             // The pointwise convolution as a linear over channel-last rows.
             let rows = convolved
@@ -571,6 +574,43 @@ impl Subsampling {
             self.out.forward(&rows)?.reshape((batch, time, width))?,
             lengths,
         ))
+    }
+
+    /// The stride-2 stem convolution of `[batch, frames, bins]`, with its
+    /// bias: `[batch, channels, frames / 2, bins / 2]`.
+    fn stem(&self, features: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if let Some(hidden) = super::metal_kernels::stem_conv2d(
+            features,
+            &self.conv0_weight,
+            &self.conv0_bias.flatten_all()?,
+            2,
+            1,
+        )? {
+            return Ok(hidden);
+        }
+        Ok(features
+            .unsqueeze(1)?
+            .conv2d(&self.conv0_weight, 1, 2, 1, 1)?
+            .broadcast_add(&self.conv0_bias)?)
+    }
+
+    /// One stride-2 depthwise stage.
+    fn depthwise(hidden: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if let Some(convolved) = super::metal_kernels::depthwise_conv2d(hidden, weight, bias, 2, 1)?
+        {
+            return Ok(convolved);
+        }
+        Ok(depthwise_conv2d(
+            hidden,
+            weight,
+            Some(bias),
+            DepthwiseConv2dSpec {
+                padding: 1,
+                stride: 2,
+            },
+        )?)
     }
 
     fn resident_bytes(&self) -> usize {

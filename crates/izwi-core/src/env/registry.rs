@@ -357,6 +357,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Runs the F32 projections of Cohere Transcribe 2's encoder on CUDA tensor cores in TF32 (F32 tensors, inputs rounded to a 10-bit mantissa inside the multiply, which holds the checkpoint's BF16 weights exactly).",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_METAL_CONV",
+        Flag,
+        "true (Metal only)",
+        Once,
+        "On Metal, Cohere Transcribe 2's encoder runs its stem convolution, the two stride-2 depthwise convolutions of the subsampling and each block's depthwise convolution as one compute kernel each. The depthwise kernels give the bits of the shared compositions they replace (two padded copies and two element-wise launches per tap); the stem kernel sums its nine taps directly instead of Candle's im2col and GEMM. Any false value keeps the compositions and Candle's convolution.",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_WEIGHTS",
         Choice,
         "Metal: f16; CPU and CUDA: f32",

@@ -21,6 +21,8 @@ mod frontend;
 mod gauge;
 mod heads;
 mod linear;
+#[cfg(feature = "metal")]
+mod metal_kernels;
 mod model;
 mod precision;
 mod prompt;
