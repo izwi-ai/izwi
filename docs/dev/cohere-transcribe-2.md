@@ -40,7 +40,8 @@ The module names no other family's module and no other family names it;
 | `prompt.rs`, `tokenizer.rs` | The six-token prompt, languages, token ids, the word splitter |
 | `heads.rs`, `alignment.rs` | The CTC and boundary heads; forced alignment and boundary placement |
 | `model.rs` | Load, batched encode, greedy decode, the lockstep and paged routes |
-| `state.rs` | The invocation state a load publishes |
+| `retained.rs` | Retained rows: the prepared window, prefill, single and batched decode steps |
+| `state.rs` | The retained and invocation state a load publishes |
 
 ## Loading
 
@@ -91,20 +92,70 @@ Its transcript style maps onto the one switch: `verbatim: false` or
 
 ## Execution
 
-One request is one atomic invocation (`PhysicalAsrRoute::CohereTranscribe2`).
-The encoder runs once; the decoder's self-attention keys and values live in
-one invocation-scoped paged cache of 512 positions that the lifecycle owns;
-the cross-attention keys and values are computed from the encoder output
-once and held for the call. Decoding is greedy.
+A piece of up to 35 s is a retained row; longer audio is cut into such
+pieces.
+
+1. **Preparation** (`asr.encoder.cohere_transcribe2`). A host worker
+   computes the log-mel. Requests that arrive together are encoded in one
+   padded pass (`CohereTranscribe2EncoderBatcher`): rows are padded to the
+   batch's longest, padded frames are masked and re-zeroed, and a row's
+   output is what it gives alone up to float rounding. A queue holds rows
+   of one length bucket (10 s of audio), so a short clip does not pay for
+   a full window. Each row leaves with its cross-attention keys and values
+   per decoder layer and, when word timestamps were asked for, its two
+   tapped encoder streams.
+2. **Prefill** (`asr.prefill.scalar`). The row's six prompt tokens. Its
+   first span installs the cross-attention memory in a static-attention
+   slot the row owns until it ends.
+3. **Decode** (`asr.decode.cohere_transcribe2.tensor_continuous`). Every
+   live row decodes one token per step in one model call: one embedding
+   gather, one paged append and attention per layer for self attention, one
+   static-attention call per layer in which each row reads its own slot of
+   its own length, one output head and one argmax. A finished row times its
+   words, publishes its transcript and frees its pages and slot.
+
+A row's state is two domains in two groups (`state.rs`): paged
+self-attention keys and values in F32, 512 positions a row; and the static
+cross-attention slot, F32 on CPU and Metal and BF16 on CUDA, whose
+static-attention kernels take 16-bit slots in granules of 32 tokens (a 35 s
+window's 438 frames take 448). Queries are cast to the slot's type and the
+attention output back to F32.
+
+Decoding is greedy, so a row decodes the same tokens whatever rows share
+its step.
 
 Audio longer than 35 s is cut by the shared chunk planner, which aims its
 cuts just under the window (`asr_long_form_chunks_fill_invocation_window`),
 where the reference splitter cuts. The cut points are the planner's, not the
-reference's.
+reference's. Each piece is submitted as a row of its own (chunk rows,
+`runtime/asr/chunk_rows.rs`), up to the row width at once, and the pieces'
+texts and word times commit in order. A streamed request takes the same
+routes: a short one streams a delta per decode step, a long one a committed
+piece at a time. With `IZWI_ASR_LONG_FORM_FANOUT=0` the pieces run one after
+another as atomic invocations (`PhysicalAsrRoute::CohereTranscribe2`): the
+encoder runs once per piece, the decoder's self-attention state is one
+invocation-scoped paged cache of 512 positions, and the cross-attention
+memory is held for the call.
 
-The family also has a lockstep batched route (`transcribe_pieces`): rows are
-padded to the longest, padded frames are masked and re-zeroed, and a padded
-batch gives each row's solo transcript. The engine does not use it yet.
+| Backend | Encoder batch | Decode rows |
+|---------|---------------|-------------|
+| CPU | 1 | 1 |
+| Metal | the engine rows (2) | 2 |
+| CUDA | the engine rows (8) | 32 |
+
+The CPU serves one row (`catalog::asr_encoder_width`): the encoder is nearly
+all of the arithmetic and already uses every core, so two rows a pass were
+slower than one after another (M1 Pro, 2.0 Nano: a 624 s file in 55 s at two
+rows and 43 s at one, which is the atomic route's time; 12 clips four at a
+time in 21.6 s against 17.9 s).
+
+A row's decode budget is the model's own (512 positions less the prompt) or
+the request's `max_tokens` if smaller, never the pages it holds: pages
+arrive a scheduling quantum at a time. A row ends in the step that emits
+its budget's last token.
+
+The family also has a lockstep batched route (`transcribe_pieces`), which
+the reference tests use.
 
 ## Word timestamps
 
@@ -176,6 +227,21 @@ GiB:
   transcript), SSE streaming, eight requests four at a time, a durable
   transcription job and unload. About 30 times real time on Metal and 11 on
   the CPU for the reference clips.
+
+- Retained rows, live through a release server on Metal and on CPU (M1
+  Pro), 2.0 Nano: the server checks above pass on rows; 56 requests 2, 4, 8
+  and 16 at a time give the transcripts of one at a time (Metal: 25 s
+  against 34 s; CPU at one row: 12 clips four at a time within 4% of one
+  at a time); word times of all 28
+  clips through the API are within one frame of the reference (953 words);
+  a request with `max_tokens=5` ends at its budget; a 624 s file as chunk
+  rows gives the atomic route's transcript exactly (Metal 15.8 s against
+  20.0 s, CPU 43.4 s against 43.5 s), on Metal its word times too, and the
+  same transcript on both backends; streamed requests run as rows. Decode steps on Metal
+  average 1.9 of 2 rows under load. No row waited for pages up to 8
+  concurrent requests; at 16 on Metal some wait (`managed_cache_capacity`),
+  as Whisper's rows do under the same load. Retained rows have not run on
+  CUDA yet.
 
 - On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
   transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91
