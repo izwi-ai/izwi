@@ -3964,6 +3964,22 @@ impl ModelExecutor for NativeExecutor {
                 profile.speculative_decode_batch = true;
             }
         }
+        // A Cohere Transcribe 2 row may decode several steps per quantum
+        // while nothing waits, alone or beside other rows (one step unless
+        // its switch asks for more). The quantum is not sustained: with a
+        // request waiting, rows step one token at a time so it joins their
+        // next step.
+        if variant.family() == crate::catalog::ModelFamily::CohereTranscribe2Asr {
+            if let Some(quantum) = request
+                .prepared_asr_model_lease_for_executor()
+                .ok()
+                .flatten()
+                .and_then(|lease| lease.model_arc().cohere_transcribe2_decode_quantum())
+            {
+                profile.preferred_decode_tokens = quantum;
+                profile.speculative_decode_batch = true;
+            }
+        }
         // A SOV-Transcribe row prefills on its model's span grid and decodes
         // several steps per quantum while nothing waits, as Nemotron 3.5
         // Transcribe does.

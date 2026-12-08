@@ -313,6 +313,15 @@ GiB:
   differed under concurrency before the graphs. 2.0 Nano matches all 28. One at a time a step still takes
   about 0.9 ms: what is left is the token pick and its readback, and the
   scheduler, a step.
+- **Decode quanta on an L40S.** `IZWI_COHERE_TRANSCRIBE2_DECODE_QUANTUM`
+  lets a row run several decode steps in one engine step while no request
+  waits (the rows that still have steps step together; the transcripts are
+  the same at any value, and Metal passes the end-to-end and concurrency
+  checks at 4). A request that arrives during a quantum waits it out. 2.0
+  Nano / 2.0, audio-s/s at 1, 8 and 32 in flight: quantum 1, 236 / 131,
+  621 / 293 and 851 / 380; quantum 4, 258 / 138, 412 / 206 and 736 / 347;
+  quantum 8, 262 / 140, 408 / 197 and 658 / 350. The 624 s file takes
+  twice as long at 8. So the default is one step on every backend.
 
 - On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
   transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91

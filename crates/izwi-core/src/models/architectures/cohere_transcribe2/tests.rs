@@ -484,11 +484,19 @@ fn a_request_style_maps_to_the_models_two_modes() {
 /// flat).
 #[test]
 fn retained_rows_match_the_atomic_route() {
-    retained_rows_against_the_atomic_route(false);
-    retained_rows_against_the_atomic_route(true);
+    retained_rows_against_the_atomic_route(false, 1);
+    retained_rows_against_the_atomic_route(true, 1);
 }
 
-fn retained_rows_against_the_atomic_route(one_encoder_pass: bool) {
+/// A quantum of several steps, rows granted different counts, decodes what
+/// single steps decode: the same transcripts, streams and diagnostics.
+#[test]
+fn retained_rows_decode_the_same_in_quanta_of_several_steps() {
+    retained_rows_against_the_atomic_route(false, 3);
+    retained_rows_against_the_atomic_route(true, 4);
+}
+
+fn retained_rows_against_the_atomic_route(one_encoder_pass: bool, quantum: usize) {
     use std::sync::Arc;
 
     use crate::engine::test_retained_static_runtime;
@@ -603,7 +611,7 @@ fn retained_rows_against_the_atomic_route(one_encoder_pass: bool) {
     }
     let mut streamed = vec![String::new(); rows.len()];
     let mut finished: Vec<Option<String>> = vec![None; rows.len()];
-    for step in 0..model.sequence_tokens() + 2 {
+    for step in (0..model.sequence_tokens() + 2).step_by(quantum) {
         let mut batch = Vec::new();
         let mut members = Vec::new();
         for (index, state) in states.iter_mut().enumerate() {
@@ -618,7 +626,18 @@ fn retained_rows_against_the_atomic_route(one_encoder_pass: bool) {
             }
             continue;
         }
-        let stepped = model.decode_step_retained_batch(&mut batch).unwrap();
+        // Rows are granted different step counts, as a scheduler may.
+        let steps = members
+            .iter()
+            .map(|index| quantum.saturating_sub(index % 2).max(1))
+            .collect::<Vec<_>>();
+        let stepped = if quantum == 1 {
+            model.decode_step_retained_batch(&mut batch).unwrap()
+        } else {
+            model
+                .decode_quantum_retained_batch(&mut batch, &steps)
+                .unwrap()
+        };
         for (index, step) in members.into_iter().zip(stepped) {
             streamed[index].push_str(&step.delta);
             if step.finished {

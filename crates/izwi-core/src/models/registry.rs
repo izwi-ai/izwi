@@ -2524,11 +2524,33 @@ impl NativeAsrModel {
         }
     }
 
-    /// One continuous decode step of retained Cohere Transcribe 2 rows
-    /// together.
+    /// Positions a retained Cohere Transcribe 2 row's self-attention cache
+    /// holds, and the family's decode quantum; `None` for another family.
+    pub(crate) fn cohere_transcribe2_retained_positions(
+        &self,
+        state: &NativeAsrDecodeState,
+    ) -> Option<usize> {
+        match (self, state) {
+            (Self::CohereTranscribe2(model), NativeAsrDecodeState::CohereTranscribe2(state)) => {
+                Some(model.retained_positions(state))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cohere_transcribe2_decode_quantum(&self) -> Option<usize> {
+        match self {
+            Self::CohereTranscribe2(model) => Some(model.decode_quantum()),
+            _ => None,
+        }
+    }
+
+    /// Up to `steps[i]` continuous decode steps of retained Cohere
+    /// Transcribe 2 row `i`, the rows stepping together.
     pub(crate) fn decode_cohere_transcribe2_retained_step_batch(
         &self,
         states: &mut [&mut NativeAsrDecodeState],
+        steps: &[usize],
     ) -> Result<Vec<NativeAsrDecodeStep>> {
         let Self::CohereTranscribe2(model) = self else {
             return Err(Error::InvalidInput(
@@ -2545,7 +2567,7 @@ impl NativeAsrModel {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(model
-            .decode_step_retained_batch(&mut typed)?
+            .decode_quantum_retained_batch(&mut typed, steps)?
             .into_iter()
             .map(|step| NativeAsrDecodeStep {
                 delta: step.delta,

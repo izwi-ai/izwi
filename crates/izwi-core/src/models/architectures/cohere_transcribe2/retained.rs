@@ -190,6 +190,28 @@ impl CohereTranscribe2PreparedWindow {
     }
 }
 
+/// `IZWI_COHERE_TRANSCRIBE2_DECODE_QUANTUM`: the most decode steps a row
+/// runs in one scheduler quantum (1 to 64; 1 unless set). The scheduler
+/// grants more than one only while no request waits, but a request that
+/// arrives during a quantum waits it out: on an L40S a quantum of 8 served
+/// one request at a time 11% faster (262 against 236 audio-s/s, 2.0 Nano)
+/// and 8 and 32 in flight 34% and 23% slower (408 and 658 against 621 and
+/// 851), so every backend steps one token a quantum.
+pub(crate) const COHERE_TRANSCRIBE2_DECODE_QUANTUM_ENV: &str =
+    "IZWI_COHERE_TRANSCRIBE2_DECODE_QUANTUM";
+
+/// The decode quantum on `backend`: the switch, or the backend's default.
+pub(crate) fn cohere_transcribe2_decode_quantum(backend: crate::backends::BackendKind) -> usize {
+    crate::env::value(COHERE_TRANSCRIBE2_DECODE_QUANTUM_ENV)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|steps| (1..=64).contains(steps))
+        .unwrap_or(match backend {
+            crate::backends::BackendKind::Cuda
+            | crate::backends::BackendKind::Cpu
+            | crate::backends::BackendKind::Metal => 1,
+        })
+}
+
 /// What one decode step did to a row.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CohereTranscribe2DecodeStep {
@@ -788,6 +810,17 @@ impl CohereTranscribe2AsrModel {
         Ok(complete)
     }
 
+    /// Positions a retained row's self-attention cache holds.
+    pub(crate) fn retained_positions(&self, state: &CohereTranscribe2DecodeState) -> usize {
+        state.self_kv.context_len()
+    }
+
+    /// Decode steps a row may run in one scheduler quantum while nothing
+    /// waits ([`cohere_transcribe2_decode_quantum`]).
+    pub(crate) fn decode_quantum(&self) -> usize {
+        cohere_transcribe2_decode_quantum(crate::backends::BackendKind::from(self.device().kind))
+    }
+
     /// One decode step of one retained row.
     pub(crate) fn decode_step_retained(
         &self,
@@ -809,6 +842,27 @@ impl CohereTranscribe2AsrModel {
         &self,
         states: &mut [&mut CohereTranscribe2DecodeState],
     ) -> Result<Vec<CohereTranscribe2DecodeStep>> {
+        let steps = vec![1; states.len()];
+        self.decode_quantum_retained_batch(states, &steps)
+    }
+
+    /// Up to `steps[i]` decode steps of row `i` (at least one), the rows
+    /// that still have steps stepping together
+    /// ([`Self::decode_step_retained_batch`]) until each has run its own or
+    /// finished. A row's tokens are those it decodes a step at a time. A
+    /// failure restores every row to where the quantum began.
+    pub(crate) fn decode_quantum_retained_batch(
+        &self,
+        states: &mut [&mut CohereTranscribe2DecodeState],
+        steps: &[usize],
+    ) -> Result<Vec<CohereTranscribe2DecodeStep>> {
+        if steps.len() != states.len() {
+            return Err(Error::InvalidInput(format!(
+                "Cohere Transcribe 2 decode quantum: {} rows and {} step counts",
+                states.len(),
+                steps.len()
+            )));
+        }
         if states.iter().any(|state| {
             state.progress.prefill_progress != state.prompt.ids.len()
                 || (state.progress.pending_logits.is_none() && !state.progress.finished)
@@ -817,12 +871,12 @@ impl CohereTranscribe2AsrModel {
                 "Cohere Transcribe 2 decode requires completed prefill and pending logits".into(),
             ));
         }
-        let active = (0..states.len())
+        let started = (0..states.len())
             .filter(|row| !states[*row].progress.finished)
             .collect::<Vec<_>>();
         let mut deltas = vec![String::new(); states.len()];
-        if !active.is_empty() {
-            let snapshots = active
+        if !started.is_empty() {
+            let snapshots = started
                 .iter()
                 .map(|row| {
                     (
@@ -831,15 +885,31 @@ impl CohereTranscribe2AsrModel {
                     )
                 })
                 .collect::<Vec<(PhysicalPagedKvCheckpoint, DecodeProgress)>>();
-            match self.decode_step_transaction(states, &active) {
-                Ok(stepped) => {
-                    for (row, delta) in active.iter().zip(stepped) {
-                        deltas[*row] = delta;
-                    }
+            let longest = started
+                .iter()
+                .map(|row| steps[*row].max(1))
+                .max()
+                .unwrap_or(1);
+            let quantum = (0..longest).try_for_each(|step| -> Result<()> {
+                let active = started
+                    .iter()
+                    .copied()
+                    .filter(|row| !states[*row].progress.finished && step < steps[*row].max(1))
+                    .collect::<Vec<_>>();
+                if active.is_empty() {
+                    return Ok(());
                 }
+                let stepped = self.decode_step_transaction(states, &active)?;
+                for (row, delta) in active.iter().zip(stepped) {
+                    deltas[*row].push_str(&delta);
+                }
+                Ok(())
+            });
+            match quantum {
+                Ok(()) => {}
                 Err(error) => {
                     let mut rollback_errors = Vec::new();
-                    for (row, (checkpoint, progress)) in active.iter().zip(snapshots) {
+                    for (row, (checkpoint, progress)) in started.iter().zip(snapshots) {
                         let state = &mut *states[*row];
                         if let Err(rollback) = state.self_kv.restore_logical_checkpoint(checkpoint)
                         {

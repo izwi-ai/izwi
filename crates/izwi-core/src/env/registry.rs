@@ -343,6 +343,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, Cohere Transcribe 2's retained decode step pads its rows to the next width of 1, 2, 3, 4, 6, 8, 12, 16, 24 or 32 and replays the whole step, from the token ids to the logits, as one CUDA graph per width: self-attention writes K/V by device slot and attends every row in one launch, and cross-attention runs the split decode over the static-attention slots. Each graph is checked bit for bit against its eager body on its first two runs and a width's first step against the standard step; a mismatch or CUDA error turns the graphs off for the process. Loads price 368 MiB for them. A finished request's diagnostics report captures, replays and why the graphs are off under `decode_graph`. Any false value (or cuda.decode_graphs=off) runs the step launch by launch.",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_DECODE_QUANTUM",
+        Int,
+        "1",
+        Load,
+        "Decode steps one Cohere Transcribe 2 row may run per engine step (1 to 64) while no request waits. A request that arrives during a quantum waits it out, and on an L40S a quantum of 8 served one request at a time 11% faster and 8 or 32 in flight 23% to 34% slower, so the default is one. Greedy decoding makes the transcript the same at any value; values outside that range are ignored.",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_ENCODER_TF32",
         Flag,
         "true",

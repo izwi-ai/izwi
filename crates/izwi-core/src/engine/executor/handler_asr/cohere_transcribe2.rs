@@ -179,6 +179,10 @@ impl NativeExecutor {
             } else {
                 scheduled.num_tokens.max(1)
             };
+            let positions_before = active
+                .model
+                .cohere_transcribe2_retained_positions(&active.state)
+                .unwrap_or(0);
             let mut generated = 0usize;
             let mut text = String::new();
             let mut finished = false;
@@ -289,8 +293,16 @@ impl NativeExecutor {
             } else {
                 active.state.take_managed_write_completions()
             };
+            // Positions appended, not tokens: the budget's last token is
+            // emitted without a forward.
+            let appended = active
+                .model
+                .cohere_transcribe2_retained_positions(&active.state)
+                .unwrap_or(0)
+                .saturating_sub(positions_before);
             Ok((
                 generated,
+                appended,
                 text,
                 finished,
                 cancelled,
@@ -302,6 +314,7 @@ impl NativeExecutor {
         })();
         let (
             generated,
+            appended,
             text,
             finished,
             cancelled,
@@ -349,7 +362,7 @@ impl NativeExecutor {
         let tokens_processed = if scheduled.is_prefill {
             scheduled.num_tokens
         } else {
-            generated
+            appended
         };
         if finished {
             state_lease.release()?;
@@ -490,9 +503,31 @@ impl NativeExecutor {
         let call_rows = (0..active_states.rows.len())
             .filter(|row| outputs[active_states.rows[*row].0].is_none())
             .collect::<Vec<_>>();
+        let positions = |active_states: &mut super::continuous::ContinuousAsrStateBatch<'_>,
+                         row: usize|
+         -> Result<usize> {
+            let active = active_states.rows[row].2.require_state_mut()?;
+            active
+                .model
+                .cohere_transcribe2_retained_positions(&active.state)
+                .ok_or_else(|| {
+                    Error::InferenceError(
+                        "continuous Cohere Transcribe 2 row holds a foreign state".into(),
+                    )
+                })
+        };
+        let positions_before = call_rows
+            .iter()
+            .map(|row| positions(&mut active_states, *row))
+            .collect::<Result<Vec<_>>>()?;
         let steps = if call_rows.is_empty() {
             Vec::new()
         } else {
+            // A quantum may grant a row several steps while nothing waits.
+            let granted = call_rows
+                .iter()
+                .map(|row| scheduled[active_states.rows[*row].0].num_tokens.max(1))
+                .collect::<Vec<_>>();
             let mut state_refs = active_states
                 .rows
                 .iter_mut()
@@ -500,7 +535,7 @@ impl NativeExecutor {
                 .map(|(_, _, lease, _)| lease.require_state_mut().map(|state| &mut state.state))
                 .collect::<Result<Vec<_>>>()?;
             let steps = Self::run_blocking(|| {
-                model.decode_cohere_transcribe2_retained_step_batch(&mut state_refs)
+                model.decode_cohere_transcribe2_retained_step_batch(&mut state_refs, &granted)
             })?;
             if let Some(call) = retained_asr_batch_model_call(
                 crate::engine::NativeBatchMode::Continuous,
@@ -517,8 +552,11 @@ impl NativeExecutor {
         }
 
         let mut continuing = vec![false; scheduled.len()];
-        for (row, step) in call_rows.into_iter().zip(steps) {
+        for ((row, step), before) in call_rows.into_iter().zip(steps).zip(positions_before) {
             let index = active_states.rows[row].0;
+            // The positions the quantum appended: one per token the row
+            // went on from. A finishing step (EOT or budget) appends none.
+            let appended = positions(&mut active_states, row)?.saturating_sub(before);
             let request = ordered_requests[index];
             if request.is_cancelled() {
                 cancel_batch_row(&mut active_states, row, ordered_requests, &mut outputs)?;
@@ -602,9 +640,7 @@ impl NativeExecutor {
                     }),
                     text: Some(step.text),
                     input_transcription: None,
-                    // A row that goes on wrote its token's K/V; a finishing
-                    // step (EOT, budget or repetition) decodes nothing more.
-                    tokens_processed: usize::from(!step.finished),
+                    tokens_processed: appended,
                     tokens_generated: generated,
                     finished: step.finished,
                     phase_timing_override: None,

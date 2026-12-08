@@ -1869,9 +1869,14 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
             NativeBatchMode::Continuous,
         );
         decode.selector = StageWorkSelector::SequenceDecode;
-        decode.max_work_units = u64::try_from(decode.max_batch_size).map_err(|_| {
-            Error::Overloaded("Cohere Transcribe 2 decode width exceeds work accounting".into())
-        })?;
+        // A row's work is the steps its quantum grants it (up to 64), so a
+        // full width of rows fits whatever each was granted.
+        decode.max_work_units = u64::try_from(decode.max_batch_size)
+            .ok()
+            .and_then(|rows| rows.checked_mul(64))
+            .ok_or_else(|| {
+                Error::Overloaded("Cohere Transcribe 2 decode width exceeds work accounting".into())
+            })?;
         let decode_workspace_per_row =
             continuous_asr_workspace_per_row_bytes(seal.decode_workspace_per_row_bytes)?;
         decode.workspace_per_row_bytes = decode_workspace_per_row;
