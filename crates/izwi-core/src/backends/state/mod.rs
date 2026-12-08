@@ -25,8 +25,8 @@ pub(crate) use static_attention::device_ordinal as static_attention_device_ordin
 pub(crate) use static_attention::FAIL_NEXT_RESET as FAIL_NEXT_STATIC_ATTENTION_RESET;
 #[allow(unused_imports)]
 pub(crate) use static_attention::{
-    InvocationStaticAttentionArena, StaticAttentionDecodeRows, StaticAttentionLayerValue,
-    StaticAttentionMetadata, StaticAttentionRaggedRow,
+    InvocationStaticAttentionArena, StaticAttentionDecodeRows, StaticAttentionGraphRows,
+    StaticAttentionLayerValue, StaticAttentionMetadata, StaticAttentionRaggedRow,
 };
 #[allow(unused_imports)]
 pub(crate) use tensor::{

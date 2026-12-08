@@ -13,8 +13,8 @@ use candle_core::{Device, Tensor};
 use serde::Serialize;
 
 use crate::backends::state::{
-    InvocationStaticAttentionArena, StaticAttentionDecodeRows, StaticAttentionLayerValue,
-    StaticAttentionMetadata, StaticAttentionRaggedRow,
+    InvocationStaticAttentionArena, StaticAttentionDecodeRows, StaticAttentionGraphRows,
+    StaticAttentionLayerValue, StaticAttentionMetadata, StaticAttentionRaggedRow,
 };
 use crate::engine::ModelInstanceId;
 use crate::error::{Error, Result};
@@ -580,6 +580,17 @@ pub(crate) struct RetainedStaticAttentionBatch<'a> {
 impl RetainedStaticAttentionBatch<'_> {
     pub(crate) fn len(&self) -> usize {
         self.row_guard.len()
+    }
+
+    /// The rows' memories as a captured decode step addresses them. Valid
+    /// while this batch is held.
+    pub(crate) fn graph_rows(&self) -> Result<StaticAttentionGraphRows> {
+        let arenas = self
+            .row_guard
+            .iter()
+            .map(|guard| &*self.guards[*guard])
+            .collect::<Vec<_>>();
+        InvocationStaticAttentionArena::graph_rows(&arenas)
     }
 
     /// Row `i` of `queries` (`[rows, query_heads, key_dim]`) attends its
