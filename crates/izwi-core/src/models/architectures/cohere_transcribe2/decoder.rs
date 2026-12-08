@@ -14,14 +14,19 @@
 //! Rows decode in lockstep: a step takes the same number of new tokens for
 //! every row, at the same positions.
 
+use std::sync::Arc;
+
 use candle_core::{DType, Device, Tensor};
 
+use crate::backends::kv::KvWriteCompletionCollector;
 use crate::backends::state::{StaticAttentionLayerValue, StaticAttentionRaggedRow};
 use crate::engine::{
     RetainedStaticAttentionBatch, RetainedStaticAttentionRuntimeV2,
     RetainedStaticAttentionSequenceId,
 };
 use crate::error::{Error, Result};
+use crate::kernels::cuda::decode_step::{self, DecodeStepLayout, DecodeStepRow};
+use crate::kernels::cuda::split_decode;
 use crate::kernels::qk_norm_rope::{qk_norm_rope, QkNormRopeSpec, RopeLayout};
 use crate::kernels::residual_norm::rms_norm;
 use crate::kernels::swiglu::swiglu;
@@ -33,6 +38,7 @@ use crate::models::shared::memory::accounting::deep_copy_tensor_storage;
 
 use super::checkpoint::DECODER_PREFIX;
 use super::config::{CohereTranscribe2Config, CohereTranscribe2DecoderConfig};
+use super::decode_graph::{DecodeGraph, GraphKey};
 use super::encoder::RopeTables;
 use super::linear::{Dense, WeightSource};
 use super::precision::{LoadPrecision, WeightForm};
@@ -215,6 +221,8 @@ pub(crate) struct Decoder {
     head_eps: f32,
     scale: f64,
     max_positions: usize,
+    /// The retained decode step's CUDA graphs, or why there are none.
+    decode_graph: std::result::Result<DecodeGraph, String>,
     device: Device,
 }
 
@@ -287,6 +295,7 @@ impl Decoder {
             head_eps: decoder.rms_norm_eps as f32,
             scale: (decoder.head_dim as f64).powf(-0.5),
             max_positions,
+            decode_graph: DecodeGraph::resolve(&device),
             device,
         })
     }
@@ -297,6 +306,14 @@ impl Decoder {
 
     pub(crate) fn vocab(&self) -> usize {
         self.vocab
+    }
+
+    /// The decode graphs' state: why there are none, or their counters.
+    pub(crate) fn decode_graph_diagnostics(&self) -> serde_json::Value {
+        match &self.decode_graph {
+            Ok(graph) => graph.diagnostics(),
+            Err(reason) => serde_json::json!({ "off": reason }),
+        }
     }
 
     pub(crate) fn resident_bytes(&self) -> usize {
@@ -663,6 +680,29 @@ impl Decoder {
                 q_len: 1,
             });
         }
+        if let Some(graph) = self
+            .decode_graph
+            .as_ref()
+            .ok()
+            .filter(|graph| graph.is_on())
+        {
+            if let Some(logits) = self.graph_step(graph, tokens, &positions, caches, cross)? {
+                return Ok(logits);
+            }
+        }
+        self.standard_step(tokens, positions, spans, caches, cross)
+    }
+
+    /// [`Self::step_retained_batch`] launch by launch, after its checks.
+    fn standard_step(
+        &self,
+        tokens: &[u32],
+        positions: Vec<u32>,
+        spans: Vec<MixedRowSpan>,
+        caches: &mut [&mut PhysicalPagedKvCache],
+        cross: &RetainedStaticAttentionBatch<'_>,
+    ) -> Result<Tensor> {
+        let rows = tokens.len();
         let layout = MixedRowLayout::new(spans, rows)?;
         let dtype = self.cross_state_dtype();
         let scale = self.scale as f32;
@@ -682,6 +722,251 @@ impl Decoder {
             (step, logits)
         };
         step.finish(caches, logits)
+    }
+
+    /// One decode step's logits through `graph`: `None` when the step does
+    /// not fit one (more rows than the widest, a KV arena or memory the
+    /// graph's attention does not serve), so the standard step runs it. A
+    /// width's first graphed step is checked against the standard step; a
+    /// mismatch turns the graphs off and the step keeps the standard
+    /// logits. The caches advance as the standard step advances them.
+    fn graph_step(
+        &self,
+        graph: &DecodeGraph,
+        tokens: &[u32],
+        positions: &[u32],
+        caches: &mut [&mut PhysicalPagedKvCache],
+        cross: &RetainedStaticAttentionBatch<'_>,
+    ) -> Result<Option<Tensor>> {
+        let rows = tokens.len();
+        let Some(width) = decode_step::graph_width(rows) else {
+            return Ok(None);
+        };
+        let first = &*caches[0];
+        let arena = first.arena().clone();
+        let config = arena.config();
+        let layer_count = self.layers.len();
+        let bindings = (0..layer_count)
+            .map(|layer| first.layer_binding(layer))
+            .collect::<Result<Vec<_>>>()?;
+        for cache in caches.iter().skip(1) {
+            if !Arc::ptr_eq(cache.arena(), &arena) {
+                return Ok(None);
+            }
+            for (layer, binding) in bindings.iter().enumerate() {
+                if cache.layer_binding(layer)? != *binding {
+                    return Ok(None);
+                }
+            }
+        }
+        let cross_dtype = self.cross_state_dtype();
+        let memories = cross.graph_rows()?;
+        if config.dtype != DType::F32
+            || memories.rows.len() != rows
+            || memories.rows.iter().any(|(tokens, _)| *tokens == 0)
+            || memories.layers.len() != layer_count
+            || memories
+                .layers
+                .iter()
+                .enumerate()
+                .any(|(index, (layer, keys, _))| {
+                    *layer as usize != index || keys.dtype() != cross_dtype
+                })
+            || !split_decode::supported(
+                cross_dtype,
+                self.heads,
+                self.heads,
+                self.head_dim,
+                self.head_dim,
+            )
+        {
+            return Ok(None);
+        }
+        let mut logical = Vec::with_capacity(rows);
+        let mut step_rows = Vec::with_capacity(rows);
+        for (cache, position) in caches.iter().zip(positions) {
+            let start = *position as usize;
+            let slot = cache.slots_for_append(start, 1)?[0];
+            let table = cache.sequence_table(start + 1)?;
+            step_rows.push(DecodeStepRow::new(
+                *position,
+                &slot,
+                &table,
+                config.page_tokens,
+            )?);
+            logical.push(slot);
+        }
+        let lowered = arena.lower_slots(&logical)?;
+        let longest = step_rows
+            .iter()
+            .map(|row| row.blocks.len())
+            .max()
+            .unwrap_or(1);
+        let layout = DecodeStepLayout::for_blocks(width, longest);
+        let step = layout.upload(&step_rows, &self.device)?;
+        // Spare rows decode token 0 and attend one frame of the first row's
+        // memory.
+        let mut ids = tokens.to_vec();
+        ids.resize(width, 0);
+        let ids = Tensor::from_vec(ids, width, &self.device)?;
+        // The cross-attention's split-decode metadata over one-page tables:
+        // `[frames[width] | first-page offset[width] | slot[width]]`.
+        let mut memory_rows = vec![0u32; 3 * width];
+        for row in 0..width {
+            let (frames, slot) = memories
+                .rows
+                .get(row)
+                .copied()
+                .unwrap_or((1, memories.rows[0].1));
+            memory_rows[row] = frames;
+            memory_rows[2 * width + row] = slot;
+        }
+        let memory_rows = Tensor::from_vec(memory_rows, 3 * width, &self.device)?;
+        let page_tokens = config.page_tokens as usize;
+        let max_context = layout.max_context(page_tokens);
+        let cross_partitions = decode_step::max_partitions(width, self.heads, memories.page_tokens);
+        let scale = self.scale as f32;
+        // The graph keeps stable copies of its inputs and its logits.
+        let tensor_bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
+        let retained = tensor_bytes(&ids)
+            + tensor_bytes(&step)
+            + tensor_bytes(&memory_rows)
+            + (width * self.vocab * std::mem::size_of::<f32>()) as u64;
+        let inputs = [ids, step, memory_rows];
+        let mut completions = KvWriteCompletionCollector::new(config, lowered.logical_slots())?;
+        let mut output: Option<Tensor> = None;
+        let run = arena.with_graph_writes(
+            &bindings,
+            lowered.as_ref(),
+            layer_count as u64,
+            &mut |layers| {
+                let key = GraphKey {
+                    width,
+                    arena: arena.id(),
+                    generation: layers.generation,
+                    max_blocks: layout.max_blocks,
+                    cross: memories.backing,
+                };
+                let body = |inputs: &[Tensor]| -> Result<Vec<Tensor>> {
+                    let [ids, step, memory_rows] = inputs else {
+                        return Err(Error::InferenceError(format!(
+                            "Cohere Transcribe 2 decode graph received {} inputs, expected 3",
+                            inputs.len()
+                        )));
+                    };
+                    let positions = step.narrow(0, layout.positions(), width)?;
+                    let slots = step.narrow(0, layout.slots(), width)?;
+                    let metadata = step.narrow(0, layout.metadata(), layout.metadata_len())?;
+                    let cross_attend = |index: usize, queries: &Tensor| -> Result<Tensor> {
+                        let (_, keys, values) = &memories.layers[index];
+                        Ok(split_decode::paged_decode_adaptive(
+                            &queries.to_dtype(cross_dtype)?,
+                            keys,
+                            values,
+                            memory_rows,
+                            width,
+                            self.heads,
+                            self.heads,
+                            memories.page_tokens,
+                            1,
+                            scale,
+                            None,
+                            cross_partitions,
+                        )?
+                        .to_dtype(DType::F32)?)
+                    };
+                    let self_attend =
+                        |index: usize, q: &Tensor, k: &Tensor, v: &Tensor| -> Result<Tensor> {
+                            let (keys, values) = layers.layers.get(index).ok_or_else(|| {
+                                Error::InferenceError(format!(
+                                    "Cohere Transcribe 2 decode graph has no KV cache for layer {index}"
+                                ))
+                            })?;
+                            decode_step::write_kv_rows(keys, values, k, v, &slots)?;
+                            // One pass over each row's own context: a
+                            // row's output does not depend on the batch.
+                            Ok(crate::kernels::cuda::paged_decode_attention(
+                                q,
+                                keys,
+                                values,
+                                &metadata,
+                                width,
+                                self.heads,
+                                self.kv_heads,
+                                page_tokens,
+                                layout.max_blocks,
+                                self.head_dim,
+                                self.head_dim,
+                                scale,
+                                None,
+                                max_context,
+                                None,
+                            )?)
+                        };
+                    Ok(vec![self.layers_from(
+                        ids,
+                        &positions,
+                        width,
+                        1,
+                        cross_attend,
+                        self_attend,
+                    )?])
+                };
+                output = graph.graphs.run(key, retained, &inputs, &body)?.pop();
+                Ok(())
+            },
+        );
+        let logits = run.and_then(|written| {
+            for completion in written {
+                completions.collect(completion)?;
+            }
+            let logits = output.ok_or_else(|| {
+                Error::InferenceError("Cohere Transcribe 2 decode graph returned nothing".into())
+            })?;
+            // A replay's output is a copy out of graph memory, so a row may
+            // keep its logits past the width's next replay.
+            Ok(logits.narrow(0, 0, rows)?)
+        });
+        let logits = match logits {
+            Ok(logits) => logits,
+            Err(error) => {
+                return match completions.drain() {
+                    Ok(()) => Err(error),
+                    Err(drain) => Err(Error::InferenceError(format!(
+                        "Cohere Transcribe 2 graphed step failed: {error}; write-fence drain failed: {drain}"
+                    ))),
+                }
+            }
+        };
+        graph.record_step(rows, width);
+        if graph.needs_check(width) {
+            // The check: the standard step of the same rows, which writes
+            // the same K/V again and advances the caches.
+            completions.seal()?;
+            let spans = positions
+                .iter()
+                .map(|position| MixedRowSpan {
+                    start_pos: *position as usize,
+                    q_len: 1,
+                })
+                .collect();
+            let reference = self.standard_step(tokens, positions.to_vec(), spans, caches, cross)?;
+            return match decode_step::logits_agree(&logits, &reference) {
+                Ok(_) => {
+                    graph.mark_checked(width);
+                    Ok(Some(logits))
+                }
+                Err(reason) => {
+                    graph.disable(format!("a {rows}-row step (width {width}): {reason}"));
+                    Ok(Some(reference))
+                }
+            };
+        }
+        let completion = Arc::new(completions.seal()?);
+        for (cache, position) in caches.iter_mut().zip(positions) {
+            cache.commit_shared_completion(*position as usize, 1, completion.clone())?;
+        }
+        Ok(Some(logits))
     }
 
     /// The number of new positions per row, after checking the step fits.
@@ -723,14 +1008,30 @@ impl Decoder {
         tokens: &[u32],
         rows: usize,
         positions: Vec<u32>,
-        mut cross_attend: impl FnMut(usize, &Tensor) -> Result<Tensor>,
-        mut self_attend: impl FnMut(usize, &Tensor, &Tensor, &Tensor) -> Result<Tensor>,
+        cross_attend: impl FnMut(usize, &Tensor) -> Result<Tensor>,
+        self_attend: impl FnMut(usize, &Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
         let new = tokens.len() / rows;
         let count = rows * new;
         let ids = Tensor::from_vec(tokens.to_vec(), count, &self.device)?;
         let positions = Tensor::from_vec(positions, count, &self.device)?;
-        let mut stream = self.embedding.index_select(&ids, 0)?;
+        self.layers_from(&ids, &positions, rows, new, cross_attend, self_attend)
+    }
+
+    /// [`Self::run_layers`] from device token ids and positions (U32,
+    /// `[rows * new]`): nothing here reads a per-row value on the host, so
+    /// a CUDA graph can record it.
+    fn layers_from(
+        &self,
+        ids: &Tensor,
+        positions: &Tensor,
+        rows: usize,
+        new: usize,
+        mut cross_attend: impl FnMut(usize, &Tensor) -> Result<Tensor>,
+        mut self_attend: impl FnMut(usize, &Tensor, &Tensor, &Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let count = rows * new;
+        let mut stream = self.embedding.index_select(ids, 0)?;
         for (index, layer) in self.layers.iter().enumerate() {
             // Self-attention.
             let normed = rms_norm(&stream, &layer.gains[0], self.stream_eps, DType::F32)?;
@@ -741,7 +1042,7 @@ impl Decoder {
                 &layer.self_k_gain,
                 &self.rope.cos,
                 &self.rope.sin,
-                &positions,
+                positions,
                 self.self_spec,
             )?;
             let mixed = self_attend(

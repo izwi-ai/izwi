@@ -995,6 +995,9 @@ impl CohereTranscribe2AsrModel {
             "language": state.prompt.language,
             "encoder_frames": state.window.memory_tokens,
         });
+        if self.device().device.is_cuda() {
+            diagnostics["decode_graph"] = self.decoder().decode_graph_diagnostics();
+        }
         if let Some(timing) = &state.window.timing {
             let text = self.tokenizer().decode(&progress.generated)?;
             let timed = self.word_times_of_row(

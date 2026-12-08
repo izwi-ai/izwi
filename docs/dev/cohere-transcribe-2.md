@@ -118,7 +118,17 @@ pieces.
    gather, one paged append and attention per layer for self attention, one
    static-attention call per layer in which each row reads its own slot of
    its own length, one output head and one argmax. A finished row times its
-   words, publishes its transcript and frees its pages and slot.
+   words, publishes its transcript and frees its pages and slot. On CUDA
+   the step from the token ids to the logits replays one captured graph
+   per padded width (`decode_graph.rs`; 1, 2, 3, 4, 6, 8, 12, 16, 24 or 32
+   rows, spare rows writing nothing): keys and values are written by
+   device slot, self-attention attends every row in one launch, one pass
+   over each row's own context, and cross-attention runs the split decode
+   over the slots with row-invariant partitions. A width's first graphed
+   step is compared with the standard step; any failure turns the graphs
+   off for the process. `IZWI_COHERE_TRANSCRIBE2_DECODE_GRAPHS=0` keeps
+   the standard step, and a finished request's diagnostics carry the
+   graphs' counters under `decode_graph`.
 
 A row's state is two domains in two groups (`state.rs`): paged
 self-attention keys and values in F32, 512 positions a row; and the static
@@ -284,6 +294,22 @@ GiB:
   still carry about one row in a closed loop (rows arrive as others
   finish); eight rows a pass cost 1.4 to 2 times less per row. One at a
   time, decode is over half the time at about 1 ms a step.
+- **Decode-step graph on an L40S.** With `IZWI_COHERE_TRANSCRIBE2_DECODE_GRAPHS`
+  on (the default) the retained decode step replays one CUDA graph per
+  padded width. Before it, the F32 self-attention of a step of several
+  rows ran one launch a row a layer. Same runs as above, 2.0 Nano / 2.0:
+  232 / 131 audio-s/s one at a time, 610 / 293 at 8 and 842 / 377 at 32;
+  the 624 s file takes 1.11 s / 2.03 s. Eight widths (1 to 16) captured,
+  verified and replayed with no fallback; each capture grew the graph pool
+  32 MiB. Requests 2, 4, 8 and 16 at a time return each clip's solo text
+  for both checkpoints, the 14 end-to-end checks pass and the API word
+  times match the references (953 and 942 words). Graphed cross-attention
+  runs the split decode where the standard step runs flash attention, and
+  with it one of 2.0's 28 clips differs from its reference transcript one
+  at a time (27 of 28; all 28 before, when one clip differed only under
+  concurrency). 2.0 Nano matches all 28. One at a time a step still takes
+  about 0.9 ms: what is left is the token pick and its readback, and the
+  scheduler, a step.
 
 - On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
   transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91

@@ -336,6 +336,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Sets the chunked-prefill chunk size in tokens; 0 or invalid ignored, leaving the backend's automatic chunk.",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_DECODE_GRAPHS",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, Cohere Transcribe 2's retained decode step pads its rows to the next width of 1, 2, 3, 4, 6, 8, 12, 16, 24 or 32 and replays the whole step, from the token ids to the logits, as one CUDA graph per width: self-attention writes K/V by device slot and attends every row in one launch, and cross-attention runs the split decode over the static-attention slots. Each graph is checked bit for bit against its eager body on its first two runs and a width's first step against the standard step; a mismatch or CUDA error turns the graphs off for the process. Loads price 368 MiB for them. A finished request's diagnostics report captures, replays and why the graphs are off under `decode_graph`. Any false value (or cuda.decode_graphs=off) runs the step launch by launch.",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_ENCODER_TF32",
         Flag,
         "true",

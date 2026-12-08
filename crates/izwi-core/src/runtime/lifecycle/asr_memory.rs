@@ -75,8 +75,9 @@ use crate::engine::ResourceAmount;
 use crate::error::{Error, Result};
 use crate::model::ModelVariant;
 use crate::models::architectures::cohere_transcribe2::{
-    cohere_transcribe2_selected_weight_form, cohere_transcribe2_tensor_use,
-    ensure_cohere_transcribe2_artifacts, CohereTranscribe2TensorUse, CohereTranscribe2WeightForm,
+    cohere_transcribe2_decode_graph_device_bytes, cohere_transcribe2_selected_weight_form,
+    cohere_transcribe2_tensor_use, ensure_cohere_transcribe2_artifacts, CohereTranscribe2TensorUse,
+    CohereTranscribe2WeightForm,
 };
 use crate::models::architectures::granite_speech::asr::{
     ensure_granite_speech_artifacts, granite_load_representation,
@@ -2065,7 +2066,10 @@ fn cohere_transcribe2_plan(
         return Ok(None);
     };
     let weights = cohere_transcribe2_selected_weight_form(device)?;
-    price_cohere_transcribe2(&files, backend, weights).map(Some)
+    // The decoder's CUDA step graphs allocate their memory on first use.
+    let graphs = cohere_transcribe2_decode_graph_device_bytes(backend);
+    price_cohere_transcribe2(&files, backend, weights)
+        .map(|plan| Some(plan.with_deferred_device_bytes(graphs)))
 }
 
 /// Cohere Transcribe 2 (`CohereTranscribe2AsrModel::load`): one `VarBuilder`

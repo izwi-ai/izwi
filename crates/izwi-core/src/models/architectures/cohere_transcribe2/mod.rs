@@ -14,6 +14,7 @@
 mod alignment;
 mod checkpoint;
 mod config;
+mod decode_graph;
 mod decoder;
 mod encoder;
 mod frontend;
@@ -41,6 +42,7 @@ pub use config::{
     CohereTranscribe2Config, CohereTranscribe2DecoderConfig, CohereTranscribe2EncoderConfig,
     CohereTranscribe2GenerationConfig, CohereTranscribe2ProcessorConfig,
 };
+pub(crate) use decode_graph::cohere_transcribe2_decode_graph_device_bytes;
 pub use frontend::{
     CohereTranscribe2Features, CohereTranscribe2Frontend,
     COHERE_TRANSCRIBE2_ENCODER_FRAMES_PER_SECOND, COHERE_TRANSCRIBE2_MAX_CHUNK_SECONDS,
