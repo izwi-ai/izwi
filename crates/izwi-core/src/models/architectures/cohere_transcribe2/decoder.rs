@@ -122,13 +122,15 @@ impl Layer {
                     0,
                 )?,
                 None,
-            )?,
+            )?
+            .for_decode_steps()?,
             self_out: Dense::new(
                 vb.device(),
                 precision.weights,
                 &(weight("self_attention.o_proj", hidden, query)? * writer)?,
                 None,
-            )?,
+            )?
+            .for_decode_steps()?,
             self_q_gain: gain("self_attention.q_norm", config.head_dim)?,
             self_k_gain: gain("self_attention.k_norm", config.head_dim)?,
             cross_q: Dense::new(
@@ -136,7 +138,8 @@ impl Layer {
                 precision.weights,
                 &weight("cross_attention.q_proj", query, hidden)?,
                 None,
-            )?,
+            )?
+            .for_decode_steps()?,
             cross_k: Dense::new(
                 vb.device(),
                 precision.weights,
@@ -154,7 +157,8 @@ impl Layer {
                 precision.weights,
                 &(weight("cross_attention.o_proj", hidden, query)? * writer)?,
                 None,
-            )?,
+            )?
+            .for_decode_steps()?,
             cross_q_gain: gain("cross_attention.q_norm", config.head_dim)?,
             cross_k_gain: gain("cross_attention.k_norm", config.head_dim)?,
             gate_up: Dense::new(
@@ -168,13 +172,15 @@ impl Layer {
                     0,
                 )?,
                 None,
-            )?,
+            )?
+            .for_decode_steps()?,
             down: Dense::new(
                 vb.device(),
                 precision.weights,
                 &(weight("ffn.down_proj", hidden, config.intermediate_size)? * writer)?,
                 None,
-            )?,
+            )?
+            .for_decode_steps()?,
             gains: [
                 gain("self_norm", hidden)?,
                 gain("cross_norm", hidden)?,
@@ -253,7 +259,7 @@ impl Decoder {
         let max_positions = max_positions.min(decoder.max_position_embeddings).max(1);
         Ok(Self {
             embedding: (table.to_dtype(DType::F32)? * precision.gauge.writer_scale())?,
-            head: Dense::new(&device, WeightForm::F32, &table, None)?,
+            head: Dense::new(&device, WeightForm::F32, &table, None)?.for_decode_steps()?,
             bridge: Dense::new(
                 vb.device(),
                 precision.weights,

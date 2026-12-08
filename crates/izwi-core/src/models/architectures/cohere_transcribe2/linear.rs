@@ -6,6 +6,7 @@ use candle_core::{DType, Device, Module, Shape, Tensor};
 use candle_nn::VarBuilder;
 
 use crate::error::{Error, Result};
+use crate::kernels::cpu_rows_linear::{cpu_rows_linear_enabled, few_rows_product};
 use crate::kernels::f16_weight_linear::F16WeightLinear;
 
 use super::precision::WeightForm;
@@ -71,6 +72,9 @@ pub(crate) struct Dense {
 enum DenseWeight {
     /// The transposed weight `[in, out]`, contiguous, in F32.
     F32(Tensor),
+    /// The weight `[out, in]`, contiguous, in F32 on the CPU: a call of a
+    /// few rows runs as threaded dot products over it.
+    F32Rows(Tensor),
     /// The weight in F16 with its F32 bias.
     F16(F16WeightLinear),
     /// The weight `[out, in]`, contiguous, in F32 on CUDA: its products run
@@ -134,6 +138,23 @@ impl Dense {
         })
     }
 
+    /// This layer as a decode step calls it. Candle's CPU matmul gives a
+    /// one-row product one thread and the platform's SGEMM its fixed costs:
+    /// a decode step on an M1 Pro spent two thirds of its time there. On
+    /// the CPU the F32 weight is kept `[out, in]` instead, and a call of up
+    /// to [`DOT_ROWS`](crate::kernels::cpu_rows_linear::DOT_ROWS) rows runs
+    /// as threaded dot products, each in one fixed order whatever the row
+    /// count (`IZWI_CPU_ROWS_LINEAR=0` keeps the matmul). Other forms and
+    /// devices are returned as they are.
+    pub(crate) fn for_decode_steps(mut self) -> Result<Self> {
+        if let DenseWeight::F32(transposed) = &self.weight {
+            if transposed.device().is_cpu() && cpu_rows_linear_enabled() {
+                self.weight = DenseWeight::F32Rows(transposed.t()?.contiguous()?);
+            }
+        }
+        Ok(self)
+    }
+
     pub(crate) fn in_features(&self) -> usize {
         self.in_features
     }
@@ -145,7 +166,9 @@ impl Dense {
     /// Bytes this layer keeps resident.
     pub(crate) fn resident_bytes(&self) -> usize {
         let weight = match &self.weight {
-            DenseWeight::F32(weight) | DenseWeight::Tf32(weight) => weight.elem_count() * 4,
+            DenseWeight::F32(weight) | DenseWeight::F32Rows(weight) | DenseWeight::Tf32(weight) => {
+                weight.elem_count() * 4
+            }
             DenseWeight::F16(linear) => linear.resident_bytes(),
         };
         weight + self.bias.as_ref().map_or(0, |bias| bias.elem_count() * 4)
@@ -154,6 +177,10 @@ impl Dense {
     pub(crate) fn forward(&self, rows: &Tensor) -> Result<Tensor> {
         let product = match &self.weight {
             DenseWeight::F32(weight) => rows.matmul(weight)?,
+            DenseWeight::F32Rows(weight) => match few_rows_product(weight, rows)? {
+                Some(product) => product,
+                None => rows.matmul(&weight.t()?)?,
+            },
             DenseWeight::F16(linear) => linear.forward(rows)?,
             DenseWeight::Tf32(weight) => {
                 let mut shape = rows.dims().to_vec();
