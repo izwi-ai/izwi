@@ -369,6 +369,20 @@ GiB:
   at a time against one at a time, 953 API word times). The CPU encoder is
   now 60% of a request: its time is spread over the GEMMs, the activation
   and bias passes and the depthwise compositions.
+- **Final L40S matrix** (production image, no phase sync, closed loop,
+  two runs a point within 3%; audio-s/s). Text only, short clips (2 to
+  30 s) at 1, 16, 32 and 64 in flight, 30 s clips at 32, a 624 s file one
+  and four at a time: 2.0 Nano 248, 792, 933, 997, 1,348, 592 and 896; 2.0
+  138, 346, 388, 418, 573, 306 and 402. With word timestamps: 2.0 Nano
+  232, 681, 769, 806, 1,106, 544 and 772; 2.0 133, 319, 355, 379, 518, 292
+  and 369. In the same session Whisper Large v3 Turbo gave 238, 385, 387,
+  391, 587, 337 and 431 text only and 177, 243, 245, 249, 315, 216 and 253
+  with word timestamps; Rumble-2-Flash 200, 896, 1,064, 1,277, 1,146, 475
+  and 709, and 128, 381, 419, 445, 424, 251 and 321. Every request
+  completed. The GPU is 92% busy under 2.0 at load and 78 to 80% under
+  2.0 Nano. The first pass found the encoder queue's 10 s buckets letting
+  a batch exceed the stage's padding budget (5 requests of 128 refused at
+  64 in flight); the buckets are a power of two of mel frames since.
 
 - On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
   transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91
