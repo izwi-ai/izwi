@@ -2948,9 +2948,12 @@ impl RuntimeService {
         let (request, job) = self
             .prepare_whisper_asr_shape_for_binding(request, job, residency_lease)
             .await?;
-        let (request, job) = self
-            .prepare_cohere_transcribe2_asr_shape_for_binding(request, job, residency_lease)
-            .await?;
+        // Boxed: held inline, this stage's state would widen every future
+        // that awaits ASR preparation, for every family.
+        let (request, job) = Box::pin(
+            self.prepare_cohere_transcribe2_asr_shape_for_binding(request, job, residency_lease),
+        )
+        .await?;
         let (request, job) = self
             .prepare_vibevoice_asr_shape_for_binding(request, job, residency_lease)
             .await?;
