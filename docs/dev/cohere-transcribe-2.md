@@ -103,7 +103,11 @@ pieces.
    of one length bucket (10 s of audio), so a short clip does not pay for
    a full window. Each row leaves with its cross-attention keys and values
    per decoder layer and, when word timestamps were asked for, its two
-   tapped encoder streams.
+   tapped encoder streams. On CUDA the two stride-2 depthwise convolutions
+   of the subsampling run as one launch each
+   (`kernels::depthwise_conv::depthwise_conv2d`, the same sums in the same
+   order as the composition it replaces, checked once per device;
+   `IZWI_CUDA_DEPTHWISE_CONV=0` keeps the composition).
 2. **Prefill** (`asr.prefill.cohere_transcribe2.tensor_static`, or
    `asr.prefill.scalar` where the family serves one row). The row's six
    prompt tokens. Its first span installs the cross-attention memory in a
@@ -322,6 +326,22 @@ GiB:
   621 / 293 and 851 / 380; quantum 4, 258 / 138, 412 / 206 and 736 / 347;
   quantum 8, 262 / 140, 408 / 197 and 658 / 350. The 624 s file takes
   twice as long at 8. So the default is one step on every backend.
+- **The encoder on an L40S.** A pass over a 26 s row takes 12.5 ms (2.0
+  Nano) and 40 ms (2.0); eight rows take 62 ms and 213 ms. The two
+  feed-forward layers of a block are 34% of a 2.0 Nano pass and 48% of a
+  2.0 pass, attention 29% and 27%, the convolution module 18% and 17%,
+  the subsampling 10% and 4%. The depthwise conv2d kernel took the
+  subsampling's depthwise stages from 2.8 ms to 0.45 ms for one row and
+  from 29 ms to 4.3 ms for eight, bit for bit. Through the server, 2.0
+  Nano / 2.0: 241 / 133 audio-s/s one at a time, 648 / 298 at 8 and
+  932 / 396 at 32; the 624 s file takes 1.03 s / 2.00 s. The transcripts,
+  the concurrency checks, the word times and the end-to-end checks are as
+  with the decode graph (2.0's one comma included). The host spends over
+  half of a pass issuing the blocks' operations, but that time overlaps
+  the device's work: the blocks replayed as one captured graph finish in
+  9.1 ms against 10.6 ms for one 2.0 Nano row, 45.3 against 47.0 ms for
+  eight, and 195 against 198 ms for eight 2.0 rows. So the encoder has no
+  graph; what a pass costs is its dense layers, which run TF32.
 
 - On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
   transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91
