@@ -41,10 +41,6 @@ static NEXT_DECODE_STATE_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) const COHERE_TRANSCRIBE2_STATIC_PREFILL_STAGE: &str =
     "asr.prefill.cohere_transcribe2.tensor_static";
 
-/// Mel frames per encoder-batch bucket (10 s): rows of one batch pad to
-/// its longest row, so a batch takes rows of one bucket only.
-pub(crate) const COHERE_TRANSCRIBE2_BATCH_BUCKET_MEL_FRAMES: usize = 1000;
-
 fn overflow(what: &str) -> Error {
     Error::Overloaded(format!("Cohere Transcribe 2 {what} overflow"))
 }
@@ -105,10 +101,17 @@ pub(crate) struct CohereTranscribe2WindowGeometry {
 }
 
 impl CohereTranscribe2WindowGeometry {
-    /// The encoder-batch bucket the row joins.
+    /// The encoder-batch bucket the row joins: its mel frames' power of
+    /// two, and whether its words are timed. Rows of one batch pad to its
+    /// longest row and a pass taps the timing streams for every row when
+    /// any row is timed. A batch takes rows of one bucket only, so no row
+    /// is padded to twice its length or carries taps it did not ask for: a
+    /// short clip does not pay for a full window, and a batch's padding
+    /// stays under its useful work, which the preparation stage's padding
+    /// budget requires of every batch (a batch over it fails all its rows).
     pub(crate) fn batch_bucket(&self) -> usize {
-        self.mel_frames
-            .div_ceil(COHERE_TRANSCRIBE2_BATCH_BUCKET_MEL_FRAMES)
+        let octave = (usize::BITS - self.mel_frames.leading_zeros()) as usize;
+        2 * octave + usize::from(self.word_timestamps)
     }
 }
 

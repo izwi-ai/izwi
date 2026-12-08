@@ -697,3 +697,61 @@ fn retained_rows_against_the_atomic_route(one_encoder_pass: bool, quantum: usize
         runtime.register_sequence().unwrap();
     }
 }
+
+/// A batch whose padding exceeds its useful work is refused whole by the
+/// preparation stage (`max_padding_basis_points`), so the batcher's bucket
+/// must rule such batches out: any rows of one bucket, at any width.
+#[test]
+fn rows_of_one_encoder_bucket_never_pad_past_their_useful_work() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let hop = model.frontend().hop();
+    let longest = model.frontend().max_chunk_samples();
+    let mut geometries = Vec::new();
+    for words in [false, true] {
+        let mut samples = hop;
+        while samples <= longest {
+            for offset in [0, hop, 7 * hop] {
+                if samples + offset <= longest {
+                    geometries.push(
+                        model
+                            .window_preparation_geometry(samples + offset, 16_000, words)
+                            .unwrap(),
+                    );
+                }
+            }
+            samples += (samples / 9).max(hop);
+        }
+        geometries.push(
+            model
+                .window_preparation_geometry(longest, 16_000, words)
+                .unwrap(),
+        );
+    }
+    let mut buckets = std::collections::BTreeMap::<usize, Vec<_>>::new();
+    for geometry in geometries {
+        buckets
+            .entry(geometry.batch_bucket())
+            .or_default()
+            .push(geometry);
+    }
+    assert!(buckets.len() > 4, "the sweep covers several buckets");
+    for rows in buckets.values() {
+        let shortest = *rows.iter().min_by_key(|row| row.mel_frames).unwrap();
+        let longest = *rows.iter().max_by_key(|row| row.mel_frames).unwrap();
+        // The worst batch of a bucket: one longest row, the rest shortest.
+        for width in [2, 8, 32, 64] {
+            let mut batch = vec![shortest; width - 1];
+            batch.push(longest);
+            let geometry = model.window_preparation_batch_geometry(&batch).unwrap();
+            let useful: u64 = batch.iter().map(|row| row.useful_tensor_elements).sum();
+            let materialized = geometry.materialized_tensor_elements_per_row * width as u64;
+            assert!(
+                materialized - useful <= useful,
+                "{} and {} mel frames at width {width}: {materialized} materialized for {useful} useful",
+                shortest.mel_frames,
+                longest.mel_frames
+            );
+        }
+    }
+}

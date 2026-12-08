@@ -100,8 +100,10 @@ pieces.
    padded pass (`CohereTranscribe2EncoderBatcher`): rows are padded to the
    batch's longest, padded frames are masked and re-zeroed, and a row's
    output is what it gives alone up to float rounding. A queue holds rows
-   of one length bucket (10 s of audio), so a short clip does not pay for
-   a full window. Each row leaves with its cross-attention keys and values
+   of one length bucket (the power of two of its mel frames) that time
+   their words or do not, so a short clip does not pay for a full window
+   and no row is padded to twice its length: the stage refuses a batch
+   whose padding exceeds its useful work, all rows at once. Each row leaves with its cross-attention keys and values
    per decoder layer and, when word timestamps were asked for, its two
    tapped encoder streams. On CUDA the two stride-2 depthwise convolutions
    of the subsampling run as one launch each
