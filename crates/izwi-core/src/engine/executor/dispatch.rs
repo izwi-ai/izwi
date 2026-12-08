@@ -10,7 +10,8 @@ use super::super::request::EngineCoreRequest;
 use super::super::scheduler::ScheduledRequest;
 use super::super::types::TaskType;
 use super::{
-    ExecutorOutput, ExecutorStepResult, ModelExecutor, ModelSessionResult, NativeExecutor,
+    DispatchState, ExecutorOutput, ExecutorStepResult, ModelExecutor, ModelSessionResult,
+    NativeExecutor,
 };
 use crate::engine::ReadyQuantum;
 use crate::engine::{BatchDispatch, BatchDispatchKind, NativeBatchMode};
@@ -111,6 +112,26 @@ const DISPATCH_ROUTES: &[DispatchRoute] = &[
         handler: NativeExecutor::chat_request,
     },
 ];
+
+/// Settle the rows one static dispatch ran as scalar calls, and count the
+/// rows that entered the model. Once any row entered, the dispatch started
+/// for all of them: a row cancelled before its own call (it holds no state)
+/// is answered as cancelled inside the started dispatch rather than as never
+/// dispatched. With no row entered the results stay as they are, and the
+/// dispatch is reported as not dispatched.
+fn settle_scalar_rows_of_static_dispatch(outputs: &mut [ModelSessionResult]) -> usize {
+    let not_started =
+        |output: &ModelSessionResult| output.provenance.dispatch_state == DispatchState::NotStarted;
+    let entered = outputs.iter().filter(|output| !not_started(output)).count();
+    if entered > 0 {
+        for output in outputs.iter_mut().filter(|output| not_started(output)) {
+            *output = ModelSessionResult::cancelled(ExecutorOutput::cancelled(
+                output.output.request_id.clone(),
+            ));
+        }
+    }
+    entered
+}
 
 fn vibevoice_prefill_dispatch(
     used_native_tokenizer_batch: bool,
@@ -1055,6 +1076,45 @@ impl NativeExecutor {
             })
             .collect::<Result<Vec<_>>>()?;
         let outputs = self.rumble_asr_prefill_batch_with_managed(&ordered, scheduled, managed)?;
+        self.finish_scheduled_execution(
+            requests,
+            scheduled,
+            outputs,
+            BatchDispatch::new(BatchDispatchKind::TensorStatic, scheduled.len()),
+            rows,
+        )
+    }
+
+    /// Cohere Transcribe 2's batched prefill: one dispatch prefills every
+    /// row of the batch, each through the scalar retained-row handler, in
+    /// batch order. A row computes what it computes prefilled alone, on its
+    /// own state lease and cross-attention slot, and settles alone: its
+    /// error or cancellation is its own result and leaves the other rows'
+    /// prefill and managed-cache completions untouched.
+    pub(super) fn execute_static_cohere_transcribe2_asr_prefill_requests_with_rows(
+        &self,
+        requests: &[&EngineCoreRequest],
+        scheduled: &[ScheduledRequest],
+        rows: Option<&[ReadyQuantum]>,
+    ) -> Result<Vec<ExecutorStepResult>> {
+        let mut outputs = scheduled
+            .iter()
+            .map(|scheduled| {
+                let reservation = rows
+                    .and_then(|rows| rows.iter().find(|row| row.plan_id == scheduled.plan_id))
+                    .and_then(|row| row.managed_cache.as_ref());
+                self.execute_single_request(requests, scheduled, reservation)
+            })
+            .collect::<Vec<_>>();
+        let entered = settle_scalar_rows_of_static_dispatch(&mut outputs);
+        if entered > 0 {
+            crate::engine::metrics::record_engine_model_call(
+                crate::engine::metrics::EngineModelCall::ScalarRows {
+                    envelope: NativeBatchMode::Static,
+                    rows: entered,
+                },
+            );
+        }
         self.finish_scheduled_execution(
             requests,
             scheduled,
@@ -2009,6 +2069,60 @@ mod tests {
                 auxiliary_state: None,
             },
         }
+    }
+
+    /// A static dispatch run as scalar rows: a row cancelled before its own
+    /// call joins the started dispatch as a cancelled row, every other row
+    /// keeps its own result, and a dispatch no row entered stays untouched.
+    #[test]
+    fn scalar_rows_of_a_static_dispatch_settle_alone() {
+        let ok = |id: &str| {
+            let mut output = ExecutorOutput::error(id.to_string(), "");
+            output.error = None;
+            output.finished = false;
+            output.tokens_processed = 6;
+            ModelSessionResult::sequence(output)
+        };
+        let failed =
+            |id: &str| ModelSessionResult::atomic(ExecutorOutput::error(id.to_string(), "boom"));
+        let unentered = |id: &str| {
+            ModelSessionResult::cancelled_before_dispatch(ExecutorOutput::cancelled(id.to_string()))
+        };
+
+        let mut outputs = vec![ok("a"), unentered("b"), failed("c"), ok("d")];
+        assert_eq!(settle_scalar_rows_of_static_dispatch(&mut outputs), 3);
+        assert_eq!(
+            outputs
+                .iter()
+                .map(|output| output.output.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+        for row in [0, 3] {
+            assert!(matches!(
+                outputs[row].disposition,
+                crate::engine::ExecutionDisposition::Yielded(_)
+            ));
+            assert_eq!(outputs[row].output.tokens_processed, 6);
+            assert!(outputs[row].output.error.is_none());
+        }
+        assert!(matches!(
+            outputs[1].disposition,
+            crate::engine::ExecutionDisposition::Finished(crate::engine::FinishReason::Cancelled)
+        ));
+        assert_eq!(outputs[1].provenance.dispatch_state, DispatchState::Started);
+        assert!(outputs[1].managed_cache_completions.is_empty());
+        assert!(matches!(
+            outputs[2].disposition,
+            crate::engine::ExecutionDisposition::Failed(_)
+        ));
+        assert_eq!(outputs[2].output.error.as_deref(), Some("boom"));
+
+        let mut none_entered = vec![unentered("a"), unentered("b")];
+        assert_eq!(settle_scalar_rows_of_static_dispatch(&mut none_entered), 0);
+        assert!(none_entered
+            .iter()
+            .all(|output| output.provenance.dispatch_state == DispatchState::NotStarted));
     }
 
     #[test]

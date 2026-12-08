@@ -63,8 +63,11 @@ pub(crate) use retained::{
     CohereTranscribe2AudioPreparationStageSeal, CohereTranscribe2DecodeCheckpoint,
     CohereTranscribe2DecodeState, CohereTranscribe2HostFeatures, CohereTranscribe2PreparedWindow,
     CohereTranscribe2WindowBatchGeometry, CohereTranscribe2WindowGeometry,
+    COHERE_TRANSCRIBE2_STATIC_PREFILL_STAGE,
 };
 pub(crate) use state::CohereTranscribe2PhysicalStateSpec;
+#[cfg(test)]
+pub(crate) use tests::cohere_transcribe2_test_physical_state_spec;
 pub use tokenizer::{CohereTranscribe2SpecialTokens, CohereTranscribe2Tokenizer};
 
 #[cfg(test)]

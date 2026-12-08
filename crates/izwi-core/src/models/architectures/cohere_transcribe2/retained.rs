@@ -35,6 +35,12 @@ use super::prompt::{CohereTranscribe2Prompt, COHERE_TRANSCRIBE2_PROMPT_TOKENS};
 
 static NEXT_DECODE_STATE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The retained graph's batched prefill stage, declared where the engine
+/// serves more than one row: one prefill dispatch admits several rows, each
+/// prefilling its six prompt tokens exactly as it does alone.
+pub(crate) const COHERE_TRANSCRIBE2_STATIC_PREFILL_STAGE: &str =
+    "asr.prefill.cohere_transcribe2.tensor_static";
+
 /// Mel frames per encoder-batch bucket (10 s): rows of one batch pad to
 /// its longest row, so a batch takes rows of one bucket only.
 pub(crate) const COHERE_TRANSCRIBE2_BATCH_BUCKET_MEL_FRAMES: usize = 1000;

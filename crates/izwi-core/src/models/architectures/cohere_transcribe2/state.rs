@@ -214,8 +214,9 @@ pub(crate) fn cohere_transcribe2_invocation_contract(
 /// The state descriptor for `stage_graphs`. A graph is either the one
 /// unbatched atomic stage (a piece of a long file), which leases a paged
 /// cache of `max_tokens` positions and its workspace as scratch, or the
-/// retained row's three stages (batched encoder preparation, scalar prompt
-/// prefill, continuous decode), which lease scratch only.
+/// retained row's three stages (batched encoder preparation, prompt prefill
+/// (scalar, or batched where the engine serves several rows) and continuous
+/// decode), which lease scratch only.
 pub(crate) fn cohere_transcribe2_physical_state_spec(
     stage_graphs: &[&[StageDescriptor]],
     retained: InferenceStateContract,
@@ -249,7 +250,16 @@ pub(crate) fn cohere_transcribe2_physical_state_spec(
                 StageWorkSelector::PreSequencePreparation => {
                     stage.batch_mode == NativeBatchMode::Static
                 }
-                StageWorkSelector::SequencePrefill => stage.batch_mode == NativeBatchMode::None,
+                StageWorkSelector::SequencePrefill => match stage.batch_mode {
+                    NativeBatchMode::None => true,
+                    // Rows prefill in one dispatch, each on its own state.
+                    NativeBatchMode::Static => {
+                        stage.name == super::retained::COHERE_TRANSCRIBE2_STATIC_PREFILL_STAGE
+                            && stage.concurrency == ConcurrencyClass::Batchable
+                            && stage.max_batch_size > 1
+                    }
+                    _ => false,
+                },
                 StageWorkSelector::SequenceDecode => match stage.batch_mode {
                     NativeBatchMode::None => true,
                     // Rows decode together, each leasing its own workspace.

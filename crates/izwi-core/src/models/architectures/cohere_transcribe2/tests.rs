@@ -36,6 +36,14 @@ fn load(checkpoint: &SyntheticCohereTranscribe2Checkpoint) -> CohereTranscribe2A
     CohereTranscribe2AsrModel::load(checkpoint.path(), DeviceProfile::cpu()).unwrap()
 }
 
+/// The state the synthetic checkpoint's model authors for `stage_graphs`,
+/// for the tests of the loaded adapter that declares them.
+pub(crate) fn cohere_transcribe2_test_physical_state_spec(
+    stage_graphs: &[&[crate::engine::StageDescriptor]],
+) -> crate::error::Result<super::CohereTranscribe2PhysicalStateSpec> {
+    load(&SyntheticCohereTranscribe2Checkpoint::write()).physical_state_spec(stage_graphs)
+}
+
 /// A deterministic clip: two tones and a little noise.
 fn clip(samples: usize, seed: usize) -> Vec<f32> {
     (0..samples)

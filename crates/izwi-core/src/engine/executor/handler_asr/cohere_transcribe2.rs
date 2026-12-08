@@ -1,7 +1,9 @@
 //! Cohere Transcribe 2: the retained row path. A piece of up to 35 s is one
-//! row: its six prompt tokens prefill on the scalar stage, and its decode
-//! steps run with every other live row in one batched model call. The
-//! long-form atomic route stays in `handler_asr.rs`.
+//! row: its six prompt tokens prefill through the sequence handler here (one
+//! row per dispatch on the scalar stage, or every row of a batched prefill
+//! dispatch in turn), and its decode steps run with every other live row in
+//! one batched model call. The long-form atomic route stays in
+//! `handler_asr.rs`.
 
 use super::*;
 

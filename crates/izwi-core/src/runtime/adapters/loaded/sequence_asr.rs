@@ -1662,6 +1662,12 @@ impl CohereTranscribe2AsrExecutionAdapter {
         self.decode_batch_size = rows.max(self.max_batch_size);
         self
     }
+
+    /// Whether the retained graph prefills rows together: wherever the
+    /// engine serves more than one row (not the CPU).
+    fn static_prefill(&self) -> bool {
+        self.max_batch_size > 1
+    }
 }
 
 impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
@@ -1785,7 +1791,11 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
         execution_profile.mode = ExecutionMode::Sequence;
         execution_profile.prefill = PrefillMode::Incremental;
         execution_profile.incremental_decode = true;
-        execution_profile.prefill_batch = NativeBatchMode::None;
+        execution_profile.prefill_batch = if self.static_prefill() {
+            NativeBatchMode::Static
+        } else {
+            NativeBatchMode::None
+        };
         execution_profile.decode_batch = NativeBatchMode::Continuous;
         execution_profile.cache_mode = CacheMode::ExternalPaged;
         execution_profile.cache_namespace = Some(format!(
@@ -1799,8 +1809,8 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
         execution_profile.recompute_safe = true;
         execution_profile.cache_release_safe = true;
         execution_profile.prefix_reuse_safe = false;
-        // The encoder batches at the engine rows and the decode at its own
-        // width; the prompt prefill stays scalar.
+        // The encoder and the prompt prefill batch at the engine rows and
+        // the decode at its own width.
         execution_profile.max_batch_size = self.decode_batch_size;
         execution_profile.resolved_from_loaded_model = true;
 
@@ -1819,16 +1829,38 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
         preparation.max_workspace_bytes = seal.max_workspace_bytes;
         preparation.output_visibility = OutputVisibility::AfterQuantumCommit;
 
-        let mut prefill = StageDescriptor::from_execution_profile(
-            StageId::new(1),
-            "asr.prefill.scalar",
-            &execution_profile,
-            NativeBatchMode::None,
-        );
-        prefill.selector = StageWorkSelector::SequencePrefill;
-        prefill.max_batch_size = 1;
-        prefill.concurrency = ConcurrencyClass::Exclusive;
-        prefill.shape_policy = StageShapePolicy::Exact;
+        // Where the engine serves several rows, one prefill dispatch admits
+        // as many rows as an encoder pass hands over, so rows reach the
+        // decode as fast as they are encoded; one row (the CPU) keeps the
+        // scalar stage. Every row prefills the same six prompt tokens, so
+        // the batch is never padded. The scalar stage bounds neither work
+        // units nor workspace, and so neither does a batch of its rows.
+        let prefill = if self.static_prefill() {
+            let mut prefill = StageDescriptor::from_execution_profile(
+                StageId::new(1),
+                crate::models::architectures::cohere_transcribe2::COHERE_TRANSCRIBE2_STATIC_PREFILL_STAGE,
+                &execution_profile,
+                NativeBatchMode::Static,
+            );
+            prefill.selector = StageWorkSelector::SequencePrefill;
+            prefill.max_batch_size = self.max_batch_size;
+            prefill.concurrency = ConcurrencyClass::Batchable;
+            prefill.shape_policy = StageShapePolicy::Ragged;
+            prefill.max_padding_basis_points = 0;
+            prefill
+        } else {
+            let mut prefill = StageDescriptor::from_execution_profile(
+                StageId::new(1),
+                "asr.prefill.scalar",
+                &execution_profile,
+                NativeBatchMode::None,
+            );
+            prefill.selector = StageWorkSelector::SequencePrefill;
+            prefill.max_batch_size = 1;
+            prefill.concurrency = ConcurrencyClass::Exclusive;
+            prefill.shape_policy = StageShapePolicy::Exact;
+            prefill
+        };
 
         let mut decode = StageDescriptor::from_execution_profile(
             StageId::new(2),

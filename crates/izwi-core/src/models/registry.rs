@@ -3910,6 +3910,7 @@ impl NativeAsrModel {
                 | Self::VibeVoice(_)
                 | Self::NemotronTranscribe(_)
                 | Self::SovTranscribe(_)
+                | Self::CohereTranscribe2(_)
         ) || matches!(self, Self::Rumble(model) if model.supports_static_prefill_batch())
     }
 

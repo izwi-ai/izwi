@@ -3283,6 +3283,137 @@ fn rumble_asr_offers_its_retained_graph_and_chunked_atomic_graph() {
     }
 }
 
+/// Cohere Transcribe 2's retained graph prefills as many rows per dispatch
+/// as its encoder hands over: a batched prefill stage at the engine rows on
+/// Metal and CUDA, and the scalar stage wherever it serves one row (always
+/// on the CPU). The model authors state for either graph beside the
+/// long-form atomic graph, and for no other batched prefill stage.
+#[test]
+fn cohere_transcribe2_prefills_at_the_engine_rows_where_it_serves_several() {
+    use crate::models::architectures::cohere_transcribe2::{
+        cohere_transcribe2_test_physical_state_spec, COHERE_TRANSCRIBE2_STATIC_PREFILL_STAGE,
+    };
+    assert_eq!(
+        COHERE_TRANSCRIBE2_STATIC_PREFILL_STAGE,
+        "asr.prefill.cohere_transcribe2.tensor_static"
+    );
+    for variant in [
+        ModelVariant::CohereTranscribe2,
+        ModelVariant::CohereTranscribe2Nano,
+    ] {
+        for (backend, engine_rows, rows) in [
+            (BackendKind::Cpu, 8, 1),
+            (BackendKind::Metal, 1, 1),
+            (BackendKind::Metal, 8, 8),
+            (BackendKind::Cuda, 1, 1),
+            (BackendKind::Cuda, 8, 8),
+        ] {
+            let draft = LoadedModelBundleDraft::build(
+                &RuntimeAdapterRegistry::built_in_with_execution_limits(engine_rows, 1).unwrap(),
+                ExecutionGroupId::new(7),
+                ModelInstanceId::new(1),
+                variant,
+                backend,
+            )
+            .unwrap();
+            install_test_preparation_seals(&draft, backend, engine_rows);
+            let adapter = draft.capabilities.get(&CapabilityKind::Asr).unwrap();
+            let long = adapter
+                .contract(StreamingRequirements::NONE.with_asr_long_form(true))
+                .unwrap();
+            assert_eq!(long.execution_profile.mode, ExecutionMode::Atomic);
+            assert_eq!(
+                long.execution_profile.prefill_batch,
+                NativeBatchMode::None,
+                "{variant} {backend:?}"
+            );
+            for streaming in [
+                StreamingRequirements::NONE,
+                StreamingRequirements::transport_only(),
+                StreamingRequirements::native(true),
+            ] {
+                let normal = adapter.contract(streaming).unwrap();
+                let context = format!("{variant} {backend:?} engine rows {engine_rows}");
+                assert_eq!(normal.execution_profile.mode, ExecutionMode::Sequence);
+                let batched = rows > 1;
+                assert_eq!(
+                    normal
+                        .stages
+                        .iter()
+                        .map(|stage| (stage.name.as_str(), stage.selector))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        (
+                            "asr.encoder.cohere_transcribe2",
+                            StageWorkSelector::PreSequencePreparation
+                        ),
+                        (
+                            if batched {
+                                COHERE_TRANSCRIBE2_STATIC_PREFILL_STAGE
+                            } else {
+                                "asr.prefill.scalar"
+                            },
+                            StageWorkSelector::SequencePrefill
+                        ),
+                        (
+                            "asr.decode.cohere_transcribe2.tensor_continuous",
+                            StageWorkSelector::SequenceDecode
+                        ),
+                    ],
+                    "{context}"
+                );
+                let preparation = &normal.stages[0];
+                assert_eq!(preparation.max_batch_size, rows, "{context}");
+                let prefill = &normal.stages[1];
+                assert_eq!(prefill.max_batch_size, rows, "{context}");
+                // Neither stage bounds work units or workspace: a batch of
+                // rows carries the scalar stage's figures for every row.
+                assert_eq!(prefill.max_work_units, u64::MAX, "{context}");
+                assert_eq!(prefill.max_workspace_bytes, 0, "{context}");
+                assert_eq!(prefill.workspace_per_row_bytes, 0, "{context}");
+                assert_eq!(prefill.progress, StageProgressKind::Iterative);
+                if batched {
+                    assert_eq!(prefill.batch_mode, NativeBatchMode::Static);
+                    assert_eq!(prefill.concurrency, ConcurrencyClass::Batchable);
+                    assert_eq!(prefill.shape_policy, StageShapePolicy::Ragged);
+                    assert_eq!(prefill.max_padding_basis_points, 0);
+                    assert_eq!(
+                        normal.execution_profile.prefill_batch,
+                        NativeBatchMode::Static
+                    );
+                } else {
+                    assert_eq!(prefill.batch_mode, NativeBatchMode::None);
+                    assert_eq!(prefill.concurrency, ConcurrencyClass::Exclusive);
+                    assert_eq!(prefill.shape_policy, StageShapePolicy::Exact);
+                    assert_eq!(
+                        normal.execution_profile.prefill_batch,
+                        NativeBatchMode::None
+                    );
+                }
+                let decode = &normal.stages[2];
+                assert_eq!(decode.batch_mode, NativeBatchMode::Continuous);
+                assert!(decode.max_batch_size >= rows, "{context}");
+                assert_eq!(
+                    normal.execution_profile.max_batch_size,
+                    decode.max_batch_size
+                );
+
+                cohere_transcribe2_test_physical_state_spec(&[
+                    normal.stages.as_ref(),
+                    long.stages.as_ref(),
+                ])
+                .unwrap_or_else(|error| panic!("{context}: {error}"));
+                if batched {
+                    // Only this family's own batched prefill stage.
+                    let mut foreign = normal.stages.to_vec();
+                    foreign[1].name = "asr.prefill.other.tensor_static".into();
+                    assert!(cohere_transcribe2_test_physical_state_spec(&[&foreign]).is_err());
+                }
+            }
+        }
+    }
+}
+
 /// On CUDA Rumble's encoder preparation widens with its decode, up to 32
 /// rows and never below the engine rows; elsewhere it keeps the engine
 /// rows. Its workspace ceiling is every row's beside the pass's base (the
