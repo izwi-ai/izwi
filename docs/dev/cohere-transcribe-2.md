@@ -107,7 +107,9 @@ pieces.
    of the subsampling run as one launch each
    (`kernels::depthwise_conv::depthwise_conv2d`, the same sums in the same
    order as the composition it replaces, checked once per device;
-   `IZWI_CUDA_DEPTHWISE_CONV=0` keeps the composition).
+   `IZWI_CUDA_DEPTHWISE_CONV=0` keeps the composition). On Metal the stem
+   convolution, those two stages and each block's depthwise convolution
+   are one compute kernel each (`metal_kernels.rs`).
 2. **Prefill** (`asr.prefill.cohere_transcribe2.tensor_static`, or
    `asr.prefill.scalar` where the family serves one row). The row's six
    prompt tokens. Its first span installs the cross-attention memory in a
@@ -342,6 +344,29 @@ GiB:
   9.1 ms against 10.6 ms for one 2.0 Nano row, 45.3 against 47.0 ms for
   eight, and 195 against 198 ms for eight 2.0 rows. So the encoder has no
   graph; what a pass costs is its dense layers, which run TF32.
+- **Metal and CPU on an M1 Pro, 2.0 Nano.** A 26 s row on Metal spent
+  430 ms in the encoder and 316 ms in its 98 decode steps. Of the encoder
+  pass the two depthwise stages of the subsampling took 165 ms and the
+  stem convolution 59 ms: Candle has no depthwise convolution on Metal and
+  lowers the stem to im2col and a GEMM. With the family's Metal kernels
+  (`metal_kernels.rs`, `IZWI_COHERE_TRANSCRIBE2_METAL_CONV`; the depthwise
+  ones give the compositions' bits) the pass takes 194 ms. Through a
+  release server, before and after: a 5 s clip 0.18 s and 0.12 s, a 30 s
+  clip 0.93 s and 0.60 s, eight 30 s clips four at a time 42 and 74
+  audio-s/s, the 624 s file 16.7 s and 9.9 s. Fused attention in the
+  encoder was measured and left out (422 ms against 430 ms, in F16). A
+  decode step on Metal is about 105 launches at 30 microseconds each.
+  On the CPU a decode step spent two thirds of its time in one-row SGEMM
+  calls; the decoder's step layers and head now run a few rows as threaded
+  dot products (`Dense::for_decode_steps`, `IZWI_CPU_ROWS_LINEAR`). Through
+  a release server, before and after: a 5 s clip 0.43 s and 0.30 s, a 30 s
+  clip 2.19 s and 1.62 s, the 624 s file 44.4 s and 33.3 s. With both
+  changes the 56 reference transcripts, the padded batches and the word
+  times are as before on both backends (the same counts of exact times),
+  and the live server checks pass (14 end-to-end checks, requests 2 to 16
+  at a time against one at a time, 953 API word times). The CPU encoder is
+  now 60% of a request: its time is spread over the GEMMs, the activation
+  and bias passes and the depthwise compositions.
 
 - On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
   transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91
