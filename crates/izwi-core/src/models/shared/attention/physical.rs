@@ -1209,6 +1209,107 @@ impl PhysicalPagedKvCache {
         self.arena.gather_context(binding, &table)
     }
 
+    /// [`Self::write_and_attend_row_invariant`] for one token of each of
+    /// several sequences whose caches share one arena: row `r` of the inputs
+    /// is written to `rows[r]`'s prepared slot, then one batch-invariant
+    /// decode attends every row over its own pages. Each prepared step must
+    /// hold exactly one token. Returns `[rows, query_heads, value_dim]`; a
+    /// row's output is what it gets alone.
+    pub(crate) fn write_and_attend_rows(
+        rows: &mut [(&PhysicalPagedKvCache, &mut PreparedPhysicalPagedStep)],
+        layer_idx: usize,
+        queries: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        softmax_scale: f32,
+    ) -> Result<Tensor> {
+        let count = rows.len();
+        let Some((first_cache, _)) = rows.first() else {
+            return Err(Error::InvalidInput(
+                "physical paged rows attention needs at least one row".into(),
+            ));
+        };
+        if keys.dim(0)? != count || values.dim(0)? != count || queries.dim(0)? != count {
+            return Err(Error::InvalidInput(
+                "physical paged rows attention needs one input row per sequence".into(),
+            ));
+        }
+        let arena = first_cache.arena.clone();
+        let binding = first_cache.layer_binding(layer_idx)?;
+        let mut sequences = Vec::with_capacity(count);
+        for (cache, prepared) in rows.iter() {
+            if cache.arena.id() != arena.id()
+                || cache.layer_binding(layer_idx)? != binding
+                || prepared.arena != cache.arena.id()
+                || prepared.logical_generation != cache.logical_generation
+                || prepared.start_pos != cache.context_len
+                || prepared.token_count != 1
+                || prepared.slots.len() != 1
+                || prepared.decode.sequences.len() != 1
+            {
+                return Err(Error::InvalidInput(
+                    "physical paged rows need one fresh one-token step per cache in one arena"
+                        .into(),
+                ));
+            }
+            sequences.push(prepared.decode.sequences[0].clone());
+        }
+        let mut completions = Vec::with_capacity(count);
+        for (row, (_, prepared)) in rows.iter().enumerate() {
+            let written = arena.write_slots(
+                binding,
+                KvWriteArgs {
+                    keys: &keys.narrow(0, row, 1)?,
+                    values: &values.narrow(0, row, 1)?,
+                    slots: prepared.slots.as_ref(),
+                },
+            );
+            match written {
+                Ok(completion)
+                    if completion.arena() == arena.id()
+                        && completion.layer() == binding
+                        && completion.slots() == 1 =>
+                {
+                    completions.push(completion)
+                }
+                outcome => {
+                    for completion in completions {
+                        let _ = completion.wait();
+                    }
+                    return Err(match outcome {
+                        Err(error) => error,
+                        Ok(_) => Error::InferenceError(
+                            "physical paged write returned a mismatched backend completion".into(),
+                        ),
+                    });
+                }
+            }
+        }
+        let batch = KvDecodeBatchMetadata { sequences };
+        let output = arena.paged_decode_row_invariant(
+            binding,
+            PagedKvDecodeArgs {
+                queries,
+                batch: &batch,
+                softmax_scale,
+                softcap: None,
+            },
+        );
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                for completion in completions {
+                    let _ = completion.wait();
+                }
+                return Err(error);
+            }
+        };
+        for ((_, prepared), completion) in rows.iter_mut().zip(completions) {
+            prepared.completions.collect(completion)?;
+        }
+        Ok(output)
+    }
+
     /// [`Self::write_and_attend_biased`] for one token of each of several
     /// sequences whose caches share one arena: row `r` of the inputs is
     /// written to `rows[r]`'s prepared slot, then one kernel call attends

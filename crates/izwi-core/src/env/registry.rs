@@ -2981,6 +2981,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, a Qwen4 decode step of one row a sequence runs every sequence's Gated DeltaNet row in the shared multi-row kernels: two launches a layer whatever the number of sequences, each row's arithmetic the per-row kernels'. A load-time check runs three rows over two steps both ways on the first DeltaNet layer's weights and compares outputs and states bit for bit; a mismatch keeps one pair of launches a sequence. Any false value turns the multi-row kernels off. `trunk.kernel_checks.batched_deltanet` and `trunk.batched_deltanet_steps` in the model diagnostics report what serves.",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_BATCHED_QSA",
+        Flag,
+        "true on CUDA, false on CPU and Metal",
+        Load,
+        "A Qwen4 decode step of one row a sequence, every row within the dense context, attends all its rows in one batch-invariant paged decode a QSA layer in place of one a sequence; a row alone goes through the same call, so its reply is the same alone or beside others. On by default on CUDA; a true value turns it on for the device trunk on Metal as well, and any false value turns it off. `trunk.batched_qsa_steps` in the model diagnostics counts the steps it served.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN4_DEVICE_TRUNK",
         Choice,
         "auto",

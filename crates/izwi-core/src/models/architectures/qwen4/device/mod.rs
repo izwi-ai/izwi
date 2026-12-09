@@ -293,6 +293,17 @@ impl DeviceTrunk {
             .sum()
     }
 
+    /// Decode steps whose QSA rows attended in one launch, over every layer.
+    pub fn batched_qsa_steps(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                DeviceMixer::Qsa(qsa) => qsa.batched_steps(),
+                DeviceMixer::DeltaNet { .. } => 0,
+            })
+            .sum()
+    }
+
     fn fused_moe_layers(&self) -> usize {
         self.layers
             .iter()
@@ -329,6 +340,7 @@ impl DeviceTrunk {
             "fused_residuals": self.fused_residuals(),
             "chunked_deltanet_spans": self.chunked_deltanet_spans(),
             "batched_deltanet_steps": self.batched_deltanet_steps(),
+            "batched_qsa_steps": self.batched_qsa_steps(),
             "kernel_checks": self.checks,
             "forwards": self.counters.forwards.load(Ordering::Relaxed),
             "rows": self.counters.rows.load(Ordering::Relaxed),

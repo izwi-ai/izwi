@@ -13,6 +13,8 @@
 //! ties to the lower block), and attention runs on the device over the
 //! gathered rows of those tokens.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use candle_core::{DType, Device, Tensor, D};
 
 use super::super::checkpoint::Qwen4Checkpoint;
@@ -85,9 +87,21 @@ pub struct DeviceQsa {
     rotary: usize,
     eps: f32,
     dtype: DType,
+    /// Whether a decode step's rows attend in one launch a layer.
+    batched: bool,
+    batched_steps: AtomicU64,
 }
 
+/// Any false value keeps a CUDA decode step's dense QSA attention on one
+/// launch a sequence.
+pub const BATCHED_QSA_ENV: &str = "IZWI_QWEN4_BATCHED_QSA";
+
 impl DeviceQsa {
+    /// Decode steps whose rows attended in one launch.
+    pub fn batched_steps(&self) -> u64 {
+        self.batched_steps.load(Ordering::Relaxed)
+    }
+
     pub fn load(
         checkpoint: &Qwen4Checkpoint,
         config: &Qwen4Config,
@@ -140,6 +154,8 @@ impl DeviceQsa {
             rotary: config.rotary_dim,
             eps: config.rms_eps as f32,
             dtype,
+            batched: crate::env::flag_or(BATCHED_QSA_ENV, device.is_cuda()),
+            batched_steps: AtomicU64::new(0),
         })
     }
 
@@ -244,6 +260,47 @@ impl DeviceQsa {
         let stored = |t: &Tensor| -> Result<Tensor> { Ok(t.to_dtype(shared)?.contiguous()?) };
         let (q_all, k_all, v_all) = (stored(&q)?, stored(&k)?, stored(&v)?);
         let (lane_k_all, lane_v_all) = halves(&raw, shared)?;
+        // A decode step of dense rows: each sequence writes its lane row,
+        // then every row attends over its own pages in one batch-invariant
+        // launch (the kernel a row alone goes through as well).
+        let step_rows = self.batched
+            && phase == KernelPhase::Step
+            && segments.iter().enumerate().all(|(row, segment)| {
+                segment.rows == (row..row + 1)
+                    && segment.start < g.dense_context()
+                    && segment.cache.arena().config().dtype == shared
+            });
+        if step_rows {
+            for (row, segment) in segments.iter_mut().enumerate() {
+                let crosses = (segment.start + 1).is_multiple_of(g.block);
+                let (lane_k, lane_v) = if crosses {
+                    let lane = self.lane_rows(&raw.narrow(0, row, 1)?, segment, rope)?;
+                    halves(&lane, shared)?
+                } else {
+                    (lane_k_all.narrow(0, row, 1)?, lane_v_all.narrow(0, row, 1)?)
+                };
+                segment
+                    .cache
+                    .write_span(self.slots.lane, segment.prepared, &lane_k, &lane_v)?;
+            }
+            let mut step = segments
+                .iter_mut()
+                .map(|segment| (segment.cache, &mut *segment.prepared))
+                .collect::<Vec<_>>();
+            let attended = PhysicalPagedKvCache::write_and_attend_rows(
+                &mut step,
+                self.slots.kv,
+                &q_all,
+                &k_all,
+                &v_all,
+                scale,
+            )?;
+            self.batched_steps.fetch_add(1, Ordering::Relaxed);
+            let attended = (attended.to_dtype(DType::F32)? * gate)?
+                .reshape((rows, heads * hd))?
+                .to_dtype(self.dtype)?;
+            return self.o_proj.forward(&attended, phase, self.dtype);
+        }
         let mut outputs = Vec::with_capacity(segments.len());
         for segment in segments.iter_mut() {
             let n = segment.rows.len();
