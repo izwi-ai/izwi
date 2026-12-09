@@ -289,6 +289,32 @@ head's drafts must be kept at least 30% of the time. The published head has
 no reference logits (Transformers drops it), so the kept share on real
 weights is the evidence that it reads the trunk as it was trained to.
 
+## Checking it on a Mac or a CPU host
+
+The CPU and Metal are served, ungated: the host trunk on the CPU, the
+device trunk on Metal. Both need 64 GB of memory (the weights and the 20
+GiB of mapped tables; admission refuses a smaller machine). The host trunk
+has replied with the device trunk's text on the published weights on a
+26-core Xeon; the Metal device trunk has only run the synthetic checkpoint.
+On a machine that fits:
+
+1. Parity, on the trunk the build serves (add `--features metal` on a Mac),
+   with the reference JSON from a GPU run:
+
+   ```bash
+   IZWI_QWEN4_MODEL_DIR=/models/Qwen4-35B-A3B-FP8 IZWI_QWEN4_REFERENCE=reference.json cargo test -p izwi-core --release --features metal --lib qwen4::reference_tests -- --ignored --nocapture
+   ```
+
+2. Speed and memory, with the server running and the model loaded:
+
+   ```bash
+   izwi bench run benchmarks/manifests/qwen4-metal.toml --artifact-dir benchmarks/results/qwen4-metal
+   ```
+
+   `qwen4-cpu.toml` is the CPU's. Note the process's resident memory and
+   swap after the run, and `trunk` in the model's diagnostics
+   (`/v1/admin/models`): `kind` is `device` on Metal and `host` on the CPU.
+
 ## Bringing it up on an H100
 
 Nothing in this family has run on the published weights or on an NVIDIA GPU
