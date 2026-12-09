@@ -271,6 +271,16 @@ impl DeviceTrunk {
             .sum()
     }
 
+    /// Sublayer residuals (and the final mixer) on the fused kernels.
+    fn fused_residuals(&self) -> usize {
+        self.layers
+            .iter()
+            .flat_map(|layer| [&layer.attn_residual, &layer.mlp_residual])
+            .chain([&self.final_mixer])
+            .filter(|residual| residual.is_fused())
+            .count()
+    }
+
     fn fused_moe_layers(&self) -> usize {
         self.layers
             .iter()
@@ -304,6 +314,7 @@ impl DeviceTrunk {
             "weight_bytes": self.bytes(),
             "fused_deltanet_layers": self.fused_deltanet_layers(),
             "fused_moe_layers": self.fused_moe_layers(),
+            "fused_residuals": self.fused_residuals(),
             "chunked_deltanet_spans": self.chunked_deltanet_spans(),
             "kernel_checks": self.checks,
             "forwards": self.counters.forwards.load(Ordering::Relaxed),
@@ -482,7 +493,7 @@ impl DeviceTrunk {
         for layer in &self.layers[first_ple..] {
             x = self.run_layer(layer, x, &mut pass, &ple_embeddings)?;
         }
-        let hidden = self.final_mixer.mix(&x, phase)?.input;
+        let hidden = self.final_mixer.mix(&x, phase, DType::F32)?.input;
         advance(segments, &mut next, &mut recorded);
         Ok(Forwarded {
             hidden,
@@ -521,8 +532,8 @@ impl DeviceTrunk {
             }
             x = (x + cat_rows(outputs)?)?;
         }
-        let mixed = layer.attn_residual.mix(&x, phase)?;
-        let input = mixed.input.to_dtype(dtype)?;
+        let mixed = layer.attn_residual.mix(&x, phase, dtype)?;
+        let input = mixed.input;
         let out = match &layer.mixer {
             DeviceMixer::DeltaNet { slot, net } if !pass.rows_states.is_empty() => {
                 let (out, snapshots) =
@@ -563,8 +574,8 @@ impl DeviceTrunk {
             .inject
             .ok_or_else(|| Error::InferenceError("a Qwen4 layer mixer has no inject".into()))?;
         x = layer.attn_residual.combine(&x, &out, &inject)?;
-        let mixed = layer.mlp_residual.mix(&x, phase)?;
-        let out = layer.moe.forward(&mixed.input.to_dtype(dtype)?, phase)?;
+        let mixed = layer.mlp_residual.mix(&x, phase, dtype)?;
+        let out = layer.moe.forward(&mixed.input, phase)?;
         let inject = mixed
             .inject
             .ok_or_else(|| Error::InferenceError("a Qwen4 layer mixer has no inject".into()))?;

@@ -20,6 +20,7 @@ pub mod decode_step;
 mod epilogues;
 pub mod fp8;
 pub mod gate;
+pub mod gated_residual;
 pub mod gdn;
 pub mod graphs;
 pub mod kquant;

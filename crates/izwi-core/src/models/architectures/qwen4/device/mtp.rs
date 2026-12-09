@@ -182,7 +182,7 @@ impl DeviceMtpHead {
             }),
             &self.device,
         )?;
-        let mixed = self.attn_residual.mix(&x, phase)?;
+        let mixed = self.attn_residual.mix(&x, phase, self.dtype)?;
         let mut at = 0;
         let mut qsa_segments = segments
             .iter()
@@ -199,26 +199,20 @@ impl DeviceMtpHead {
                 }
             })
             .collect::<Vec<_>>();
-        let out = self.attention.forward(
-            &mixed.input.to_dtype(self.dtype)?,
-            &mut qsa_segments,
-            &rope_rows,
-            rope,
-            phase,
-        )?;
+        let out =
+            self.attention
+                .forward(&mixed.input, &mut qsa_segments, &rope_rows, rope, phase)?;
         let inject = mixed
             .inject
             .ok_or_else(|| Error::InferenceError("the Qwen4 MTP mixer has no inject".into()))?;
         x = self.attn_residual.combine(&x, &out, &inject)?;
-        let mixed = self.mlp_residual.mix(&x, phase)?;
-        let out = self
-            .moe
-            .forward(&mixed.input.to_dtype(self.dtype)?, phase)?;
+        let mixed = self.mlp_residual.mix(&x, phase, self.dtype)?;
+        let out = self.moe.forward(&mixed.input, phase)?;
         let inject = mixed
             .inject
             .ok_or_else(|| Error::InferenceError("the Qwen4 MTP mixer has no inject".into()))?;
         x = self.mlp_residual.combine(&x, &out, &inject)?;
-        let hidden = self.mixer.mix(&x, phase)?.input;
+        let hidden = self.mixer.mix(&x, phase, DType::F32)?.input;
         Ok(DeviceMtpRows { streams: x, hidden })
     }
 

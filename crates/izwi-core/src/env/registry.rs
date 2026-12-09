@@ -2981,6 +2981,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "auto serves Qwen4 loads on Metal (F16) and CUDA SM80+ (BF16) from the device trunk: weights, activations and per-sequence state on the GPU, FP8 routed experts and DeltaNet on the shared fused kernels. off (or host, false, 0) keeps the text trunk on the host on every backend, the weights in host memory (Q8_0) and the state crossing to the host each quantum. `trunk.kind` in the model diagnostics reports which serves.",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_FUSED_RESIDUAL",
+        Flag,
+        "true",
+        Load,
+        "On CUDA, Qwen4's device trunk runs each sublayer's gated residual on decode steps as four kernels (the stream norms, the down projection with its activations, the up projection with the gate and stream mean, and the write-back) in place of about two dozen tensor operators and two tile GEMMs; every row keeps one fixed order of arithmetic, alone or in a batch. A load-time check compares the kernels with their host reference on xorshift inputs at several row counts; a mismatch keeps the operators. Any false value turns the kernels off. `trunk.kernel_checks.gated_residual` and `trunk.fused_residuals` in the model diagnostics report what serves.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN4_MAX_CONTEXT_TOKENS",
         Int,
         "262144",

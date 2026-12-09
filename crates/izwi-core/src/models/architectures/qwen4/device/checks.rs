@@ -6,6 +6,8 @@
 //!
 //! * **Row-invariant multi-row GEMV** (`kernels::cuda::row_gemv`): off, decode
 //!   steps project one row at a time.
+//! * **Fused gated residual** (`kernels::cuda::gated_residual`): off, each
+//!   sublayer's stream mix and write-back run as tensor operators.
 //! * **Chunked DeltaNet prefill** (`kernels::cuda::verify_chunked_deltanet`)
 //!   against the sequential kernel: off, long spans run the per-token kernels.
 //! * **Tensor-core grouped experts** (`kernels::cuda::moe::verify_grouped_mma`)
@@ -25,6 +27,7 @@ use crate::kernels::cuda::moe::{self, GroupedKernel};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct KernelChecks {
     pub row_gemv: String,
+    pub gated_residual: String,
     pub chunked_deltanet: String,
     pub grouped_moe: String,
 }
@@ -39,6 +42,14 @@ impl KernelChecks {
         let row_gemv = match crate::kernels::cuda::row_gemv::verify_and_enable(device) {
             Ok(()) => "verified".to_string(),
             Err(err) => off("the row-invariant GEMV", err.to_string()),
+        };
+        let gated_residual = if !super::residual::fused_residual_requested() {
+            format!("off: {} is off", super::residual::FUSED_RESIDUAL_ENV)
+        } else {
+            match crate::kernels::cuda::gated_residual::verify_and_enable(device) {
+                Ok(()) => "verified".to_string(),
+                Err(err) => off("the fused gated residual", err.to_string()),
+            }
         };
         let geo = config.deltanet;
         let chunked_deltanet =
@@ -69,6 +80,7 @@ impl KernelChecks {
         };
         Self {
             row_gemv,
+            gated_residual,
             chunked_deltanet,
             grouped_moe,
         }
