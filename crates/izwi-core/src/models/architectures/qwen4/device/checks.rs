@@ -13,6 +13,9 @@
 //! * **Multi-row DeltaNet decode** (`kernels::cuda::gdn::decode_rows`) against
 //!   the per-row launches on the first DeltaNet layer's weights, bit for bit:
 //!   off, a decode step launches each sequence's row on its own.
+//! * **Expert-major MoE decode** (`kernels::cuda::moe::fp8_moe_decode`) on the
+//!   first layer's weights against the per-(row, slot) GEMVs, and every row's
+//!   bits the same whatever its batch: off, a decode step runs the GEMVs.
 //! * **Tensor-core grouped experts** (`kernels::cuda::moe::verify_grouped_mma`)
 //!   against the warp kernels at the trunk's widths, kept by this load (the
 //!   process-wide switch other families read is left alone): off, grouped
@@ -34,7 +37,12 @@ pub struct KernelChecks {
     pub chunked_deltanet: String,
     pub batched_deltanet: String,
     pub grouped_moe: String,
+    pub moe_decode: String,
 }
+
+/// Any false value keeps a CUDA decode step's routed experts on one GEMV a
+/// (row, slot).
+pub const MOE_DECODE_ENV: &str = "IZWI_QWEN4_MOE_DECODE";
 
 impl KernelChecks {
     /// Runs every check on `device` (CUDA) for `config`'s geometry.
@@ -88,12 +96,14 @@ impl KernelChecks {
             chunked_deltanet,
             batched_deltanet: String::new(),
             grouped_moe,
+            moe_decode: String::new(),
         }
     }
 
     /// The checks that run on the loaded trunk's own layers.
     pub(super) fn run_on(&mut self, trunk: &DeviceTrunk) {
         self.batched_deltanet = batched_deltanet(trunk);
+        self.moe_decode = moe_decode(trunk);
     }
 
     /// Switches the verified kernels on in `trunk`.
@@ -106,10 +116,34 @@ impl KernelChecks {
         };
         for layer in &mut trunk.layers {
             layer.moe.set_grouped_kernel(grouped);
+            layer.moe.set_decode(self.moe_decode == "verified");
             if let DeviceMixer::DeltaNet { net, .. } = &mut layer.mixer {
                 net.set_chunked(chunked);
                 net.set_batched(self.batched_deltanet == "verified");
             }
+        }
+    }
+}
+
+fn moe_decode(trunk: &DeviceTrunk) -> String {
+    if !crate::env::flag_or(MOE_DECODE_ENV, true) {
+        return format!("off: {MOE_DECODE_ENV} is off");
+    }
+    let Some(moe) = trunk
+        .layers
+        .iter()
+        .map(|layer| &layer.moe)
+        .find(|moe| moe.decode_supported())
+    else {
+        return "off: no layer's experts are within the decode kernels".to_string();
+    };
+    match moe.verify_decode() {
+        Ok(()) => "verified".to_string(),
+        Err(err) => {
+            tracing::warn!(
+                "Qwen4 on CUDA: the expert-major MoE decode failed its device check ({err}); it stays off"
+            );
+            format!("off: {err}")
         }
     }
 }

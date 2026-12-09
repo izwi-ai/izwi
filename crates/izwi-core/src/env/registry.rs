@@ -3016,6 +3016,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "The Qwen/Qwen4-35B-A3B-FP8 checkpoint at 4d35041f for the ignored Qwen4 reference parity test (64 GB of memory).",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_MOE_DECODE",
+        Flag,
+        "true",
+        Load,
+        "On CUDA, a Qwen4 decode step runs its routed FP8 experts through the shared expert-major decode kernels, which read each routed expert's weights once for all the rows routed to it, in place of one gate-up and one down GEMV a (row, slot). A load-time check runs 32 rows on the first layer's weights both ways, holds the results together within BF16 rounding, and requires every row's bits to be the same alone and in a batch; a mismatch keeps the GEMVs. Any false value turns the decode kernels off. `trunk.kernel_checks.moe_decode` in the model diagnostics reports what serves.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN4_MTP",
         Choice,
         "off",

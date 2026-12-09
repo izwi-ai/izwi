@@ -7,7 +7,10 @@
 //! top-k renormalised and ties to the lower expert, the gate+up GEMVs with
 //! the SwiGLU epilogue, and the down GEMVs with the weighted combine in F32.
 //! A step runs one GEMV per (row, slot), so a row does not depend on its
-//! batch; a long span runs the expert-major grouped kernels.
+//! batch, or on CUDA, once a load's check has passed them on the trunk's own
+//! weights, the expert-major decode kernels, which read each routed expert
+//! once for all its rows and keep every row's bits whatever its batch; a
+//! long span runs the expert-major grouped kernels.
 //!
 //! A geometry the kernels do not take (widths that are not multiples of the
 //! 128 block, the test fixtures) runs the dequantized experts row by row,
@@ -47,6 +50,9 @@ pub struct DeviceMoe {
     spec: RouteSpec,
     /// Which CUDA kernels a grouped span runs: the load's verdict.
     grouped: GroupedKernel,
+    /// Whether a decode step runs the expert-major decode kernels: the
+    /// load's verdict.
+    decode: bool,
     hidden: usize,
     width: usize,
     dtype: DType,
@@ -179,6 +185,7 @@ impl DeviceMoe {
                 norm_topk: config.norm_topk_prob,
             },
             grouped: GroupedKernel::Warp,
+            decode: false,
             hidden: h,
             width: i,
             dtype,
@@ -198,6 +205,86 @@ impl DeviceMoe {
     /// check has passed the tensor-core tiles at this layer's widths).
     pub fn set_grouped_kernel(&mut self, kernel: GroupedKernel) {
         self.grouped = kernel;
+    }
+
+    /// Whether the expert-major decode kernels take this layer.
+    pub fn decode_supported(&self) -> bool {
+        self.is_fused() && fused::decode_supported(self.hidden, self.width, self.spec.num_experts)
+    }
+
+    /// Lets decode steps run the expert-major decode kernels (a load's check
+    /// has passed them on this trunk's weights).
+    pub fn set_decode(&mut self, on: bool) {
+        self.decode = on && self.decode_supported();
+    }
+
+    pub fn decodes_expert_major(&self) -> bool {
+        self.decode
+    }
+
+    /// The expert-major decode kernels on this layer's weights: 32 xorshift
+    /// rows routed by the layer's own router, held to the per-(row, slot)
+    /// GEMVs within BF16 rounding, and every row's bits the same alone, in
+    /// a few rows and among all 32, so a row does not depend on its batch.
+    pub fn verify_decode(&self) -> Result<()> {
+        use crate::kernels::numeric_check::xorshift_values;
+        let Experts::Fp8 { w13, s13, w2, s2 } = &self.experts else {
+            return Err(Error::InferenceError("the layer has no FP8 experts".into()));
+        };
+        let rows = fused::DECODE_MAX_TOKENS;
+        let device = w13.device();
+        let x = Tensor::from_vec(
+            xorshift_values(rows * self.hidden, 0x4D0E, 1.0),
+            (rows, self.hidden),
+            device,
+        )?
+        .to_dtype(self.dtype)?;
+        let logits = fused::router_logits(&x, self.router.weight())?;
+        let routing = fused::route(&logits, &self.spec)?;
+        let slots = self.spec.slots();
+        let host = |t: &Tensor| -> Result<Vec<f32>> {
+            Ok(t.to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<f32>()?)
+        };
+        let all = host(&fused::fp8_moe_decode(
+            &x, &routing, slots, w13, s13, w2, s2,
+        )?)?;
+        let act = fused::fp8_gate_up(&x, &routing, slots, w13, s13)?;
+        let pairs = host(&fused::fp8_down(&act, &routing, slots, w2, s2)?)?;
+        let peak = pairs.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+        for (i, (a, e)) in all.iter().zip(&pairs).enumerate() {
+            if !a.is_finite() || (a - e).abs() > 3e-2 * peak {
+                return Err(Error::InferenceError(format!(
+                    "expert-major decode at {i}: {a} vs the per-pair kernels' {e}"
+                )));
+            }
+        }
+        for (first, count) in [(0usize, 1usize), (0, 5), (7, 13), (rows - 1, 1)] {
+            let part = host(&fused::fp8_moe_decode(
+                &x.narrow(0, first, count)?.contiguous()?,
+                &routing.narrow(0, first, count)?.contiguous()?,
+                slots,
+                w13,
+                s13,
+                w2,
+                s2,
+            )?)?;
+            let want = &all[first * self.hidden..(first + count) * self.hidden];
+            if part.len() != want.len()
+                || part
+                    .iter()
+                    .zip(want)
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                return Err(Error::InferenceError(format!(
+                    "expert-major decode: rows {first}..{} change bits with their batch",
+                    first + count
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn bytes(&self) -> usize {
@@ -257,6 +344,9 @@ impl DeviceMoe {
                         s2,
                         self.grouped,
                     )?
+                } else if phase == KernelPhase::Step && self.decode && n <= fused::DECODE_MAX_TOKENS
+                {
+                    fused::fp8_moe_decode(&x, &routing, slots, w13, s13, w2, s2)?
                 } else {
                     let act = fused::fp8_gate_up(&x, &routing, slots, w13, s13)?;
                     fused::fp8_down(&act, &routing, slots, w2, s2)?
