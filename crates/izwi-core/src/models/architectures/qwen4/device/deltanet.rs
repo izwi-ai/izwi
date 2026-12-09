@@ -8,7 +8,11 @@
 //! (Metal). On CUDA a span of [`CHUNKED_MIN_ROWS`] rows or more runs the
 //! causal conv over the span and the chunked delta rule instead (FLA's chunk
 //! rule, `kernels::cuda`), once a load's device check has passed them. The
-//! state stays F32 on the device.
+//! state stays F32 on the device. A CUDA decode step of one row a sequence
+//! runs every sequence's row in the multi-row kernels (`gdn::decode_rows`:
+//! two launches a layer whatever the row count, each row's arithmetic the
+//! per-row kernels'), once a load has checked them against the per-row
+//! launches bit for bit.
 //!
 //! The kernels gate the norm with SiLU(z); Qwen4 gates it with sigmoid(z).
 //! They run with z = 1 and the norm gain divided by SiLU(1), which leaves the
@@ -69,7 +73,22 @@ struct Fused {
     norm: Tensor,
     /// Ones `[value_heads * value_dim]` in the trunk's dtype.
     ones: Tensor,
+    /// Ones `[BATCHED_ONES_ROWS, value_heads * value_dim]`, the multi-row
+    /// kernels' z.
+    ones_rows: Tensor,
     spec: GdnDecodeSpec,
+}
+
+/// Rows of ones kept for the multi-row kernels; wider steps broadcast.
+const BATCHED_ONES_ROWS: usize = 32;
+
+/// Any false value keeps a CUDA decode step's DeltaNet rows on one pair of
+/// launches a sequence.
+pub const BATCHED_DELTANET_ENV: &str = "IZWI_QWEN4_BATCHED_DELTANET";
+
+/// Whether [`BATCHED_DELTANET_ENV`] lets the multi-row kernels serve.
+pub fn batched_requested() -> bool {
+    crate::env::flag_or(BATCHED_DELTANET_ENV, true)
 }
 
 pub struct DeviceDeltaNet {
@@ -80,6 +99,9 @@ pub struct DeviceDeltaNet {
     /// The kernels long spans run, once a load has checked them.
     chunked: Option<SequenceKernels>,
     chunked_spans: AtomicU64,
+    /// Decode steps run the multi-row kernels, once a load has checked them.
+    batched: bool,
+    batched_steps: AtomicU64,
     /// The host maths, for geometries the kernels do not take.
     core: Option<DeltaNetCore>,
     geo: DeltaNetGeometry,
@@ -137,6 +159,7 @@ impl DeviceDeltaNet {
                 dt_bias: vector(core.dt_bias())?,
                 norm: vector(&norm)?,
                 ones: Tensor::ones(geo.value_width(), dtype, device)?,
+                ones_rows: Tensor::ones((BATCHED_ONES_ROWS, geo.value_width()), dtype, device)?,
                 spec: GdnDecodeSpec {
                     key_heads: geo.key_heads,
                     value_heads: geo.value_heads,
@@ -154,6 +177,8 @@ impl DeviceDeltaNet {
             fused,
             chunked: None,
             chunked_spans: AtomicU64::new(0),
+            batched: false,
+            batched_steps: AtomicU64::new(0),
             core,
             geo,
             dtype,
@@ -171,6 +196,16 @@ impl DeviceDeltaNet {
     }
 
     /// Spans the chunked kernels have run.
+    /// Switches the multi-row decode kernels on (a load's check passed).
+    pub fn set_batched(&mut self, on: bool) {
+        self.batched = on && self.fused.is_some();
+    }
+
+    /// Decode steps the multi-row kernels have run.
+    pub fn batched_steps(&self) -> u64 {
+        self.batched_steps.load(Ordering::Relaxed)
+    }
+
     pub fn chunked_spans(&self) -> u64 {
         self.chunked_spans.load(Ordering::Relaxed)
     }
@@ -202,6 +237,18 @@ impl DeviceDeltaNet {
         let geo = &self.geo;
         let (c, vw, hv) = (geo.conv_channels(), geo.value_width(), geo.value_heads);
         let proj = self.in_proj.forward(input, phase, self.dtype)?;
+        #[cfg(feature = "cuda")]
+        if let Some(fused) = &self.fused {
+            if self.batched
+                && phase == KernelPhase::Step
+                && input.device().is_cuda()
+                && spans.iter().all(|span| span.len() == 1)
+            {
+                let gated = self.batched_rows(fused, &proj, states)?;
+                self.batched_steps.fetch_add(1, Ordering::Relaxed);
+                return self.out_proj.forward(&gated, phase, self.dtype);
+            }
+        }
         let mut outputs = Vec::with_capacity(spans.len());
         for (span, state) in spans.iter().zip(states.iter_mut()) {
             let rows = proj.narrow(0, span.start, span.len())?;
@@ -398,6 +445,171 @@ impl DeviceDeltaNet {
         state.conv = StateBuffer::Device(next_history.t()?.contiguous()?.flatten_all()?.copy()?);
         state.recurrent = StateBuffer::Device(next.flatten_all()?.copy()?);
         Ok(Some(gated.to_dtype(self.dtype)?))
+    }
+
+    /// One row of each sequence (row `i` of `proj` with `states[i]`) through
+    /// the multi-row kernels: `[n, value_width]`. Each row's arithmetic is
+    /// [`Self::fused_rows`]' for that row alone.
+    #[cfg(feature = "cuda")]
+    fn batched_rows(
+        &self,
+        fused: &Fused,
+        proj: &Tensor,
+        states: &mut [&mut DeltaNetState],
+    ) -> Result<Tensor> {
+        use crate::kernels::cuda::segment_graph::DeviceTable;
+        let geo = &self.geo;
+        let (c, vw, hv) = (geo.conv_channels(), geo.value_width(), geo.value_heads);
+        let n = states.len();
+        let device = proj.device();
+        let part = |at: usize, width: usize| proj.narrow(1, at, width)?.contiguous();
+        let (mixed, z, b, a) = (
+            part(0, c)?,
+            part(c, vw)?,
+            part(c + vw, hv)?,
+            part(c + vw + hv, hv)?,
+        );
+        let state_len = hv * geo.key_dim * geo.value_dim;
+        let mut entries = Vec::with_capacity(n * gdn::TABLE_ENTRIES);
+        // The inputs stay referenced until both launches are queued.
+        let mut rows = Vec::with_capacity(n);
+        for state in states.iter() {
+            let history = state
+                .conv
+                .tensor(device)?
+                .reshape((geo.conv_kernel - 1, c))?;
+            let slots = [history.get(0)?, history.get(1)?, history.get(2)?];
+            let previous = state.recurrent.tensor(device)?;
+            let history_out = gdn::uninit_f32((geo.conv_kernel - 1) * c, device)?;
+            let state_out = gdn::uninit_f32(state_len, device)?;
+            entries.extend(gdn::row_entries(
+                [&slots[0], &slots[1], &slots[2]],
+                &history_out,
+                &previous,
+                &state_out,
+                &fused.spec,
+            )?);
+            rows.push((history_out, state_out, slots, previous));
+        }
+        let mut table = DeviceTable::new(device, entries.len())?;
+        table.write(0, &entries)?;
+        let ones = if n <= BATCHED_ONES_ROWS {
+            fused.ones_rows.narrow(0, 0, n)?
+        } else {
+            fused
+                .ones
+                .unsqueeze(0)?
+                .broadcast_as((n, vw))?
+                .contiguous()?
+        };
+        let normed = gdn::decode_rows(
+            &mixed,
+            &fused.conv,
+            &ones,
+            &b,
+            &a,
+            &fused.dt_bias,
+            &fused.neg_a,
+            &fused.norm,
+            &table,
+            n,
+            &fused.spec,
+        )?;
+        for (state, (history_out, state_out, _, _)) in states.iter_mut().zip(rows) {
+            state.conv = StateBuffer::Device(history_out);
+            state.recurrent = StateBuffer::Device(state_out);
+        }
+        let gate = sigmoid(&z.to_dtype(DType::F32)?)?;
+        Ok((normed.reshape((n, vw))?.to_dtype(DType::F32)? * gate)?.to_dtype(self.dtype)?)
+    }
+
+    /// The multi-row kernels against the per-row launches on this layer's
+    /// weights: three sequences' rows over two steps from xorshift inputs
+    /// and states, outputs and states compared bit for bit.
+    #[cfg(feature = "cuda")]
+    pub fn verify_batched(&self, hidden: usize) -> Result<()> {
+        use crate::kernels::numeric_check::xorshift_values;
+        let Some(fused) = &self.fused else {
+            return Err(Error::InferenceError(
+                "the layer has no fused DeltaNet kernels".into(),
+            ));
+        };
+        let device = fused.conv.device();
+        let geo = &self.geo;
+        let (rows, c) = (3usize, geo.conv_channels());
+        let state_len = geo.value_heads * geo.key_dim * geo.value_dim;
+        let fresh = || -> Result<Vec<DeltaNetState>> {
+            (0..rows)
+                .map(|row| {
+                    let seed = 0x51D0 + row as u64;
+                    Ok(DeltaNetState {
+                        conv: StateBuffer::Device(Tensor::from_vec(
+                            xorshift_values((geo.conv_kernel - 1) * c, seed, 0.5),
+                            (geo.conv_kernel - 1) * c,
+                            device,
+                        )?),
+                        recurrent: StateBuffer::Device(Tensor::from_vec(
+                            xorshift_values(state_len, seed ^ 0xA5, 0.1),
+                            state_len,
+                            device,
+                        )?),
+                    })
+                })
+                .collect()
+        };
+        let bits = |t: &Tensor| -> Result<Vec<u32>> {
+            Ok(t.to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .map(f32::to_bits)
+                .collect())
+        };
+        let (mut alone, mut together) = (fresh()?, fresh()?);
+        for step in 0..2u64 {
+            let input = Tensor::from_vec(
+                xorshift_values(rows * hidden, 0x51E0 + step, 1.0),
+                (rows, hidden),
+                device,
+            )?
+            .to_dtype(self.dtype)?;
+            let proj = self
+                .in_proj
+                .forward(&input, KernelPhase::Step, self.dtype)?;
+            let vw = geo.value_width();
+            let hv = geo.value_heads;
+            let mut expected = Vec::with_capacity(rows);
+            for (row, state) in alone.iter_mut().enumerate() {
+                let one = proj.narrow(0, row, 1)?;
+                let part = |at: usize, width: usize| one.narrow(1, at, width)?.contiguous();
+                expected.push(self.fused_rows(
+                    fused,
+                    &part(0, c)?,
+                    &part(c, vw)?,
+                    &part(c + vw, hv)?,
+                    &part(c + vw + hv, hv)?,
+                    state,
+                )?);
+            }
+            let mut states = together.iter_mut().collect::<Vec<_>>();
+            let got = self.batched_rows(fused, &proj, &mut states)?;
+            if bits(&got)? != bits(&Tensor::cat(&expected, 0)?)? {
+                return Err(Error::InferenceError(format!(
+                    "multi-row DeltaNet outputs differ from the per-row kernels at step {step}"
+                )));
+            }
+            for (row, (a, b)) in alone.iter().zip(&together).enumerate() {
+                if bits(&a.conv.tensor(device)?)? != bits(&b.conv.tensor(device)?)?
+                    || bits(&a.recurrent.tensor(device)?)? != bits(&b.recurrent.tensor(device)?)?
+                {
+                    return Err(Error::InferenceError(format!(
+                        "multi-row DeltaNet state of row {row} differs from the per-row kernels at step {step}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One sequence's rows through the fused kernels: `[n, value_width]`.

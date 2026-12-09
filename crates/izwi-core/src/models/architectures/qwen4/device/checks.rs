@@ -10,6 +10,9 @@
 //!   sublayer's stream mix and write-back run as tensor operators.
 //! * **Chunked DeltaNet prefill** (`kernels::cuda::verify_chunked_deltanet`)
 //!   against the sequential kernel: off, long spans run the per-token kernels.
+//! * **Multi-row DeltaNet decode** (`kernels::cuda::gdn::decode_rows`) against
+//!   the per-row launches on the first DeltaNet layer's weights, bit for bit:
+//!   off, a decode step launches each sequence's row on its own.
 //! * **Tensor-core grouped experts** (`kernels::cuda::moe::verify_grouped_mma`)
 //!   against the warp kernels at the trunk's widths, kept by this load (the
 //!   process-wide switch other families read is left alone): off, grouped
@@ -29,6 +32,7 @@ pub struct KernelChecks {
     pub row_gemv: String,
     pub gated_residual: String,
     pub chunked_deltanet: String,
+    pub batched_deltanet: String,
     pub grouped_moe: String,
 }
 
@@ -82,8 +86,14 @@ impl KernelChecks {
             row_gemv,
             gated_residual,
             chunked_deltanet,
+            batched_deltanet: String::new(),
             grouped_moe,
         }
+    }
+
+    /// The checks that run on the loaded trunk's own layers.
+    pub(super) fn run_on(&mut self, trunk: &DeviceTrunk) {
+        self.batched_deltanet = batched_deltanet(trunk);
     }
 
     /// Switches the verified kernels on in `trunk`.
@@ -98,7 +108,37 @@ impl KernelChecks {
             layer.moe.set_grouped_kernel(grouped);
             if let DeviceMixer::DeltaNet { net, .. } = &mut layer.mixer {
                 net.set_chunked(chunked);
+                net.set_batched(self.batched_deltanet == "verified");
             }
         }
+    }
+}
+
+fn batched_deltanet(trunk: &DeviceTrunk) -> String {
+    if !super::deltanet::batched_requested() {
+        return format!("off: {} is off", super::deltanet::BATCHED_DELTANET_ENV);
+    }
+    let Some(net) = trunk.layers.iter().find_map(|layer| match &layer.mixer {
+        DeviceMixer::DeltaNet { net, .. } if net.is_fused() => Some(net),
+        _ => None,
+    }) else {
+        return "off: no DeltaNet layer runs the fused kernels".to_string();
+    };
+    #[cfg(feature = "cuda")]
+    {
+        match net.verify_batched(trunk.config.hidden) {
+            Ok(()) => "verified".to_string(),
+            Err(err) => {
+                tracing::warn!(
+                    "Qwen4 on CUDA: the multi-row DeltaNet decode failed its device check ({err}); it stays off"
+                );
+                format!("off: {err}")
+            }
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = net;
+        "off: built without CUDA".to_string()
     }
 }

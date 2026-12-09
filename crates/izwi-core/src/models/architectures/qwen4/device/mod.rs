@@ -207,7 +207,8 @@ impl DeviceTrunk {
             checks: KernelChecks::default(),
         };
         if device.is_cuda() {
-            let checks = KernelChecks::run(device, config);
+            let mut checks = KernelChecks::run(device, config);
+            checks.run_on(&trunk);
             checks.apply(&mut trunk);
             trunk.checks = checks;
         }
@@ -281,6 +282,17 @@ impl DeviceTrunk {
             .count()
     }
 
+    /// Decode steps the multi-row DeltaNet kernels have run, over every layer.
+    pub fn batched_deltanet_steps(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                DeviceMixer::DeltaNet { net, .. } => net.batched_steps(),
+                DeviceMixer::Qsa(_) => 0,
+            })
+            .sum()
+    }
+
     fn fused_moe_layers(&self) -> usize {
         self.layers
             .iter()
@@ -316,6 +328,7 @@ impl DeviceTrunk {
             "fused_moe_layers": self.fused_moe_layers(),
             "fused_residuals": self.fused_residuals(),
             "chunked_deltanet_spans": self.chunked_deltanet_spans(),
+            "batched_deltanet_steps": self.batched_deltanet_steps(),
             "kernel_checks": self.checks,
             "forwards": self.counters.forwards.load(Ordering::Relaxed),
             "rows": self.counters.rows.load(Ordering::Relaxed),

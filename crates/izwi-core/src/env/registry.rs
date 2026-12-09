@@ -2974,6 +2974,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, Qwen3-TTS runs each code-predictor frame (the two-token prefill and the 15 acoustic codebooks, with each row's KV dense inside the frame) as a CUDA graph at 32 rows, spare rows zero, one graph per input dtype and sampling setting (greedy, or one sub-talker top-k and temperature at top-p 1, with each row's Gumbel noise drawn before the frame); a frame whose rows sample in up to four such ways replays one graph per way, and a frame with a row that samples on the host runs the same 32-row frame eagerly. A load-time self-check captures greedy and default-sampling graphs over xorshift inputs, compares replays with the eager frame bit for bit, and checks a frame of rows that sample apart against the eager frame; a mismatch or CUDA error keeps every frame eager. Loads price 128 MiB for the graphs. Any false value turns them off; `predictor_graphs` in the model diagnostics reports why they are off, captures, replays, and graphed, mixed and eager frames.",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_BATCHED_DELTANET",
+        Flag,
+        "true",
+        Load,
+        "On CUDA, a Qwen4 decode step of one row a sequence runs every sequence's Gated DeltaNet row in the shared multi-row kernels: two launches a layer whatever the number of sequences, each row's arithmetic the per-row kernels'. A load-time check runs three rows over two steps both ways on the first DeltaNet layer's weights and compares outputs and states bit for bit; a mismatch keeps one pair of launches a sequence. Any false value turns the multi-row kernels off. `trunk.kernel_checks.batched_deltanet` and `trunk.batched_deltanet_steps` in the model diagnostics report what serves.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN4_DEVICE_TRUNK",
         Choice,
         "auto",
