@@ -358,8 +358,16 @@ async fn synthetic_word_timestamps_reach_the_diagnostics() {
 
 /// Speaker-attributed ASR and one-model diarization run on the model's own
 /// rows: one transcription with speaker tags and word timestamps each.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn synthetic_speaker_attribution_and_one_model_diarization() {
+///
+/// Each leg polls a whole ASR request inline, which an unoptimized build
+/// brings to the edge of the default test stack, so the test runs with room
+/// to spare (see `block_on_large_stack`).
+#[test]
+fn synthetic_speaker_attribution_and_one_model_diarization() {
+    crate::block_on_large_stack(2, speaker_attribution_and_one_model_diarization);
+}
+
+async fn speaker_attribution_and_one_model_diarization() {
     let models = synthetic_models_dir("speakers");
     let runtime = runtime_with(&models, 1).await;
     let clip = wav_bytes(&fox(0.0, 4.0));

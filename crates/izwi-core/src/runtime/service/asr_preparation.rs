@@ -2936,6 +2936,33 @@ impl RuntimeService {
         }
     }
 
+    /// Whisper and Cohere Transcribe 2 (a batched encoder, then a retained
+    /// decode row) as one boxed step of the pipeline. Each step of
+    /// `prepare_asr_shape_for_binding` keeps its own copies of the request
+    /// in that future's poll frame in a debug build, so a family added there
+    /// deepens the stack of every request; chosen here it does not. Each
+    /// stage passes another family's request through untouched, so only the
+    /// request's own family's stage runs.
+    fn prepare_encoder_row_asr_shape_for_binding<'a>(
+        &'a self,
+        request: EngineCoreRequest,
+        job: JobLease,
+        residency_lease: Option<&'a ModelResidencyLease>,
+    ) -> futures::future::BoxFuture<'a, Result<(EngineCoreRequest, JobLease)>> {
+        let cohere = request
+            .model_variant
+            .is_some_and(|variant| variant.family() == ModelFamily::CohereTranscribe2Asr);
+        if cohere {
+            Box::pin(self.prepare_cohere_transcribe2_asr_shape_for_binding(
+                request,
+                job,
+                residency_lease,
+            ))
+        } else {
+            Box::pin(self.prepare_whisper_asr_shape_for_binding(request, job, residency_lease))
+        }
+    }
+
     pub(super) async fn prepare_asr_shape_for_binding(
         &self,
         request: EngineCoreRequest,
@@ -2946,14 +2973,8 @@ impl RuntimeService {
             .prepare_qwen3_asr_shape_for_binding(request, job, residency_lease)
             .await?;
         let (request, job) = self
-            .prepare_whisper_asr_shape_for_binding(request, job, residency_lease)
+            .prepare_encoder_row_asr_shape_for_binding(request, job, residency_lease)
             .await?;
-        // Boxed: held inline, this stage's state would widen every future
-        // that awaits ASR preparation, for every family.
-        let (request, job) = Box::pin(
-            self.prepare_cohere_transcribe2_asr_shape_for_binding(request, job, residency_lease),
-        )
-        .await?;
         let (request, job) = self
             .prepare_vibevoice_asr_shape_for_binding(request, job, residency_lease)
             .await?;
