@@ -3214,8 +3214,20 @@ impl DeviceCapacityProbe {
     /// (MemTotal or the cgroup limit on Linux, hw.memsize on macOS,
     /// GlobalMemoryStatusEx on Windows) with the Metal default's fraction; an
     /// operator budget wins unchanged.
-    fn derive_default_cpu_budget(&mut self) {
-        if self.backend == BackendKind::Cpu && self.configured_cap.is_none() {
+    ///
+    /// A Metal probe on a fixed test capacity takes its default the same
+    /// way. Its real default comes from the GPU's working set, and the CPU
+    /// and Metal share one ledger bounded by the smaller budget: read from
+    /// the machine, that budget made every CPU runtime test in the process
+    /// depend on the GPU of the host running it once a Metal test started
+    /// (two 2 GiB audio workspaces no longer fit on a 7 GB CI Mac).
+    fn derive_default_budget_from_observed_capacity(&mut self) {
+        let derives = match self.backend {
+            BackendKind::Cpu => true,
+            BackendKind::Metal => self.test_capacity.is_some(),
+            BackendKind::Cuda => false,
+        };
+        if derives && self.configured_cap.is_none() {
             self.configured_cap = self
                 .observed_capacity()
                 .map(|(total, _, _)| metal_default_budget_from_working_set(total));
@@ -3360,8 +3372,11 @@ impl DeviceCapacityProvider {
         // resource authority). Fall back to a hardware-aware budget derived
         // from the probed working set; an explicit operator budget always
         // wins unchanged.
+        // A test build samples a fixed capacity, not the machine; its Metal
+        // default is derived from that capacity once the probe exists.
+        let test_capacity = cfg!(test).then_some(1024 * 1024 * 1024 * 1024);
         let configured_cap = configured_cap.or_else(|| {
-            (backend == BackendKind::Metal)
+            (backend == BackendKind::Metal && test_capacity.is_none())
                 .then(|| derive_default_metal_budget(&device))
                 .flatten()
         });
@@ -3398,11 +3413,11 @@ impl DeviceCapacityProvider {
             device: Some(device),
             configured_cap,
             configured_host_cap,
-            test_capacity: cfg!(test).then_some(1024 * 1024 * 1024 * 1024),
+            test_capacity,
             metal_load_admission,
             test_host_available: None,
         };
-        probe.derive_default_cpu_budget();
+        probe.derive_default_budget_from_observed_capacity();
         Self::from_probe(probe)
     }
 
@@ -4465,7 +4480,7 @@ mod tests {
             metal_load_admission: MetalLoadAdmission::default(),
             test_host_available: None,
         };
-        probe.derive_default_cpu_budget();
+        probe.derive_default_budget_from_observed_capacity();
         assert!(
             probe
                 .configured_cap
@@ -4742,17 +4757,63 @@ mod tests {
             test_host_available: None,
         };
         let mut derived = probe(None);
-        derived.derive_default_cpu_budget();
+        derived.derive_default_budget_from_observed_capacity();
         assert_eq!(derived.configured_cap, Some(900));
         let mut configured = probe(Some(4096));
-        configured.derive_default_cpu_budget();
+        configured.derive_default_budget_from_observed_capacity();
         assert_eq!(configured.configured_cap, Some(4096));
-        let mut metal = DeviceCapacityProbe {
-            backend: BackendKind::Metal,
-            ..probe(None)
+    }
+
+    /// A Metal probe on a fixed test capacity derives its default budget
+    /// from that capacity; one that samples the device is left to the
+    /// working-set default, and CUDA has no default.
+    #[test]
+    fn metal_default_budget_follows_a_fixed_test_capacity() {
+        let probe = |backend, test_capacity| DeviceCapacityProbe {
+            backend,
+            device: None,
+            configured_cap: None,
+            configured_host_cap: None,
+            test_capacity,
+            metal_load_admission: MetalLoadAdmission::default(),
+            test_host_available: None,
         };
-        metal.derive_default_cpu_budget();
-        assert_eq!(metal.configured_cap, None);
+        let mut fixed = probe(BackendKind::Metal, Some(1000));
+        fixed.derive_default_budget_from_observed_capacity();
+        assert_eq!(fixed.configured_cap, Some(900));
+        let mut sampled = probe(BackendKind::Metal, None);
+        sampled.derive_default_budget_from_observed_capacity();
+        assert_eq!(sampled.configured_cap, None);
+        let mut cuda = probe(BackendKind::Cuda, Some(1000));
+        cuda.derive_default_budget_from_observed_capacity();
+        assert_eq!(cuda.configured_cap, None);
+    }
+
+    /// A runtime built in a test prices against the fixed test capacity on
+    /// the CPU and on Metal alike, whatever machine runs the test: the two
+    /// share one ledger, bounded by the smaller budget.
+    #[test]
+    fn test_runtimes_budget_from_the_fixed_capacity_not_the_machine() {
+        let budget = metal_default_budget_from_working_set(1024 * 1024 * 1024 * 1024);
+        #[cfg_attr(not(feature = "metal"), allow(unused_mut))]
+        let mut devices = vec![(BackendKind::Cpu, crate::backends::DeviceProfile::cpu())];
+        // Held while the Metal device is detected; skipped without one.
+        #[cfg(feature = "metal")]
+        let metal = crate::backends::metal_test_device_or_skip(
+            "test_runtimes_budget_from_the_fixed_capacity_not_the_machine",
+        );
+        #[cfg(feature = "metal")]
+        if metal.is_some() {
+            let profile = crate::backends::DeviceSelector::detect_for_preference(
+                crate::backends::BackendPreference::Metal,
+            )
+            .expect("metal device");
+            devices.push((BackendKind::Metal, profile));
+        }
+        for (backend, profile) in devices {
+            let provider = DeviceCapacityProvider::new(backend, profile).expect("provider");
+            assert_eq!(provider.probe.configured_cap, Some(budget), "{backend:?}");
+        }
     }
 
     #[test]
