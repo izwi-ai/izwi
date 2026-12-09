@@ -477,12 +477,21 @@ pub(crate) async fn run_session<Tx, Rx, E>(
     for response in &session.responses {
         response.control.cancel("session_closed");
     }
-    for response in session.responses.drain(..) {
-        if tokio::time::timeout(Duration::from_millis(750), response.task)
+    let mut closing = std::mem::take(&mut session.responses);
+    for response in &mut closing {
+        if tokio::time::timeout(Duration::from_millis(750), &mut response.task)
             .await
             .is_err()
         {
             debug!("realtime response did not stop in time at session close");
+        }
+    }
+    // A response reports its end after its last event is sent, so a client
+    // that closes on `response.done` can end the loop before the report is
+    // read. Those turns, and the ones the close cut off, are still recorded.
+    while let Ok((response_id, summary)) = finished_rx.try_recv() {
+        if let Some(response) = closing.iter().find(|response| response.id == response_id) {
+            session.record_turn(response.default_conversation, &summary);
         }
     }
     if let Some(history) = session.history.as_ref() {
@@ -1541,19 +1550,7 @@ impl Session {
         };
         let response = self.responses.remove(index);
         self.voice_locked |= summary.spoke;
-        if let (Some(history), true) = (self.history.as_ref(), response.default_conversation) {
-            let user_text = lock_items(&self.items)
-                .items()
-                .iter()
-                .rev()
-                .find(|item| item.role() == Some(Role::User))
-                .and_then(Item::text);
-            let speaker = match &self.config.voice {
-                Voice::Named(name) => Some(name.clone()),
-                Voice::Custom(id) => Some(id.clone()),
-            };
-            history.record_turn(user_text, summary.text.clone(), summary.status, speaker);
-        }
+        self.record_turn(response.default_conversation, &summary);
         if !self
             .responses
             .iter()
@@ -1581,6 +1578,25 @@ impl Session {
         {
             self.start_auto_response();
         }
+    }
+
+    /// Record a finished default-conversation response in the voice
+    /// history, when the session keeps one.
+    fn record_turn(&self, default_conversation: bool, summary: &ResponseSummary) {
+        let (Some(history), true) = (self.history.as_ref(), default_conversation) else {
+            return;
+        };
+        let user_text = lock_items(&self.items)
+            .items()
+            .iter()
+            .rev()
+            .find(|item| item.role() == Some(Role::User))
+            .and_then(Item::text);
+        let speaker = match &self.config.voice {
+            Voice::Named(name) => Some(name.clone()),
+            Voice::Custom(id) => Some(id.clone()),
+        };
+        history.record_turn(user_text, summary.text.clone(), summary.status, speaker);
     }
 
     fn on_tick(&mut self) {
