@@ -139,7 +139,11 @@ though the tower loads on the first image.
   GPU); not enabled on CUDA until its leg (`..._on_cuda`) has run on a GPU.
 - **Admission** charges the host trunk's weights (and the vision tower) to
   host memory and the device trunk's to the device (unified memory on
-  Metal), with the largest tensor in flight at load on top; the engine
+  Metal), with the largest tensor in flight at load on top. On the CPU and
+  Metal it also charges the mapped embeddings and n-gram tables whole (about
+  20 GiB): every token reads rows scattered over the table, so they must sit
+  in the page cache beside the weights, and a machine that cannot hold both
+  is refused at load rather than left paging on every token. The engine
   prices state per token and per sequence. A request with images is charged
   its media's host bytes and 1 GiB of tower workspace while it is prepared.
 - **Context.** 262,144 tokens by default; `IZWI_QWEN4_MAX_CONTEXT_TOKENS`

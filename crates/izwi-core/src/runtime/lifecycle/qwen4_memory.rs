@@ -8,8 +8,12 @@
 //! (unified memory on Metal), staging each tensor through host memory while
 //! it loads. The vision tower sits with the trunk's weights and is charged
 //! with them from the start, though it loads on the first image. The token
-//! embeddings and n-gram tables are read from the mapped files, and the
-//! engine's state (paged keys, values and index keys; recurrent and
+//! embeddings and n-gram tables are read from the mapped files: every token
+//! reads rows scattered over the whole table, so serving needs the tables in
+//! the page cache. On the CPU and Metal, where the weights share that memory,
+//! the plan charges the tables whole, and a machine that cannot hold both is
+//! refused at load instead of paging on every token; a CUDA load keeps its
+//! host charge as it was. The engine's state (paged keys, values and index keys; recurrent and
 //! convolution tensors) lives on the backend's device, priced by the engine
 //! per token and per sequence.
 
@@ -37,9 +41,19 @@ pub(super) fn resource_plan(
     plan_for(Qwen4Footprint::load(model_path)?, backend)
 }
 
+/// The mapped tables' charge on `backend`: whole on the CPU and Metal, whose
+/// page cache competes with the weights; none on CUDA.
+fn mapped_charge(footprint: &Qwen4Footprint, backend: BackendKind) -> u64 {
+    match backend {
+        BackendKind::Cpu | BackendKind::Metal => footprint.mapped_bytes,
+        BackendKind::Cuda => 0,
+    }
+}
+
 /// The device trunk's plan: the weights on the device, one layer staged on
 /// the host while loading.
 fn device_plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<ModelResourcePlan> {
+    let mapped = mapped_charge(&footprint, backend);
     tracing::info!(
         backend = ?backend,
         device_bytes = footprint.served_bytes(),
@@ -50,8 +64,8 @@ fn device_plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<Mo
     let mut plan = model_resource_plan(
         backend,
         ModelMemoryEstimate {
-            load_peak_bytes: footprint.load_peak_bytes(),
-            resident_bytes: footprint.served_bytes(),
+            load_peak_bytes: footprint.load_peak_bytes() + mapped,
+            resident_bytes: footprint.served_bytes() + mapped,
         },
     );
     if backend == BackendKind::Cuda {
@@ -74,6 +88,7 @@ pub(super) fn per_sequence_state_bytes(model_path: &Path) -> Result<u64> {
 }
 
 fn plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<ModelResourcePlan> {
+    let mapped = mapped_charge(&footprint, backend);
     tracing::info!(
         backend = ?backend,
         resident_bytes = footprint.served_bytes(),
@@ -84,8 +99,8 @@ fn plan_for(footprint: Qwen4Footprint, backend: BackendKind) -> Result<ModelReso
     let mut plan = model_resource_plan(
         backend,
         ModelMemoryEstimate {
-            load_peak_bytes: footprint.load_peak_bytes(),
-            resident_bytes: footprint.served_bytes(),
+            load_peak_bytes: footprint.load_peak_bytes() + mapped,
+            resident_bytes: footprint.served_bytes() + mapped,
         },
     );
     if backend == BackendKind::Cuda {
@@ -115,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn the_weights_and_the_tower_are_charged_to_host_memory_on_every_backend() {
+    fn the_weights_the_tower_and_the_mapped_tables_are_charged_where_they_live() {
         let footprint = Qwen4Footprint {
             resident_bytes: 1_000,
             mapped_bytes: 500,
@@ -123,11 +138,12 @@ mod tests {
             vision_bytes: 200,
         };
         let cpu = plan_for(footprint, BackendKind::Cpu).unwrap();
-        assert_eq!(known(cpu.resident_authorization.host_bytes), 1_200);
-        assert_eq!(known(cpu.load_authorization.host_bytes), 1_300);
+        // The CPU and Metal hold the mapped tables in the weights' memory.
+        assert_eq!(known(cpu.resident_authorization.host_bytes), 1_700);
+        assert_eq!(known(cpu.load_authorization.host_bytes), 1_800);
         let metal = plan_for(footprint, BackendKind::Metal).unwrap();
-        assert_eq!(known(metal.resident_authorization.unified_bytes), 1_200);
-        assert_eq!(known(metal.load_authorization.unified_bytes), 1_300);
+        assert_eq!(known(metal.resident_authorization.unified_bytes), 1_700);
+        assert_eq!(known(metal.load_authorization.unified_bytes), 1_800);
         let cuda = plan_for(footprint, BackendKind::Cuda).unwrap();
         assert_eq!(known(cuda.resident_authorization.host_bytes), 1_200);
         assert_eq!(known(cuda.load_authorization.host_bytes), 1_300);
@@ -148,7 +164,8 @@ mod tests {
         assert_eq!(known(cuda.load_authorization.device_bytes), 1_200);
         assert_eq!(known(cuda.load_authorization.host_bytes), 100);
         let metal = device_plan_for(footprint, BackendKind::Metal).unwrap();
-        assert_eq!(known(metal.resident_authorization.unified_bytes), 1_200);
+        assert_eq!(known(metal.resident_authorization.unified_bytes), 1_700);
+        assert_eq!(known(metal.load_authorization.unified_bytes), 1_800);
     }
 
     #[test]
