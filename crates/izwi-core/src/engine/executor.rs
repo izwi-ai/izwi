@@ -3452,9 +3452,16 @@ impl ModelExecutor for NativeExecutor {
             }
             .into();
         } else if variant.family() == crate::catalog::ModelFamily::Qwen4Chat {
-            // Qwen4's host trunk computes in F32; its paged KV is stored as
-            // `qwen4::chat::kv_dtype` picks (F16 on Metal, BF16 elsewhere).
-            profile.compute_dtype = "f32".into();
+            // Qwen4's device trunk computes in F16 on Metal and BF16 on
+            // CUDA, its host trunk (the CPU, and CUDA GPUs older than SM80)
+            // in F32; its paged KV is stored as `qwen4::chat::kv_dtype`
+            // picks (F16 on Metal, BF16 elsewhere).
+            profile.compute_dtype = match self.config.backend {
+                BackendKind::Metal => "f16",
+                BackendKind::Cuda => "bf16",
+                BackendKind::Cpu => "f32",
+            }
+            .into();
             profile.kv_dtype =
                 match crate::models::architectures::qwen4::chat::kv_dtype(self.config.backend) {
                     candle_core::DType::F16 => "f16",

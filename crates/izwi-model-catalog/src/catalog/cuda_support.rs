@@ -372,8 +372,8 @@ impl ModelVariant {
             ),
             ModelFamily::Qwen4Chat => CudaOperatorCapability::source_reviewed(
                 Operator::Convolution,
-                Provider::HostOrchestration,
-                "Qwen4's DeltaNet four-tap causal convolutions and the n-gram memory's short convolution run row-wise on the host over rings of the last inputs",
+                Provider::IzwiCudaEligible,
+                "Qwen4's DeltaNet four-tap causal convolutions run in Izwi's fused gated DeltaNet CUDA kernels over device rings of the last inputs (SM80 and newer; the host trunk serves older GPUs), and the n-gram memory's short convolution is composed from Candle tensor operators",
             ),
             ModelFamily::SovOmniChat => CudaOperatorCapability::source_reviewed(
                 Operator::Convolution,
@@ -397,9 +397,10 @@ impl ModelVariant {
             // Scores add a per-query position bias and a sink logit, which
             // FlashAttention does not take.
             | ModelFamily::Inkling2Chat => Provider::CandleTensor,
-            // Sparse attention over the blocks the indexer selects, on the
-            // host.
-            ModelFamily::Qwen4Chat => Provider::HostOrchestration,
+            // Dense paged attention up to the indexer's budget, then
+            // attention over the blocks the indexer selects: scores and
+            // attention on the device, the block choice on the host.
+            ModelFamily::Qwen4Chat => Provider::CandleTensor,
             _ => Provider::CandleFlashAttentionEligible,
         };
         let paged_provider = match family {
@@ -536,7 +537,7 @@ impl ModelVariant {
         match self.family() {
             ModelFamily::Qwen4Chat => CudaSupportInfo::new(
                 CudaSupportLevel::CandleCudaGeneric,
-                "Qwen4 keeps its paged attention keys, values and index keys and its recurrent and convolution state in Candle CUDA tensors, and runs its trunk (gated residual streams, DeltaNet, sparse attention, experts, n-gram memory) row-wise on the host for now; source review is not runtime validation",
+                "Qwen4 keeps its paged attention keys, values and index keys and its recurrent and convolution state in Candle CUDA tensors, and runs its trunk (gated residual streams, DeltaNet, sparse attention, FP8 experts) on the device in BF16 on SM80 and newer GPUs, with token embeddings and n-gram rows gathered on the host from the mapped files each step; older GPUs serve the host trunk; source review is not runtime validation",
             ),
             ModelFamily::Inkling2Chat => CudaSupportInfo::new(
                 CudaSupportLevel::CandleCudaGeneric,
@@ -675,7 +676,7 @@ impl ModelVariant {
         if self.is_qwen4() {
             return CudaQuantizationInfo::new(
                 CudaQuantizationSupportLevel::CandleQuantizedGeneric,
-                "Qwen4 stores its routed experts and n-gram memory table as FP8 with F32 scales and everything else as BF16; the experts and large projections are requantized to Q8_0 at load behind a precision check against the original bytes, and the n-gram table stays FP8 in the mapped files, read row by row",
+                "Qwen4 stores its routed experts and n-gram memory table as FP8 with F32 scales and everything else as BF16; on SM80 and newer GPUs the experts stay FP8 on the device and are decoded in the kernels, and on older GPUs the host trunk requantizes experts and large projections to Q8_0 at load behind a precision check against the original bytes; the n-gram table stays FP8 in the mapped files, read row by row",
             );
         }
 
