@@ -967,208 +967,208 @@ export function TranscriptionPage({
               navigate(`/transcription/${nextRecord.id}`);
             }}
           />
-
-          <Dialog
-            open={isNewTranscriptionModalOpen}
-            modal={!isModelModalOpen}
-            onOpenChange={(open) => {
-              if (!open && !isCreationBusy) {
-                handleCloseNewTranscriptionModal();
-              }
-            }}
-          >
-            <DialogContent
-              className={cn(CREATION_DIALOG_CONTENT_CLASS, "max-w-208")}
-              onEscapeKeyDown={(event) => {
-                if (isModelModalOpen || isCreationBusy) {
-                  event.preventDefault();
-                }
-              }}
-              onPointerDownOutside={(event) => {
-                if (isModelModalOpen || isCreationBusy) {
-                  event.preventDefault();
-                }
-              }}
-              onInteractOutside={(event) => {
-                if (isModelModalOpen || isCreationBusy) {
-                  event.preventDefault();
-                }
-              }}
-            >
-              <AnimatePresence initial={false} mode="wait">
-                <motion.div
-                  key={newSpeechTextMode}
-                  className="flex min-h-0 flex-1 flex-col"
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.18, ease: "easeOut" }}
-                >
-                  {newSpeechTextMode !== "diarization" ? (
-                    <NewTranscriptionModal
-                      isOpen={isNewTranscriptionModalOpen}
-                      onClose={handleCloseNewTranscriptionModal}
-                      renderInDialog={false}
-                      selectedMode={newSpeechTextMode}
-                      onSelectMode={setNewSpeechTextMode}
-                      selectedModel={newTranscriptionSelectedModel}
-                      selectedModelReady={newTranscriptionSelectedModelReady}
-                      selectedModelStatus={newTranscriptionSelectedModelStatus}
-                      selectedModelSupportsTranslation={
-                        newTranscriptionRouteCapabilities?.speech_translation ===
-                        true
-                      }
-                      selectedModelSupportsKeywords={
-                        newTranscriptionRouteCapabilities?.keyword_biasing === true
-                      }
-                      selectedModelSupportsTranscriptStyle={
-                        newTranscriptionRouteCapabilities?.transcript_style ===
-                        true
-                      }
-                      selectedModelHasNativeWordTimestamps={
-                        newTranscriptionRouteCapabilities?.native_word_timestamps ===
-                        true
-                      }
-                      speakerAttributionHint={speakerAttributionHint}
-                      timestampAlignerModelId={resolvedAlignerModel}
-                      timestampAlignerReady={timestampAlignerReady}
-                      timestampAlignerModelStatus={selectedAlignerModelStatus}
-                      onOpenModelManager={openNewTranscriptionModelManager}
-                      onModelRequired={() => {
-                        if (isNewSpeakerAttributedAsrMode) {
-                          openSpeakerAttributedAsrModelManager();
-                          onError(
-                            "Select and load a speaker-attributed ASR model to start SAA.",
-                          );
-                          return;
-                        }
-                        setModelModalContext("transcription");
-                        requestModel();
-                        onError(
-                          "Select and load an ASR model to start transcribing.",
-                        );
-                      }}
-                      onTimestampAlignerRequired={() => {
-                        openTranscriptionModelManager();
-                        onError("Load the timestamp aligner model to enable timestamps.");
-                      }}
-                      onBusyChange={setIsCreationBusy}
-                      onCreated={async (createdRecord: TranscriptionRecord) => {
-                        setStreamingRecord(createdRecord);
-                        await refreshHistory().catch(() => undefined);
-                        navigate(
-                          isNewSpeakerAttributedAsrMode
-                            ? `/transcription/${createdRecord.id}?mode=speaker_attributed_asr`
-                            : `/transcription/${createdRecord.id}`,
-                        );
-                      }}
-                      onStreamingStart={() => {
-                        setStreamingRecord((current) =>
-                          current
-                            ? {
-                                ...current,
-                                processing_status: "processing",
-                              }
-                            : current,
-                        );
-                      }}
-                      onStreamingDelta={(delta) => {
-                        setStreamingRecord((current) =>
-                          current
-                            ? {
-                                ...current,
-                                processing_status: "processing",
-                                transcription: `${current.transcription}${delta}`,
-                              }
-                            : current,
-                        );
-                      }}
-                      onStreamingProgress={(progress) => {
-                        setStreamingRecord((current) =>
-                          current
-                            ? {
-                                ...current,
-                                processing_status: "processing",
-                                processing_progress: progress,
-                              }
-                            : current,
-                        );
-                      }}
-                      onStreamingFinal={(finalRecord) => {
-                        setStreamingRecord(finalRecord);
-                      }}
-                      onStreamingError={(message, createdRecordId) => {
-                        setStreamingRecord((current) =>
-                          current && current.id === createdRecordId
-                            ? {
-                                ...current,
-                                processing_status: "failed",
-                                processing_error: message,
-                              }
-                            : current,
-                        );
-                      }}
-                      onStreamingDone={(createdRecordId) => {
-                        void reconcileStreamedTranscription(createdRecordId);
-                      }}
-                    />
-                  ) : (
-                    <NewDiarizationModal
-                      isOpen={isNewTranscriptionModalOpen}
-                      onClose={handleCloseNewTranscriptionModal}
-                      renderInDialog={false}
-                      selectedMode={newSpeechTextMode}
-                      onSelectMode={setNewSpeechTextMode}
-                      pipelineMode={diarizationPipelineMode}
-                      selectedModel={resolvedDiarizationModel}
-                      selectedModelReady={diarizationModelReady}
-                      diarizationModels={diarizationModels}
-                      singleModelDiarizationModels={oneModelDiarizationModels}
-                      onSelectModel={(variant) =>
-                        onPickRoleModel?.("diarization", variant)
-                      }
-                      asrModels={diarizationAsrPipelineModels}
-                      alignerModels={diarizationAlignerPipelineModels}
-                      onSelectAsrModel={
-                        onPickRoleModel
-                          ? (variant) => onPickRoleModel("diarization-asr", variant)
-                          : undefined
-                      }
-                      onSelectAlignerModel={
-                        onPickRoleModel
-                          ? (variant) =>
-                              onPickRoleModel("diarization-aligner", variant)
-                          : undefined
-                      }
-                      pipelineAsrModelId={resolvedDiarizationAsrModel}
-                      pipelineAlignerModelId={resolvedDiarizationAlignerModel}
-                      pipelineLlmModelId={resolvedDiarizationLlmModel}
-                      pipelineModelsReady={diarizationPipelineModelsReady}
-                      summaryModelReady={diarizationSummaryModelReady}
-                      onModelRequired={() => {
-                        openDiarizationModelManager();
-                        onError("Select and load a diarization model to start.");
-                      }}
-                      onPipelineModelsRequired={() => {
-                        openDiarizationModelManager();
-                        onError(
-                          "Load ASR and forced aligner models before diarization.",
-                        );
-                      }}
-                      canUnloadAnyManagedModels={canUnloadAnyDiarizationManagedModels}
-                      isManagedModelActionBusy={isDiarizationManagedModelActionBusy}
-                      onOpenModelManager={openDiarizationModelManager}
-                      onUnloadAllManagedModels={handleUnloadAllDiarizationManagedModels}
-                      onBusyChange={setIsCreationBusy}
-                      onCreated={handleCreatedDiarizationRecord}
-                    />
-                  )}
-                </motion.div>
-              </AnimatePresence>
-            </DialogContent>
-          </Dialog>
         </>
       )}
+
+      <Dialog
+        open={isNewTranscriptionModalOpen}
+        modal={!isModelModalOpen}
+        onOpenChange={(open) => {
+          if (!open && !isCreationBusy) {
+            handleCloseNewTranscriptionModal();
+          }
+        }}
+      >
+        <DialogContent
+          className={cn(CREATION_DIALOG_CONTENT_CLASS, "max-w-208")}
+          onEscapeKeyDown={(event) => {
+            if (isModelModalOpen || isCreationBusy) {
+              event.preventDefault();
+            }
+          }}
+          onPointerDownOutside={(event) => {
+            if (isModelModalOpen || isCreationBusy) {
+              event.preventDefault();
+            }
+          }}
+          onInteractOutside={(event) => {
+            if (isModelModalOpen || isCreationBusy) {
+              event.preventDefault();
+            }
+          }}
+        >
+          <AnimatePresence initial={false} mode="wait">
+            <motion.div
+              key={newSpeechTextMode}
+              className="flex min-h-0 flex-1 flex-col"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: "easeOut" }}
+            >
+              {newSpeechTextMode !== "diarization" ? (
+                <NewTranscriptionModal
+                  isOpen={isNewTranscriptionModalOpen}
+                  onClose={handleCloseNewTranscriptionModal}
+                  renderInDialog={false}
+                  selectedMode={newSpeechTextMode}
+                  onSelectMode={setNewSpeechTextMode}
+                  selectedModel={newTranscriptionSelectedModel}
+                  selectedModelReady={newTranscriptionSelectedModelReady}
+                  selectedModelStatus={newTranscriptionSelectedModelStatus}
+                  selectedModelSupportsTranslation={
+                    newTranscriptionRouteCapabilities?.speech_translation ===
+                    true
+                  }
+                  selectedModelSupportsKeywords={
+                    newTranscriptionRouteCapabilities?.keyword_biasing === true
+                  }
+                  selectedModelSupportsTranscriptStyle={
+                    newTranscriptionRouteCapabilities?.transcript_style ===
+                    true
+                  }
+                  selectedModelHasNativeWordTimestamps={
+                    newTranscriptionRouteCapabilities?.native_word_timestamps ===
+                    true
+                  }
+                  speakerAttributionHint={speakerAttributionHint}
+                  timestampAlignerModelId={resolvedAlignerModel}
+                  timestampAlignerReady={timestampAlignerReady}
+                  timestampAlignerModelStatus={selectedAlignerModelStatus}
+                  onOpenModelManager={openNewTranscriptionModelManager}
+                  onModelRequired={() => {
+                    if (isNewSpeakerAttributedAsrMode) {
+                      openSpeakerAttributedAsrModelManager();
+                      onError(
+                        "Select and load a speaker-attributed ASR model to start SAA.",
+                      );
+                      return;
+                    }
+                    setModelModalContext("transcription");
+                    requestModel();
+                    onError(
+                      "Select and load an ASR model to start transcribing.",
+                    );
+                  }}
+                  onTimestampAlignerRequired={() => {
+                    openTranscriptionModelManager();
+                    onError("Load the timestamp aligner model to enable timestamps.");
+                  }}
+                  onBusyChange={setIsCreationBusy}
+                  onCreated={async (createdRecord: TranscriptionRecord) => {
+                    setStreamingRecord(createdRecord);
+                    await refreshHistory().catch(() => undefined);
+                    navigate(
+                      isNewSpeakerAttributedAsrMode
+                        ? `/transcription/${createdRecord.id}?mode=speaker_attributed_asr`
+                        : `/transcription/${createdRecord.id}`,
+                    );
+                  }}
+                  onStreamingStart={() => {
+                    setStreamingRecord((current) =>
+                      current
+                        ? {
+                            ...current,
+                            processing_status: "processing",
+                          }
+                        : current,
+                    );
+                  }}
+                  onStreamingDelta={(delta) => {
+                    setStreamingRecord((current) =>
+                      current
+                        ? {
+                            ...current,
+                            processing_status: "processing",
+                            transcription: `${current.transcription}${delta}`,
+                          }
+                        : current,
+                    );
+                  }}
+                  onStreamingProgress={(progress) => {
+                    setStreamingRecord((current) =>
+                      current
+                        ? {
+                            ...current,
+                            processing_status: "processing",
+                            processing_progress: progress,
+                          }
+                        : current,
+                    );
+                  }}
+                  onStreamingFinal={(finalRecord) => {
+                    setStreamingRecord(finalRecord);
+                  }}
+                  onStreamingError={(message, createdRecordId) => {
+                    setStreamingRecord((current) =>
+                      current && current.id === createdRecordId
+                        ? {
+                            ...current,
+                            processing_status: "failed",
+                            processing_error: message,
+                          }
+                        : current,
+                    );
+                  }}
+                  onStreamingDone={(createdRecordId) => {
+                    void reconcileStreamedTranscription(createdRecordId);
+                  }}
+                />
+              ) : (
+                <NewDiarizationModal
+                  isOpen={isNewTranscriptionModalOpen}
+                  onClose={handleCloseNewTranscriptionModal}
+                  renderInDialog={false}
+                  selectedMode={newSpeechTextMode}
+                  onSelectMode={setNewSpeechTextMode}
+                  pipelineMode={diarizationPipelineMode}
+                  selectedModel={resolvedDiarizationModel}
+                  selectedModelReady={diarizationModelReady}
+                  diarizationModels={diarizationModels}
+                  singleModelDiarizationModels={oneModelDiarizationModels}
+                  onSelectModel={(variant) =>
+                    onPickRoleModel?.("diarization", variant)
+                  }
+                  asrModels={diarizationAsrPipelineModels}
+                  alignerModels={diarizationAlignerPipelineModels}
+                  onSelectAsrModel={
+                    onPickRoleModel
+                      ? (variant) => onPickRoleModel("diarization-asr", variant)
+                      : undefined
+                  }
+                  onSelectAlignerModel={
+                    onPickRoleModel
+                      ? (variant) =>
+                          onPickRoleModel("diarization-aligner", variant)
+                      : undefined
+                  }
+                  pipelineAsrModelId={resolvedDiarizationAsrModel}
+                  pipelineAlignerModelId={resolvedDiarizationAlignerModel}
+                  pipelineLlmModelId={resolvedDiarizationLlmModel}
+                  pipelineModelsReady={diarizationPipelineModelsReady}
+                  summaryModelReady={diarizationSummaryModelReady}
+                  onModelRequired={() => {
+                    openDiarizationModelManager();
+                    onError("Select and load a diarization model to start.");
+                  }}
+                  onPipelineModelsRequired={() => {
+                    openDiarizationModelManager();
+                    onError(
+                      "Load ASR and forced aligner models before diarization.",
+                    );
+                  }}
+                  canUnloadAnyManagedModels={canUnloadAnyDiarizationManagedModels}
+                  isManagedModelActionBusy={isDiarizationManagedModelActionBusy}
+                  onOpenModelManager={openDiarizationModelManager}
+                  onUnloadAllManagedModels={handleUnloadAllDiarizationManagedModels}
+                  onBusyChange={setIsCreationBusy}
+                  onCreated={handleCreatedDiarizationRecord}
+                />
+              )}
+            </motion.div>
+          </AnimatePresence>
+        </DialogContent>
+      </Dialog>
 
       <RouteModelModal
         isOpen={isModelModalOpen}
