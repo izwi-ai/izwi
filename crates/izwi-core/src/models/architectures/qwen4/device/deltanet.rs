@@ -519,8 +519,11 @@ impl DeviceDeltaNet {
             state.conv = StateBuffer::Device(history_out);
             state.recurrent = StateBuffer::Device(state_out);
         }
-        let gate = sigmoid(&z.to_dtype(DType::F32)?)?;
-        Ok((normed.reshape((n, vw))?.to_dtype(DType::F32)? * gate)?.to_dtype(self.dtype)?)
+        Ok(crate::kernels::cuda::sigmoid_gate::gate(
+            &normed.reshape((n, vw))?,
+            &z,
+            self.dtype,
+        )?)
     }
 
     /// The multi-row kernels against the per-row launches on this layer's

@@ -22,7 +22,6 @@ use super::super::checkpoint::{expert_module, Qwen4Checkpoint};
 use super::super::config::Qwen4Config;
 use super::super::linear::KernelPhase;
 use super::linear::DeviceLinear;
-use super::residual::sigmoid;
 use crate::error::{Error, Result};
 use crate::kernels::cuda::moe::{self as fused, GroupedKernel, RouteSpec, SharedSlot};
 use crate::kernels::swiglu::swiglu;
@@ -351,7 +350,6 @@ impl DeviceMoe {
                     let act = fused::fp8_gate_up(&x, &routing, slots, w13, s13)?;
                     fused::fp8_down(&act, &routing, slots, w2, s2)?
                 }
-                .to_dtype(DType::F32)?
             }
             Experts::Dense(experts) => self.dense_routed(experts, &x, &routing)?,
         };
@@ -363,8 +361,11 @@ impl DeviceMoe {
             phase,
             DType::F32,
         )?;
-        let gate = sigmoid(&self.shared_gate.forward(&x, phase, DType::F32)?)?;
-        Ok((routed + shared.broadcast_mul(&gate)?)?)
+        let gate = self.shared_gate.forward(&x, phase, DType::F32)?;
+        // routed + shared * sigmoid(gate), in F32.
+        Ok(crate::kernels::cuda::sigmoid_gate::gated_add(
+            &routed, &shared, &gate,
+        )?)
     }
 
     /// The routed sum of each row through the dequantized experts, in expert

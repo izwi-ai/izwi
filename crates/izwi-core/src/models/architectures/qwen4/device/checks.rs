@@ -8,6 +8,9 @@
 //!   steps project one row at a time.
 //! * **Fused gated residual** (`kernels::cuda::gated_residual`): off, each
 //!   sublayer's stream mix and write-back run as tensor operators.
+//! * **Fused sigmoid gates** (`kernels::cuda::sigmoid_gate`) against the
+//!   tensor operators, bit for bit: off, the DeltaNet and QSA output gates
+//!   and the MoE block's shared-expert sum run as four or five operators.
 //! * **Chunked DeltaNet prefill** (`kernels::cuda::verify_chunked_deltanet`)
 //!   against the sequential kernel: off, long spans run the per-token kernels.
 //! * **Multi-row DeltaNet decode** (`kernels::cuda::gdn::decode_rows`) against
@@ -34,11 +37,15 @@ use crate::kernels::cuda::moe::{self, GroupedKernel};
 pub struct KernelChecks {
     pub row_gemv: String,
     pub gated_residual: String,
+    pub sigmoid_gates: String,
     pub chunked_deltanet: String,
     pub batched_deltanet: String,
     pub grouped_moe: String,
     pub moe_decode: String,
 }
+
+/// Any false value keeps the trunk's sigmoid gates on tensor operators.
+pub const FUSED_GATES_ENV: &str = "IZWI_QWEN4_FUSED_GATES";
 
 /// Any false value keeps a CUDA decode step's routed experts on one GEMV a
 /// (row, slot).
@@ -61,6 +68,14 @@ impl KernelChecks {
             match crate::kernels::cuda::gated_residual::verify_and_enable(device) {
                 Ok(()) => "verified".to_string(),
                 Err(err) => off("the fused gated residual", err.to_string()),
+            }
+        };
+        let sigmoid_gates = if !crate::env::flag_or(FUSED_GATES_ENV, true) {
+            format!("off: {FUSED_GATES_ENV} is off")
+        } else {
+            match crate::kernels::cuda::sigmoid_gate::verify_and_enable(device) {
+                Ok(()) => "verified".to_string(),
+                Err(err) => off("the fused sigmoid gates", err.to_string()),
             }
         };
         let geo = config.deltanet;
@@ -93,6 +108,7 @@ impl KernelChecks {
         Self {
             row_gemv,
             gated_residual,
+            sigmoid_gates,
             chunked_deltanet,
             batched_deltanet: String::new(),
             grouped_moe,

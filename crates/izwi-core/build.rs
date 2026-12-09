@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=src/kernels/cuda/bias_rows.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/rope_pairs.cu");
     println!("cargo:rerun-if-changed=src/kernels/cuda/gated_residual.cu");
+    println!("cargo:rerun-if-changed=src/kernels/cuda/sigmoid_gate.cu");
 
     println!("cargo::rustc-check-cfg=cfg(izwi_cublas_grouped)");
 
@@ -91,6 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "src/kernels/cuda/snake.cu",
             "src/kernels/cuda/depth_ops.cu",
             "src/kernels/cuda/gated_residual.cu",
+            "src/kernels/cuda/sigmoid_gate.cu",
         ])
         .arg("-std=c++17")
         .arg("-O3")

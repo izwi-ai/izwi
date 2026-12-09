@@ -2995,6 +2995,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "auto serves Qwen4 loads on Metal (F16) and CUDA SM80+ (BF16) from the device trunk: weights, activations and per-sequence state on the GPU, FP8 routed experts and DeltaNet on the shared fused kernels. off (or host, false, 0) keeps the text trunk on the host on every backend, the weights in host memory (Q8_0) and the state crossing to the host each quantum. `trunk.kind` in the model diagnostics reports which serves.",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_FUSED_GATES",
+        Flag,
+        "true",
+        Load,
+        "On CUDA, Qwen4's device trunk runs its sigmoid gates (the multi-row DeltaNet output gate, the QSA output gate, and the MoE block's routed sum with the gated shared expert) as one kernel each in place of four or five tensor operators, with the operators' own arithmetic. A load-time check compares the kernels with the operators bit for bit; a mismatch keeps the operators. Any false value turns the kernels off. `trunk.kernel_checks.sigmoid_gates` in the model diagnostics reports what serves.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN4_FUSED_RESIDUAL",
         Flag,
         "true",

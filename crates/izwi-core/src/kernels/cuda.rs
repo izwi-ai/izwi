@@ -35,6 +35,7 @@ pub mod row_gemv;
 pub mod sampling;
 pub mod segment_graph;
 pub mod shape_graphs;
+pub mod sigmoid_gate;
 pub mod small_attention;
 pub mod split_decode;
 pub mod stretch_graphs;

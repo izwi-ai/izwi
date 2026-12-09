@@ -23,7 +23,6 @@ use super::super::linear::KernelPhase;
 use super::super::qsa::{candidate_blocks, select_tokens, QsaSlots};
 use super::super::rope::{PositionPlan, Qwen4Rope};
 use super::linear::DeviceLinear;
-use super::residual::sigmoid;
 use crate::error::{Error, Result};
 use crate::kernels::qk_norm_rope::{qk_norm_rope, QkNormRopeSpec, RopeLayout};
 use crate::models::shared::attention::physical::{PhysicalPagedKvCache, PreparedPhysicalPagedStep};
@@ -238,7 +237,14 @@ impl DeviceQsa {
         // Everything row-wise runs once over the pass's rows; a sequence
         // then takes its rows as views, so a decode step of many sequences
         // launches per sequence only its cache writes and its attention.
-        let gate = sigmoid(&gate.to_dtype(DType::F32)?)?;
+        // The output gate, applied to all the pass's rows at once.
+        let gate = gate.contiguous()?;
+        let gated = |attended: &Tensor| -> Result<Tensor> {
+            Ok(
+                crate::kernels::cuda::sigmoid_gate::gate(attended, &gate, self.dtype)?
+                    .reshape((rows, heads * hd))?,
+            )
+        };
         let raw = raw.reshape((rows, d))?;
         let half = d / 2;
         let halves = |lane: &Tensor, dtype: DType| -> Result<(Tensor, Tensor)> {
@@ -296,10 +302,7 @@ impl DeviceQsa {
                 scale,
             )?;
             self.batched_steps.fetch_add(1, Ordering::Relaxed);
-            let attended = (attended.to_dtype(DType::F32)? * gate)?
-                .reshape((rows, heads * hd))?
-                .to_dtype(self.dtype)?;
-            return self.o_proj.forward(&attended, phase, self.dtype);
+            return self.o_proj.forward(&gated(&attended)?, phase, self.dtype);
         }
         let mut outputs = Vec::with_capacity(segments.len());
         for segment in segments.iter_mut() {
@@ -343,9 +346,7 @@ impl DeviceQsa {
         } else {
             Tensor::cat(&outputs, 0)?
         };
-        let attended = (attended * gate)?
-            .reshape((rows, heads * hd))?
-            .to_dtype(self.dtype)?;
+        let attended = gated(&attended)?;
         self.o_proj.forward(&attended, phase, self.dtype)
     }
 
