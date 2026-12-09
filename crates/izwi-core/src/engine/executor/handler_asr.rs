@@ -52,6 +52,7 @@ use super::state::{
 use super::{
     ExecutorOutput, ExecutorPhaseTiming, ExecutorStateLease, ModelSessionResult, NativeExecutor,
 };
+use crate::models::architectures::cohere_transcribe2::CohereTranscribe2RequestOptions;
 use crate::models::architectures::granite_speech5::asr::{
     granite_speech5_auto_max_tokens_for_duration, GraniteSpeech5RequestOptions,
 };
@@ -60,6 +61,8 @@ use crate::models::architectures::rumble::{
 };
 use granite_speech5::{recover_granite_speech5_chunk, ChunkRecoveryLimits};
 
+#[path = "handler_asr/cohere_transcribe2.rs"]
+mod cohere_transcribe2;
 #[path = "handler_asr/continuous.rs"]
 mod continuous;
 #[path = "handler_asr/granite.rs"]
@@ -164,6 +167,7 @@ fn resolve_asr_execution_audio(
         family,
         ModelFamily::Qwen3Asr
             | ModelFamily::WhisperAsr
+            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::VibeVoiceAsr
             | ModelFamily::GraniteSpeechAsr
             | ModelFamily::GraniteSpeech5Asr
@@ -252,6 +256,7 @@ enum PhysicalAsrRoute {
     GraniteSpeech,
     GraniteSpeech5,
     Rumble,
+    CohereTranscribe2,
     Whisper,
     Parakeet,
     Nemotron,
@@ -266,6 +271,7 @@ fn physical_asr_route(family: ModelFamily) -> Result<PhysicalAsrRoute> {
         ModelFamily::GraniteSpeechAsr => Ok(PhysicalAsrRoute::GraniteSpeech),
         ModelFamily::GraniteSpeech5Asr => Ok(PhysicalAsrRoute::GraniteSpeech5),
         ModelFamily::RumbleAsr => Ok(PhysicalAsrRoute::Rumble),
+        ModelFamily::CohereTranscribe2Asr => Ok(PhysicalAsrRoute::CohereTranscribe2),
         ModelFamily::WhisperAsr => Ok(PhysicalAsrRoute::Whisper),
         ModelFamily::ParakeetAsr => Ok(PhysicalAsrRoute::Parakeet),
         ModelFamily::NemotronAsr => Ok(PhysicalAsrRoute::Nemotron),
@@ -542,6 +548,13 @@ impl NativeExecutor {
         if family == ModelFamily::Qwen3Asr && request.uses_asr_retained_sequence() {
             return self.qwen3_asr_sequence_request(request, scheduled, managed_state.take());
         }
+        if family == ModelFamily::CohereTranscribe2Asr && request.uses_asr_retained_sequence() {
+            return self.cohere_transcribe2_asr_sequence_request(
+                request,
+                scheduled,
+                managed_state.take(),
+            );
+        }
         if family == ModelFamily::WhisperAsr && request.uses_asr_retained_sequence() {
             return self.whisper_asr_sequence_request(request, scheduled, managed_state.take());
         }
@@ -662,6 +675,14 @@ impl NativeExecutor {
             prompt: asr_prompt.map(str::to_string),
             style: RumbleTranscriptStyle::from_request(&request.asr_task.style),
         };
+        // Built only on its own route: the options reject a style another
+        // family accepts.
+        let cohere_transcribe2_request = (family == ModelFamily::CohereTranscribe2Asr)
+            .then(|| {
+                CohereTranscribe2RequestOptions::from_request(language, &request.asr_task.style)
+            })
+            .transpose()?
+            .unwrap_or_default();
         let stream_tx = Self::stream_sender(request);
         let stream_policy = request.stream_policy;
         // A long-form row of a family that dispatches its chunks one at a
@@ -975,6 +996,19 @@ impl NativeExecutor {
                                     )
                                 })?
                             }
+                            PhysicalAsrRoute::CohereTranscribe2 => {
+                                with_single_invocation_cache(request, scheduled, |cache| {
+                                    model.transcribe_cohere_transcribe2_physical(
+                                        chunk_audio,
+                                        sr,
+                                        &cohere_transcribe2_request,
+                                        chunk_generation_options.clone(),
+                                        request.asr_native_word_timestamps,
+                                        cache,
+                                        partial,
+                                    )
+                                })?
+                            }
                             PhysicalAsrRoute::Whisper => {
                                 if let Some(emit) = partial {
                                     return with_whisper_invocation_state(
@@ -1210,6 +1244,22 @@ impl NativeExecutor {
                             stream_diagnostics = details.diagnostics;
                             details.text
                         }
+                        PhysicalAsrRoute::CohereTranscribe2 => {
+                            let details =
+                                with_single_invocation_cache(request, scheduled, |cache| {
+                                    model.transcribe_cohere_transcribe2_physical(
+                                        samples,
+                                        sample_rate,
+                                        &cohere_transcribe2_request,
+                                        segment_generation_options.clone(),
+                                        request.asr_native_word_timestamps,
+                                        cache,
+                                        Some(&mut emit),
+                                    )
+                                })?;
+                            stream_diagnostics = details.diagnostics;
+                            details.text
+                        }
                         PhysicalAsrRoute::Whisper => with_whisper_invocation_state(
                             request,
                             scheduled,
@@ -1321,6 +1371,19 @@ impl NativeExecutor {
                             sample_rate,
                             &rumble_request,
                             segment_generation_options.clone(),
+                            cache,
+                            None,
+                        )
+                    })?
+                }
+                PhysicalAsrRoute::CohereTranscribe2 => {
+                    with_single_invocation_cache(request, scheduled, |cache| {
+                        model.transcribe_cohere_transcribe2_physical(
+                            samples,
+                            sample_rate,
+                            &cohere_transcribe2_request,
+                            segment_generation_options.clone(),
+                            request.asr_native_word_timestamps,
                             cache,
                             None,
                         )

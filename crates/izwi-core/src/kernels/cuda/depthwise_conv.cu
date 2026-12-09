@@ -79,3 +79,50 @@ DW_EXPORT(f16_f16, __half, __half)
 DW_EXPORT(bf16_bf16, __nv_bfloat16, __nv_bfloat16)
 DW_EXPORT(f16_f32, __half, float)
 DW_EXPORT(bf16_f32, __nv_bfloat16, float)
+
+// Depthwise (groups == channels) 2-D convolution in one launch
+// (`kernels::depthwise_conv::depthwise_conv2d`), one thread per output
+// element, F32:
+//
+//   y[b, c, h, w] = sum_{i, j} x[b, c, h * stride + i - pad, w * stride + j - pad] * weight[c, i, j]
+//                   + bias[c]
+//
+// with x read as zero outside the input. The taps run row-major, every
+// product and partial sum rounded on its own, the first tap's product the
+// start value and the bias last: the composition's operations in its order
+// (it sums KH * KW scaled strided views of the zero-padded input), so the
+// two agree bit for bit, padded taps included.
+//
+// x is addressed through element strides (any view); out is contiguous
+// (b, c, h, w). bias may be null. 1-D grid of ceil(total / 256) blocks of
+// 256 threads.
+extern "C" __global__ void izwi_depthwise_conv2d_f32(
+    const float* __restrict__ x, const float* __restrict__ weight,
+    const float* __restrict__ bias, float* __restrict__ out, int channels, int in_h, int in_w,
+    int out_h, int out_w, int kernel_h, int kernel_w, int stride, int pad, long long stride_b,
+    long long stride_c, long long stride_h, long long stride_w, long long total) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int w = (int)(i % out_w);
+  const long long bch = i / out_w;
+  const int h = (int)(bch % out_h);
+  const long long bc = bch / out_h;
+  const int c = (int)(bc % channels);
+  const long long b = bc / channels;
+  const float* plane = x + b * stride_b + c * stride_c;
+  const float* taps = weight + (long long)c * kernel_h * kernel_w;
+  float acc = 0.0f;
+  for (int ki = 0; ki < kernel_h; ++ki) {
+    const int r = h * stride + ki - pad;
+    for (int kj = 0; kj < kernel_w; ++kj) {
+      const int s = w * stride + kj - pad;
+      const float v = (r >= 0 && r < in_h && s >= 0 && s < in_w)
+                          ? plane[r * stride_h + s * stride_w]
+                          : 0.0f;
+      const float term = __fmul_rn(v, taps[ki * kernel_w + kj]);
+      acc = (ki == 0 && kj == 0) ? term : __fadd_rn(acc, term);
+    }
+  }
+  if (bias != nullptr) acc = __fadd_rn(acc, bias[c]);
+  out[i] = acc;
+}

@@ -1,5 +1,6 @@
-//! Cross-request ASR encoder batchers: Qwen3-ASR, Whisper, Granite Speech
-//! 4.1 and 5.0, VibeVoice, Parakeet, Nemotron and Rumble encoder work
+//! Cross-request ASR encoder batchers: Qwen3-ASR, Whisper, Cohere Transcribe
+//! 2, Granite Speech 4.1 and 5.0, VibeVoice, Parakeet, Nemotron and Rumble
+//! encoder work
 //! queued by request preparation and run as one batch.
 
 use super::*;
@@ -56,6 +57,35 @@ pub(super) struct WhisperEncoderQueueKey {
 pub(super) struct WhisperEncoderBatcher {
     pub(super) coordinator: Arc<InferenceCoordinator>,
     pub(super) formation: EncoderBatchFormation<WhisperEncoderQueueKey, WhisperEncoderPending>,
+}
+
+pub(super) type CohereTranscribe2EncoderOutcome =
+    PreparationRowOutcome<CohereTranscribe2PreparedWindow>;
+
+pub(super) struct CohereTranscribe2EncoderPending {
+    pub(super) job: JobLease,
+    pub(super) contract: LoadedExecutionContract,
+    pub(super) model: AsrModelLease,
+    /// The model's catalog name, for the ASR metrics.
+    pub(super) model_label: &'static str,
+    /// The host log-mel, dropped once the encode has read it.
+    pub(super) features: CohereTranscribe2HostFeatures,
+    pub(super) geometry: CohereTranscribe2WindowGeometry,
+    pub(super) retained_host_bytes: u64,
+    pub(super) cancellation: PreparationCancellation,
+    pub(super) response: Option<oneshot::Sender<CohereTranscribe2EncoderOutcome>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct CohereTranscribe2EncoderQueueKey {
+    pub(super) binding: AdapterBindingKey,
+    pub(super) mel_frame_bucket: usize,
+}
+
+pub(super) struct CohereTranscribe2EncoderBatcher {
+    pub(super) coordinator: Arc<InferenceCoordinator>,
+    pub(super) formation:
+        EncoderBatchFormation<CohereTranscribe2EncoderQueueKey, CohereTranscribe2EncoderPending>,
 }
 
 pub(super) type VibeVoiceEncoderOutcome = PreparationRowOutcome<VibeVoiceAsrPreparedArtifact>;
@@ -152,6 +182,7 @@ macro_rules! encoder_batch_row {
 encoder_batch_row!(
     QwenAsrEncoderPending,
     WhisperEncoderPending,
+    CohereTranscribe2EncoderPending,
     ParakeetEncoderPending,
     NemotronEncoderPending,
     GraniteSpeechEncoderPending,
@@ -1447,6 +1478,194 @@ impl WhisperEncoderBatcher {
     }
 
     pub(super) fn fail(rows: Vec<WhisperEncoderPending>, error: Error) {
+        for row in rows {
+            if let Some(sender) = row.response {
+                let _ = sender.send(PreparationRowOutcome::Failed(Error::InferenceError(
+                    error.to_string(),
+                )));
+            }
+        }
+    }
+}
+
+impl CohereTranscribe2EncoderBatcher {
+    pub(super) fn new(coordinator: Arc<InferenceCoordinator>) -> Self {
+        Self {
+            coordinator,
+            formation: EncoderBatchFormation::new(),
+        }
+    }
+
+    pub(super) async fn submit(
+        self: &Arc<Self>,
+        mut pending: CohereTranscribe2EncoderPending,
+    ) -> Result<CohereTranscribe2EncoderOutcome> {
+        let work = WorkUnit::PreSequencePreparation {
+            kind: "asr.encoder.cohere_transcribe2".to_string(),
+        };
+        let binding = pending.contract.adapter_binding()?;
+        let stage = binding.stage_for_work(&work)?;
+        if stage.name != "asr.encoder.cohere_transcribe2" {
+            return Err(Error::InvalidInput(
+                "Cohere Transcribe 2 loaded contract did not select asr.encoder.cohere_transcribe2"
+                    .into(),
+            ));
+        }
+        let key = CohereTranscribe2EncoderQueueKey {
+            binding: binding.key_for_stage(stage.id)?,
+            // Rows are padded to the batch's longest, so a queue holds rows
+            // of one length bucket and a short clip never pays for a
+            // full window.
+            mel_frame_bucket: pending.geometry.batch_bucket(),
+        };
+        let max_width = stage.max_batch_size.max(1);
+        let cancellation = pending.cancellation.clone();
+        let (sender, receiver) = oneshot::channel();
+        pending.response = Some(sender);
+        // A row waits for its bucket's running batch and joins the next one,
+        // so requests that arrive while the device is busy still batch.
+        if self.formation.push(key.clone(), pending) {
+            let batcher = self.clone();
+            tokio::spawn(async move {
+                batcher
+                    .formation
+                    .run(&key, max_width, |batch| batcher.run_batch(batch))
+                    .await;
+            });
+        }
+        let mut guard = PreparationCancellationGuard {
+            cancellation,
+            armed: true,
+        };
+        let outcome = receiver.await.map_err(|_| {
+            Error::InferenceError(
+                "Cohere Transcribe 2 encoder batch worker stopped before reply".into(),
+            )
+        })?;
+        guard.armed = false;
+        Ok(outcome)
+    }
+
+    pub(super) async fn run_batch(&self, mut rows: Vec<CohereTranscribe2EncoderPending>) {
+        let Some(first) = rows.first() else {
+            return;
+        };
+        let contract = first.contract.clone();
+        let model = first.model.clone();
+        let model_label = first.model_label;
+        let geometries = rows.iter().map(|row| row.geometry).collect::<Vec<_>>();
+        let batch_geometry =
+            match model.cohere_transcribe2_window_preparation_batch_geometry(&geometries) {
+                Ok(value) => value,
+                Err(error) => {
+                    Self::fail(rows, error);
+                    return;
+                }
+            };
+        let mut sealed = Vec::with_capacity(rows.len());
+        let work = WorkUnit::PreSequencePreparation {
+            kind: "asr.encoder.cohere_transcribe2".into(),
+        };
+        // The host stage recorded the request bytes plus its features, which
+        // the encode consumes; each row's commit records only the request
+        // bytes and its encoder output. Restore the features' claim to
+        // pending first: usage may only rise through an observation, and the
+        // reservation still covers the features until the batch ends.
+        for row in &rows {
+            if let Err(error) = row
+                .job
+                .prepare_materialized_release(JobResourceObservation::host(row.retained_host_bytes))
+            {
+                Self::fail(rows, error);
+                return;
+            }
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let cost = match model.cohere_transcribe2_window_preparation_row_cost_for_batch(
+                index,
+                &geometries,
+                &batch_geometry,
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    Self::fail(rows, error);
+                    return;
+                }
+            };
+            match self.coordinator.seal_preparation_row(
+                row.job.clone(),
+                &row.contract,
+                &work,
+                cost,
+                batch_geometry.materialized_tensor_elements_per_row,
+                row.cancellation.clone(),
+            ) {
+                Ok(value) => sealed.push(value),
+                Err(error) => {
+                    Self::fail(rows, error);
+                    return;
+                }
+            }
+        }
+        let mut senders = Vec::with_capacity(rows.len());
+        let mut inputs = Vec::with_capacity(rows.len());
+        for mut row in rows.drain(..) {
+            senders.push(
+                row.response
+                    .take()
+                    .expect("queued Cohere Transcribe 2 row has response channel"),
+            );
+            inputs.push((row.features, row.retained_host_bytes));
+        }
+        let physical = model.clone();
+        let result = self
+            .coordinator
+            .run_loaded_native_preparation_batch(sealed, contract, work, move |live| {
+                let selected = live
+                    .iter()
+                    .map(|index| &inputs[*index].0)
+                    .collect::<Vec<_>>();
+                crate::engine::metrics::record_asr_preparation_batch_rows(model_label, live.len());
+                let encode_started = Instant::now();
+                let prepared =
+                    physical.prepare_cohere_transcribe2_window_batch_from_features(&selected)?;
+                crate::engine::metrics::record_asr_device_phase(
+                    model_label,
+                    crate::engine::metrics::AsrPhase::Encoder,
+                    encode_started,
+                );
+                Ok(prepared
+                    .into_iter()
+                    .zip(live)
+                    .map(|(artifact, index)| {
+                        Ok(PreparationArtifact {
+                            retained: JobResourceObservation {
+                                host_bytes: inputs[*index].1,
+                                accelerator_bytes: artifact.resident_tensor_bytes()?,
+                            },
+                            value: artifact,
+                        })
+                    })
+                    .collect::<Vec<Result<PreparationArtifact<CohereTranscribe2PreparedWindow>>>>())
+            })
+            .await;
+        match result {
+            Ok(outcomes) => {
+                for (sender, outcome) in senders.into_iter().zip(outcomes) {
+                    let _ = sender.send(outcome);
+                }
+            }
+            Err(error) => {
+                for sender in senders {
+                    let _ = sender.send(PreparationRowOutcome::Failed(Error::InferenceError(
+                        error.to_string(),
+                    )));
+                }
+            }
+        }
+    }
+
+    pub(super) fn fail(rows: Vec<CohereTranscribe2EncoderPending>, error: Error) {
         for row in rows {
             if let Some(sender) = row.response {
                 let _ = sender.send(PreparationRowOutcome::Failed(Error::InferenceError(

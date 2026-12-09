@@ -199,6 +199,23 @@ pub enum ModelVariant {
         alias = "Rumble 2 Flash"
     )]
     Rumble2Flash,
+    /// Cohere Transcribe 2.0: 2.1B multilingual ASR (dense BF16
+    /// safetensors), 14 languages, verbatim or clean transcripts.
+    #[serde(
+        rename = "Cohere-Transcribe-2.0",
+        alias = "CohereLabs/cohere-transcribe-2.0",
+        alias = "cohere-transcribe-2.0",
+        alias = "Cohere Transcribe 2.0"
+    )]
+    CohereTranscribe2,
+    /// Cohere Transcribe 2.0 Nano: the 0.46B size of the same model.
+    #[serde(
+        rename = "Cohere-Transcribe-2.0-Nano",
+        alias = "CohereLabs/cohere-transcribe-2.0-nano",
+        alias = "cohere-transcribe-2.0-nano",
+        alias = "Cohere Transcribe 2.0 Nano"
+    )]
+    CohereTranscribe2Nano,
     /// NVIDIA Nemotron 3.5 Transcribe 30B-A4B in ModelOpt FP8: a speech
     /// language model (a Parallel Expert Encoder with a Sortformer speaker
     /// encoder over a Nemotron-H Mamba2/MoE decoder) that transcribes up to
@@ -654,6 +671,12 @@ impl ModelVariant {
     /// Rumble-2-Flash as published 2026-11-18.
     pub const RUMBLE_2_FLASH_ARTIFACT_REVISION: &'static str =
         "92ec9141fb1178c5e77fd0020fe86a33c355060b";
+    /// Cohere Transcribe 2.0 as read on 2026-12-07.
+    pub const COHERE_TRANSCRIBE_2_ARTIFACT_REVISION: &'static str =
+        "48365bd792a8542f8a833ee468c261106a9dc80d";
+    /// Cohere Transcribe 2.0 Nano as read on 2026-12-07.
+    pub const COHERE_TRANSCRIBE_2_NANO_ARTIFACT_REVISION: &'static str =
+        "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8";
     pub const FISH_S2_PRO_NATIVE_CONTEXT_TOKENS: usize = 32_768;
     pub const LFM25_AUDIO_NATIVE_CONTEXT_TOKENS: usize = 32_768;
     pub const FISH_S2_PRO_FRAME_RATE_HZ: f32 = 21.5;
@@ -709,6 +732,8 @@ impl ModelVariant {
             Self::GraniteSpeech412BPlus => Some(Self::GRANITE_SPEECH_4_1_2B_PLUS_ARTIFACT_REVISION),
             Self::GraniteSpeech502B => Some(Self::GRANITE_SPEECH_5_0_2B_ARTIFACT_REVISION),
             Self::Rumble2Flash => Some(Self::RUMBLE_2_FLASH_ARTIFACT_REVISION),
+            Self::CohereTranscribe2 => Some(Self::COHERE_TRANSCRIBE_2_ARTIFACT_REVISION),
+            Self::CohereTranscribe2Nano => Some(Self::COHERE_TRANSCRIBE_2_NANO_ARTIFACT_REVISION),
             Self::Nemotron35Transcribe30BA4BFp8 => {
                 Some(Self::NEMOTRON_3_5_TRANSCRIBE_FP8_ARTIFACT_REVISION)
             }
@@ -756,6 +781,8 @@ impl ModelVariant {
             Self::GraniteSpeech412BPlus => "ibm-granite/granite-speech-4.1-2b-plus",
             Self::GraniteSpeech502B => "ibm-granite/granite-speech-5.0-2b",
             Self::Rumble2Flash => "Reson8/Rumble-2-Flash",
+            Self::CohereTranscribe2 => "CohereLabs/cohere-transcribe-2.0",
+            Self::CohereTranscribe2Nano => "CohereLabs/cohere-transcribe-2.0-nano",
             Self::GraniteSpeech502BGguf => "ibm-granite/granite-speech-5.0-2b-GGUF",
             Self::Nemotron35Transcribe30BA4BFp8 => {
                 "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-FP8"
@@ -827,6 +854,8 @@ impl ModelVariant {
             Self::GraniteSpeech412BPlus => "Granite Speech 4.1 2B Plus",
             Self::GraniteSpeech502B => "Granite Speech 5.0 2B",
             Self::Rumble2Flash => "Rumble 2 Flash",
+            Self::CohereTranscribe2 => "Cohere Transcribe 2.0",
+            Self::CohereTranscribe2Nano => "Cohere Transcribe 2.0 Nano",
             Self::GraniteSpeech502BGguf => "Granite Speech 5.0 2B GGUF",
             Self::Nemotron35Transcribe30BA4BFp8 => "Nemotron 3.5 Transcribe 30B-A4B FP8",
             Self::SovTranscribe1 => "SOV-Transcribe-1",
@@ -897,6 +926,8 @@ impl ModelVariant {
             Self::GraniteSpeech412BPlus => "Granite-Speech-4.1-2B-Plus",
             Self::GraniteSpeech502B => "Granite-Speech-5.0-2B",
             Self::Rumble2Flash => "Rumble-2-Flash",
+            Self::CohereTranscribe2 => "Cohere-Transcribe-2.0",
+            Self::CohereTranscribe2Nano => "Cohere-Transcribe-2.0-Nano",
             Self::GraniteSpeech502BGguf => "Granite-Speech-5.0-2B-GGUF",
             Self::Nemotron35Transcribe30BA4BFp8 => "Nemotron-3.5-Transcribe-30B-A4B-FP8",
             Self::SovTranscribe1 => "SOV-Transcribe-1",
@@ -973,6 +1004,8 @@ impl ModelVariant {
             Self::GraniteSpeech502B => 4_626_414_392,   // model.safetensors tensor bytes
             // model.safetensors, tokenizer.json and configs (HF tree @92ec9141)
             Self::Rumble2Flash => 1_024_749_357,
+            Self::CohereTranscribe2 => 4_298_283_242,
+            Self::CohereTranscribe2Nano => 915_607_088,
             Self::GraniteSpeech502BGguf => 3_122_684_382, // Q8_0 + mmproj GGUFs and companions
             // The seven weight files, the index, configs and tokenizer at the
             // pinned revision (the MTP head is downloaded, never loaded).
@@ -1080,6 +1113,8 @@ impl ModelVariant {
             // The same weights as 4.1 with a 16k-token decoder context.
             Self::GraniteSpeech502B => 10.0,
             Self::Rumble2Flash => 4.0,
+            Self::CohereTranscribe2 => 9.5,
+            Self::CohereTranscribe2Nano => 3.0,
             Self::GraniteSpeech502BGguf => 5.0,
             // About 31 GiB resident as raw FP8 on Metal and CUDA, 33 GiB as
             // CPU Q8_0, before rows.
@@ -1214,6 +1249,10 @@ impl ModelVariant {
             // staged uploads until the fence), a BF16 decoder and an F32
             // audio tower on CUDA.
             Self::Rumble2Flash => [3.5, 4.0, 2.0],
+            // 2.15B and 0.46B parameters: F32 on CPU and CUDA, F16
+            // projections on Metal.
+            Self::CohereTranscribe2 => [9.5, 5.5, 8.5],
+            Self::CohereTranscribe2Nano => [3.0, 2.5, 2.0],
             Self::VibeVoiceAsr => [32.5, 17.5, 16.0],
             Self::VoxtralMini4BRealtime2602 => [18.5, 10.0, 9.0],
             Self::Lfm25Audio15BGguf => [2.5, 2.5, 1.5],
@@ -1248,6 +1287,7 @@ impl ModelVariant {
                 | crate::catalog::ModelFamily::GraniteSpeechAsr
                 | crate::catalog::ModelFamily::GraniteSpeech5Asr
                 | crate::catalog::ModelFamily::RumbleAsr
+                | crate::catalog::ModelFamily::CohereTranscribe2Asr
                 | crate::catalog::ModelFamily::NemotronTranscribeAsr
                 | crate::catalog::ModelFamily::SovTranscribeAsr
         )
@@ -1380,15 +1420,24 @@ impl ModelVariant {
     pub fn asr_language_codes(&self) -> Option<&'static [&'static str]> {
         match self {
             Self::SovTranscribe1 => Some(&["en", "fr", "de", "es", "it", "pt", "nl"]),
+            Self::CohereTranscribe2 | Self::CohereTranscribe2Nano => Some(&[
+                "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+            ]),
             _ => None,
         }
     }
 
     /// Whether a transcription request may choose how this model writes its
     /// transcript: numbers as digits or words, fillers kept or dropped,
-    /// repeated words kept or collapsed (Rumble's control tokens).
+    /// repeated words kept or collapsed (Rumble's control tokens). Cohere
+    /// Transcribe 2 has one switch, verbatim or clean: `filler: false` or
+    /// `verbatim: false` asks for the clean transcript, and it has no
+    /// `digits` setting.
     pub fn supports_asr_transcript_style(&self) -> bool {
-        matches!(self, Self::Rumble2Flash)
+        matches!(
+            self,
+            Self::Rumble2Flash | Self::CohereTranscribe2 | Self::CohereTranscribe2Nano
+        )
     }
 
     /// Whether this model diarizes a recording on its own (speaker tags,
@@ -1426,7 +1475,12 @@ impl ModelVariant {
     /// Whether this model times words itself (a CTC timestamp head), so a
     /// word-timestamp request needs no forced aligner.
     pub fn supports_native_word_timestamps(&self) -> bool {
-        matches!(self, Self::Nemotron35Transcribe30BA4BFp8)
+        matches!(
+            self,
+            Self::Nemotron35Transcribe30BA4BFp8
+                | Self::CohereTranscribe2
+                | Self::CohereTranscribe2Nano
+        )
     }
 
     /// Whether this is a forced aligner model
@@ -1510,6 +1564,8 @@ impl ModelVariant {
             | Self::GraniteSpeech502B
             | Self::GraniteSpeech502BGguf
             | Self::Rumble2Flash
+            | Self::CohereTranscribe2
+            | Self::CohereTranscribe2Nano
             | Self::Qwen3827BFp8
             | Self::Qwen36Moe35BA3BFp8
             | Self::Inkling2Mini
@@ -2308,6 +2364,8 @@ impl ModelVariant {
             Self::GraniteSpeech502B,
             Self::GraniteSpeech502BGguf,
             Self::Rumble2Flash,
+            Self::CohereTranscribe2,
+            Self::CohereTranscribe2Nano,
             Self::Nemotron35Transcribe30BA4BFp8,
             Self::SovTranscribe1,
             Self::DiarStreamingSortformer4SpkV21,

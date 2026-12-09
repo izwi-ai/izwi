@@ -23,6 +23,7 @@ pub(crate) enum LoadedAdapterKind {
     ContinuousChat,
     Qwen3AsrContinuous,
     WhisperAsr,
+    CohereTranscribe2Asr,
     VibeVoiceAsr,
     GraniteSpeechAsr,
     GraniteSpeech5Asr,
@@ -60,6 +61,7 @@ impl LoadedAdapterKind {
             Self::ContinuousChat => "builtin.physical_chat.tensor_continuous",
             Self::Qwen3AsrContinuous => "builtin.qwen3_asr.tensor_continuous",
             Self::WhisperAsr => "builtin.whisper_asr.physical_sequence",
+            Self::CohereTranscribe2Asr => "builtin.cohere_transcribe2_asr.physical_sequence",
             Self::VibeVoiceAsr => "builtin.vibevoice_asr.physical_sequence",
             Self::GraniteSpeechAsr => "builtin.granite_speech_asr.physical_sequence",
             Self::GraniteSpeech5Asr => "builtin.granite_speech5_asr.physical_sequence",
@@ -423,6 +425,19 @@ pub(crate) const CAPABILITY_TABLE: &[CapabilityRow] = {
             F::RumbleAsr,
             C::Asr,
             Loaded::RumbleAsr,
+            RetainedAndInvocation,
+        )
+        .sequence()
+        .resumable()
+        .chunked(),
+        // Audio of up to 35 s encodes in a cross-request batch and decodes
+        // as a retained row, one batched step per token, on its own pages
+        // and cross-attention slot; longer audio runs one atomic invocation
+        // per piece on leased decoder pages, chunked inside the dispatch.
+        row(
+            F::CohereTranscribe2Asr,
+            C::Asr,
+            Loaded::CohereTranscribe2Asr,
             RetainedAndInvocation,
         )
         .sequence()

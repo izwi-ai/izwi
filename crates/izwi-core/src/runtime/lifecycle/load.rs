@@ -146,6 +146,7 @@ enum LoadedAsrStatePublicationRoute {
     NemotronOffline,
     GraniteSpeech5,
     Rumble,
+    CohereTranscribe2,
     /// Allocated by `allocate_nemotron_transcribe_state` (retained rows).
     NemotronTranscribe,
     /// Allocated by `allocate_sov_transcribe_state` (retained rows).
@@ -164,6 +165,9 @@ fn loaded_asr_state_publication_route(variant: ModelVariant) -> LoadedAsrStatePu
             LoadedAsrStatePublicationRoute::GraniteSpeech5
         }
         crate::catalog::ModelFamily::RumbleAsr => LoadedAsrStatePublicationRoute::Rumble,
+        crate::catalog::ModelFamily::CohereTranscribe2Asr => {
+            LoadedAsrStatePublicationRoute::CohereTranscribe2
+        }
         crate::catalog::ModelFamily::NemotronTranscribeAsr => {
             LoadedAsrStatePublicationRoute::NemotronTranscribe
         }
@@ -223,6 +227,7 @@ fn uses_asr_model_registry(variant: ModelVariant) -> bool {
             | crate::catalog::ModelFamily::GraniteSpeechAsr
             | crate::catalog::ModelFamily::GraniteSpeech5Asr
             | crate::catalog::ModelFamily::RumbleAsr
+            | crate::catalog::ModelFamily::CohereTranscribe2Asr
             | crate::catalog::ModelFamily::NemotronTranscribeAsr
             | crate::catalog::ModelFamily::SovTranscribeAsr
             | crate::catalog::ModelFamily::Qwen3ForcedAligner
@@ -1149,6 +1154,22 @@ impl ModelLifecycleController {
                     )));
                 };
                 bundle_draft.seal_whisper_audio_preparation(model)?;
+            } else if variant.family() == crate::catalog::ModelFamily::CohereTranscribe2Asr {
+                let loaded = self
+                    .model_registry
+                    .get_loading_asr(variant)
+                    .await
+                    .ok_or_else(|| {
+                        Error::ModelLoadError(format!(
+                            "instantiated Cohere Transcribe 2 ASR model {variant} is missing before adapter sealing"
+                        ))
+                    })?;
+                let NativeAsrModel::CohereTranscribe2(model) = loaded.as_ref() else {
+                    return Err(Error::ModelLoadError(format!(
+                        "instantiated model {variant} does not expose Cohere Transcribe 2 ASR geometry"
+                    )));
+                };
+                bundle_draft.seal_cohere_transcribe2_audio_preparation(model)?;
             } else if variant.family() == crate::catalog::ModelFamily::VibeVoiceAsr {
                 let loaded = self
                     .model_registry

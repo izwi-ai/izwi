@@ -124,6 +124,10 @@ use crate::models::architectures::vibevoice::tts::{
 };
 use crate::models::architectures::voxtral::realtime::VoxtralOfflineFeatures;
 use crate::models::architectures::voxtral::tts::VoxtralTtsGenerationParams;
+use crate::models::architectures::cohere_transcribe2::{
+    CohereTranscribe2HostFeatures, CohereTranscribe2PreparedWindow,
+    CohereTranscribe2RequestOptions, CohereTranscribe2WindowGeometry,
+};
 use crate::models::architectures::whisper::asr::{
     WhisperHostFeatures, WhisperPreparedWindow, WhisperWindowPreparationGeometry,
 };
@@ -173,6 +177,7 @@ mod tts_preparation;
 #[cfg(test)]
 use asr_encoders::granite_speech_deadline_budget_bucket;
 use asr_encoders::{
+    CohereTranscribe2EncoderBatcher, CohereTranscribe2EncoderPending,
     GraniteSpeech5EncoderBatcher, GraniteSpeech5EncoderPending, GraniteSpeechEncoderBatcher,
     GraniteSpeechEncoderPending, NemotronEncoderBatcher,
     NemotronEncoderPending, ParakeetEncoderBatcher, ParakeetEncoderPending, QwenAsrEncoderBatcher,
@@ -1070,6 +1075,7 @@ pub struct RuntimeService {
     pub(crate) coordinator: Arc<InferenceCoordinator>,
     qwen_asr_encoder_batcher: Arc<QwenAsrEncoderBatcher>,
     whisper_encoder_batcher: Arc<WhisperEncoderBatcher>,
+    cohere_transcribe2_encoder_batcher: Arc<CohereTranscribe2EncoderBatcher>,
     vibevoice_encoder_batcher: Arc<VibeVoiceEncoderBatcher>,
     granite_speech_encoder_batcher: Arc<GraniteSpeechEncoderBatcher>,
     granite_speech5_encoder_batcher: Arc<GraniteSpeech5EncoderBatcher>,
@@ -1146,6 +1152,7 @@ fn bind_request_to_residency(
             variant.family(),
             ModelFamily::Qwen3Asr
                 | ModelFamily::WhisperAsr
+                | ModelFamily::CohereTranscribe2Asr
                 | ModelFamily::VibeVoiceAsr
                 | ModelFamily::GraniteSpeechAsr
                 | ModelFamily::GraniteSpeech5Asr
@@ -1168,6 +1175,18 @@ fn bind_request_to_residency(
     {
         return Err(Error::InvalidInput(
             "Whisper normal execution shape has no matching prepared window".into(),
+        ));
+    }
+    if request.model_variant.is_some_and(|variant| {
+        variant.family() == ModelFamily::CohereTranscribe2Asr
+            && request.prepared_asr_execution_shape().is_some()
+            && !request.uses_asr_long_form_atomic()
+    }) && request
+        .prepared_cohere_transcribe2_window_for_executor()?
+        .is_none()
+    {
+        return Err(Error::InvalidInput(
+            "Cohere Transcribe 2 normal execution shape has no matching prepared window".into(),
         ));
     }
     if request.model_variant.is_some_and(|variant| {

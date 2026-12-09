@@ -282,6 +282,7 @@ impl ModelFamily {
             | Self::GraniteSpeechAsr
             | Self::GraniteSpeech5Asr
             | Self::RumbleAsr
+            | Self::CohereTranscribe2Asr
             | Self::SortformerDiarization
             | Self::Qwen3ForcedAligner => excluded(
                 "managed prefix reuse is gated to chat task requests",

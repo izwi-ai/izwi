@@ -1134,12 +1134,17 @@ fn append_with_spacing(dst: &mut String, delta: &str) {
 
 /// Separator to insert between merged text `prev` and an appended `delta`.
 pub fn spacing_between(prev: &str, delta: &str) -> &'static str {
-    let needs_space = match (prev.chars().next_back(), delta.chars().next()) {
+    let mut before = prev.chars().rev();
+    let needs_space = match (before.next(), delta.chars().next()) {
         (Some(a), Some(b)) => {
+            // A straight quote right after a letter closes that word
+            // ("others'"), so the next word still takes its space.
+            let closes_a_word =
+                matches!(a, '\'' | '"') && before.next().is_some_and(char::is_alphanumeric);
             !a.is_whitespace()
                 && !b.is_whitespace()
                 && !is_closing_punctuation(b)
-                && !is_opening_punctuation(a)
+                && (!is_opening_punctuation(a) || closes_a_word)
                 && !written_without_spaces(a)
                 && !written_without_spaces(b)
         }
@@ -1831,6 +1836,16 @@ mod tests {
     /// 22.5 s. Each word of the shared audio is kept once, from the chunk
     /// holding its midpoint: chunk 0's truncated "cut" yields to chunk 1's
     /// complete "cutoff", and chunk 1's copies of "two" and "three" drop.
+    #[test]
+    fn a_quote_that_closes_a_word_keeps_the_next_space() {
+        assert_eq!(spacing_between("of others'", "writing"), " ");
+        assert_eq!(spacing_between("the \"big\"", "one"), " ");
+        // An opening quote still hugs the word it opens.
+        assert_eq!(spacing_between("he said '", "hello"), "");
+        assert_eq!(spacing_between("\"", "hello"), "");
+        assert_eq!(spacing_between("others", "'s"), "");
+    }
+
     #[test]
     fn timed_chunks_keep_each_overlap_word_once() {
         let seam = chunk_seam_secs(24.0, 21.0);

@@ -63,6 +63,18 @@ describe("speech route model filters", () => {
     expect(VIEW_CONFIGS.chat.modelFilter("Rumble-2-Flash")).toBe(false);
   });
 
+  it("includes Cohere Transcribe 2 on transcription routes and nowhere else", () => {
+    for (const variant of [
+      "Cohere-Transcribe-2.0",
+      "Cohere-Transcribe-2.0-Nano",
+      "CohereLabs/cohere-transcribe-2.0",
+      "CohereLabs/cohere-transcribe-2.0-nano",
+    ]) {
+      expect(VIEW_CONFIGS.transcription.modelFilter(variant)).toBe(true);
+      expect(VIEW_CONFIGS.chat.modelFilter(variant)).toBe(false);
+    }
+  });
+
   it("includes vibevoice asr on transcription routes", () => {
     expect(VIEW_CONFIGS.transcription.modelFilter("VibeVoice-ASR")).toBe(true);
     expect(

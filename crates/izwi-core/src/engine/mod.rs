@@ -2309,6 +2309,119 @@ impl Engine {
                             "Whisper request {request_id} preparation worker failed: {error}"
                         ))
                     })??;
+                } else if variant.family() == crate::catalog::ModelFamily::CohereTranscribe2Asr
+                    && request.prepared_asr_execution_shape().is_none()
+                {
+                    let model_for_shape = model.clone();
+                    let request_id = request.id.clone();
+                    let deadline = request.deadline;
+                    let context_limit = registry
+                        .effective_context(variant)
+                        .unwrap_or(self.config.max_seq_len);
+                    let acquire_permit = self
+                        .direct_request_preparation_permits
+                        .clone()
+                        .acquire_owned();
+                    let permit = match deadline {
+                        Some(deadline) => tokio::time::timeout_at(deadline.into(), acquire_permit)
+                            .await
+                            .map_err(|_| Error::Timeout(request_id.clone()))?,
+                        None => acquire_permit.await,
+                    }
+                    .map_err(|_| {
+                        Error::InferenceError(
+                            "Direct Cohere Transcribe 2 preparation queue is unavailable".into(),
+                        )
+                    })?;
+                    let worker = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let request = request;
+                        let (samples, sample_rate) =
+                            executor::decode_request_audio_with_rate(&request)?;
+                        let capabilities = executor::AsrRouteCapabilities::for_native_model(
+                            &model_for_shape,
+                            variant,
+                            &request,
+                            Some(context_limit),
+                        )?;
+                        let plan = executor::asr_route_plan(
+                            &samples,
+                            sample_rate,
+                            &capabilities,
+                            request.streaming,
+                        );
+                        let long_form = plan.requires_chunk_path();
+                        if long_form {
+                            return Self::finalize_direct_cohere_transcribe2_asr_preparation(
+                                request,
+                                variant,
+                                samples,
+                                sample_rate,
+                                plan,
+                                context_limit,
+                                None,
+                                None,
+                            );
+                        }
+                        let word_timestamps = request.asr_native_word_timestamps;
+                        let geometry = model_for_shape
+                            .cohere_transcribe2_window_preparation_geometry(
+                                samples.len(),
+                                sample_rate,
+                                word_timestamps,
+                            )?;
+                        let features = model_for_shape.prepare_cohere_transcribe2_host_features(
+                            &samples,
+                            sample_rate,
+                            word_timestamps,
+                        )?;
+                        let mut artifacts = model_for_shape
+                            .prepare_cohere_transcribe2_window_batch_from_features(&[&features])?;
+                        let artifact = artifacts.pop().ok_or_else(|| {
+                            Error::InferenceError(
+                                "Direct Cohere Transcribe 2 width-one encoder returned no artifact"
+                                    .into(),
+                            )
+                        })?;
+                        if !artifacts.is_empty()
+                            || artifact.cross_memory_tokens() != geometry.cross_memory_tokens
+                            || artifact.resident_tensor_bytes()? != geometry.retained_artifact_bytes
+                        {
+                            return Err(Error::InferenceError(
+                                "Direct Cohere Transcribe 2 artifact disagrees with prepared geometry"
+                                    .into(),
+                            ));
+                        }
+                        let options = crate::models::architectures::cohere_transcribe2::CohereTranscribe2RequestOptions::from_request(
+                            request.asr_language_for_execution(),
+                            &request.asr_task.style,
+                        )?;
+                        let input_tokens = model_for_shape
+                            .cohere_transcribe2_incremental_prompt_token_count(
+                                &artifact, &options,
+                            )?;
+                        Self::finalize_direct_cohere_transcribe2_asr_preparation(
+                            request,
+                            variant,
+                            samples,
+                            sample_rate,
+                            plan,
+                            context_limit,
+                            Some(input_tokens),
+                            Some(Arc::new(artifact)),
+                        )
+                    });
+                    request = match deadline {
+                        Some(deadline) => tokio::time::timeout_at(deadline.into(), worker)
+                            .await
+                            .map_err(|_| Error::Timeout(request_id.clone()))?,
+                        None => worker.await,
+                    }
+                    .map_err(|error| {
+                        Error::InferenceError(format!(
+                            "Cohere Transcribe 2 request {request_id} preparation worker failed: {error}"
+                        ))
+                    })??;
                 } else if variant.family() == crate::catalog::ModelFamily::VibeVoiceAsr
                     && request.prepared_asr_execution_shape().is_none()
                 {
@@ -2928,6 +3041,35 @@ impl Engine {
             _ => {
                 return Err(Error::InferenceError(
                     "Direct Whisper route and encoder artifact disagree".into(),
+                ));
+            }
+        }
+        Ok(request)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_direct_cohere_transcribe2_asr_preparation(
+        mut request: EngineCoreRequest,
+        variant: ModelVariant,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        plan: PlannedAsrChunks,
+        context_limit: usize,
+        input_tokens: Option<usize>,
+        encoder_artifact: Option<
+            Arc<crate::models::architectures::cohere_transcribe2::CohereTranscribe2PreparedWindow>,
+        >,
+    ) -> Result<EngineCoreRequest> {
+        request.install_prepared_asr_audio(variant, samples, sample_rate)?;
+        match (input_tokens, encoder_artifact) {
+            (None, None) => request.install_prepared_asr_long_form_atomic(plan)?,
+            (Some(input_tokens), Some(artifact)) => {
+                request.install_prepared_sequence_input_tokens(input_tokens, context_limit)?;
+                request.install_prepared_cohere_transcribe2_window(variant, artifact)?;
+            }
+            _ => {
+                return Err(Error::InferenceError(
+                    "Direct Cohere Transcribe 2 route and encoder artifact disagree".into(),
                 ));
             }
         }

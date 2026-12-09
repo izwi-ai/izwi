@@ -468,6 +468,13 @@ pub fn validate_asr_language(variant: ModelVariant, language: Option<&str>) -> R
         ModelFamily::GraniteSpeech5Asr => {
             resolve_granite_speech5_source_language(language).map(|_| ())
         }
+        // Fourteen languages; `auto` and none let the model detect it.
+        ModelFamily::CohereTranscribe2Asr => {
+            crate::models::architectures::cohere_transcribe2::resolve_cohere_transcribe2_language(
+                language,
+            )
+            .map(|_| ())
+        }
         // Seven languages; `auto` and none let the model pick.
         ModelFamily::SovTranscribeAsr => {
             use crate::models::architectures::sov_transcribe::prompt::{
@@ -547,6 +554,14 @@ pub fn validate_asr_task(
         ModelFamily::SovTranscribeAsr => {
             crate::models::architectures::sov_transcribe::prompt::render_instruction(
                 &sov_transcribe_prompt_options(language, prompt, task),
+            )
+            .map(|_| ())
+        }
+        // The language and the one style switch (verbatim or clean).
+        ModelFamily::CohereTranscribe2Asr => {
+            crate::models::architectures::cohere_transcribe2::CohereTranscribe2RequestOptions::from_request(
+                language,
+                &task.style,
             )
             .map(|_| ())
         }

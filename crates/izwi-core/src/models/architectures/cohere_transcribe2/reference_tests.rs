@@ -1,0 +1,422 @@
+//! Real-checkpoint tests for Cohere Transcribe 2.
+//!
+//! All are ignored: they need a published checkpoint, read from
+//! `IZWI_COHERE_TRANSCRIBE2_MODEL_DIR` or else the default models directory
+//! (`Cohere-Transcribe-2.0-Nano`), and the publisher's 28 test clips, read
+//! from `IZWI_COHERE_TRANSCRIBE2_AUDIO_DIR` or else `<model dir>/tests/audio`.
+//! The checkpoint's size picks the fixture: `tests/fixtures/
+//! cohere_transcribe2/{nano,full}/samples.json`, the publisher's own
+//! reference outputs for each clip in both transcript modes.
+//!
+//! * `the_reference_transcripts_match_*`: per clip and mode, izwi's request
+//!   options build the reference prompt ids and the greedy transcript equals
+//!   the reference's (either of its two runtimes' texts, which differ on a
+//!   few clips where one of them dithers the features).
+//! * `word_times_match_*`: for every clip whose transcript matches, the
+//!   words and their times (as the CTC alignment gives them, and after the
+//!   boundary head places them) equal the reference's to within one encoder
+//!   frame; nearly all are exact.
+//! * `padded_batches_match_solo_rows_*`: the same clips decoded four to a
+//!   padded batch give the solo transcripts.
+//!
+//! Run: `cargo test -p izwi-core --release --features metal --lib
+//! cohere_transcribe2::reference_tests -- --ignored --nocapture`
+
+use std::path::PathBuf;
+
+use crate::backends::DeviceProfile;
+use crate::runtime::audio_io::decode_audio_bytes;
+
+use super::{
+    CohereTranscribe2AsrModel, CohereTranscribe2GenerationOptions, CohereTranscribe2RequestOptions,
+    CohereTranscribe2TranscriptMode,
+};
+
+const NANO_FIXTURE: &str =
+    include_str!("../../../../tests/fixtures/cohere_transcribe2/nano/samples.json");
+const FULL_FIXTURE: &str =
+    include_str!("../../../../tests/fixtures/cohere_transcribe2/full/samples.json");
+
+#[derive(serde::Deserialize)]
+struct Fixture {
+    samples: Vec<Sample>,
+}
+
+#[derive(serde::Deserialize)]
+struct Sample {
+    sample_id: String,
+    language: String,
+    audio: String,
+    outputs: Outputs,
+}
+
+#[derive(serde::Deserialize)]
+struct Outputs {
+    verbatim: Output,
+    clean: Output,
+}
+
+#[derive(serde::Deserialize)]
+struct Output {
+    decoder_prompt_ids: Vec<u32>,
+    transcript: String,
+    nemo_transcript: String,
+    /// `[word, start, end]` after boundary placement, for `transcript`.
+    words: Vec<(String, f64, f64)>,
+    /// The CTC head's times alone.
+    ctc_words: Vec<(String, f64, f64)>,
+}
+
+impl Output {
+    fn accepts(&self, text: &str) -> bool {
+        text == self.transcript || text == self.nemo_transcript
+    }
+}
+
+fn model_dir() -> PathBuf {
+    std::env::var_os("IZWI_COHERE_TRANSCRIBE2_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("izwi")
+                .join("models")
+                .join("Cohere-Transcribe-2.0-Nano")
+        })
+}
+
+fn audio_dir() -> PathBuf {
+    std::env::var_os("IZWI_COHERE_TRANSCRIBE2_AUDIO_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| model_dir().join("tests").join("audio"))
+}
+
+fn load(profile: DeviceProfile) -> CohereTranscribe2AsrModel {
+    CohereTranscribe2AsrModel::load(&model_dir(), profile)
+        .expect("the published Cohere Transcribe 2 checkpoint loads")
+}
+
+fn fixture(model: &CohereTranscribe2AsrModel) -> Fixture {
+    let raw = match model.config().encoder_config.num_hidden_layers {
+        24 => NANO_FIXTURE,
+        48 => FULL_FIXTURE,
+        other => panic!("no reference fixture for a {other}-block encoder"),
+    };
+    serde_json::from_str(raw).expect("the reference fixture parses")
+}
+
+fn clip(sample: &Sample) -> Vec<f32> {
+    let name = sample.audio.rsplit('/').next().expect("an audio file name");
+    let path = audio_dir().join(name);
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+    let (samples, rate) = decode_audio_bytes(&bytes).unwrap();
+    assert_eq!(rate, 16_000, "{name}");
+    samples
+}
+
+fn modes(sample: &Sample) -> [(CohereTranscribe2TranscriptMode, &Output); 2] {
+    [
+        (
+            CohereTranscribe2TranscriptMode::Verbatim,
+            &sample.outputs.verbatim,
+        ),
+        (
+            CohereTranscribe2TranscriptMode::Clean,
+            &sample.outputs.clean,
+        ),
+    ]
+}
+
+fn reference_transcripts_match(profile: DeviceProfile) {
+    let model = load(profile);
+    let fixture = fixture(&model);
+    let generation = CohereTranscribe2GenerationOptions::default();
+    let mut failures = Vec::new();
+    let mut cases = 0usize;
+    let mut audio_seconds = 0.0f64;
+    let started = std::time::Instant::now();
+    for sample in &fixture.samples {
+        let audio = clip(sample);
+        for (mode, expected) in modes(sample) {
+            let options = CohereTranscribe2RequestOptions {
+                language: Some(sample.language.clone()),
+                mode,
+            };
+            let prompt = model.build_prompt(&options).unwrap();
+            assert_eq!(
+                prompt.ids,
+                expected.decoder_prompt_ids,
+                "{} {}: prompt ids",
+                sample.sample_id,
+                mode.as_str()
+            );
+            let transcription = model
+                .transcribe(&audio, 16_000, &options, &generation)
+                .unwrap();
+            cases += 1;
+            audio_seconds += audio.len() as f64 / 16_000.0;
+            if !expected.accepts(&transcription.text) {
+                failures.push(format!(
+                    "{} {}\n  izwi: {}\n  ref:  {}\n  diag: {}",
+                    sample.sample_id,
+                    mode.as_str(),
+                    transcription.text,
+                    expected.transcript,
+                    transcription.diagnostics.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    eprintln!(
+        "{cases} cases, {} mismatches, {audio_seconds:.0} s of audio in {elapsed:.1} s ({:.1}x real time)",
+        failures.len(),
+        audio_seconds / elapsed
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {cases} transcripts differ from the reference:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Per clip and mode whose transcript equals the reference's (the one its
+/// word times belong to): the same words, and both the CTC times and the
+/// placed times within one 80 ms encoder frame. The reference ran with
+/// dithered features, so a near tie moves a boundary by a frame on a few
+/// words.
+fn word_times_match(profile: DeviceProfile) {
+    const FRAME_TOLERANCE_SECONDS: f64 = 0.0801;
+    let model = load(profile);
+    let fixture = fixture(&model);
+    let generation = CohereTranscribe2GenerationOptions::default();
+    let mut failures = Vec::new();
+    let (mut cases, mut words, mut exact, mut exact_ctc) = (0usize, 0usize, 0usize, 0usize);
+    let (mut worst, mut worst_ctc) = (0.0f64, 0.0f64);
+    for sample in &fixture.samples {
+        let features = model.prepare_features(&clip(sample), 16_000).unwrap();
+        for (mode, expected) in modes(sample) {
+            let prompt = model
+                .build_prompt(&CohereTranscribe2RequestOptions {
+                    language: Some(sample.language.clone()),
+                    mode,
+                })
+                .unwrap();
+            let (text, timed) = model
+                .transcribe_piece_with_words(&features, &prompt, &generation)
+                .unwrap();
+            if text != expected.transcript {
+                continue;
+            }
+            cases += 1;
+            let case = format!("{} {}", sample.sample_id, mode.as_str());
+            for (name, ours, theirs, tolerance, worst, exact) in [
+                (
+                    "ctc",
+                    &timed.ctc_words,
+                    &expected.ctc_words,
+                    FRAME_TOLERANCE_SECONDS,
+                    &mut worst_ctc,
+                    &mut exact_ctc,
+                ),
+                (
+                    "placed",
+                    &timed.words,
+                    &expected.words,
+                    FRAME_TOLERANCE_SECONDS,
+                    &mut worst,
+                    &mut exact,
+                ),
+            ] {
+                if ours.len() != theirs.len()
+                    || ours
+                        .iter()
+                        .zip(theirs)
+                        .any(|(ours, theirs)| ours.word != theirs.0)
+                {
+                    failures.push(format!(
+                        "{case} {name}: words differ\n  izwi: {:?}\n  ref:  {:?}",
+                        ours.iter().map(|word| &word.word).collect::<Vec<_>>(),
+                        theirs.iter().map(|word| &word.0).collect::<Vec<_>>()
+                    ));
+                    continue;
+                }
+                for (ours, theirs) in ours.iter().zip(theirs) {
+                    let off = (ours.start - theirs.1)
+                        .abs()
+                        .max((ours.end - theirs.2).abs());
+                    *worst = worst.max(off);
+                    *exact += usize::from(off < 1e-6);
+                    if off > tolerance {
+                        failures.push(format!(
+                            "{case} {name}: {:?} at {:.2}-{:.2}, reference {:.2}-{:.2}",
+                            ours.word, ours.start, ours.end, theirs.1, theirs.2
+                        ));
+                    }
+                }
+                if name == "placed" {
+                    words += ours.len();
+                }
+            }
+            if let Some(note) = &timed.note {
+                failures.push(format!("{case}: {note}"));
+            }
+        }
+    }
+    eprintln!(
+        "{cases} cases, {words} words: placed times exact for {exact} (worst {worst:.2} s), CTC times exact for {exact_ctc} (worst {worst_ctc:.2} s), {} failures",
+        failures.len()
+    );
+    assert!(cases > 40, "only {cases} transcripts matched the reference");
+    assert!(
+        failures.is_empty(),
+        "{} word times differ from the reference:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn padded_batches_match_solo_rows(profile: DeviceProfile) {
+    let model = load(profile);
+    let fixture = fixture(&model);
+    let generation = CohereTranscribe2GenerationOptions::default();
+    let mode = CohereTranscribe2TranscriptMode::Verbatim;
+    let mut failures = Vec::new();
+    for group in fixture.samples.chunks(4) {
+        let features = group
+            .iter()
+            .map(|sample| model.prepare_features(&clip(sample), 16_000).unwrap())
+            .collect::<Vec<_>>();
+        let prompts = group
+            .iter()
+            .map(|sample| {
+                model
+                    .build_prompt(&CohereTranscribe2RequestOptions {
+                        language: Some(sample.language.clone()),
+                        mode,
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let batched = model
+            .transcribe_pieces(
+                &features.iter().collect::<Vec<_>>(),
+                &prompts.iter().collect::<Vec<_>>(),
+                &generation,
+            )
+            .unwrap();
+        for (index, sample) in group.iter().enumerate() {
+            let solo = model
+                .transcribe_pieces(&[&features[index]], &[&prompts[index]], &generation)
+                .unwrap()
+                .pop()
+                .unwrap();
+            if solo.0 != batched[index].0 {
+                failures.push(format!(
+                    "{}\n  solo:    {}\n  batched: {}",
+                    sample.sample_id, solo.0, batched[index].0
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "padded batches differ from solo rows:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[cfg(any(feature = "metal", feature = "cuda"))]
+fn accelerator(test: &str) -> Option<DeviceProfile> {
+    use crate::backends::{BackendPreference, DeviceSelector};
+    let preference = if cfg!(feature = "cuda") {
+        BackendPreference::Cuda
+    } else {
+        BackendPreference::Metal
+    };
+    let profile = DeviceSelector::detect_for_preference(preference).unwrap();
+    if matches!(profile.device, candle_core::Device::Cpu) {
+        eprintln!("skipping {test}: no accelerator");
+        return None;
+    }
+    Some(profile)
+}
+
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn the_reference_transcripts_match_on_cpu() {
+    reference_transcripts_match(DeviceProfile::cpu());
+}
+
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn padded_batches_match_solo_rows_on_cpu() {
+    padded_batches_match_solo_rows(DeviceProfile::cpu());
+}
+
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn word_times_match_on_cpu() {
+    word_times_match(DeviceProfile::cpu());
+}
+
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn word_times_match_on_metal() {
+    let test = "word_times_match_on_metal";
+    let _lease = crate::backends::metal_test_device_or_skip(test);
+    if let Some(profile) = accelerator(test) {
+        word_times_match(profile);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn word_times_match_on_cuda() {
+    if let Some(profile) = accelerator("word_times_match_on_cuda") {
+        word_times_match(profile);
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn the_reference_transcripts_match_on_metal() {
+    let test = "the_reference_transcripts_match_on_metal";
+    let _lease = crate::backends::metal_test_device_or_skip(test);
+    if let Some(profile) = accelerator(test) {
+        reference_transcripts_match(profile);
+    }
+}
+
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn padded_batches_match_solo_rows_on_metal() {
+    let test = "padded_batches_match_solo_rows_on_metal";
+    let _lease = crate::backends::metal_test_device_or_skip(test);
+    if let Some(profile) = accelerator(test) {
+        padded_batches_match_solo_rows(profile);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn the_reference_transcripts_match_on_cuda() {
+    if let Some(profile) = accelerator("the_reference_transcripts_match_on_cuda") {
+        reference_transcripts_match(profile);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn padded_batches_match_solo_rows_on_cuda() {
+    if let Some(profile) = accelerator("padded_batches_match_solo_rows_on_cuda") {
+        padded_batches_match_solo_rows(profile);
+    }
+}

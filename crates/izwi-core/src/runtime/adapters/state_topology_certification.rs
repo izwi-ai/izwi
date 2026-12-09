@@ -25,6 +25,7 @@ enum CertifiedTopology {
     RetainedPagedRingAndInvocationPagedRing,
     RetainedPagedRingAndInvocationScratch,
     RetainedPagedStaticAndInvocationPagedStatic,
+    RetainedPagedStaticAndInvocationPaged,
     RetainedPagedTensorTensor,
     RetainedPagedTensorTensorAndInvocationScratch,
     RetainedAppendRingTensor,
@@ -46,6 +47,7 @@ impl CertifiedTopology {
             | Self::RetainedPagedRingAndInvocationScratch
             | Self::RetainedPagedAndInvocationPagedTensor
             | Self::RetainedPagedStaticAndInvocationPagedStatic
+            | Self::RetainedPagedStaticAndInvocationPaged
             | Self::RetainedPagedRotatingAndInvocationScratch
             | Self::RetainedPagedAndInvocationScratch
             | Self::RetainedPagedPagedAndInvocationScratch
@@ -81,6 +83,7 @@ impl CertifiedTopology {
             | Self::RetainedPagedRingAndInvocationPagedRing
             | Self::RetainedPagedRingAndInvocationScratch
             | Self::RetainedPagedStaticAndInvocationPagedStatic
+            | Self::RetainedPagedStaticAndInvocationPaged
             | Self::RetainedPagedTensorTensor
             | Self::RetainedPagedTensorTensorAndInvocationScratch => true,
             Self::Stateless
@@ -187,6 +190,7 @@ impl CertifiedTopology {
 /// the rollout provider-eligibility check.
 const UNCHECKED_RETAINED_PAGE_ROUTES: &[(ModelFamily, CapabilityKind)] = &[
     (ModelFamily::WhisperAsr, CapabilityKind::Asr),
+    (ModelFamily::CohereTranscribe2Asr, CapabilityKind::Asr),
     (ModelFamily::Voxtral, CapabilityKind::RealtimeAsr),
     (ModelFamily::Voxtral, CapabilityKind::Asr),
 ];
@@ -281,6 +285,11 @@ fn certified_topology(
         // Rumble retains decoder pages for rows of up to 30 s; longer audio
         // leases them for one atomic invocation per chunk.
         (RumbleAsr, Asr) => RetainedPagedAndInvocationPaged,
+        // Cohere Transcribe 2 retains a row's decoder pages and its static
+        // cross-attention slot for pieces of up to 35 s; a piece of longer
+        // audio leases decoder pages for one atomic invocation, with its
+        // cross-attention memory as stage workspace.
+        (CohereTranscribe2Asr, Asr) => RetainedPagedStaticAndInvocationPaged,
         // Nemotron 3.5 Transcribe rows commit attention pages, the Mamba SSM
         // state and the convolution history as one transaction; each stage
         // leases its activations as per-row scratch.

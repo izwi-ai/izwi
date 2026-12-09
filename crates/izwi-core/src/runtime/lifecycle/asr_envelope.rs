@@ -308,6 +308,27 @@ pub(crate) fn envelope_geometry(variant: ModelVariant) -> Option<AsrEnvelopeGeom
             forced_alignment: None,
             encoder_rel_pos: None,
         },
+        // Cohere Transcribe 2's Conformer after its ×8 subsampling: 12.5
+        // positions per second, attended over the whole piece of up to 35 s.
+        // The decoder reads them through cross-attention, with up to 512
+        // target positions.
+        _ if variant.family() == ModelFamily::CohereTranscribe2Asr => AsrEnvelopeGeometry {
+            max_chunk_secs: 35.0,
+            encoder_positions_per_sec: 12.5,
+            encoder_window_secs: None,
+            encoder: if variant == ModelVariant::CohereTranscribe2Nano {
+                stack(768, 2304, 8)
+            } else {
+                stack(1280, 3840, 8)
+            },
+            audio_tokens_per_sec: 0.0,
+            prompt_tokens: 512,
+            decoder: stack(1024, 3072, 8),
+            vocab: 16_384,
+            conv_stem: None,
+            forced_alignment: None,
+            encoder_rel_pos: None,
+        },
         // Rumble's audio tower after its ×8 convolution stem: 13 positions
         // per second in 8 s attention windows, into a 14-layer decoder over
         // a 99,630-token vocabulary.
@@ -406,6 +427,9 @@ pub(crate) fn minimum_sequence_tokens(variant: ModelVariant) -> Option<u64> {
     let tokens = match variant {
         // The decoder's whole target window (prompt and output).
         ModelVariant::WhisperLargeV3Turbo => geometry.prompt_tokens as usize,
+        _ if variant.family() == ModelFamily::CohereTranscribe2Asr => {
+            geometry.prompt_tokens as usize
+        }
         // Single-pass planning reserves the default generation budget.
         ModelVariant::Qwen3Asr06BGguf | ModelVariant::Qwen3Asr17BGguf => {
             asr_sequence_ceiling(PROMPT, rate, PLANNED_CHUNK_SECS, 768)
@@ -769,6 +793,12 @@ const PARAKEET_ENCODER_POSITIONS_PER_SEC: f32 = 12.5;
 /// Whisper Large v3 Turbo's decoder layers (each with self and cross
 /// attention over 1,280-wide K and V).
 const WHISPER_DECODER_LAYERS: u64 = 4;
+/// Cohere Transcribe 2's decoder: 8 layers (Nano 4), 4 KV heads of 128 in
+/// self attention, and CUDA static-attention slots in granules of 32 tokens.
+const COHERE_TRANSCRIBE2_DECODER_LAYERS: u64 = 8;
+const COHERE_TRANSCRIBE2_NANO_DECODER_LAYERS: u64 = 4;
+const COHERE_TRANSCRIBE2_SELF_KV_WIDTH: u64 = 512;
+const COHERE_TRANSCRIBE2_CUDA_SLOT_GRANULE: u64 = 32;
 /// Whisper's CUDA cross-attention memory: 1,500 encoder positions padded
 /// to the 32-token flash-attention block.
 const WHISPER_CUDA_CROSS_TOKENS: u64 = 1_504;
@@ -894,6 +924,45 @@ pub(crate) fn cuda_decode_row_bytes(variant: ModelVariant) -> Result<Option<u64>
                 product(&[geometry.vocab, F32_BYTES])?,
             ])?
         }
+        // A Cohere Transcribe 2 row: F32 self-attention K and V over its
+        // whole 512-position window (4 KV heads of 128), its BF16
+        // cross-attention slot (8 heads of 128, the 35 s window's 438
+        // encoder frames rounded up to the slot granule), its prepared
+        // cross-attention memory of the same shape until the request ends,
+        // the two F32 encoder streams word timing reads, and an F32 logits
+        // row.
+        _ if variant.family() == ModelFamily::CohereTranscribe2Asr => {
+            let Some(geometry) = envelope_geometry(variant) else {
+                return Ok(None);
+            };
+            let layers = if variant == ModelVariant::CohereTranscribe2Nano {
+                COHERE_TRANSCRIBE2_NANO_DECODER_LAYERS
+            } else {
+                COHERE_TRANSCRIBE2_DECODER_LAYERS
+            };
+            let memory_tokens =
+                positions(geometry.encoder_positions_per_sec, geometry.max_chunk_secs);
+            let slot_tokens = memory_tokens.div_ceil(COHERE_TRANSCRIBE2_CUDA_SLOT_GRANULE)
+                * COHERE_TRANSCRIBE2_CUDA_SLOT_GRANULE;
+            sum(&[
+                product(&[
+                    geometry.prompt_tokens,
+                    2,
+                    layers,
+                    COHERE_TRANSCRIBE2_SELF_KV_WIDTH,
+                    F32_BYTES,
+                ])?,
+                product(&[
+                    sum(&[slot_tokens, memory_tokens])?,
+                    2,
+                    layers,
+                    geometry.decoder.hidden,
+                    BF16_BYTES,
+                ])?,
+                product(&[2, memory_tokens, geometry.encoder.hidden, F32_BYTES])?,
+                product(&[geometry.vocab, F32_BYTES])?,
+            ])?
+        }
         // One row's 30 s window (`minimum_sequence_tokens`) of the published
         // Gemma 4 decoder's BF16 KV (220 KiB a token across its sliding and
         // full layers), and its F32 logits and their sampling copy over the
@@ -941,8 +1010,10 @@ pub(crate) fn cuda_decode_row_bytes(variant: ModelVariant) -> Result<Option<u64>
 mod tests {
     use super::*;
 
-    const ENVELOPE_VARIANTS: [ModelVariant; 12] = [
+    const ENVELOPE_VARIANTS: [ModelVariant; 14] = [
         ModelVariant::Rumble2Flash,
+        ModelVariant::CohereTranscribe2,
+        ModelVariant::CohereTranscribe2Nano,
         ModelVariant::WhisperLargeV3Turbo,
         ModelVariant::Qwen3Asr06BGguf,
         ModelVariant::Qwen3Asr17BGguf,
@@ -1234,6 +1305,7 @@ mod tests {
                         | ModelFamily::ParakeetAsr
                         | ModelFamily::NemotronAsr
                         | ModelFamily::WhisperAsr
+                        | ModelFamily::CohereTranscribe2Asr
                         | ModelFamily::Voxtral
                         | ModelFamily::GraniteSpeechAsr
                         | ModelFamily::GraniteSpeech5Asr
@@ -1266,6 +1338,19 @@ mod tests {
             row(ModelVariant::Nemotron35AsrStreaming06B).unwrap() / MIB,
             17
         );
+        // Cohere Transcribe 2: 512 positions of F32 self K/V, 448 + 438
+        // frames of BF16 cross K/V per layer, the two timing streams and
+        // the logits.
+        let cohere = row(ModelVariant::CohereTranscribe2).unwrap();
+        assert_eq!(
+            cohere,
+            512 * 2 * 8 * 512 * 4
+                + (448 + 438) * 2 * 8 * 1_024 * 2
+                + 2 * 438 * 1_280 * 4
+                + 16_384 * 4
+        );
+        assert_eq!(cohere / MIB, 48);
+        assert_eq!(row(ModelVariant::CohereTranscribe2Nano).unwrap() / MIB, 24);
         let whisper = row(ModelVariant::WhisperLargeV3Turbo).unwrap();
         assert_eq!(
             whisper,

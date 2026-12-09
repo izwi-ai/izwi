@@ -59,8 +59,9 @@ use realtime::{
     VoxtralRealtimeExecutionAdapter,
 };
 use sequence_asr::{
-    GraniteSpeech5AsrExecutionAdapter, GraniteSpeechAsrExecutionAdapter, RumbleAsrExecutionAdapter,
-    VibeVoiceAsrExecutionAdapter, WhisperAsrExecutionAdapter,
+    CohereTranscribe2AsrExecutionAdapter, GraniteSpeech5AsrExecutionAdapter,
+    GraniteSpeechAsrExecutionAdapter, RumbleAsrExecutionAdapter, VibeVoiceAsrExecutionAdapter,
+    WhisperAsrExecutionAdapter,
 };
 use tts::{
     Audio8TtsExecutionAdapter, ChatterboxTtsExecutionAdapter, FishDrama3TtsExecutionAdapter,
@@ -77,6 +78,7 @@ const NEMOTRON_REALTIME_ADAPTER_ABI: AdapterAbiRevision = AdapterAbiRevision::ne
 const CONTINUOUS_ASR_ADAPTER_ABI: AdapterAbiRevision = AdapterAbiRevision::new(15);
 const CONTINUOUS_TTS_ADAPTER_ABI: AdapterAbiRevision = AdapterAbiRevision::new(16);
 const WHISPER_ASR_ADAPTER_ABI: AdapterAbiRevision = AdapterAbiRevision::new(18);
+const COHERE_TRANSCRIBE2_ASR_ADAPTER_ABI: AdapterAbiRevision = AdapterAbiRevision::new(1);
 const VIBEVOICE_ASR_ADAPTER_ABI: AdapterAbiRevision = AdapterAbiRevision::new(19);
 const GRANITE_SPEECH_ASR_ADAPTER_ABI: AdapterAbiRevision = AdapterAbiRevision::new(22);
 const GRANITE_SPEECH5_ASR_ADAPTER_ABI: AdapterAbiRevision = AdapterAbiRevision::new(1);
@@ -367,6 +369,15 @@ pub(crate) trait LoadedExecutionAdapter: fmt::Debug + Send + Sync {
     ) -> Result<()> {
         Err(Error::ModelLoadError(
             "loaded adapter does not own Whisper audio preparation".into(),
+        ))
+    }
+
+    fn seal_cohere_transcribe2_audio_preparation(
+        &self,
+        _model: &crate::models::architectures::cohere_transcribe2::CohereTranscribe2AsrModel,
+    ) -> Result<()> {
+        Err(Error::ModelLoadError(
+            "loaded adapter does not own Cohere Transcribe 2 audio preparation".into(),
         ))
     }
 

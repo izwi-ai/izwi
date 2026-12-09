@@ -92,6 +92,7 @@ impl RuntimeService {
                 variant.family(),
                 ModelFamily::Qwen3Asr
                     | ModelFamily::WhisperAsr
+                    | ModelFamily::CohereTranscribe2Asr
                     | ModelFamily::VibeVoiceAsr
                     | ModelFamily::GraniteSpeechAsr
                     | ModelFamily::Lfm25Audio
@@ -248,6 +249,7 @@ impl RuntimeService {
                         variant.family(),
                         ModelFamily::Qwen3Asr
                             | ModelFamily::WhisperAsr
+                            | ModelFamily::CohereTranscribe2Asr
                             | ModelFamily::VibeVoiceAsr
                             | ModelFamily::GraniteSpeechAsr
                             | ModelFamily::Lfm25Audio

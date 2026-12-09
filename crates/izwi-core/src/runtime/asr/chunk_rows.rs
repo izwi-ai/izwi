@@ -56,7 +56,8 @@ pub(crate) fn chunk_row_permit_count(row_width: usize, max_queued_requests: usiz
 /// Families whose single-pass request is their ordinary short-clip route,
 /// so a chunk row runs exactly as a short clip does and transcribes its
 /// audio with the model call the sequential chunk route makes:
-/// - Qwen3-ASR and Whisper: a batched encoder, then a retained decode row;
+/// - Qwen3-ASR, Whisper and Cohere Transcribe 2: a batched encoder, then a
+///   retained decode row;
 /// - Nemotron ASR: a batched encoder and batched RNNT rows;
 /// - Voxtral: a chunk within the realtime session ceiling encoded once, then
 ///   a retained row whose frames decode batched across rows;
@@ -75,6 +76,7 @@ fn chunk_rows_family(family: ModelFamily) -> bool {
         family,
         ModelFamily::Qwen3Asr
             | ModelFamily::WhisperAsr
+            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::NemotronAsr
             | ModelFamily::Voxtral
             | ModelFamily::SovTranscribeAsr
@@ -391,9 +393,13 @@ impl RuntimeService {
         }
         let model = self.model_registry.get_asr_lease(variant).await?;
         let effective_context = self.model_registry.effective_context(variant);
-        // Qwen3-ASR and Whisper preparation refuse a model without one.
+        // Qwen3-ASR, Whisper and Cohere Transcribe 2 preparation refuse a
+        // model without one.
         if effective_context.is_none()
-            && matches!(family, ModelFamily::Qwen3Asr | ModelFamily::WhisperAsr)
+            && matches!(
+                family,
+                ModelFamily::Qwen3Asr | ModelFamily::WhisperAsr | ModelFamily::CohereTranscribe2Asr
+            )
         {
             return None;
         }

@@ -765,7 +765,43 @@ pub struct DepthwiseConv2dSpec {
 /// the strided view at rows `i + s·q` and columns `j + s·p` without a copy,
 /// and the output is the sum of the KH·KW scaled views: about
 /// `2·KH·KW + 4` ops whatever the channel count.
+///
+/// On CUDA an F32 input runs as one kernel launch
+/// (`kernels/cuda/depthwise_conv.cu`) once the kernel has matched this
+/// composition on the device (bit for bit expected; the composition stays
+/// on any difference, or with `IZWI_CUDA_DEPTHWISE_CONV=0`). The
+/// composition pads and copies the whole input twice and reads the output
+/// 2·KH·KW times: 29 ms for eight 26 s rows of a 256-channel first stage on
+/// an L40S.
 pub fn depthwise_conv2d(
+    x: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    spec: DepthwiseConv2dSpec,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda() && x.dtype() == DType::F32 && cuda2d_impl::enabled(x.device()) {
+        if let Some(y) = cuda2d_impl::run(x, weight, bias, spec)? {
+            DEPTHWISE_CONV2D_CALLS.fetch_add(1, Ordering::Relaxed);
+            DEPTHWISE_CONV2D_CUDA_KERNEL_CALLS.fetch_add(1, Ordering::Relaxed);
+            return Ok(y);
+        }
+    }
+    let out = conv2d_composition(x, weight, bias, spec)?;
+    DEPTHWISE_CONV2D_CALLS.fetch_add(1, Ordering::Relaxed);
+    Ok(out)
+}
+
+static DEPTHWISE_CONV2D_CUDA_KERNEL_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide count of [`depthwise_conv2d`] calls the CUDA kernel served.
+pub fn depthwise_conv2d_cuda_kernel_calls() -> u64 {
+    DEPTHWISE_CONV2D_CUDA_KERNEL_CALLS.load(Ordering::Relaxed)
+}
+
+/// [`depthwise_conv2d`] as Candle ops: the reference the CUDA kernel is
+/// checked against, and every other backend's path.
+fn conv2d_composition(
     x: &Tensor,
     weight: &Tensor,
     bias: Option<&Tensor>,
@@ -842,8 +878,293 @@ pub fn depthwise_conv2d(
     if let Some(bias) = bias {
         out = out.broadcast_add(&bias.to_dtype(acc_dtype)?.reshape((1, channels, 1, 1))?)?;
     }
-    DEPTHWISE_CONV2D_CALLS.fetch_add(1, Ordering::Relaxed);
     out.to_dtype(out_dtype)
+}
+
+#[cfg(feature = "cuda")]
+mod cuda2d_impl {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Mutex, PoisonError};
+
+    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+    use candle_core::cuda_backend::{CudaStorage, WrapErr};
+    use candle_core::op::BackpropOp;
+    use candle_core::{DType, Device, DeviceLocation, Result, Shape, Storage, Tensor};
+
+    use super::{conv2d_composition, DepthwiseConv2dSpec, CUDA_DEPTHWISE_CONV_ENV};
+
+    const MODULE: &str = "izwi_depthwise_conv";
+    const THREADS: u32 = 256;
+    const MAX_DEVICES: usize = 16;
+    const UNCHECKED: u8 = 0;
+    const ON: u8 = 1;
+    const OFF: u8 = 2;
+    static VERDICT: [AtomicU8; MAX_DEVICES] = [const { AtomicU8::new(UNCHECKED) }; MAX_DEVICES];
+    static CHECKING: Mutex<()> = Mutex::new(());
+
+    fn switched_on() -> bool {
+        static SWITCH: crate::env::ReadOnce<bool> =
+            crate::env::ReadOnce::new(|| crate::env::flag_or(CUDA_DEPTHWISE_CONV_ENV, true));
+        SWITCH.get()
+    }
+
+    /// Whether the kernel serves `device`, running its self-check first if
+    /// this device has none yet.
+    pub(super) fn enabled(device: &Device) -> bool {
+        if !switched_on() {
+            return false;
+        }
+        let DeviceLocation::Cuda { gpu_id } = device.location() else {
+            return false;
+        };
+        let Some(verdict) = VERDICT.get(gpu_id) else {
+            return false;
+        };
+        match verdict.load(Ordering::Acquire) {
+            ON => true,
+            OFF => false,
+            _ => {
+                let _checking = CHECKING.lock().unwrap_or_else(PoisonError::into_inner);
+                match verdict.load(Ordering::Acquire) {
+                    ON => return true,
+                    OFF => return false,
+                    _ => {}
+                }
+                let passed = match self_check(device) {
+                    Ok((values, differing)) if differing == 0 => {
+                        tracing::info!(
+                            "depthwise conv2d CUDA kernel passed its self-check on cuda:{gpu_id}: \
+                             {values} values equal the composition's bit for bit; one launch per \
+                             depthwise conv"
+                        );
+                        true
+                    }
+                    Ok((values, differing)) => {
+                        tracing::warn!(
+                            "depthwise conv2d CUDA kernel failed its self-check on cuda:{gpu_id} \
+                             ({differing} of {values} values differ); keeping the composition"
+                        );
+                        false
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "depthwise conv2d CUDA kernel self-check could not run on \
+                             cuda:{gpu_id}; keeping the composition"
+                        );
+                        false
+                    }
+                };
+                verdict.store(if passed { ON } else { OFF }, Ordering::Release);
+                passed
+            }
+        }
+    }
+
+    /// One launch: `None` for what the kernel does not take (operands on
+    /// another device or not F32, an empty output, sizes past `i32`), which
+    /// the composition then serves.
+    pub(super) fn run(
+        x: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        spec: DepthwiseConv2dSpec,
+    ) -> Result<Option<Tensor>> {
+        let (batch, channels, height, width) = x.dims4()?;
+        let (kernel_h, kernel_w) = match weight.dims() {
+            [c, 1, kh, kw] if *c == channels && *kh > 0 && *kw > 0 => (*kh, *kw),
+            _ => return Ok(None),
+        };
+        let on_device = |t: &Tensor| t.device().same_device(x.device());
+        if x.dtype() != DType::F32
+            || !on_device(weight)
+            || bias.is_some_and(|bias| !on_device(bias) || bias.elem_count() != channels)
+        {
+            return Ok(None);
+        }
+        let stride = spec.stride.max(1);
+        let (padded_h, padded_w) = (height + 2 * spec.padding, width + 2 * spec.padding);
+        if padded_h < kernel_h || padded_w < kernel_w {
+            return Ok(None);
+        }
+        let out_h = (padded_h - kernel_h) / stride + 1;
+        let out_w = (padded_w - kernel_w) / stride + 1;
+        let total = batch * channels * out_h * out_w;
+        let fits = |v: usize| i32::try_from(v).is_ok();
+        if total == 0
+            || ![
+                channels,
+                height,
+                width,
+                out_h,
+                out_w,
+                kernel_h,
+                kernel_w,
+                stride,
+                spec.padding,
+                padded_h + stride * out_h,
+                padded_w + stride * out_w,
+            ]
+            .into_iter()
+            .all(fits)
+        {
+            return Ok(None);
+        }
+        let Ok(blocks) = u32::try_from(total.div_ceil(THREADS as usize)) else {
+            return Ok(None);
+        };
+        let weight = weight.to_dtype(DType::F32)?.contiguous()?;
+        let bias = bias
+            .map(|bias| bias.to_dtype(DType::F32)?.contiguous())
+            .transpose()?;
+        let device = x.device().as_cuda_device()?;
+        let function = device.get_or_load_custom_func(
+            "izwi_depthwise_conv2d_f32",
+            MODULE,
+            crate::kernels::cuda::cuda_ptx_depthwise_conv(),
+        )?;
+        let (x_storage, x_layout) = x.storage_and_layout();
+        let (w_storage, w_layout) = weight.storage_and_layout();
+        let bias_storage = bias.as_ref().map(Tensor::storage_and_layout);
+        let slice = |storage: &Storage| match storage {
+            Storage::Cuda(cuda) => cuda.as_cuda_slice::<f32>().cloned(),
+            _ => candle_core::bail!("the CUDA depthwise conv2d needs CUDA tensors"),
+        };
+        let strides = x_layout.stride();
+        let xs = slice(&x_storage)?;
+        let xs = xs.slice(x_layout.start_offset()..);
+        let ws = slice(&w_storage)?;
+        let w_start = w_layout.start_offset();
+        let ws = ws.slice(w_start..w_start + channels * kernel_h * kernel_w);
+        let bs = match &bias_storage {
+            Some((storage, layout)) => {
+                let start = layout.start_offset();
+                Some((slice(storage)?, start))
+            }
+            None => None,
+        };
+        let bs = bs
+            .as_ref()
+            .map(|(slice, start)| slice.slice(*start..*start + channels));
+        // SAFETY: the kernel writes every output element.
+        let y = unsafe { device.alloc::<f32>(total)? };
+        let null = 0u64;
+        let mut builder = function.builder();
+        builder.arg(&xs);
+        builder.arg(&ws);
+        match &bs {
+            Some(bs) => builder.arg(bs),
+            None => builder.arg(&null),
+        };
+        builder.arg(&y);
+        candle_core::builder_arg!(
+            builder,
+            channels as i32,
+            height as i32,
+            width as i32,
+            out_h as i32,
+            out_w as i32,
+            kernel_h as i32,
+            kernel_w as i32,
+            stride as i32,
+            spec.padding as i32,
+            strides[0] as i64,
+            strides[1] as i64,
+            strides[2] as i64,
+            strides[3] as i64,
+            total as i64
+        );
+        // SAFETY: argument order and types match the kernel. It reads x only
+        // through its layout's strides from its start offset and inside the
+        // input's bounds, C·KH·KW weights and C biases, and writes `total`
+        // outputs.
+        unsafe {
+            builder.launch(LaunchConfig {
+                grid_dim: (blocks, 1, 1),
+                block_dim: (THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .w()?;
+        Ok(Some(Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(y, device.clone())),
+            Shape::from((batch, channels, out_h, out_w)),
+            BackpropOp::none(),
+            false,
+        )))
+    }
+
+    /// The kernel against the composition on `device` over the callers'
+    /// geometries (3x3 stride 2 padded, stride 1, an unpadded 5x3, odd
+    /// sizes, a permuted view, with and without a bias), xorshift values:
+    /// `(values compared, values whose bits differ)`. Sets no verdict.
+    pub(super) fn self_check(device: &Device) -> Result<(usize, usize)> {
+        use crate::kernels::numeric_check::{host_f32, xorshift_values};
+
+        // (batch, channels, height, width, kh, kw, stride, padding, bias, permuted)
+        const CASES: [(
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            bool,
+            bool,
+        ); 6] = [
+            (2, 16, 37, 32, 3, 3, 2, 1, true, false),
+            (1, 24, 20, 17, 3, 3, 2, 1, false, false),
+            (2, 8, 9, 11, 3, 3, 1, 1, true, false),
+            (1, 6, 12, 7, 5, 3, 1, 0, true, false),
+            (2, 12, 21, 16, 3, 3, 2, 1, true, true),
+            (1, 4, 3, 3, 3, 3, 2, 1, false, false),
+        ];
+        let (mut values, mut differing) = (0usize, 0usize);
+        let mut seed = 0xD2_C0_2Du64;
+        for (batch, channels, height, width, kh, kw, stride, padding, with_bias, permuted) in CASES
+        {
+            seed += 3;
+            let data = xorshift_values(batch * channels * height * width, seed, 2.0);
+            let x = if permuted {
+                Tensor::from_vec(data, (batch, height, width, channels), device)?
+                    .permute((0, 3, 1, 2))?
+            } else {
+                Tensor::from_vec(data, (batch, channels, height, width), device)?
+            };
+            let weight = Tensor::from_vec(
+                xorshift_values(channels * kh * kw, seed + 1, 1.0),
+                (channels, 1, kh, kw),
+                device,
+            )?;
+            let bias = with_bias
+                .then(|| {
+                    Tensor::from_vec(xorshift_values(channels, seed + 2, 1.0), channels, device)
+                })
+                .transpose()?;
+            let spec = DepthwiseConv2dSpec { padding, stride };
+            let Some(kernel) = run(&x, &weight, bias.as_ref(), spec)? else {
+                candle_core::bail!("the depthwise conv2d kernel refused a self-check case")
+            };
+            let composed = conv2d_composition(&x, &weight, bias.as_ref(), spec)?;
+            if kernel.dims() != composed.dims() {
+                candle_core::bail!(
+                    "the depthwise conv2d kernel returned {:?} for {:?}",
+                    kernel.dims(),
+                    composed.dims()
+                )
+            }
+            let (got, want) = (host_f32(&kernel)?, host_f32(&composed)?);
+            values += got.len();
+            differing += got
+                .iter()
+                .zip(&want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+        }
+        Ok((values, differing))
+    }
 }
 
 /// Fold a per-channel affine `y' = y * scale + shift` applied after a
@@ -1262,6 +1583,17 @@ mod tests {
     /// On a CUDA device: the self-check passes bit for bit, and the shared op
     /// then serves a Parakeet-sized convolution with one launch, equal to the
     /// CPU composition bit for bit.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_conv2d_kernel_matches_the_composition_bit_for_bit() {
+        let Some(device) = crate::kernels::cuda::cuda_test_device() else {
+            return;
+        };
+        let (values, differing) = cuda2d_impl::self_check(&device).unwrap();
+        assert!(values > 0);
+        assert_eq!(differing, 0, "of {values} values");
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     fn cuda_kernel_matches_the_composition_bit_for_bit() {

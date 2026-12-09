@@ -598,6 +598,24 @@ describe("viewport-safe creation dialogs", () => {
     // Rumble takes no translation target or keyword list.
     expect(screen.queryByLabelText("Translate to")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Keywords")).not.toBeInTheDocument();
+
+    // Cohere Transcribe 2 has one switch, off (verbatim) by default.
+    rerender(
+      <NewTranscriptionModal
+        {...props}
+        selectedModel="Cohere-Transcribe-2.0-Nano"
+        selectedModelSupportsTranscriptStyle
+      />,
+    );
+    expect(
+      screen.getByRole("switch", { name: /Clean transcript/i }),
+    ).not.toBeChecked();
+    expect(
+      screen.queryByRole("switch", { name: /Numbers as digits/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("switch", { name: /Keep filler words/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("keeps the diarization title, capture actions, and final setting reachable", () => {

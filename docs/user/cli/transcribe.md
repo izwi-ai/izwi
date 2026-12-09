@@ -142,6 +142,21 @@ style flag is optional and leaves the model's default when omitted; a model
 without style options refuses them. See
 [Transcription](/features/transcription#rumble-2-flash).
 
+### Cohere Transcribe 2.0 clean transcripts
+
+```bash
+# Word for word (the default)
+izwi transcribe meeting.wav --model Cohere-Transcribe-2.0-Nano
+
+# Without fillers, repeated words and false starts
+izwi transcribe meeting.wav --model Cohere-Transcribe-2.0-Nano --collapse-repeats
+```
+
+`Cohere-Transcribe-2.0` and `Cohere-Transcribe-2.0-Nano` detect the language
+unless `--language` names one of their 14. They have one style switch, so
+`--numbers` is refused. See
+[Transcription](/features/transcription#cohere-transcribe-20).
+
 ### LFM3 Audio transcription
 
 ```bash
@@ -253,6 +268,8 @@ the words. The `text` field stays untagged.
 | `Qwen3-ASR-0.6B-GGUF` | 1.0 GB | Fast | Good |
 | `Qwen3-ASR-1.7B-GGUF` | 2.5 GB | Medium | Better |
 | `Rumble-2-Flash` | 1.0 GB | Fast | Reson8's 0.5B multilingual ASR; transcript style options (`--numbers`, `--keep-fillers`, `--collapse-repeats`) |
+| `Cohere-Transcribe-2.0` | 4.3 GB | Medium | Cohere's 2B ASR for 14 languages; verbatim or clean transcript (`--collapse-repeats`) |
+| `Cohere-Transcribe-2.0-Nano` | 0.9 GB | Fast | The compact model of the same family |
 | `VibeVoice-ASR` | 16.2 GB | Medium | Microsoft long-form ASR checkpoint |
 | `Nemotron-3.5-ASR-Streaming-0.6B` | 2.37 GB | Medium | 40-locale NVIDIA FastConformer-RNNT; native offline transcription with prompt-conditioned language control |
 | `Granite-Speech-4.1-2B` | 4.6 GB | Medium | IBM ASR with punctuated, capitalized transcripts |

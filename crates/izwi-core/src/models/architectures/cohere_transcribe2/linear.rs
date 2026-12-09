@@ -1,0 +1,201 @@
+//! The family's linear layers in each backend's resident form.
+//!
+//! Every layer takes and returns F32 rows: `[rows, in]` to `[rows, out]`.
+
+use candle_core::{DType, Device, Module, Shape, Tensor};
+use candle_nn::VarBuilder;
+
+use crate::error::{Error, Result};
+use crate::kernels::cpu_rows_linear::{cpu_rows_linear_enabled, few_rows_product};
+use crate::kernels::f16_weight_linear::F16WeightLinear;
+
+use super::precision::WeightForm;
+
+/// Where a load reads its tensors.
+///
+/// Tensors kept in F32 are read on the model's device. Dense projections
+/// kept in F16 are read on the host instead, joined and rescaled there, and
+/// uploaded once in F16: read on the device, their F32 forms would stay in
+/// the device's buffer pool after the load.
+#[derive(Clone)]
+pub(crate) struct WeightSource<'a> {
+    plain: VarBuilder<'a>,
+    dense: VarBuilder<'a>,
+}
+
+impl<'a> WeightSource<'a> {
+    /// `plain` is on the model's device; `dense` is where projection
+    /// weights and biases are read.
+    pub(crate) fn new(plain: VarBuilder<'a>, dense: VarBuilder<'a>) -> Self {
+        Self { plain, dense }
+    }
+
+    pub(crate) fn pp<S: ToString>(&self, name: S) -> Self {
+        let name = name.to_string();
+        Self {
+            plain: self.plain.pp(&name),
+            dense: self.dense.pp(&name),
+        }
+    }
+
+    /// The model's device.
+    pub(crate) fn device(&self) -> &Device {
+        self.plain.device()
+    }
+
+    /// A tensor kept in F32, on the model's device.
+    pub(crate) fn get<S: Into<Shape>>(&self, shape: S, name: &str) -> candle_core::Result<Tensor> {
+        self.plain.get(shape, name)
+    }
+
+    /// A projection's weight or bias, for [`Dense::new`].
+    pub(crate) fn dense<S: Into<Shape>>(
+        &self,
+        shape: S,
+        name: &str,
+    ) -> candle_core::Result<Tensor> {
+        self.dense.get(shape, name)
+    }
+}
+
+/// `y = x W^T + b`.
+#[derive(Debug, Clone)]
+pub(crate) struct Dense {
+    weight: DenseWeight,
+    /// F32, `[out]`; `None` when the weight form carries it.
+    bias: Option<Tensor>,
+    in_features: usize,
+    out_features: usize,
+}
+
+#[derive(Debug, Clone)]
+enum DenseWeight {
+    /// The transposed weight `[in, out]`, contiguous, in F32.
+    F32(Tensor),
+    /// The weight `[out, in]`, contiguous, in F32 on the CPU: a call of a
+    /// few rows runs as threaded dot products over it.
+    F32Rows(Tensor),
+    /// The weight in F16 with its F32 bias.
+    F16(F16WeightLinear),
+    /// The weight `[out, in]`, contiguous, in F32 on CUDA: its products run
+    /// in TF32 on tensor cores.
+    Tf32(Tensor),
+}
+
+impl Dense {
+    /// A layer from a `[out, in]` weight and an `[out]` bias in any float
+    /// dtype and on any device, kept on `device` in `form`.
+    pub(crate) fn new(
+        device: &Device,
+        form: WeightForm,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+    ) -> Result<Self> {
+        let (out_features, in_features) = weight.dims2()?;
+        if let Some(bias) = bias {
+            if bias.dims() != [out_features] {
+                return Err(Error::ModelLoadError(format!(
+                    "linear bias {:?} does not match {out_features} outputs",
+                    bias.dims()
+                )));
+            }
+        }
+        let f32_bias = || {
+            bias.map(|bias| bias.to_device(device)?.to_dtype(DType::F32))
+                .transpose()
+        };
+        let (weight, bias) = match form {
+            WeightForm::Tf32 if crate::kernels::cuda::tf32_gemm::serves(device, DType::F32) => (
+                DenseWeight::Tf32(
+                    weight
+                        .to_device(device)?
+                        .to_dtype(DType::F32)?
+                        .contiguous()?,
+                ),
+                f32_bias()?,
+            ),
+            WeightForm::F32 | WeightForm::Tf32 => (
+                DenseWeight::F32(
+                    weight
+                        .to_device(device)?
+                        .to_dtype(DType::F32)?
+                        .t()?
+                        .contiguous()?,
+                ),
+                bias.map(|bias| bias.to_device(device)?.to_dtype(DType::F32))
+                    .transpose()?,
+            ),
+            WeightForm::F16 => (
+                DenseWeight::F16(F16WeightLinear::new(weight, bias, device)?),
+                None,
+            ),
+        };
+        Ok(Self {
+            weight,
+            bias,
+            in_features,
+            out_features,
+        })
+    }
+
+    /// This layer as a decode step calls it. Candle's CPU matmul gives a
+    /// one-row product one thread and the platform's SGEMM its fixed costs:
+    /// a decode step on an M1 Pro spent two thirds of its time there. On
+    /// the CPU the F32 weight is kept `[out, in]` instead, and a call of up
+    /// to [`DOT_ROWS`](crate::kernels::cpu_rows_linear::DOT_ROWS) rows runs
+    /// as threaded dot products, each in one fixed order whatever the row
+    /// count (`IZWI_CPU_ROWS_LINEAR=0` keeps the matmul). Other forms and
+    /// devices are returned as they are.
+    pub(crate) fn for_decode_steps(mut self) -> Result<Self> {
+        if let DenseWeight::F32(transposed) = &self.weight {
+            if transposed.device().is_cpu() && cpu_rows_linear_enabled() {
+                self.weight = DenseWeight::F32Rows(transposed.t()?.contiguous()?);
+            }
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn in_features(&self) -> usize {
+        self.in_features
+    }
+
+    pub(crate) fn out_features(&self) -> usize {
+        self.out_features
+    }
+
+    /// Bytes this layer keeps resident.
+    pub(crate) fn resident_bytes(&self) -> usize {
+        let weight = match &self.weight {
+            DenseWeight::F32(weight) | DenseWeight::F32Rows(weight) | DenseWeight::Tf32(weight) => {
+                weight.elem_count() * 4
+            }
+            DenseWeight::F16(linear) => linear.resident_bytes(),
+        };
+        weight + self.bias.as_ref().map_or(0, |bias| bias.elem_count() * 4)
+    }
+
+    pub(crate) fn forward(&self, rows: &Tensor) -> Result<Tensor> {
+        let product = match &self.weight {
+            DenseWeight::F32(weight) => rows.matmul(weight)?,
+            DenseWeight::F32Rows(weight) => match few_rows_product(weight, rows)? {
+                Some(product) => product,
+                None => rows.matmul(&weight.t()?)?,
+            },
+            DenseWeight::F16(linear) => linear.forward(rows)?,
+            DenseWeight::Tf32(weight) => {
+                let mut shape = rows.dims().to_vec();
+                let flat =
+                    rows.reshape((rows.elem_count() / self.in_features, self.in_features))?;
+                let product = crate::kernels::cuda::tf32_gemm::matmul_t(&flat, weight)?;
+                if let Some(last) = shape.last_mut() {
+                    *last = self.out_features;
+                }
+                product.reshape(shape)?
+            }
+        };
+        match &self.bias {
+            Some(bias) => Ok(product.broadcast_add(bias)?),
+            None => Ok(product),
+        }
+    }
+}

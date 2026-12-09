@@ -88,6 +88,24 @@ pub(crate) struct StaticAttentionDecodeRows {
     cuda: Option<StaticAttentionCudaRows>,
 }
 
+/// What a captured decode step reads of a batch's installed memories
+/// ([`InvocationStaticAttentionArena::graph_rows`]): the shared backing as
+/// one page per slot, and each row's memory length and slot.
+#[derive(Debug)]
+pub(crate) struct StaticAttentionGraphRows {
+    /// Per backing layer, in the plan's order: its model layer and its keys
+    /// and values, `[slots, max_memory_tokens, kv_heads, head_dim]`. Views
+    /// of the backing, whose storage lives as long as it does.
+    pub(crate) layers: Vec<(u32, Tensor, Tensor)>,
+    /// Each row's installed memory tokens and its slot (its page).
+    pub(crate) rows: Vec<(u32, u32)>,
+    /// Tokens a page holds: `max_memory_tokens`.
+    pub(crate) page_tokens: usize,
+    /// The backing's identity, for a graph key: the views' addresses are
+    /// fixed while it is unchanged.
+    pub(crate) backing: candle_core::TensorId,
+}
+
 /// The one-query row of a decode step, whose CUDA metadata an installed
 /// memory builds once for every layer and token.
 #[cfg(feature = "flash-attn")]
@@ -696,6 +714,65 @@ impl InvocationStaticAttentionArena {
             rows: arenas.len(),
             #[cfg(feature = "flash-attn")]
             cuda,
+        })
+    }
+
+    /// The memories of `arenas` (row `i` attends `arenas[i]`'s) as a
+    /// captured decode step addresses them. The arenas must be clean,
+    /// initialized, distinct slots of one backing, as
+    /// [`Self::decode_rows`] checks.
+    pub(crate) fn graph_rows(arenas: &[&Self]) -> Result<StaticAttentionGraphRows> {
+        let first = *arenas
+            .first()
+            .ok_or_else(|| invalid("static-attention graph rows need at least one arena"))?;
+        let mut rows = Vec::with_capacity(arenas.len());
+        for arena in arenas {
+            arena.require_clean()?;
+            if !arena.initialized || !Arc::ptr_eq(&arena.backing, &first.backing) {
+                return Err(invalid(
+                    "static-attention graph rows need initialized arenas of one backing",
+                ));
+            }
+            rows.push((
+                u32::try_from(arena.absolute_cursor)
+                    .map_err(|_| invalid("static-attention cursor exceeds u32"))?,
+                u32::try_from(arena.slot)
+                    .map_err(|_| invalid("static-attention slot exceeds u32"))?,
+            ));
+        }
+        let backing = first
+            .backing
+            .layers
+            .first()
+            .ok_or_else(|| invalid("static-attention backing has no layers"))?
+            .keys
+            .as_tensor()
+            .id();
+        let layers = first
+            .backing
+            .layers
+            .iter()
+            .map(|layer| {
+                let paged = |tensor: &Tensor, dim: u32| -> Result<Tensor> {
+                    Ok(tensor.reshape((
+                        first.backing.slots,
+                        first.max_memory_tokens,
+                        layer.semantic.kv_heads as usize,
+                        dim as usize,
+                    ))?)
+                };
+                Ok((
+                    layer.semantic.model_layer,
+                    paged(layer.keys.as_tensor(), layer.semantic.key_head_dim)?,
+                    paged(layer.values.as_tensor(), layer.semantic.value_head_dim)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(StaticAttentionGraphRows {
+            layers,
+            rows,
+            page_tokens: first.max_memory_tokens,
+            backing,
         })
     }
 
@@ -2321,6 +2398,47 @@ mod tests {
         // Arenas of different backings cannot share a lowered batch.
         let other = retained_pool(1, 4);
         assert!(InvocationStaticAttentionArena::decode_rows(&[&pool[0], &other[0]]).is_err());
+    }
+
+    /// A captured step addresses the batch's memories as one page per slot
+    /// of the shared backing: each row names its frames and slot, in row
+    /// order, and the views stay the backing's own storage.
+    #[test]
+    fn graph_rows_name_each_rows_frames_and_slot_of_the_shared_backing() {
+        let mut pool = retained_pool(3, 4);
+        for (arena, (tokens, seed)) in pool.iter_mut().zip([(3, 1.0), (4, 2.0), (1, 3.0)]) {
+            let (keys, memory_values) = pool_memory(tokens, seed);
+            arena
+                .install([7; 32], vec![values(0, &keys, &memory_values, tokens, 2)])
+                .unwrap();
+        }
+        let order = [&pool[2], &pool[0], &pool[1]];
+        let rows = InvocationStaticAttentionArena::graph_rows(&order).unwrap();
+        assert_eq!(rows.page_tokens, 4);
+        assert_eq!(rows.layers.len(), 1);
+        let (model_layer, keys, memory_values) = &rows.layers[0];
+        assert_eq!(*model_layer, 0);
+        assert_eq!(keys.dim(0).unwrap(), 3);
+        assert_eq!(keys.dim(1).unwrap(), 4);
+        assert_eq!(keys.dims(), memory_values.dims());
+        let slots = order.iter().map(|arena| arena.slot as u32);
+        assert_eq!(
+            rows.rows,
+            [1u32, 3, 4].into_iter().zip(slots).collect::<Vec<_>>()
+        );
+        // The same backing gives the same identity; another does not.
+        let again = InvocationStaticAttentionArena::graph_rows(&[&pool[0]]).unwrap();
+        assert_eq!(again.backing, rows.backing);
+        let mut other = retained_pool(1, 4);
+        let (keys, memory_values) = pool_memory(2, 4.0);
+        other[0]
+            .install([7; 32], vec![values(0, &keys, &memory_values, 2, 2)])
+            .unwrap();
+        let other_rows = InvocationStaticAttentionArena::graph_rows(&[&other[0]]).unwrap();
+        assert_ne!(other_rows.backing, rows.backing);
+        assert!(InvocationStaticAttentionArena::graph_rows(&[&pool[0], &other[0]]).is_err());
+        pool[1].reset_for_reuse().unwrap();
+        assert!(InvocationStaticAttentionArena::graph_rows(&[&pool[1]]).is_err());
     }
 
     #[test]

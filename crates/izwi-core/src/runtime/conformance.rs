@@ -13,9 +13,9 @@ use crate::backends::BackendKind;
 use crate::catalog::{CudaSupportLevel, ModelFamily, ModelVariant};
 
 #[cfg(test)]
-pub(crate) const EXPECTED_CATALOG_VARIANT_COUNT: usize = 64;
+pub(crate) const EXPECTED_CATALOG_VARIANT_COUNT: usize = 66;
 #[cfg(test)]
-pub(crate) const EXPECTED_CATALOG_CAPABILITY_BINDING_COUNT: usize = 93;
+pub(crate) const EXPECTED_CATALOG_CAPABILITY_BINDING_COUNT: usize = 95;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConformanceExecutionClass {
@@ -449,7 +449,7 @@ mod tests {
                 .iter()
                 .filter(|case| case.retained_state == Managed)
                 .count(),
-            84
+            86
         );
         assert_eq!(
             manifest
@@ -566,6 +566,8 @@ mod tests {
                 CapabilityKind::StreamingTts,
             ),
             (ModelVariant::WhisperLargeV3Turbo, CapabilityKind::Asr),
+            (ModelVariant::CohereTranscribe2, CapabilityKind::Asr),
+            (ModelVariant::CohereTranscribe2Nano, CapabilityKind::Asr),
             (ModelVariant::VibeVoiceAsr, CapabilityKind::Asr),
             (ModelVariant::ParakeetTdt06BV3, CapabilityKind::Asr),
             (ModelVariant::Nemotron35AsrStreaming06B, CapabilityKind::Asr),

@@ -408,6 +408,35 @@ fn rumble_file_bytes(file: &str) -> Option<u64> {
     })
 }
 
+/// Cohere Transcribe 2 (both sizes) ships one `model.safetensors`. The
+/// alignment tokenizer labels the CTC head that times words. The FP8
+/// activation scales, the chat template and the test clips are not read.
+const COHERE_TRANSCRIBE2_FILES: &[&str] = &[
+    "alignment_tokenizer/tokenizer.json",
+    "config.json",
+    "generation_config.json",
+    "model.safetensors",
+    "processor_config.json",
+    "tokenizer.json",
+];
+
+/// Exact file sizes at the pinned revisions (HF trees @48365bd7 and
+/// @5c711e69).
+fn cohere_transcribe2_file_bytes(variant: ModelVariant, file: &str) -> Option<u64> {
+    let nano = variant == ModelVariant::CohereTranscribe2Nano;
+    Some(match file {
+        "alignment_tokenizer/tokenizer.json" => 1_639_617,
+        "config.json" if nano => 1_936,
+        "config.json" => 1_938,
+        "generation_config.json" => 250,
+        "model.safetensors" if nano => 912_147_414,
+        "model.safetensors" => 4_294_823_566,
+        "processor_config.json" => 1_187,
+        "tokenizer.json" => 1_816_684,
+        _ => return None,
+    })
+}
+
 /// Granite Speech 5.0's GGUF release: the two GGUFs from the GGUF repo, and
 /// the configs and tokenizer the loader reads from the safetensors release
 /// (the GGUF repo ships neither the processor configs nor `tokenizer.json`).
@@ -2273,6 +2302,9 @@ impl ModelDownloader {
                     .all(|file| path.join(file).exists())
             }
             ModelFamily::RumbleAsr => RUMBLE_FILES.iter().all(|file| path.join(file).exists()),
+            ModelFamily::CohereTranscribe2Asr => COHERE_TRANSCRIBE2_FILES
+                .iter()
+                .all(|file| path.join(file).exists()),
             ModelFamily::NemotronTranscribeAsr => nemotron_transcribe_bundle_is_complete(&path),
             ModelFamily::SovTranscribeAsr => sov_transcribe_bundle_is_complete(&path),
             ModelFamily::Inkling2Chat => inkling2_bundle_is_complete(&path),
@@ -3028,6 +3060,10 @@ impl ModelDownloader {
                 granite_speech_files(variant)
             }
             ModelFamily::RumbleAsr => RUMBLE_FILES.iter().map(|file| (*file).to_string()).collect(),
+            ModelFamily::CohereTranscribe2Asr => COHERE_TRANSCRIBE2_FILES
+                .iter()
+                .map(|file| (*file).to_string())
+                .collect(),
             ModelFamily::NemotronTranscribeAsr => nemotron_transcribe_files(),
             ModelFamily::SovTranscribeAsr => sov_transcribe_files(),
             ModelFamily::Inkling2Chat => inkling2_files(),
@@ -3864,6 +3900,11 @@ impl ModelDownloader {
             pinned.bytes
         } else if let Some(size) = (variant.family() == ModelFamily::RumbleAsr)
             .then(|| rumble_file_bytes(file))
+            .flatten()
+        {
+            size
+        } else if let Some(size) = (variant.family() == ModelFamily::CohereTranscribe2Asr)
+            .then(|| cohere_transcribe2_file_bytes(variant, file))
             .flatten()
         {
             size
@@ -5330,6 +5371,60 @@ mod tests {
         }
         assert!(!downloader.is_downloaded(variant));
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn cohere_transcribe2_files_are_the_pinned_bundles() {
+        for (variant, weights, revision) in [
+            (
+                ModelVariant::CohereTranscribe2,
+                4_294_823_566,
+                ModelVariant::COHERE_TRANSCRIBE_2_ARTIFACT_REVISION,
+            ),
+            (
+                ModelVariant::CohereTranscribe2Nano,
+                912_147_414,
+                ModelVariant::COHERE_TRANSCRIBE_2_NANO_ARTIFACT_REVISION,
+            ),
+        ] {
+            let (downloader, _temp_dir) = test_downloader();
+            let files = downloader.get_model_files(variant);
+            assert_eq!(
+                files,
+                COHERE_TRANSCRIBE2_FILES
+                    .iter()
+                    .map(|file| file.to_string())
+                    .collect::<Vec<_>>()
+            );
+            // Every file the loader requires is downloaded.
+            for required in
+                crate::models::architectures::cohere_transcribe2::COHERE_TRANSCRIBE2_CONFIG_ARTIFACTS
+            {
+                assert!(files.iter().any(|file| file == required), "{required}");
+            }
+            // The catalog's size is the bundle's exact bytes at the pin.
+            let total = files
+                .iter()
+                .map(|file| downloader.get_single_file_size_estimate(variant, file))
+                .sum::<u64>();
+            assert_eq!(total, variant.estimated_size(), "{variant}");
+            assert_eq!(
+                downloader.get_single_file_size_estimate(variant, "model.safetensors"),
+                weights
+            );
+            for spec in downloader.get_model_file_specs(variant) {
+                assert_eq!(spec.source_repo, variant.repo_id(), "{}", spec.local_file);
+                assert_eq!(spec.source_revision, revision, "{}", spec.local_file);
+            }
+            assert!(!downloader.is_downloaded(variant));
+            let dir = downloader.model_path(variant);
+            for file in &files {
+                let path = dir.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"x").unwrap();
+            }
+            assert!(downloader.is_downloaded(variant));
+        }
     }
 
     #[test]
