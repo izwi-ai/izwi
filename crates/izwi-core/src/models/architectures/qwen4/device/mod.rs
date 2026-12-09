@@ -89,6 +89,8 @@ struct LayerPass<'p, 's> {
 struct Counters {
     forwards: AtomicU64,
     rows: AtomicU64,
+    /// Host time inside the passes (queueing device work, not waiting on it).
+    forward_micros: AtomicU64,
 }
 
 pub struct DeviceTrunk {
@@ -344,6 +346,7 @@ impl DeviceTrunk {
             "kernel_checks": self.checks,
             "forwards": self.counters.forwards.load(Ordering::Relaxed),
             "rows": self.counters.rows.load(Ordering::Relaxed),
+            "forward_micros": self.counters.forward_micros.load(Ordering::Relaxed),
         })
     }
 
@@ -381,9 +384,13 @@ impl DeviceTrunk {
         phase: KernelPhase,
         record: bool,
     ) -> Result<OpenPass<Tensor>> {
+        let started = std::time::Instant::now();
         let pass = open_pass(&self.config, segments, record, |segments, prepared| {
             self.forward_prepared(segments, prepared, phase, record)
         })?;
+        self.counters
+            .forward_micros
+            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let rows = segments.iter().map(|s| s.tokens.len()).sum::<usize>();
         self.counters.forwards.fetch_add(1, Ordering::Relaxed);
         self.counters.rows.fetch_add(rows as u64, Ordering::Relaxed);

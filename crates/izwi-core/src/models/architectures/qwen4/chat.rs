@@ -35,6 +35,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use candle_core::{DType, Device, Tensor};
@@ -560,6 +561,31 @@ impl Qwen4ChatModel {
     }
 }
 
+/// Host time of the batched decode steps, by part (microseconds): the
+/// trunk's pass (queueing device work), sampling (which waits for the
+/// logits), and the per-row bookkeeping after it.
+#[derive(Debug, Default)]
+struct BatchTiming {
+    steps: AtomicU64,
+    rows: AtomicU64,
+    forward_micros: AtomicU64,
+    sample_micros: AtomicU64,
+    after_micros: AtomicU64,
+}
+
+impl BatchTiming {
+    fn diagnostics(&self) -> serde_json::Value {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        serde_json::json!({
+            "steps": read(&self.steps),
+            "rows": read(&self.rows),
+            "forward_micros": read(&self.forward_micros),
+            "sample_micros": read(&self.sample_micros),
+            "after_micros": read(&self.after_micros),
+        })
+    }
+}
+
 pub struct Qwen4ChatModel {
     variant: ModelVariant,
     device: DeviceProfile,
@@ -579,6 +605,8 @@ pub struct Qwen4ChatModel {
     max_context_tokens: usize,
     /// Tokens a prefill span takes.
     prefill_span: usize,
+    /// Where batched decode steps spend host time.
+    batch_timing: BatchTiming,
     /// Whether prompts share committed prefixes (set at load from the
     /// catalog's prefix-reuse cell and the operator's setting).
     prefix_caching: bool,
@@ -702,6 +730,7 @@ impl Qwen4ChatModel {
             vocab,
             max_context_tokens,
             prefill_span: prefill_span_from(crate::env::value(PREFILL_SPAN_ENV).as_deref()),
+            batch_timing: BatchTiming::default(),
             prefix_caching: false,
             model_dir: model_dir.to_path_buf(),
             vision: OnceLock::new(),
@@ -782,6 +811,7 @@ impl Qwen4ChatModel {
             "prefill_span": self.prefill_span,
             "kv_dtype": format!("{:?}", kv_dtype(self.device_kind())).to_ascii_lowercase(),
             "trunk": self.text.diagnostics(),
+            "batch_steps": self.batch_timing.diagnostics(),
             "mtp": self.drafter.as_ref().map(Qwen4Drafter::diagnostics),
         })
     }
@@ -1804,6 +1834,7 @@ impl Qwen4ChatModel {
         if let Some(drafter) = &self.drafter {
             return self.decode_rows_with_head(drafter, states);
         }
+        let started = std::time::Instant::now();
         let tokens = states
             .iter()
             .map(|state| [state.pending_token.unwrap_or_default()])
@@ -1826,6 +1857,7 @@ impl Qwen4ChatModel {
                 .forward(&mut segments, KernelPhase::Step, Logits::Last)?
                 .ok_or_else(|| chat_error("the batch step returned no logits"))?
         };
+        let forwarded = started.elapsed();
         for state in states.iter_mut() {
             state.pending_token = None;
             state.pending_logprobs.clear();
@@ -1837,11 +1869,27 @@ impl Qwen4ChatModel {
                 .collect::<Vec<_>>();
             sample_chat_rows(&mut samplers, &logits, self.vocab)?
         };
-        states
+        let sampled_at = started.elapsed();
+        let steps = states
             .iter_mut()
             .zip(sampled)
             .map(|(state, (token, raw))| self.after_sample(state, token, raw, 1))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        let done = started.elapsed();
+        let timing = &self.batch_timing;
+        let micros = |d: std::time::Duration| d.as_micros() as u64;
+        timing.steps.fetch_add(1, Ordering::Relaxed);
+        timing.rows.fetch_add(steps.len() as u64, Ordering::Relaxed);
+        timing
+            .forward_micros
+            .fetch_add(micros(forwarded), Ordering::Relaxed);
+        timing
+            .sample_micros
+            .fetch_add(micros(sampled_at - forwarded), Ordering::Relaxed);
+        timing
+            .after_micros
+            .fetch_add(micros(done - sampled_at), Ordering::Relaxed);
+        Ok(steps)
     }
 
     /// [`Self::decode_step_batch`] on a load that serves the MTP head: every
