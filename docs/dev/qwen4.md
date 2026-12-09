@@ -134,8 +134,9 @@ though the tower loads on the first image.
 - **Prefix sharing.** The contract publishes committed pages and a state
   snapshot at each page, at the start of the reply's turn, so a
   conversation's next turn attaches the previous one. Verified on the CPU
-  (`a_second_turn_attaches_the_first_turns_prefix`); not enabled on Metal or
-  CUDA until a device parity run.
+  (`a_second_turn_attaches_the_first_turns_prefix`) and on Metal's device
+  trunk (`..._on_metal`: the attached pages and state snapshot stay on the
+  GPU); not enabled on CUDA until its leg (`..._on_cuda`) has run on a GPU.
 - **Admission** charges the host trunk's weights (and the vision tower) to
   host memory and the device trunk's to the device (unified memory on
   Metal), with the largest tensor in flight at load on top; the engine

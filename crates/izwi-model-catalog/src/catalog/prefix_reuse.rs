@@ -242,9 +242,13 @@ impl ModelFamily {
                     PrefixReuseEvidenceLevel::FixtureSuite,
                     "Qwen4 runtime tests on the synthetic checkpoint: a second turn attaches the first turn's pages and state snapshot and replies exactly as it does without sharing",
                 ),
-                BackendKind::Metal | BackendKind::Cuda => not_enabled(
+                BackendKind::Metal => supported(
+                    PrefixReuseEvidenceLevel::FixtureSuite,
+                    "Qwen4 runtime test on the Metal device trunk with F16 keys and values: a second turn attaches the first turn's pages and device state snapshot and replies exactly as it does without sharing",
+                ),
+                BackendKind::Cuda => not_enabled(
                     PrefixReuseEvidenceLevel::ContractDeclared,
-                    "the contract declares committed pages and state snapshots; no device parity leg yet",
+                    "the contract declares committed pages and state snapshots; no CUDA GPU run yet",
                 ),
             },
             // Hybrid snapshots: attention publishes committed pages and the
