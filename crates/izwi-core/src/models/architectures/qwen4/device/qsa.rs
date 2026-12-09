@@ -219,25 +219,49 @@ impl DeviceQsa {
             .reshape((rows, heads, 2 * hd))?
             .narrow(2, hd, hd)?;
         let scale = (1.0 / (hd as f64).sqrt()) as f32;
-        let mut outputs = Vec::with_capacity(segments.len());
-        for segment in segments.iter_mut() {
-            let n = segment.rows.len();
-            let at = segment.rows.start;
-            let dtype = segment.cache.arena().config().dtype;
-            let lane = self.lane_rows(&raw.narrow(0, at, n)?.reshape((n, d))?, segment, rope)?;
-            let half = d / 2;
-            let lane_half = |from: usize| -> Result<Tensor> {
+        // Everything row-wise runs once over the pass's rows; a sequence
+        // then takes its rows as views, so a decode step of many sequences
+        // launches per sequence only its cache writes and its attention.
+        let gate = sigmoid(&gate.to_dtype(DType::F32)?)?;
+        let raw = raw.reshape((rows, d))?;
+        let half = d / 2;
+        let halves = |lane: &Tensor, dtype: DType| -> Result<(Tensor, Tensor)> {
+            let n = lane.dim(0)?;
+            let half_of = |from: usize| -> Result<Tensor> {
                 Ok(lane
                     .narrow(1, from, half)?
                     .reshape((n, 1, half))?
                     .to_dtype(dtype)?
                     .contiguous()?)
             };
-            let (lane_k, lane_v) = (lane_half(0)?, lane_half(half)?);
+            Ok((half_of(0)?, half_of(half)?))
+        };
+        // The caches of one pass share an arena; one that stores another
+        // dtype converts its own rows.
+        let shared = segments
+            .first()
+            .map_or(self.dtype, |segment| segment.cache.arena().config().dtype);
+        let stored = |t: &Tensor| -> Result<Tensor> { Ok(t.to_dtype(shared)?.contiguous()?) };
+        let (q_all, k_all, v_all) = (stored(&q)?, stored(&k)?, stored(&v)?);
+        let (lane_k_all, lane_v_all) = halves(&raw, shared)?;
+        let mut outputs = Vec::with_capacity(segments.len());
+        for segment in segments.iter_mut() {
+            let n = segment.rows.len();
+            let at = segment.rows.start;
+            let dtype = segment.cache.arena().config().dtype;
+            // A block's last token stores the block key in place of its raw
+            // key: only then are the sequence's lane rows built apart.
+            let crosses = (segment.start + n) / g.block > segment.start / g.block;
+            let (lane_k, lane_v) = if crosses || dtype != shared {
+                let lane = self.lane_rows(&raw.narrow(0, at, n)?, segment, rope)?;
+                halves(&lane, dtype)?
+            } else {
+                (lane_k_all.narrow(0, at, n)?, lane_v_all.narrow(0, at, n)?)
+            };
             let rows_of = |t: &Tensor| -> Result<Tensor> {
                 Ok(t.narrow(0, at, n)?.to_dtype(dtype)?.contiguous()?)
             };
-            let (qs, ks, vs) = (rows_of(&q)?, rows_of(&k)?, rows_of(&v)?);
+            let (qs, ks, vs) = (rows_of(&q_all)?, rows_of(&k_all)?, rows_of(&v_all)?);
             let end = segment.start + n;
             let attended = if end <= g.dense_context() {
                 segment
@@ -255,15 +279,16 @@ impl DeviceQsa {
                 let iq = index_q.narrow(0, at, n)?;
                 self.sparse(segment, &qs, &ks, &vs, &iq, &lane_k, &lane_v, scale)?
             };
-            let gated = (attended.to_dtype(DType::F32)?
-                * sigmoid(&gate.narrow(0, at, n)?.to_dtype(DType::F32)?)?)?;
-            outputs.push(gated.reshape((n, heads * hd))?.to_dtype(self.dtype)?);
+            outputs.push(attended.to_dtype(DType::F32)?);
         }
         let attended = if outputs.len() == 1 {
             outputs.remove(0)
         } else {
             Tensor::cat(&outputs, 0)?
         };
+        let attended = (attended * gate)?
+            .reshape((rows, heads * hd))?
+            .to_dtype(self.dtype)?;
         self.o_proj.forward(&attended, phase, self.dtype)
     }
 
