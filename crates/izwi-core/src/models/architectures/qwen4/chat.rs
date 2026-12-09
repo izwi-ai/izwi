@@ -783,6 +783,15 @@ impl Qwen4ChatModel {
             .map_or(1, |drafter| drafter.drafts() + 1)
     }
 
+    /// Whether the MTP quantum outlives the request's soft scheduling SLA.
+    /// A streaming request passes that SLA within its first second, after
+    /// which the scheduler would grant one token a step and the head a load
+    /// asked for would never draft again. The quantum still yields to
+    /// waiting or co-batched work and to hard deadlines.
+    pub fn sustained_decode_quantum(&self) -> bool {
+        self.preferred_decode_tokens() > 1
+    }
+
     /// Prefill span: long enough for the tile kernels to pay off, short
     /// enough that other sequences' decode steps are not held behind a
     /// whole long prompt.

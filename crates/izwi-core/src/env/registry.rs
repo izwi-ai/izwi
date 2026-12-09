@@ -3013,7 +3013,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Choice,
         "off",
         Load,
-        "on (or 1) serves Qwen4's MTP head and drafts one token a round; 2 drafts two (the second chained from the head's own streams). The head writes its row for every token the trunk runs, in the trunk's own paged append (two more paged layers per token), and a sequence decoding alone then verifies the drafts in one pass, keeping each while the sampler's own pick matches it, so replies are what single steps give. Batched rows decode one token each. A checkpoint without exactly one MTP layer serves without it; a load that serves it shares no prefixes. `mtp` in the model diagnostics reports rounds, drafted and kept tokens.",
+        "on (or 1) serves Qwen4's MTP head and drafts one token a round; 2 drafts two (the second chained from the head's own streams). The head writes its row for every token the trunk runs, in the trunk's own paged append (two more paged layers per token), and a sequence decoding alone then verifies the drafts in one pass, keeping each while the sampler's own pick matches it, so replies are what single steps give; that quantum is kept past the request's soft scheduling SLA and yields to waiting or co-batched work. Batched rows decode one token each. A checkpoint without exactly one MTP layer serves without it; a load that serves it shares no prefixes. `mtp` in the model diagnostics reports rounds, drafted and kept tokens.",
     ),
     CoreEnvVar::new(
         "IZWI_QWEN4_REFERENCE",

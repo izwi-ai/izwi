@@ -396,11 +396,15 @@ fn mtp_rounds_reply_as_single_steps_do() {
     let (plain, _plain_dir) = model();
     let plain = endless(plain);
     assert_eq!(plain.preferred_decode_tokens(), 1);
+    assert!(!plain.sustained_decode_quantum());
     assert!(plain.runtime_diagnostics()["mtp"].is_null());
     for drafts in [1, 2] {
         let (mtp, _dir) = mtp_model(drafts);
         let mut mtp = endless(mtp);
         assert_eq!(mtp.preferred_decode_tokens(), drafts + 1);
+        // The head's quantum outlives the soft SLA, or it would stop
+        // drafting a second into every stream.
+        assert!(mtp.sustained_decode_quantum());
         mtp.set_prefix_caching(true);
         assert!(!mtp.prefix_caching());
         mtp_rounds_match_plain(&plain, &mtp, &|model, rows| {
