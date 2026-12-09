@@ -23,6 +23,11 @@
 //! bits alone or beside others; calls of more than [`MAX_ROWS`] rows split
 //! into launches of that many.
 //!
+//! A long span (prefill) keeps its two projections on the tile GEMMs, which
+//! is where a few hundred rows belong, and runs what lies between them in
+//! three launches ([`mix_span`]): the norm applied, the down projection's
+//! activations, and the gate with the stream mean.
+//!
 //! [`reference_mix`] and [`reference_combine`] are the same sums on the
 //! host. [`verify`] holds the device kernels to them and checks every row's
 //! bits at several row counts before [`verify_and_enable`] lets a caller in.
@@ -122,6 +127,22 @@ pub fn mix(x: &Tensor, w: &GatedResidual<'_>, out: DType) -> Result<(Tensor, Opt
     #[cfg(feature = "cuda")]
     if x.device().is_cuda() {
         return cuda_impl::mix(x, w, out, n, channels);
+    }
+    let _ = (n, channels);
+    if !x.device().is_cpu() {
+        candle_core::bail!("the gated residual kernels run on CUDA, and their reference on the CPU")
+    }
+    reference_mix(x, w, out)
+}
+
+/// [`mix`] for a span of rows: the same sublayer with its two projections on
+/// the tile GEMMs (whose reduction order follows the row count, as a span's
+/// may) and the rest in four launches. On the CPU, the reference.
+pub fn mix_span(x: &Tensor, w: &GatedResidual<'_>, out: DType) -> Result<(Tensor, Option<Tensor>)> {
+    let (n, channels) = validate(x, w, out)?;
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda() {
+        return cuda_impl::mix_span(x, w, out, n, channels);
     }
     let _ = (n, channels);
     if !x.device().is_cpu() {
@@ -407,6 +428,28 @@ pub fn verify(device: &Device) -> Result<()> {
                     }
                 }
             }
+            // The span form: the same values through the tile GEMMs.
+            let (input, inject) = mix_span(&x, &w, out)?;
+            let tolerance = match out {
+                DType::F32 => 1e-4,
+                DType::F16 => 2e-3,
+                _ => 2e-2,
+            };
+            let mut pairs = vec![("input", input, want_input.clone(), tolerance)];
+            match (inject, &want_inject) {
+                (Some(got), Some(want)) => pairs.push(("inject", got, want.clone(), 1e-4)),
+                (None, None) => {}
+                _ => candle_core::bail!("{label}: span inject rows disagree with the reference"),
+            }
+            for (name, got, want, tolerance) in pairs {
+                let (got, want) = (host_f32(&got)?, host_f32(&want)?);
+                let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                for (i, (a, e)) in got.iter().zip(&want).enumerate() {
+                    if !a.is_finite() || (a - e).abs() > tolerance * peak.max(1e-6) {
+                        candle_core::bail!("{label} span {name} at index {i}: {a} vs reference {e}")
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -597,6 +640,114 @@ mod cuda_impl {
         Ok((cat(inputs)?, inject))
     }
 
+    /// An elementwise grid over `total` values.
+    fn elementwise(total: usize) -> Result<LaunchConfig> {
+        grid(total.div_ceil(256).clamp(1, 16384), 256)
+    }
+
+    pub(super) fn mix_span(
+        x: &Tensor,
+        w: &GatedResidual<'_>,
+        out: DType,
+        n: usize,
+        channels: usize,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let device = x.device().as_cuda_device()?;
+        let (s, h, rank) = (w.streams, w.hidden, w.rank);
+        let (width, injects) = (s * h, channels - rank);
+        let ptx = super::super::cuda_ptx::GATED_RESIDUAL;
+        let x = x.contiguous()?;
+        let gain = w.gain.contiguous()?;
+        // normed = x * inv_rms * gain.
+        let normed = {
+            let (x_storage, _) = x.storage_and_layout();
+            let (gain_storage, _) = gain.storage_and_layout();
+            let x_view = view::<f32>(&x_storage, &x)?;
+            let gain_view = view::<f32>(&gain_storage, &gain)?;
+            // SAFETY: each kernel writes every element of its buffer before
+            // anything reads it.
+            let inv = unsafe { device.alloc::<f32>(n * s)? };
+            let normed = unsafe { device.alloc::<f32>(n * width)? };
+            let norm = device.get_or_load_custom_func("izwi_gres_norm", MODULE, ptx)?;
+            let mut builder = norm.builder();
+            builder.arg(&x_view);
+            builder.arg(&inv);
+            candle_core::builder_arg!(builder, int(h)?, w.eps);
+            // SAFETY: one block per (row, stream); `inv` holds n * streams.
+            unsafe { builder.launch(grid(n * s, NORM_THREADS)?) }.w()?;
+            let apply = device.get_or_load_custom_func("izwi_gres_apply", MODULE, ptx)?;
+            let mut builder = apply.builder();
+            builder.arg(&x_view);
+            builder.arg(&inv);
+            builder.arg(&gain_view);
+            builder.arg(&normed);
+            candle_core::builder_arg!(builder, n as i64, int(s)?, int(h)?);
+            // SAFETY: argument order and types match the kernel; `normed`
+            // holds n * width values.
+            unsafe { builder.launch(elementwise(n * width)?) }.w()?;
+            tensor(
+                CudaStorage::wrap_cuda_slice(normed, device.clone()),
+                (n, width),
+            )
+        };
+        // The down projection and its activations.
+        let down = normed.matmul(&w.down.t()?)?.contiguous()?;
+        let (low, inject) = {
+            let (down_storage, _) = down.storage_and_layout();
+            let down_view = view::<f32>(&down_storage, &down)?;
+            // SAFETY: as above.
+            let low = unsafe { device.alloc::<f32>(n * rank)? };
+            let inject = unsafe { device.alloc::<f32>((n * injects).max(1))? };
+            let act = device.get_or_load_custom_func("izwi_gres_act", MODULE, ptx)?;
+            let mut builder = act.builder();
+            builder.arg(&down_view);
+            builder.arg(&low);
+            builder.arg(&inject);
+            candle_core::builder_arg!(builder, n as i64, int(rank)?, int(channels)?, int(s)?);
+            // SAFETY: argument order and types match the kernel; `low` and
+            // `inject` hold n * rank and n * (channels - rank) values.
+            unsafe { builder.launch(elementwise(n * channels)?) }.w()?;
+            (
+                tensor(CudaStorage::wrap_cuda_slice(low, device.clone()), (n, rank)),
+                (injects > 0).then(|| {
+                    tensor(
+                        CudaStorage::wrap_cuda_slice(inject, device.clone()),
+                        (n, injects),
+                    )
+                }),
+            )
+        };
+        // The up projection, the gate and the stream mean.
+        let mix = low.matmul(&w.up.t()?)?.contiguous()?;
+        let (mix_storage, _) = mix.storage_and_layout();
+        let (normed_storage, _) = normed.storage_and_layout();
+        let mix_view = view::<f32>(&mix_storage, &mix)?;
+        let normed_view = view::<f32>(&normed_storage, &normed)?;
+        let name = format!("izwi_gres_gate_{}", suffix(out));
+        let gate = device.get_or_load_custom_func(&name, MODULE, ptx)?;
+        macro_rules! run {
+            ($ty:ty) => {{
+                // SAFETY: the kernel writes every element of `y`.
+                let y = unsafe { device.alloc::<$ty>(n * h)? };
+                let mut builder = gate.builder();
+                builder.arg(&mix_view);
+                builder.arg(&normed_view);
+                builder.arg(&y);
+                candle_core::builder_arg!(builder, n as i64, int(s)?, int(h)?);
+                // SAFETY: argument order and types match the kernel; `y`
+                // holds n * hidden values.
+                unsafe { builder.launch(elementwise(n * h)?) }.w()?;
+                CudaStorage::wrap_cuda_slice(y, device.clone())
+            }};
+        }
+        let storage = match out {
+            DType::BF16 => run!(half::bf16),
+            DType::F16 => run!(half::f16),
+            _ => run!(f32),
+        };
+        Ok((tensor(storage, (n, h)), inject))
+    }
+
     pub(super) fn combine(
         x: &Tensor,
         out: &Tensor,
@@ -632,7 +783,7 @@ mod cuda_impl {
                 candle_core::builder_arg!(builder, n as i64, int(streams)?, int(hidden)?);
                 // SAFETY: argument order and types match the kernel; the
                 // host checked every shape.
-                unsafe { builder.launch(grid(total.div_ceil(256).clamp(1, 16384), 256)?) }.w()?;
+                unsafe { builder.launch(elementwise(total)?) }.w()?;
             }};
         }
         match out.dtype() {

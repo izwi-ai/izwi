@@ -299,3 +299,87 @@ __device__ void izwi_gres_combine(const float* __restrict__ x,
 IZWI_DEFINE_GRES_COMBINE(f32, float)
 IZWI_DEFINE_GRES_COMBINE(f16, __half)
 IZWI_DEFINE_GRES_COMBINE(bf16, __nv_bfloat16)
+
+// The span form (prefill): the same sublayer around two tile GEMMs, which
+// take the projections of a long span. Three elementwise launches replace
+// the operator chains between them.
+
+// normed[r, s, h] = x * inv[r, s] * gain[s, h], rounded as the step kernels'.
+extern "C" __global__ void izwi_gres_apply(const float* __restrict__ x,
+                                           const float* __restrict__ inv,
+                                           const float* __restrict__ gain,
+                                           float* __restrict__ normed,
+                                           long long rows,
+                                           int streams,
+                                           int hidden) {
+  const long long width = static_cast<long long>(streams) * hidden;
+  const long long total = rows * width;
+  for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += static_cast<long long>(blockDim.x) * gridDim.x) {
+    const long long r = i / width;
+    const int c = static_cast<int>(i - r * width);
+    normed[i] = __fmul_rn(__fmul_rn(x[i], inv[r * streams + c / hidden]), gain[c]);
+  }
+}
+
+// The down projection's activations: y [rows, channels] to low
+// [rows, rank] = silu(y / streams) and inject [rows, channels - rank] =
+// 2 * sigmoid(y / streams).
+extern "C" __global__ void izwi_gres_act(const float* __restrict__ y,
+                                         float* __restrict__ low,
+                                         float* __restrict__ inject,
+                                         long long rows,
+                                         int rank,
+                                         int channels,
+                                         int streams) {
+  const long long total = rows * channels;
+  const float inv_streams = __fdiv_rn(1.0f, static_cast<float>(streams));
+  for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += static_cast<long long>(blockDim.x) * gridDim.x) {
+    const long long r = i / channels;
+    const int c = static_cast<int>(i - r * channels);
+    const float v = __fmul_rn(y[i], inv_streams);
+    if (c < rank) {
+      low[r * rank + c] = __fmul_rn(v, izwi_gres_sigmoid(v));
+    } else {
+      inject[r * (channels - rank) + (c - rank)] = __fmul_rn(2.0f, izwi_gres_sigmoid(v));
+    }
+  }
+}
+
+// out[r, h] = (sum over streams, in order, of sigmoid(mix[r, s, h]) *
+// normed[r, s, h]) / streams.
+template <typename TY>
+__device__ void izwi_gres_gate(const float* __restrict__ mix,
+                               const float* __restrict__ normed,
+                               TY* __restrict__ out,
+                               long long rows,
+                               int streams,
+                               int hidden) {
+  const long long total = rows * hidden;
+  const long long width = static_cast<long long>(streams) * hidden;
+  const float inv_streams = __fdiv_rn(1.0f, static_cast<float>(streams));
+  for (long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += static_cast<long long>(blockDim.x) * gridDim.x) {
+    const long long r = i / hidden;
+    const long long h = i - r * hidden;
+    const long long base = r * width + h;
+    float sum = __fmul_rn(izwi_gres_sigmoid(mix[base]), normed[base]);
+    for (int s = 1; s < streams; ++s) {
+      const long long at = base + static_cast<long long>(s) * hidden;
+      sum = __fadd_rn(sum, __fmul_rn(izwi_gres_sigmoid(mix[at]), normed[at]));
+    }
+    out[i] = izwi_gres_store<TY>(__fmul_rn(sum, inv_streams));
+  }
+}
+
+#define IZWI_DEFINE_GRES_GATE(YS, TY)                                                       \
+  extern "C" __global__ void izwi_gres_gate_##YS(const float* mix, const float* normed,      \
+                                                 TY* out, long long rows, int streams,       \
+                                                 int hidden) {                               \
+    izwi_gres_gate<TY>(mix, normed, out, rows, streams, hidden);                             \
+  }
+
+IZWI_DEFINE_GRES_GATE(f32, float)
+IZWI_DEFINE_GRES_GATE(f16, __half)
+IZWI_DEFINE_GRES_GATE(bf16, __nv_bfloat16)

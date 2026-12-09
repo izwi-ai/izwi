@@ -2992,7 +2992,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Flag,
         "true",
         Load,
-        "On CUDA, Qwen4's device trunk runs each sublayer's gated residual on decode steps as four kernels (the stream norms, the down projection with its activations, the up projection with the gate and stream mean, and the write-back) in place of about two dozen tensor operators and two tile GEMMs; every row keeps one fixed order of arithmetic, alone or in a batch. A load-time check compares the kernels with their host reference on xorshift inputs at several row counts; a mismatch keeps the operators. Any false value turns the kernels off. `trunk.kernel_checks.gated_residual` and `trunk.fused_residuals` in the model diagnostics report what serves.",
+        "On CUDA, Qwen4's device trunk runs each sublayer's gated residual on decode steps as four kernels (the stream norms, the down projection with its activations, the up projection with the gate and stream mean, and the write-back) in place of about two dozen tensor operators and two tile GEMMs; every row keeps one fixed order of arithmetic, alone or in a batch. A prefill span keeps its two projections on the tile GEMMs and runs the rest in four launches. A load-time check compares the step and span kernels with their host reference on xorshift inputs at several row counts; a mismatch keeps the operators. Any false value turns the kernels off. `trunk.kernel_checks.gated_residual` and `trunk.fused_residuals` in the model diagnostics report what serves.",
     ),
     CoreEnvVar::new(
         "IZWI_QWEN4_MAX_CONTEXT_TOKENS",

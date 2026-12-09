@@ -158,9 +158,13 @@ impl DeviceResidual {
     pub fn mix(&self, x: &Tensor, phase: KernelPhase, out: DType) -> Result<Mixed> {
         let (n, width) = x.dims2()?;
         let (s, h) = (self.streams, self.hidden);
-        if phase == KernelPhase::Step && self.is_fused() {
-            let (input, inject) =
-                crate::kernels::cuda::gated_residual::mix(x, &self.kernel_weights(), out)?;
+        if self.is_fused() {
+            use crate::kernels::cuda::gated_residual as fused;
+            let weights = self.kernel_weights();
+            let (input, inject) = match phase {
+                KernelPhase::Step => fused::mix(x, &weights, out)?,
+                KernelPhase::Span => fused::mix_span(x, &weights, out)?,
+            };
             return Ok(Mixed { input, inject });
         }
         let inv_streams = 1.0 / s as f64;
