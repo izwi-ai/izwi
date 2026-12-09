@@ -805,12 +805,15 @@ fn sample_chat_token_and_logprobs(
 }
 
 /// Greedy decoding that needs no host-side policy: argmax of the raw row.
+/// Whether the pick is the row's argmax: temperature zero with neutral
+/// penalties. Top-k and top-p keep the largest logit whatever they are set
+/// to, so they do not enter; a client that sends temperature 0 beside a
+/// model's default top-k or top-p still reads one id from the device rather
+/// than the whole row.
 fn is_deterministic_greedy(config: &ChatGenerationConfig) -> bool {
     config.temperature <= 1e-5
         && (config.repetition_penalty - 1.0).abs() <= f32::EPSILON
         && config.presence_penalty.abs() <= f32::EPSILON
-        && config.top_k == 0
-        && config.top_p >= 1.0
 }
 
 /// The logprobs route on a row already read to the host: sample with the

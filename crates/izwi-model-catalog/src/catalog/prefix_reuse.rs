@@ -242,9 +242,13 @@ impl ModelFamily {
                     PrefixReuseEvidenceLevel::FixtureSuite,
                     "Qwen4 runtime tests on the synthetic checkpoint: a second turn attaches the first turn's pages and state snapshot and replies exactly as it does without sharing",
                 ),
-                BackendKind::Metal | BackendKind::Cuda => not_enabled(
-                    PrefixReuseEvidenceLevel::ContractDeclared,
-                    "the contract declares committed pages and state snapshots; no device parity leg yet",
+                BackendKind::Metal => supported(
+                    PrefixReuseEvidenceLevel::FixtureSuite,
+                    "Qwen4 runtime test on the Metal device trunk with F16 keys and values: a second turn attaches the first turn's pages and device state snapshot and replies exactly as it does without sharing",
+                ),
+                BackendKind::Cuda => supported(
+                    PrefixReuseEvidenceLevel::FixtureSuite,
+                    "Qwen4 runtime test on the CUDA device trunk with BF16 keys and values, run on an H100: a second turn attaches the first turn's pages and device state snapshot and replies exactly as it does without sharing",
                 ),
             },
             // Hybrid snapshots: attention publishes committed pages and the
@@ -499,6 +503,18 @@ mod tests {
         let cuda = variant.prefix_reuse_support(BackendKind::Cuda);
         assert!(!cuda.engages());
         assert_eq!(cuda.evidence, PrefixReuseEvidenceLevel::ContractDeclared);
+    }
+
+    /// Qwen4 shares prefixes on every backend its runtime attach test ran
+    /// on: the host trunk on the CPU, the device trunk on Metal and CUDA.
+    #[test]
+    fn qwen4_shares_prefixes_on_every_lane() {
+        let variant = ModelVariant::Qwen4Moe35BA3BFp8;
+        for backend in [BackendKind::Cpu, BackendKind::Metal, BackendKind::Cuda] {
+            let support = variant.prefix_reuse_support(backend);
+            assert!(support.engages(), "{backend:?}");
+            assert_eq!(support.evidence, PrefixReuseEvidenceLevel::FixtureSuite);
+        }
     }
 
     /// LFM chat shares prefixes where its attach is proven (CPU, Metal) and

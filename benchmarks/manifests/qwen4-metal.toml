@@ -1,0 +1,24 @@
+# Qwen4-35B-A3B-FP8 on Metal (the device trunk: F16 activations and paged
+# KV, FP8 routed experts): one stream and continuous batches up to the
+# decode width of 8. It needs a Mac with 64 GB of unified memory or more:
+# about 35 GiB of weights on the GPU and the 20 GiB of mapped embeddings and
+# n-gram tables in the page cache beside them (load admission refuses a
+# smaller machine). Record time to first token, completion TPS and ITL per
+# case, and the process's resident memory and swap after the run; a second
+# run with IZWI_QWEN4_DEVICE_TRUNK=off measures the host trunk on the same
+# machine. The second turn of a conversation attaches the first turn's
+# prefix (prefix sharing is on for Metal), so a follow-up question's time to
+# first token should not grow with the history.
+
+[[benchmarks]]
+name = "qwen4-chat-metal"
+command = "chat"
+model = "Qwen4-35B-A3B-FP8"
+iterations = 4
+warmup = true
+stream = true
+prompt = "In two sentences, explain why a sparse-expert model reads only a few experts per token."
+max_tokens = 128
+
+[benchmarks.matrix]
+concurrent = [1, 2, 4, 8]

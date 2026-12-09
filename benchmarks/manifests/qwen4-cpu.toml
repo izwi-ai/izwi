@@ -1,0 +1,22 @@
+# Qwen4-35B-A3B-FP8 on the CPU (the host trunk: Q8_0 weights, F32
+# activations): one stream and continuous batches up to the decode width of
+# 8. It needs 64 GB of memory or more: about 34 GiB of weights resident and
+# the 20 GiB of mapped embeddings and n-gram tables in the page cache (load
+# admission refuses a smaller machine). Record time to first token,
+# completion TPS and ITL per case and the process's resident memory after
+# the run. On the 26-core Xeon of the GPU bring-up host the host trunk
+# replied with the device trunk's text on the published weights; this
+# manifest is the timed run that bring-up did not take.
+
+[[benchmarks]]
+name = "qwen4-chat-cpu"
+command = "chat"
+model = "Qwen4-35B-A3B-FP8"
+iterations = 2
+warmup = true
+stream = true
+prompt = "In two sentences, explain why a sparse-expert model reads only a few experts per token."
+max_tokens = 64
+
+[benchmarks.matrix]
+concurrent = [1, 2, 4, 8]

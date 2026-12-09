@@ -232,9 +232,33 @@ impl Drop for RetiredTensorState {
         // its future is awaited; a job its thread cannot take is dropped,
         // with the buffers, here.
         if let Ok(thread) = DeviceThread::for_location(self.device) {
-            drop(thread.submit(move || drop(domains)));
+            drop(thread.submit(move || {
+                bind_context(&domains);
+                drop(domains)
+            }));
         }
     }
+}
+
+/// Make the context of `domains`' CUDA tensors current on this thread before
+/// they free. The device thread has it bound once it has run any device
+/// work, as it has in a server; a process that only ever frees there (a test
+/// that runs its model on its own thread) would otherwise free without a
+/// context and latch `CUDA_ERROR_INVALID_CONTEXT` for the next device call.
+fn bind_context(domains: &[StateDomainSnapshot]) {
+    #[cfg(feature = "cuda")]
+    {
+        let device = domains
+            .iter()
+            .flat_map(|snapshot| snapshot.components.iter())
+            .find_map(|value| value.tensor.as_ref()?.device().as_cuda_device().ok());
+        if let Some(device) = device {
+            // A failed bind leaves the free to fail as it would have.
+            let _ = device.cuda_stream().context().bind_to_thread();
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = domains;
 }
 
 /// Immutable admission and byte-authorization envelope for one tensor arena.

@@ -134,17 +134,23 @@ though the tower loads on the first image.
 - **Prefix sharing.** The contract publishes committed pages and a state
   snapshot at each page, at the start of the reply's turn, so a
   conversation's next turn attaches the previous one. Verified on the CPU
-  (`a_second_turn_attaches_the_first_turns_prefix`); not enabled on Metal or
-  CUDA until a device parity run.
+  (`a_second_turn_attaches_the_first_turns_prefix`) and on Metal's device
+  trunk (`..._on_metal`: the attached pages and state snapshot stay on the
+  GPU) and on CUDA's (`..._on_cuda`, run on an H100).
 - **Admission** charges the host trunk's weights (and the vision tower) to
   host memory and the device trunk's to the device (unified memory on
-  Metal), with the largest tensor in flight at load on top; the engine
+  Metal), with the largest tensor in flight at load on top. On the CPU and
+  Metal it also charges the mapped embeddings and n-gram tables whole (about
+  20 GiB): every token reads rows scattered over the table, so they must sit
+  in the page cache beside the weights, and a machine that cannot hold both
+  is refused at load rather than left paging on every token. The engine
   prices state per token and per sequence. A request with images is charged
   its media's host bytes and 1 GiB of tower workspace while it is prepared.
 - **Context.** 262,144 tokens by default; `IZWI_QWEN4_MAX_CONTEXT_TOKENS`
   sets it, up to the checkpoint's 1,048,576.
 
-The device trunk's CUDA path is type-checked, not run on a GPU.
+The device trunk's CUDA path runs on an H100 (see
+[Measured on an H100](#measured-on-an-h100)).
 
 ## Speculative decoding
 
@@ -250,7 +256,7 @@ cargo test -p izwi-core --features metal --lib qwen4
 ```
 
 With the `cuda` feature the same device and chat checks run on a CUDA GPU
-(SM80 or newer for the BF16 forms); here they are compiled, not run.
+(SM80 or newer for the BF16 forms). On an H100 the suite passes.
 
 `IZWI_QWEN4_TOKENIZER_DIR` names the published tokenizer folder for the
 tests that encode the protocol goldens with it.
@@ -284,11 +290,36 @@ head's drafts must be kept at least 30% of the time. The published head has
 no reference logits (Transformers drops it), so the kept share on real
 weights is the evidence that it reads the trunk as it was trained to.
 
+## Checking it on a Mac or a CPU host
+
+The CPU and Metal are served, ungated: the host trunk on the CPU, the
+device trunk on Metal. Both need 64 GB of memory (the weights and the 20
+GiB of mapped tables; admission refuses a smaller machine). The host trunk
+has replied with the device trunk's text on the published weights on a
+26-core Xeon; the Metal device trunk has only run the synthetic checkpoint.
+On a machine that fits:
+
+1. Parity, on the trunk the build serves (add `--features metal` on a Mac),
+   with the reference JSON from a GPU run:
+
+   ```bash
+   IZWI_QWEN4_MODEL_DIR=/models/Qwen4-35B-A3B-FP8 IZWI_QWEN4_REFERENCE=reference.json cargo test -p izwi-core --release --features metal --lib qwen4::reference_tests -- --ignored --nocapture
+   ```
+
+2. Speed and memory, with the server running and the model loaded:
+
+   ```bash
+   izwi bench run benchmarks/manifests/qwen4-metal.toml --artifact-dir benchmarks/results/qwen4-metal
+   ```
+
+   `qwen4-cpu.toml` is the CPU's. Note the process's resident memory and
+   swap after the run, and `trunk` in the model's diagnostics
+   (`/v1/admin/models`): `kind` is `device` on Metal and `host` on the CPU.
+
 ## Bringing it up on an H100
 
-Nothing in this family has run on the published weights or on an NVIDIA GPU
-yet. Bring it up in this order and keep each step's output: each one is
-evidence the next relies on.
+The order the family was brought up in; keep each step's output, since each
+one is evidence the next relies on.
 
 1. **Room.** An 80 GB GPU (SM80 or newer), 64 GB of host memory or more (the
    20 GiB of mapped tables sit in the page cache beside the load's staging),
@@ -317,7 +348,8 @@ evidence the next relies on.
    diagnostics: `trunk.kind` is `device`, `trunk.dtype` is `bf16`,
    `trunk.fused_deltanet_layers` and `trunk.fused_moe_layers` equal the
    DeltaNet and layer counts (30 and 40), and every entry of
-   `trunk.kernel_checks` (`row_gemv`, `chunked_deltanet`, `grouped_moe`)
+   `trunk.kernel_checks` (`row_gemv`, `gated_residual`, `sigmoid_gates`,
+   `chunked_deltanet`, `batched_deltanet`, `grouped_moe`, `moe_decode`)
    reads `verified`.
    Chat once with an image and once with a prompt past 2,051 tokens; the
    replies must be coherent.
@@ -331,7 +363,65 @@ evidence the next relies on.
    Then long prompts at one stream and eight with
    `scripts/bench/run-serving-benchmark.py --model Qwen4-35B-A3B-FP8
    --input-len 2400 --output-len 128 --request-rate inf --max-concurrency 1,8`. Record the
-   results here and in the support matrix; until then both say not
-   observed.
+   results below.
 
-Nothing here has run on the published weights or on an NVIDIA GPU.
+## Measured on an H100
+
+One H100 80 GB, the published checkpoint, BF16, `IZWI_QWEN4_MTP` off,
+2026-12-09. Busy tokens a second are generated tokens over the time the
+engine was busy. Shape A is 256 words in and 256 tokens out; shape B is
+2,048 words in (2,070 tokens) and 64 out.
+
+| Streams | A busy tok/s | A TPOT p50 | B TTFT p50 |
+|---|---|---|---|
+| 1 | 102.9 | 9.3 ms | 0.78 s |
+| 2 | 150.4 | 12.8 ms | |
+| 4 | 212.3 | 17.3 ms | |
+| 8 | 266.7 | 27.4 ms | 5.9 s |
+| 16 | 269.7 | 54.1 ms | |
+| 32 | 328.2 | 86.1 ms | 24.5 s |
+
+- **What the kernels buy.** Each has a switch that puts the step back on
+  the path before it, and each is checked against that path at load
+  (`trunk.kernel_checks`):
+
+  | Switch (default on for CUDA) | What it runs | 1 / 8 / 32 streams with it off |
+  |---|---|---|
+  | `IZWI_QWEN4_FUSED_RESIDUAL`, `IZWI_QWEN4_BATCHED_DELTANET` | the gated residual as kernels; a step's DeltaNet rows in one launch | 46.7 / 105.9 / 126.0, measured where on was 86.7 / 186.6 / 197.2 |
+  | `IZWI_QWEN4_BATCHED_QSA` | a step's dense QSA rows in one attention launch a layer | - / 186.4 / 181.3, where on was - / 207.2 / 207.0 |
+  | `IZWI_QWEN4_MOE_DECODE` | a step's routed experts expert-major (`kernels::cuda::moe::fp8_moe_decode`) | 88.4 / 210.2 / 208.4, where on was 90.4 / 238.4 / 243.7 |
+  | `IZWI_QWEN4_FUSED_GATES` | the sigmoid gates as one kernel each (`kernels::cuda::sigmoid_gate`) | - / 236.2 / 240.3, where on was 101.7 / 251.0 / 270.6 (32 streams varied by 30 between runs of that build) |
+
+  A single-row step launched about 3,000 kernels before any of them and
+  1,336 before the last two.
+- **Greedy rows.** The benchmark sends temperature 0, and the model's
+  default top-k and top-p used to send such a row down the host sampler:
+  its whole logits row downloaded and scanned every token. A temperature-0
+  row with neutral penalties now reads the device's argmax whatever its
+  top-k and top-p; that took 32 streams from about 250 to 328 (332 on a
+  second run).
+- **Where a step goes now.** `batch_steps` in the model diagnostics splits
+  a batched step's host time. Over the table's run a step of 10.6 rows on
+  average spent 30.7 ms queueing the trunk's pass and 3.5 ms in sampling,
+  which waits for the logits: most of a batched step is host work that
+  grows with the rows (per-row state, the per-row key writes, the
+  launches and their allocations), and the device is idle for much of it.
+  The decode width is 32 and is not the limit (`IZWI_MAX_BATCH_SIZE=32`
+  measures the same).
+- **Prefill** runs one sequence's span at a time, so the time to first
+  token grows with the streams. `IZWI_QWEN4_PREFILL_SPAN=512` brings a
+  2,070-token prompt to 0.63 s alone and 19 s at 32 streams, and 1,024 to
+  0.55 s alone with no further gain under load; at 512, one request of 64
+  at 32 streams failed with a device out-of-memory error on this 80 GB
+  card, so the default stays 256.
+- **Speculation.** Measured one build earlier, where one stream ran at
+  78.9 busy tokens a second and eight at 165 with the head off:
+  `IZWI_QWEN4_MTP=2` served 95.2 to one stream and 144 to eight. It pays
+  alone and costs in a batch, so it stays opt-in.
+- **Parity.** Prompt ids match the Transformers reference exactly and
+  greedy replies follow its text, parting at near-ties. The 0.75-logit rule
+  of `the_published_checkpoint_matches_the_reference` is not met on either
+  trunk (gaps of two to three logits on some tokens, the same with the
+  kernels off); the reference is a BF16 run with rounding of its own, and
+  the generator's `--dtype float32 --device cpu` writes the F32 one that
+  can settle it.

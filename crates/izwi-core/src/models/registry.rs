@@ -5938,7 +5938,13 @@ impl NativeChatModel {
             // drafted tokens per quantum when decoding alone; otherwise one.
             Self::Inkling2(model) => (model.preferred_decode_tokens(), false, false),
             Self::SovOmni(model) => (model.preferred_decode_tokens(), false, false),
-            Self::Qwen4(model) => (model.preferred_decode_tokens(), false, false),
+            // With its MTP head served, Qwen4 takes the pending token and
+            // the drafts per quantum when decoding alone, past the soft SLA.
+            Self::Qwen4(model) => (
+                model.preferred_decode_tokens(),
+                model.sustained_decode_quantum(),
+                false,
+            ),
             Self::Qwen3(_) | Self::Gemma3(_) => (1, false, false),
         }
     }

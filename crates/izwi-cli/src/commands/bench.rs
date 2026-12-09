@@ -6609,6 +6609,28 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_metal_and_cpu_manifests_cover_one_stream_to_the_decode_width() {
+        for source in [
+            include_str!("../../../../benchmarks/manifests/qwen4-metal.toml"),
+            include_str!("../../../../benchmarks/manifests/qwen4-cpu.toml"),
+        ] {
+            let manifest: BenchmarkManifest = toml::from_str(source).unwrap();
+            let cases = expand_manifest_cases(&manifest).unwrap();
+            assert_eq!(
+                cases
+                    .iter()
+                    .map(|case| case.concurrent.unwrap())
+                    .collect::<Vec<_>>(),
+                [1, 2, 4, 8]
+            );
+            assert!(cases
+                .iter()
+                .all(|case| case.command == "chat"
+                    && case.model.as_deref() == Some("Qwen4-35B-A3B-FP8")));
+        }
+    }
+
+    #[test]
     fn lfm_cuda_manifest_covers_text_audio_streaming_and_concurrency() {
         let manifest: BenchmarkManifest = toml::from_str(include_str!(
             "../../../../benchmarks/manifests/lfm-cuda.toml"

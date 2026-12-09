@@ -89,6 +89,8 @@ struct LayerPass<'p, 's> {
 struct Counters {
     forwards: AtomicU64,
     rows: AtomicU64,
+    /// Host time inside the passes (queueing device work, not waiting on it).
+    forward_micros: AtomicU64,
 }
 
 pub struct DeviceTrunk {
@@ -207,7 +209,8 @@ impl DeviceTrunk {
             checks: KernelChecks::default(),
         };
         if device.is_cuda() {
-            let checks = KernelChecks::run(device, config);
+            let mut checks = KernelChecks::run(device, config);
+            checks.run_on(&trunk);
             checks.apply(&mut trunk);
             trunk.checks = checks;
         }
@@ -271,6 +274,38 @@ impl DeviceTrunk {
             .sum()
     }
 
+    /// Sublayer residuals (and the final mixer) on the fused kernels.
+    fn fused_residuals(&self) -> usize {
+        self.layers
+            .iter()
+            .flat_map(|layer| [&layer.attn_residual, &layer.mlp_residual])
+            .chain([&self.final_mixer])
+            .filter(|residual| residual.is_fused())
+            .count()
+    }
+
+    /// Decode steps the multi-row DeltaNet kernels have run, over every layer.
+    pub fn batched_deltanet_steps(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                DeviceMixer::DeltaNet { net, .. } => net.batched_steps(),
+                DeviceMixer::Qsa(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Decode steps whose QSA rows attended in one launch, over every layer.
+    pub fn batched_qsa_steps(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| match &layer.mixer {
+                DeviceMixer::Qsa(qsa) => qsa.batched_steps(),
+                DeviceMixer::DeltaNet { .. } => 0,
+            })
+            .sum()
+    }
+
     fn fused_moe_layers(&self) -> usize {
         self.layers
             .iter()
@@ -304,10 +339,14 @@ impl DeviceTrunk {
             "weight_bytes": self.bytes(),
             "fused_deltanet_layers": self.fused_deltanet_layers(),
             "fused_moe_layers": self.fused_moe_layers(),
+            "fused_residuals": self.fused_residuals(),
             "chunked_deltanet_spans": self.chunked_deltanet_spans(),
+            "batched_deltanet_steps": self.batched_deltanet_steps(),
+            "batched_qsa_steps": self.batched_qsa_steps(),
             "kernel_checks": self.checks,
             "forwards": self.counters.forwards.load(Ordering::Relaxed),
             "rows": self.counters.rows.load(Ordering::Relaxed),
+            "forward_micros": self.counters.forward_micros.load(Ordering::Relaxed),
         })
     }
 
@@ -345,9 +384,13 @@ impl DeviceTrunk {
         phase: KernelPhase,
         record: bool,
     ) -> Result<OpenPass<Tensor>> {
+        let started = std::time::Instant::now();
         let pass = open_pass(&self.config, segments, record, |segments, prepared| {
             self.forward_prepared(segments, prepared, phase, record)
         })?;
+        self.counters
+            .forward_micros
+            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         let rows = segments.iter().map(|s| s.tokens.len()).sum::<usize>();
         self.counters.forwards.fetch_add(1, Ordering::Relaxed);
         self.counters.rows.fetch_add(rows as u64, Ordering::Relaxed);
@@ -482,7 +525,7 @@ impl DeviceTrunk {
         for layer in &self.layers[first_ple..] {
             x = self.run_layer(layer, x, &mut pass, &ple_embeddings)?;
         }
-        let hidden = self.final_mixer.mix(&x, phase)?.input;
+        let hidden = self.final_mixer.mix(&x, phase, DType::F32)?.input;
         advance(segments, &mut next, &mut recorded);
         Ok(Forwarded {
             hidden,
@@ -521,8 +564,8 @@ impl DeviceTrunk {
             }
             x = (x + cat_rows(outputs)?)?;
         }
-        let mixed = layer.attn_residual.mix(&x, phase)?;
-        let input = mixed.input.to_dtype(dtype)?;
+        let mixed = layer.attn_residual.mix(&x, phase, dtype)?;
+        let input = mixed.input;
         let out = match &layer.mixer {
             DeviceMixer::DeltaNet { slot, net } if !pass.rows_states.is_empty() => {
                 let (out, snapshots) =
@@ -563,8 +606,8 @@ impl DeviceTrunk {
             .inject
             .ok_or_else(|| Error::InferenceError("a Qwen4 layer mixer has no inject".into()))?;
         x = layer.attn_residual.combine(&x, &out, &inject)?;
-        let mixed = layer.mlp_residual.mix(&x, phase)?;
-        let out = layer.moe.forward(&mixed.input.to_dtype(dtype)?, phase)?;
+        let mixed = layer.mlp_residual.mix(&x, phase, dtype)?;
+        let out = layer.moe.forward(&mixed.input, phase)?;
         let inject = mixed
             .inject
             .ok_or_else(|| Error::InferenceError("a Qwen4 layer mixer has no inject".into()))?;

@@ -675,6 +675,25 @@ pub fn recurrent_decode_rows_in(
     )
 }
 
+/// `len` F32 values on `device`, uninitialised on CUDA (zeros elsewhere): a
+/// state buffer the row kernels write in full before anything reads it.
+pub fn uninit_f32(len: usize, device: &Device) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(cuda) = device {
+        use candle_core::backend::BackendDevice;
+        // SAFETY: the caller hands the buffer to a kernel that writes every
+        // element before it is read or published.
+        let storage = unsafe { cuda.alloc_uninit(&candle_core::Shape::from(len), DType::F32)? };
+        return Ok(Tensor::from_storage(
+            candle_core::Storage::Cuda(storage),
+            len,
+            candle_core::op::BackpropOp::none(),
+            false,
+        ));
+    }
+    Tensor::zeros(len, DType::F32, device)
+}
+
 /// Device address of a contiguous F32 CUDA tensor's first element, for a
 /// [`StateTable`].
 #[cfg(feature = "cuda")]

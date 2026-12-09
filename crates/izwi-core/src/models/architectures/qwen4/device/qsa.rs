@@ -13,6 +13,8 @@
 //! ties to the lower block), and attention runs on the device over the
 //! gathered rows of those tokens.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use candle_core::{DType, Device, Tensor, D};
 
 use super::super::checkpoint::Qwen4Checkpoint;
@@ -21,7 +23,6 @@ use super::super::linear::KernelPhase;
 use super::super::qsa::{candidate_blocks, select_tokens, QsaSlots};
 use super::super::rope::{PositionPlan, Qwen4Rope};
 use super::linear::DeviceLinear;
-use super::residual::sigmoid;
 use crate::error::{Error, Result};
 use crate::kernels::qk_norm_rope::{qk_norm_rope, QkNormRopeSpec, RopeLayout};
 use crate::models::shared::attention::physical::{PhysicalPagedKvCache, PreparedPhysicalPagedStep};
@@ -85,9 +86,21 @@ pub struct DeviceQsa {
     rotary: usize,
     eps: f32,
     dtype: DType,
+    /// Whether a decode step's rows attend in one launch a layer.
+    batched: bool,
+    batched_steps: AtomicU64,
 }
 
+/// Any false value keeps a CUDA decode step's dense QSA attention on one
+/// launch a sequence.
+pub const BATCHED_QSA_ENV: &str = "IZWI_QWEN4_BATCHED_QSA";
+
 impl DeviceQsa {
+    /// Decode steps whose rows attended in one launch.
+    pub fn batched_steps(&self) -> u64 {
+        self.batched_steps.load(Ordering::Relaxed)
+    }
+
     pub fn load(
         checkpoint: &Qwen4Checkpoint,
         config: &Qwen4Config,
@@ -140,6 +153,8 @@ impl DeviceQsa {
             rotary: config.rotary_dim,
             eps: config.rms_eps as f32,
             dtype,
+            batched: crate::env::flag_or(BATCHED_QSA_ENV, device.is_cuda()),
+            batched_steps: AtomicU64::new(0),
         })
     }
 
@@ -219,25 +234,94 @@ impl DeviceQsa {
             .reshape((rows, heads, 2 * hd))?
             .narrow(2, hd, hd)?;
         let scale = (1.0 / (hd as f64).sqrt()) as f32;
-        let mut outputs = Vec::with_capacity(segments.len());
-        for segment in segments.iter_mut() {
-            let n = segment.rows.len();
-            let at = segment.rows.start;
-            let dtype = segment.cache.arena().config().dtype;
-            let lane = self.lane_rows(&raw.narrow(0, at, n)?.reshape((n, d))?, segment, rope)?;
-            let half = d / 2;
-            let lane_half = |from: usize| -> Result<Tensor> {
+        // Everything row-wise runs once over the pass's rows; a sequence
+        // then takes its rows as views, so a decode step of many sequences
+        // launches per sequence only its cache writes and its attention.
+        // The output gate, applied to all the pass's rows at once.
+        let gate = gate.contiguous()?;
+        let gated = |attended: &Tensor| -> Result<Tensor> {
+            Ok(
+                crate::kernels::cuda::sigmoid_gate::gate(attended, &gate, self.dtype)?
+                    .reshape((rows, heads * hd))?,
+            )
+        };
+        let raw = raw.reshape((rows, d))?;
+        let half = d / 2;
+        let halves = |lane: &Tensor, dtype: DType| -> Result<(Tensor, Tensor)> {
+            let n = lane.dim(0)?;
+            let half_of = |from: usize| -> Result<Tensor> {
                 Ok(lane
                     .narrow(1, from, half)?
                     .reshape((n, 1, half))?
                     .to_dtype(dtype)?
                     .contiguous()?)
             };
-            let (lane_k, lane_v) = (lane_half(0)?, lane_half(half)?);
+            Ok((half_of(0)?, half_of(half)?))
+        };
+        // The caches of one pass share an arena; one that stores another
+        // dtype converts its own rows.
+        let shared = segments
+            .first()
+            .map_or(self.dtype, |segment| segment.cache.arena().config().dtype);
+        let stored = |t: &Tensor| -> Result<Tensor> { Ok(t.to_dtype(shared)?.contiguous()?) };
+        let (q_all, k_all, v_all) = (stored(&q)?, stored(&k)?, stored(&v)?);
+        let (lane_k_all, lane_v_all) = halves(&raw, shared)?;
+        // A decode step of dense rows: each sequence writes its lane row,
+        // then every row attends over its own pages in one batch-invariant
+        // launch (the kernel a row alone goes through as well).
+        let step_rows = self.batched
+            && phase == KernelPhase::Step
+            && segments.iter().enumerate().all(|(row, segment)| {
+                segment.rows == (row..row + 1)
+                    && segment.start < g.dense_context()
+                    && segment.cache.arena().config().dtype == shared
+            });
+        if step_rows {
+            for (row, segment) in segments.iter_mut().enumerate() {
+                let crosses = (segment.start + 1).is_multiple_of(g.block);
+                let (lane_k, lane_v) = if crosses {
+                    let lane = self.lane_rows(&raw.narrow(0, row, 1)?, segment, rope)?;
+                    halves(&lane, shared)?
+                } else {
+                    (lane_k_all.narrow(0, row, 1)?, lane_v_all.narrow(0, row, 1)?)
+                };
+                segment
+                    .cache
+                    .write_span(self.slots.lane, segment.prepared, &lane_k, &lane_v)?;
+            }
+            let mut step = segments
+                .iter_mut()
+                .map(|segment| (segment.cache, &mut *segment.prepared))
+                .collect::<Vec<_>>();
+            let attended = PhysicalPagedKvCache::write_and_attend_rows(
+                &mut step,
+                self.slots.kv,
+                &q_all,
+                &k_all,
+                &v_all,
+                scale,
+            )?;
+            self.batched_steps.fetch_add(1, Ordering::Relaxed);
+            return self.o_proj.forward(&gated(&attended)?, phase, self.dtype);
+        }
+        let mut outputs = Vec::with_capacity(segments.len());
+        for segment in segments.iter_mut() {
+            let n = segment.rows.len();
+            let at = segment.rows.start;
+            let dtype = segment.cache.arena().config().dtype;
+            // A block's last token stores the block key in place of its raw
+            // key: only then are the sequence's lane rows built apart.
+            let crosses = (segment.start + n) / g.block > segment.start / g.block;
+            let (lane_k, lane_v) = if crosses || dtype != shared {
+                let lane = self.lane_rows(&raw.narrow(0, at, n)?, segment, rope)?;
+                halves(&lane, dtype)?
+            } else {
+                (lane_k_all.narrow(0, at, n)?, lane_v_all.narrow(0, at, n)?)
+            };
             let rows_of = |t: &Tensor| -> Result<Tensor> {
                 Ok(t.narrow(0, at, n)?.to_dtype(dtype)?.contiguous()?)
             };
-            let (qs, ks, vs) = (rows_of(&q)?, rows_of(&k)?, rows_of(&v)?);
+            let (qs, ks, vs) = (rows_of(&q_all)?, rows_of(&k_all)?, rows_of(&v_all)?);
             let end = segment.start + n;
             let attended = if end <= g.dense_context() {
                 segment
@@ -255,15 +339,14 @@ impl DeviceQsa {
                 let iq = index_q.narrow(0, at, n)?;
                 self.sparse(segment, &qs, &ks, &vs, &iq, &lane_k, &lane_v, scale)?
             };
-            let gated = (attended.to_dtype(DType::F32)?
-                * sigmoid(&gate.narrow(0, at, n)?.to_dtype(DType::F32)?)?)?;
-            outputs.push(gated.reshape((n, heads * hd))?.to_dtype(self.dtype)?);
+            outputs.push(attended.to_dtype(DType::F32)?);
         }
         let attended = if outputs.len() == 1 {
             outputs.remove(0)
         } else {
             Tensor::cat(&outputs, 0)?
         };
+        let attended = gated(&attended)?;
         self.o_proj.forward(&attended, phase, self.dtype)
     }
 

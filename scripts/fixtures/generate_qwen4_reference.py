@@ -22,6 +22,11 @@ Needs a CUDA GPU that holds the checkpoint (80 GB) and Transformers with
         --model /models/Qwen4-35B-A3B-FP8 \\
         --out crates/izwi-core/tests/fixtures/qwen4/reference.json
 
+`--dtype float32 --device cpu` computes the reference in F32 on the host
+instead (about 140 GB of memory, slower): the reference to settle a
+difference between a 16-bit GPU run and izwi's host trunk, since both carry
+rounding of their own.
+
 `--model` is the checkpoint folder at the pinned revision, with
 `encoding_qwen4.py`, `tiktoken.model` and `tokenizer_config.json` beside the
 weights. Then, on a machine with 64 GB of memory or more:
@@ -108,13 +113,18 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--max-new-tokens", type=int, default=128)
+    parser.add_argument("--dtype", choices=["bfloat16", "float32"], default="bfloat16")
+    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     args = parser.parse_args()
 
     published = pathlib.Path(args.model)
     tokenizer = Tokenizer(published)
     encoder = load_encoder(published).Qwen4ChatEncoder(tokenizer)
     model = Qwen4MoeForConditionalGeneration.from_pretrained(
-        args.model, revision=REVISION, torch_dtype=torch.bfloat16, device_map="cuda"
+        args.model,
+        revision=REVISION,
+        torch_dtype=getattr(torch, args.dtype),
+        device_map=args.device,
     ).eval()
 
     cases = []
@@ -151,7 +161,16 @@ def main():
         print(case["name"], len(ids), "prompt tokens:", cases[-1]["text"][:80].replace("\n", " "))
 
     pathlib.Path(args.out).write_text(
-        json.dumps({"revision": REVISION, "transformers": __import__("transformers").__version__, "cases": cases}, indent=1)
+        json.dumps(
+            {
+                "revision": REVISION,
+                "transformers": __import__("transformers").__version__,
+                "dtype": args.dtype,
+                "device": args.device,
+                "cases": cases,
+            },
+            indent=1,
+        )
         + "\n"
     )
 

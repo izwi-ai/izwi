@@ -45,6 +45,8 @@ pub(super) fn gain(
 
 pub struct DeviceResidual {
     norm: Tensor,
+    /// `norm` as `[streams * hidden]`, for the fused kernels.
+    gain: Tensor,
     /// `[rank (+ streams), streams * hidden]`: the low-rank down rows, then
     /// the inject rows.
     down: DeviceLinear,
@@ -55,11 +57,23 @@ pub struct DeviceResidual {
     streams: usize,
     hidden: usize,
     eps: f32,
+    /// Whether decode steps may run `kernels::cuda::gated_residual` (a CUDA
+    /// load whose geometry the kernels take, with [`FUSED_RESIDUAL_ENV`]
+    /// on); they do once the load's device check has passed.
+    fused: bool,
+}
+
+/// Any false value keeps the gated residual on tensor operators on CUDA.
+pub const FUSED_RESIDUAL_ENV: &str = "IZWI_QWEN4_FUSED_RESIDUAL";
+
+/// Whether [`FUSED_RESIDUAL_ENV`] lets the fused kernels serve.
+pub fn fused_residual_requested() -> bool {
+    crate::env::flag_or(FUSED_RESIDUAL_ENV, true)
 }
 
 /// What a sublayer reads and how its output goes back.
 pub struct Mixed {
-    /// `[n, hidden]` F32.
+    /// `[n, hidden]` in the dtype the caller asked for.
     pub input: Tensor,
     /// `[n, streams]` F32; `None` for the final mixer.
     pub inject: Option<Tensor>,
@@ -84,14 +98,16 @@ impl DeviceResidual {
             down.extend(host("block_inject_weight", streams)?);
         }
         let down_rows = rank + if inject { streams } else { 0 };
-        Ok(Self {
-            norm: gain(
-                checkpoint,
-                &format!("{prefix}.hc_norm.weight"),
-                width,
-                config.hidden,
-                device,
-            )?,
+        let norm = gain(
+            checkpoint,
+            &format!("{prefix}.hc_norm.weight"),
+            width,
+            config.hidden,
+            device,
+        )?;
+        let mut residual = Self {
+            gain: norm.flatten_all()?,
+            norm,
             down: DeviceLinear::from_host(down, down_rows, width, device, DType::F32)?,
             up: DeviceLinear::from_host(
                 checkpoint.host_f32(
@@ -108,18 +124,49 @@ impl DeviceResidual {
             streams,
             hidden: config.hidden,
             eps: config.rms_eps as f32,
-        })
+            fused: false,
+        };
+        residual.fused = device.is_cuda()
+            && fused_residual_requested()
+            && crate::kernels::cuda::gated_residual::supported(&residual.kernel_weights());
+        Ok(residual)
+    }
+
+    fn kernel_weights(&self) -> crate::kernels::cuda::gated_residual::GatedResidual<'_> {
+        crate::kernels::cuda::gated_residual::GatedResidual {
+            gain: &self.gain,
+            down: self.down.weight(),
+            up: self.up.weight(),
+            streams: self.streams,
+            hidden: self.hidden,
+            rank: self.rank,
+            eps: self.eps,
+        }
+    }
+
+    /// Whether decode steps run the fused kernels.
+    pub fn is_fused(&self) -> bool {
+        self.fused && crate::kernels::cuda::gated_residual::enabled()
     }
 
     pub fn bytes(&self) -> usize {
         self.norm.elem_count() * 4 + self.down.bytes() + self.up.bytes()
     }
 
-    /// The sublayer input and inject weights of the residual rows `x`
-    /// (`[n, streams * hidden]` F32).
-    pub fn mix(&self, x: &Tensor, phase: KernelPhase) -> Result<Mixed> {
+    /// The sublayer input (in `out`) and inject weights of the residual
+    /// rows `x` (`[n, streams * hidden]` F32).
+    pub fn mix(&self, x: &Tensor, phase: KernelPhase, out: DType) -> Result<Mixed> {
         let (n, width) = x.dims2()?;
         let (s, h) = (self.streams, self.hidden);
+        if self.is_fused() {
+            use crate::kernels::cuda::gated_residual as fused;
+            let weights = self.kernel_weights();
+            let (input, inject) = match phase {
+                KernelPhase::Step => fused::mix(x, &weights, out)?,
+                KernelPhase::Span => fused::mix_span(x, &weights, out)?,
+            };
+            return Ok(Mixed { input, inject });
+        }
         let inv_streams = 1.0 / s as f64;
         let normed = rms_norm_groups(x, &self.norm, h, self.eps)?;
         let down = self.down.forward(&normed, phase, DType::F32)?;
@@ -128,7 +175,8 @@ impl DeviceResidual {
         let input = (sigmoid(&mix)? * &normed)?
             .reshape((n, s, h))?
             .sum(1)?
-            .affine(inv_streams, 0.0)?;
+            .affine(inv_streams, 0.0)?
+            .to_dtype(out)?;
         debug_assert_eq!(width, s * h);
         let inject = if self.inject {
             let raw = (down.narrow(1, self.rank, s)?.contiguous()? * inv_streams)?;
@@ -144,6 +192,12 @@ impl DeviceResidual {
     pub fn combine(&self, x: &Tensor, out: &Tensor, inject: &Tensor) -> Result<Tensor> {
         let (n, width) = x.dims2()?;
         let (s, h) = (self.streams, self.hidden);
+        if self.is_fused() {
+            // One launch, the same rounded product and sum.
+            return Ok(crate::kernels::cuda::gated_residual::combine(
+                x, out, inject,
+            )?);
+        }
         let delta = inject
             .reshape((n, s, 1))?
             .broadcast_mul(&out.to_dtype(DType::F32)?.reshape((n, 1, h))?)?;

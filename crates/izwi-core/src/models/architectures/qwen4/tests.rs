@@ -111,7 +111,9 @@ pub(crate) fn test_caches_with(
     device: &candle_core::Device,
     dtype: candle_core::DType,
 ) -> Vec<PhysicalPagedKvCache> {
-    let page_tokens = 8usize;
+    // The CUDA paged kernels take pages of 16, 32 or 64 tokens (as the
+    // server negotiates); the CPU and Metal arenas keep the small page.
+    let page_tokens = if device.is_cuda() { 16usize } else { 8usize };
     let pages = capacity.div_ceil(page_tokens);
     let id = KvArenaId {
         model_instance: ModelInstanceId::new(4_004),

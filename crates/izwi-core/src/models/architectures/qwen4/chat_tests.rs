@@ -396,11 +396,15 @@ fn mtp_rounds_reply_as_single_steps_do() {
     let (plain, _plain_dir) = model();
     let plain = endless(plain);
     assert_eq!(plain.preferred_decode_tokens(), 1);
+    assert!(!plain.sustained_decode_quantum());
     assert!(plain.runtime_diagnostics()["mtp"].is_null());
     for drafts in [1, 2] {
         let (mtp, _dir) = mtp_model(drafts);
         let mut mtp = endless(mtp);
         assert_eq!(mtp.preferred_decode_tokens(), drafts + 1);
+        // The head's quantum outlives the soft SLA, or it would stop
+        // drafting a second into every stream.
+        assert!(mtp.sustained_decode_quantum());
         mtp.set_prefix_caching(true);
         assert!(!mtp.prefix_caching());
         mtp_rounds_match_plain(&plain, &mtp, &|model, rows| {
@@ -930,4 +934,15 @@ mod cuda {
         batched_rows_match_alone(model, caches);
         batched_rows_match_alone(mtp, caches);
     }
+}
+
+#[test]
+fn the_prefill_span_setting_is_a_page_multiple_within_bounds() {
+    assert_eq!(prefill_span_from(None), DEFAULT_PREFILL_SPAN);
+    assert_eq!(prefill_span_from(Some("1024")), 1024);
+    assert_eq!(prefill_span_from(Some(" 1_000 ")), 960);
+    assert_eq!(prefill_span_from(Some("100000")), 2048);
+    // Too short for the tile kernels, or not a count: ignored.
+    assert_eq!(prefill_span_from(Some("32")), DEFAULT_PREFILL_SPAN);
+    assert_eq!(prefill_span_from(Some("auto")), DEFAULT_PREFILL_SPAN);
 }

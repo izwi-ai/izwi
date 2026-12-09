@@ -33,10 +33,15 @@ fn models_dir(tag: &str) -> ModelsDir {
     ModelsDir(root)
 }
 
-fn config(models: &ModelsDir, rows: usize, prefix_sharing: bool) -> EngineConfig {
+fn config(
+    models: &ModelsDir,
+    rows: usize,
+    prefix_sharing: bool,
+    backend: crate::backends::BackendPreference,
+) -> EngineConfig {
     EngineConfig {
         models_dir: models.0.clone(),
-        backend: crate::backends::BackendPreference::Cpu,
+        backend,
         max_batch_size: crate::config::BatchSizePreference::Fixed(
             std::num::NonZeroUsize::new(rows).unwrap(),
         ),
@@ -47,7 +52,23 @@ fn config(models: &ModelsDir, rows: usize, prefix_sharing: bool) -> EngineConfig
 }
 
 async fn runtime_with(models: &ModelsDir, rows: usize, prefix_sharing: bool) -> RuntimeService {
-    let runtime = RuntimeService::new(config(models, rows, prefix_sharing)).expect("runtime");
+    runtime_on(
+        models,
+        rows,
+        prefix_sharing,
+        crate::backends::BackendPreference::Cpu,
+    )
+    .await
+}
+
+async fn runtime_on(
+    models: &ModelsDir,
+    rows: usize,
+    prefix_sharing: bool,
+    backend: crate::backends::BackendPreference,
+) -> RuntimeService {
+    let runtime =
+        RuntimeService::new(config(models, rows, prefix_sharing, backend)).expect("runtime");
     Box::pin(runtime.load_model(VARIANT))
         .await
         .expect("load the synthetic checkpoint");
@@ -149,6 +170,10 @@ async fn prefix_hit_tokens(runtime: &RuntimeService) -> u64 {
 /// the state snapshot the previous turn committed, and replies exactly as
 /// it does on a server that shares nothing.
 async fn a_second_turn_attaches_the_first_turns_prefix_body() {
+    second_turn_attaches_on(crate::backends::BackendPreference::Cpu, "cpu").await;
+}
+
+async fn second_turn_attaches_on(backend: crate::backends::BackendPreference, tag: &str) {
     // Long enough that the history spans several pages.
     let opening = "Tell me about rivers. ".repeat(40);
     let second = |reply: &str| {
@@ -161,16 +186,16 @@ async fn a_second_turn_attaches_the_first_turns_prefix_body() {
         messages
     };
 
-    let plain_models = models_dir("prefix-off");
-    let plain = runtime_with(&plain_models, 2, false).await;
+    let plain_models = models_dir(&format!("prefix-off-{tag}"));
+    let plain = runtime_on(&plain_models, 2, false, backend).await;
     let plain_first = chat(&plain, &opening).await.expect("first turn");
     let plain_second = conversation(&plain, second(&plain_first.text))
         .await
         .expect("second turn");
     assert_eq!(prefix_hit_tokens(&plain).await, 0);
 
-    let models = models_dir("prefix-on");
-    let runtime = runtime_with(&models, 2, true).await;
+    let models = models_dir(&format!("prefix-on-{tag}"));
+    let runtime = runtime_on(&models, 2, true, backend).await;
     let shared_first = chat(&runtime, &opening).await.expect("first turn");
     assert_eq!(shared_first.text, plain_first.text);
     let before = prefix_hit_tokens(&runtime).await;
@@ -318,6 +343,37 @@ fn synthetic_chats_see_their_images() {
 #[test]
 fn a_second_turn_attaches_the_first_turns_prefix() {
     crate::block_on_large_stack(4, a_second_turn_attaches_the_first_turns_prefix_body);
+}
+
+/// The device trunk's leg: the attached pages and state snapshot live on the
+/// GPU (F16 keys and values on Metal).
+#[cfg(feature = "metal")]
+#[allow(clippy::await_holding_lock)]
+async fn a_second_turn_attaches_on_metal_body() {
+    // Held by the thread that builds the runtimes.
+    let Some(_metal) = crate::backends::metal_test_device_or_skip(
+        "a_second_turn_attaches_the_first_turns_prefix_on_metal",
+    ) else {
+        return;
+    };
+    second_turn_attaches_on(crate::backends::BackendPreference::Metal, "metal").await;
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_second_turn_attaches_the_first_turns_prefix_on_metal() {
+    crate::block_on_large_stack(4, a_second_turn_attaches_on_metal_body);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn a_second_turn_attaches_the_first_turns_prefix_on_cuda() {
+    if crate::kernels::cuda::cuda_test_device().is_none() {
+        return;
+    }
+    crate::block_on_large_stack(4, || {
+        second_turn_attaches_on(crate::backends::BackendPreference::Cuda, "cuda")
+    });
 }
 
 #[test]
