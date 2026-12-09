@@ -216,6 +216,44 @@ pub fn write_kv_rows(
     Ok(())
 }
 
+/// One decode token per row attending its own context in the paged caches,
+/// in a single pass over that context (no partitions), so a row's output
+/// does not depend on the other rows of its step. `metadata` is the step
+/// buffer's metadata view. Device indices only, so a capture records it.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_rows_single_pass(
+    queries: &Tensor,
+    cache_keys: &Tensor,
+    cache_values: &Tensor,
+    metadata: &Tensor,
+    rows: usize,
+    query_heads: usize,
+    kv_heads: usize,
+    page_tokens: usize,
+    max_blocks: usize,
+    head_dim: usize,
+    softmax_scale: f32,
+    max_context: usize,
+) -> candle_core::Result<Tensor> {
+    super::paged_decode_attention(
+        queries,
+        cache_keys,
+        cache_values,
+        metadata,
+        rows,
+        query_heads,
+        kv_heads,
+        page_tokens,
+        max_blocks,
+        head_dim,
+        head_dim,
+        softmax_scale,
+        None,
+        max_context,
+        None,
+    )
+}
+
 /// Whether a graphed step's `graph` logits agree with the standard
 /// decode's `standard` (`[rows, .., vocab]`, the step's real rows): relative
 /// L2 within [`WARM_CHECK_REL_L2`] and the same greedy token on every row.

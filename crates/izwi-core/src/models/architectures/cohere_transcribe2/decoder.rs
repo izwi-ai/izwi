@@ -891,7 +891,7 @@ impl Decoder {
                             decode_step::write_kv_rows(keys, values, k, v, &slots)?;
                             // One pass over each row's own context: a
                             // row's output does not depend on the batch.
-                            Ok(crate::kernels::cuda::paged_decode_attention(
+                            Ok(decode_step::attend_rows_single_pass(
                                 q,
                                 keys,
                                 values,
@@ -902,11 +902,8 @@ impl Decoder {
                                 page_tokens,
                                 layout.max_blocks,
                                 self.head_dim,
-                                self.head_dim,
                                 scale,
-                                None,
                                 max_context,
-                                None,
                             )?)
                         };
                     Ok(vec![self.layers_from(
