@@ -195,6 +195,9 @@ fn host_f32(tensor: &Tensor) -> Result<Vec<f32>> {
         .to_vec1::<f32>()
 }
 
+/// Warps of the down kernel's block: the segments of a channel's weight row.
+const SEGMENTS: usize = 8;
+
 fn sigmoid(v: f32) -> f32 {
     1.0 / (1.0 + (-v).exp())
 }
@@ -275,8 +278,19 @@ pub fn reference_mix(
             .map(|group| inverse_rms(group, w.eps))
             .collect::<Vec<_>>();
         let normed = |k: usize| (row[k] * inv[k / h]) * gain[k];
+        // A channel's weight row in `SEGMENTS` contiguous segments, one
+        // warp's dot each, summed in order (the down kernel's block).
+        let span = (width / CHUNK).div_ceil(SEGMENTS) * CHUNK;
         let y = (0..channels)
-            .map(|c| warp_dot(width, |k| (normed(k), down[c * width + k])) * inv_streams)
+            .map(|c| {
+                let mut total = 0f32;
+                for first in (0..SEGMENTS).map(|segment| segment * span) {
+                    let len = span.min(width.saturating_sub(first));
+                    let part = warp_dot(len, |k| (normed(first + k), down[c * width + first + k]));
+                    total = if first == 0 { part } else { total + part };
+                }
+                total * inv_streams
+            })
             .collect::<Vec<_>>();
         let low = y[..rank]
             .iter()
@@ -465,7 +479,7 @@ mod cuda_impl {
     use super::{GatedResidual, MAX_ROWS, NORM_THREADS, SMALL_ROWS};
 
     const MODULE: &str = "izwi_gated_residual";
-    const WARPS: usize = 8;
+    const WARPS: usize = super::SEGMENTS;
 
     /// `tensor` contiguous with its start aligned to 16 bytes (a copy when
     /// it is not): the kernels load rows in 16-byte vectors.
@@ -597,7 +611,7 @@ mod cuda_impl {
                 );
                 // SAFETY: argument order and types match the kernel; the
                 // host checked every shape and alignment.
-                unsafe { builder.launch(grid(channels.div_ceil(WARPS), WARPS * 32)?) }.w()?;
+                unsafe { builder.launch(grid(channels, WARPS * 32)?) }.w()?;
             }
             let name = format!("izwi_gres_upmix_{}_r{file}", suffix(out));
             let function = device.get_or_load_custom_func(&name, MODULE, ptx)?;

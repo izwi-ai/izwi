@@ -89,12 +89,15 @@ extern "C" __global__ void __launch_bounds__(IZWI_GRES_NORM_THREADS)
   }
 }
 
-// The down projection of the normed rows with its activations. One warp owns
-// one channel and reads its weight row once, folding each 8-weight chunk into
+// The down projection of the normed rows with its activations. One block owns
+// one channel and splits its weight row into IZWI_GRES_WARPS contiguous
+// segments, one warp each (a channel is a few thousand weights wide and there
+// are only a few hundred channels: one warp a channel leaves the device
+// idle). Each warp reads its segment once, folding each 8-weight chunk into
 // every row's accumulator (the row GEMV's reduction: an fmaf chain per chunk,
-// a sum of chunk parts per lane, the xor butterfly over the lanes).
-// Channels below `rank` go to `low` as silu(v / streams); the rest to
-// `inject` as 2 * sigmoid(v / streams).
+// a sum of chunk parts per lane, the xor butterfly over the lanes); the block
+// then sums a row's segments in order. Channels below `rank` go to `low` as
+// silu(v / streams); the rest to `inject` as 2 * sigmoid(v / streams).
 template <int ROWS>
 __device__ void izwi_gres_down(const float* __restrict__ x,
                                const float* __restrict__ inv,
@@ -107,19 +110,25 @@ __device__ void izwi_gres_down(const float* __restrict__ x,
                                int hidden,
                                int rank,
                                int channels) {
+  __shared__ float parts[IZWI_GRES_WARPS * ROWS];
   const int lane = threadIdx.x & 31;
-  const int channel = blockIdx.x * IZWI_GRES_WARPS + (threadIdx.x >> 5);
+  const int segment = threadIdx.x >> 5;
+  const int channel = blockIdx.x;
   if (channel >= channels || rows <= 0 || rows > ROWS) {
     return;
   }
   const int width = streams * hidden;
+  const int chunks = width / IZWI_GRES_CHUNK;
+  const int span = ((chunks + IZWI_GRES_WARPS - 1) / IZWI_GRES_WARPS) * IZWI_GRES_CHUNK;
+  const int first = segment * span;
+  const int end = min(first + span, width);
   const float* row = weights + static_cast<size_t>(channel) * width;
   float acc[ROWS];
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) {
     acc[r] = 0.0f;
   }
-  for (int k0 = lane * IZWI_GRES_CHUNK; k0 < width; k0 += 32 * IZWI_GRES_CHUNK) {
+  for (int k0 = first + lane * IZWI_GRES_CHUNK; k0 < end; k0 += 32 * IZWI_GRES_CHUNK) {
     float w[IZWI_GRES_CHUNK];
     float g[IZWI_GRES_CHUNK];
     izwi_gres_load8(row + k0, w);
@@ -141,7 +150,6 @@ __device__ void izwi_gres_down(const float* __restrict__ x,
       }
     }
   }
-  const float inv_streams = __fdiv_rn(1.0f, static_cast<float>(streams));
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) {
     if (r < rows) {
@@ -151,14 +159,24 @@ __device__ void izwi_gres_down(const float* __restrict__ x,
         total = __fadd_rn(total, __shfl_xor_sync(0xffffffffu, total, offset));
       }
       if (lane == 0) {
-        const float v = __fmul_rn(total, inv_streams);
-        if (channel < rank) {
-          low[static_cast<size_t>(r) * rank + channel] = __fmul_rn(v, izwi_gres_sigmoid(v));
-        } else {
-          inject[static_cast<size_t>(r) * (channels - rank) + (channel - rank)] =
-              __fmul_rn(2.0f, izwi_gres_sigmoid(v));
-        }
+        parts[segment * ROWS + r] = total;
       }
+    }
+  }
+  __syncthreads();
+  const int r = threadIdx.x;
+  if (r < rows) {
+    float total = parts[r];
+#pragma unroll
+    for (int s = 1; s < IZWI_GRES_WARPS; ++s) {
+      total = __fadd_rn(total, parts[s * ROWS + r]);
+    }
+    const float v = __fmul_rn(total, __fdiv_rn(1.0f, static_cast<float>(streams)));
+    if (channel < rank) {
+      low[static_cast<size_t>(r) * rank + channel] = __fmul_rn(v, izwi_gres_sigmoid(v));
+    } else {
+      inject[static_cast<size_t>(r) * (channels - rank) + (channel - rank)] =
+          __fmul_rn(2.0f, izwi_gres_sigmoid(v));
     }
   }
 }
