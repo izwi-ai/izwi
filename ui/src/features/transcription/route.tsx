@@ -873,6 +873,13 @@ export function TranscriptionPage({
         <>
           <TranscriptionRecordDetail
             parentCrumb={{ label: "Transcription", to: "/transcription" }}
+            newItemAction={
+              <NewItemButton
+                label="New transcript"
+                variant="outline"
+                onClick={handleOpenNewTranscriptionModal}
+              />
+            }
             extraMenuItems={[
               {
                 id: "models",

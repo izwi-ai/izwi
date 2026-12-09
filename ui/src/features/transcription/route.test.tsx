@@ -2685,6 +2685,43 @@ describe("TranscriptionPage detail route", () => {
     );
   });
 
+  it("offers New transcript on a record page", async () => {
+    apiMocks.getTranscriptionRecord.mockResolvedValue({
+      id: "txr-route-1",
+      created_at: 1,
+      model_id: "Parakeet-TDT-0.6B-v3",
+      aligner_model_id: null,
+      language: "English",
+      processing_status: "ready",
+      processing_error: null,
+      duration_secs: 4,
+      processing_time_ms: 120,
+      rtf: 0.5,
+      audio_mime_type: "audio/wav",
+      audio_filename: "meeting.wav",
+      transcription: "Hello there.",
+      segments: [],
+      words: [],
+      summary_status: "not_requested",
+      summary_model_id: null,
+      summary_text: null,
+      summary_error: null,
+      summary_updated_at: null,
+    });
+
+    renderRoute("/transcription/txr-route-1");
+
+    await screen.findByRole("heading", { name: "meeting.wav" });
+    fireEvent.click(screen.getByRole("button", { name: /New transcript/i }));
+
+    expect(
+      await screen.findByRole("heading", { name: "New transcript" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("switch", { name: /Stream results/i }),
+    ).toBeInTheDocument();
+  });
+
   it("shows SAA chunk progress on direct speaker-attributed routes", async () => {
     apiMocks.getSpeakerAttributedAsrRecord.mockResolvedValue({
       id: "saa-progress-1",
