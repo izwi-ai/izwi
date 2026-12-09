@@ -149,7 +149,8 @@ though the tower loads on the first image.
 - **Context.** 262,144 tokens by default; `IZWI_QWEN4_MAX_CONTEXT_TOKENS`
   sets it, up to the checkpoint's 1,048,576.
 
-The device trunk's CUDA path is type-checked, not run on a GPU.
+The device trunk's CUDA path runs on an H100 (see
+[Measured on an H100](#measured-on-an-h100)).
 
 ## Speculative decoding
 
@@ -255,7 +256,10 @@ cargo test -p izwi-core --features metal --lib qwen4
 ```
 
 With the `cuda` feature the same device and chat checks run on a CUDA GPU
-(SM80 or newer for the BF16 forms); here they are compiled, not run.
+(SM80 or newer for the BF16 forms). On an H100 the suite passes except
+`cuda_chat_serves_from_the_device_trunk`, whose first staged step fails with
+`CUDA_ERROR_INVALID_CONTEXT` in the test's own arena set-up; the runtime
+tests, which stage quanta through the engine, pass.
 
 `IZWI_QWEN4_TOKENIZER_DIR` names the published tokenizer folder for the
 tests that encode the protocol goldens with it.
@@ -317,9 +321,8 @@ On a machine that fits:
 
 ## Bringing it up on an H100
 
-Nothing in this family has run on the published weights or on an NVIDIA GPU
-yet. Bring it up in this order and keep each step's output: each one is
-evidence the next relies on.
+The order the family was brought up in; keep each step's output, since each
+one is evidence the next relies on.
 
 1. **Room.** An 80 GB GPU (SM80 or newer), 64 GB of host memory or more (the
    20 GiB of mapped tables sit in the page cache beside the load's staging),
@@ -362,7 +365,49 @@ evidence the next relies on.
    Then long prompts at one stream and eight with
    `scripts/bench/run-serving-benchmark.py --model Qwen4-35B-A3B-FP8
    --input-len 2400 --output-len 128 --request-rate inf --max-concurrency 1,8`. Record the
-   results here and in the support matrix; until then both say not
-   observed.
+   results below.
 
-Nothing here has run on the published weights or on an NVIDIA GPU.
+## Measured on an H100
+
+One H100 80 GB, the published checkpoint, BF16, `IZWI_QWEN4_MTP` off,
+2026-12-09. Busy tokens a second are generated tokens over the time the
+engine was busy. Shape A is 256 words in and 256 tokens out; shape B is
+2,048 words in (2,070 tokens) and 64 out.
+
+| Streams | A busy tok/s | A TPOT p50 | B TTFT p50 |
+|---|---|---|---|
+| 1 | 86.7 | 11.2 ms | 0.80 s |
+| 2 | 119.7 | 16.2 ms | |
+| 4 | 157.5 | 24.3 ms | |
+| 8 | 186.6 | 40.2 ms | 6.0 s |
+| 16 | 187.8 | 78.8 ms | |
+| 32 | 197.2 | 150.9 ms | 25.4 s |
+
+- **What the kernels buy.** With `IZWI_QWEN4_FUSED_RESIDUAL=0` and
+  `IZWI_QWEN4_BATCHED_DELTANET=0` the same build serves 46.7, 105.9 and
+  126.0 busy tokens a second at 1, 8 and 32 streams and a 2,070-token
+  prompt's first token takes 0.92 s. A decode step launched about 3,000
+  kernels a token before them and about 1,350 after.
+- **Where a step goes now.** A step of eight rows is bound by device time,
+  about 4 ms a row: the experts' down projection, the residual's down
+  projection, the step matvecs and one paged attention launch per sequence
+  per QSA layer. Past eight streams the rate is flat because that work
+  grows with the rows; the decode width is 32 and is not the limit
+  (`IZWI_MAX_BATCH_SIZE=32` measures the same).
+- **Prefill** runs one sequence's span at a time, so the time to first
+  token grows with the streams. `IZWI_QWEN4_PREFILL_SPAN=512` brings a
+  2,070-token prompt to 0.63 s alone and 19 s at 32 streams, and 1,024 to
+  0.55 s alone with no further gain under load; at 512, one request of 64
+  at 32 streams failed with a device out-of-memory error on this 80 GB
+  card, so the default stays 256.
+- **Speculation.** Measured one build earlier, where one stream ran at
+  78.9 busy tokens a second and eight at 165 with the head off:
+  `IZWI_QWEN4_MTP=2` served 95.2 to one stream and 144 to eight. It pays
+  alone and costs in a batch, so it stays opt-in.
+- **Parity.** Prompt ids match the Transformers reference exactly and
+  greedy replies follow its text, parting at near-ties. The 0.75-logit rule
+  of `the_published_checkpoint_matches_the_reference` is not met on either
+  trunk (gaps of two to three logits on some tokens, the same with the
+  kernels off); the reference is a BF16 run with rounding of its own, and
+  the generator's `--dtype float32 --device cpu` writes the F32 one that
+  can settle it.
