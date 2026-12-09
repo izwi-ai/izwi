@@ -256,10 +256,7 @@ cargo test -p izwi-core --features metal --lib qwen4
 ```
 
 With the `cuda` feature the same device and chat checks run on a CUDA GPU
-(SM80 or newer for the BF16 forms). On an H100 the suite passes except
-`cuda_chat_serves_from_the_device_trunk`, whose first staged step fails with
-`CUDA_ERROR_INVALID_CONTEXT` in the test's own arena set-up; the runtime
-tests, which stage quanta through the engine, pass.
+(SM80 or newer for the BF16 forms). On an H100 the suite passes.
 
 `IZWI_QWEN4_TOKENIZER_DIR` names the published tokenizer folder for the
 tests that encode the protocol goldens with it.
@@ -351,7 +348,8 @@ one is evidence the next relies on.
    diagnostics: `trunk.kind` is `device`, `trunk.dtype` is `bf16`,
    `trunk.fused_deltanet_layers` and `trunk.fused_moe_layers` equal the
    DeltaNet and layer counts (30 and 40), and every entry of
-   `trunk.kernel_checks` (`row_gemv`, `chunked_deltanet`, `grouped_moe`)
+   `trunk.kernel_checks` (`row_gemv`, `gated_residual`, `sigmoid_gates`,
+   `chunked_deltanet`, `batched_deltanet`, `grouped_moe`, `moe_decode`)
    reads `verified`.
    Chat once with an image and once with a prompt past 2,051 tokens; the
    replies must be coherent.
@@ -376,24 +374,40 @@ engine was busy. Shape A is 256 words in and 256 tokens out; shape B is
 
 | Streams | A busy tok/s | A TPOT p50 | B TTFT p50 |
 |---|---|---|---|
-| 1 | 86.7 | 11.2 ms | 0.80 s |
-| 2 | 119.7 | 16.2 ms | |
-| 4 | 157.5 | 24.3 ms | |
-| 8 | 186.6 | 40.2 ms | 6.0 s |
-| 16 | 187.8 | 78.8 ms | |
-| 32 | 197.2 | 150.9 ms | 25.4 s |
+| 1 | 102.9 | 9.3 ms | 0.78 s |
+| 2 | 150.4 | 12.8 ms | |
+| 4 | 212.3 | 17.3 ms | |
+| 8 | 266.7 | 27.4 ms | 5.9 s |
+| 16 | 269.7 | 54.1 ms | |
+| 32 | 328.2 | 86.1 ms | 24.5 s |
 
-- **What the kernels buy.** With `IZWI_QWEN4_FUSED_RESIDUAL=0` and
-  `IZWI_QWEN4_BATCHED_DELTANET=0` the same build serves 46.7, 105.9 and
-  126.0 busy tokens a second at 1, 8 and 32 streams and a 2,070-token
-  prompt's first token takes 0.92 s. A decode step launched about 3,000
-  kernels a token before them and about 1,350 after.
-- **Where a step goes now.** A step of eight rows is bound by device time,
-  about 4 ms a row: the experts' down projection, the residual's down
-  projection, the step matvecs and one paged attention launch per sequence
-  per QSA layer. Past eight streams the rate is flat because that work
-  grows with the rows; the decode width is 32 and is not the limit
-  (`IZWI_MAX_BATCH_SIZE=32` measures the same).
+- **What the kernels buy.** Each has a switch that puts the step back on
+  the path before it, and each is checked against that path at load
+  (`trunk.kernel_checks`):
+
+  | Switch (default on for CUDA) | What it runs | 1 / 8 / 32 streams with it off |
+  |---|---|---|
+  | `IZWI_QWEN4_FUSED_RESIDUAL`, `IZWI_QWEN4_BATCHED_DELTANET` | the gated residual as kernels; a step's DeltaNet rows in one launch | 46.7 / 105.9 / 126.0, measured where on was 86.7 / 186.6 / 197.2 |
+  | `IZWI_QWEN4_BATCHED_QSA` | a step's dense QSA rows in one attention launch a layer | - / 186.4 / 181.3, where on was - / 207.2 / 207.0 |
+  | `IZWI_QWEN4_MOE_DECODE` | a step's routed experts expert-major (`kernels::cuda::moe::fp8_moe_decode`) | 88.4 / 210.2 / 208.4, where on was 90.4 / 238.4 / 243.7 |
+  | `IZWI_QWEN4_FUSED_GATES` | the sigmoid gates as one kernel each (`kernels::cuda::sigmoid_gate`) | - / 236.2 / 240.3, where on was 101.7 / 251.0 / 270.6 (32 streams varied by 30 between runs of that build) |
+
+  A single-row step launched about 3,000 kernels before any of them and
+  1,336 before the last two.
+- **Greedy rows.** The benchmark sends temperature 0, and the model's
+  default top-k and top-p used to send such a row down the host sampler:
+  its whole logits row downloaded and scanned every token. A temperature-0
+  row with neutral penalties now reads the device's argmax whatever its
+  top-k and top-p; that took 32 streams from about 250 to 328 (332 on a
+  second run).
+- **Where a step goes now.** `batch_steps` in the model diagnostics splits
+  a batched step's host time. Over the table's run a step of 10.6 rows on
+  average spent 30.7 ms queueing the trunk's pass and 3.5 ms in sampling,
+  which waits for the logits: most of a batched step is host work that
+  grows with the rows (per-row state, the per-row key writes, the
+  launches and their allocations), and the device is idle for much of it.
+  The decode width is 32 and is not the limit (`IZWI_MAX_BATCH_SIZE=32`
+  measures the same).
 - **Prefill** runs one sequence's span at a time, so the time to first
   token grows with the streams. `IZWI_QWEN4_PREFILL_SPAN=512` brings a
   2,070-token prompt to 0.63 s alone and 19 s at 32 streams, and 1,024 to
