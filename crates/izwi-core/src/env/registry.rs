@@ -3016,6 +3016,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "on (or 1) serves Qwen4's MTP head and drafts one token a round; 2 drafts two (the second chained from the head's own streams). The head writes its row for every token the trunk runs, in the trunk's own paged append (two more paged layers per token), and a sequence decoding alone then verifies the drafts in one pass, keeping each while the sampler's own pick matches it, so replies are what single steps give; that quantum is kept past the request's soft scheduling SLA and yields to waiting or co-batched work. Batched rows decode one token each. A checkpoint without exactly one MTP layer serves without it; a load that serves it shares no prefixes. `mtp` in the model diagnostics reports rounds, drafted and kept tokens.",
     ),
     CoreEnvVar::new(
+        "IZWI_QWEN4_PREFILL_SPAN",
+        Int,
+        "256",
+        Load,
+        "Sets the tokens a Qwen4 prefill span takes: a multiple of 64 (rounded down) from 64 to 2,048; smaller or invalid values are ignored. A longer span launches fewer kernels a prompt token and reaches the first token sooner; other sequences' decode steps wait behind each span, and a span's activations are priced per token. `prefill_span` in the model diagnostics reports it.",
+    ),
+    CoreEnvVar::new(
         "IZWI_QWEN4_REFERENCE",
         Path,
         "tests/fixtures/qwen4/reference.json",

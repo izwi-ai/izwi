@@ -199,6 +199,22 @@ fn max_context_from(value: Option<&str>, native: usize) -> usize {
         .min(native)
 }
 
+/// Tokens a prefill span takes unless [`PREFILL_SPAN_ENV`] says otherwise.
+pub const DEFAULT_PREFILL_SPAN: usize = 256;
+
+/// Sets the prefill span, in tokens: a multiple of 64 from 64 to 2,048.
+pub const PREFILL_SPAN_ENV: &str = "IZWI_QWEN4_PREFILL_SPAN";
+
+/// The prefill span: [`PREFILL_SPAN_ENV`] rounded down to a multiple of 64
+/// within 64..=2,048 when it holds a token count, else
+/// [`DEFAULT_PREFILL_SPAN`].
+fn prefill_span_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.trim().replace('_', "").parse::<usize>().ok())
+        .filter(|tokens| *tokens >= 64)
+        .map_or(DEFAULT_PREFILL_SPAN, |tokens| tokens.min(2048) / 64 * 64)
+}
+
 /// The paged keys' storage type on each backend.
 pub fn kv_dtype(backend: BackendKind) -> DType {
     match backend {
@@ -561,6 +577,8 @@ pub struct Qwen4ChatModel {
     /// Ids the sampler may pick: the LM head's rows the tokenizer names.
     vocab: usize,
     max_context_tokens: usize,
+    /// Tokens a prefill span takes.
+    prefill_span: usize,
     /// Whether prompts share committed prefixes (set at load from the
     /// catalog's prefix-reuse cell and the operator's setting).
     prefix_caching: bool,
@@ -683,6 +701,7 @@ impl Qwen4ChatModel {
             turn_ends,
             vocab,
             max_context_tokens,
+            prefill_span: prefill_span_from(crate::env::value(PREFILL_SPAN_ENV).as_deref()),
             prefix_caching: false,
             model_dir: model_dir.to_path_buf(),
             vision: OnceLock::new(),
@@ -760,6 +779,7 @@ impl Qwen4ChatModel {
             "layers": self.config.layer_count(),
             "prefix_sharing": self.prefix_caching,
             "max_context_tokens": self.max_context_tokens,
+            "prefill_span": self.prefill_span,
             "kv_dtype": format!("{:?}", kv_dtype(self.device_kind())).to_ascii_lowercase(),
             "trunk": self.text.diagnostics(),
             "mtp": self.drafter.as_ref().map(Qwen4Drafter::diagnostics),
@@ -794,9 +814,9 @@ impl Qwen4ChatModel {
 
     /// Prefill span: long enough for the tile kernels to pay off, short
     /// enough that other sequences' decode steps are not held behind a
-    /// whole long prompt.
+    /// whole long prompt ([`PREFILL_SPAN_ENV`] sets it).
     pub fn preferred_prefill_tokens(&self) -> usize {
-        256
+        self.prefill_span
     }
 
     /// Live activations of one prefill token: the residual streams and

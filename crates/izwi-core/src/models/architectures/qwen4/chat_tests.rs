@@ -935,3 +935,14 @@ mod cuda {
         batched_rows_match_alone(mtp, caches);
     }
 }
+
+#[test]
+fn the_prefill_span_setting_is_a_page_multiple_within_bounds() {
+    assert_eq!(prefill_span_from(None), DEFAULT_PREFILL_SPAN);
+    assert_eq!(prefill_span_from(Some("1024")), 1024);
+    assert_eq!(prefill_span_from(Some(" 1_000 ")), 960);
+    assert_eq!(prefill_span_from(Some("100000")), 2048);
+    // Too short for the tile kernels, or not a count: ignored.
+    assert_eq!(prefill_span_from(Some("32")), DEFAULT_PREFILL_SPAN);
+    assert_eq!(prefill_span_from(Some("auto")), DEFAULT_PREFILL_SPAN);
+}
