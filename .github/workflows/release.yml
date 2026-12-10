@@ -274,9 +274,11 @@ jobs:
           cp scripts/uninstall-macos.sh "release-assets/uninstall-izwi-macos.sh"
 
       - name: Install Tauri CLI
-        # At least the tauri crate's minor. rust-cache restores ~/.cargo/bin,
-        # and an older cached CLI that still satisfies the range is kept.
-        run: cargo install tauri-cli --locked --version "^2.12"
+        # An exact version, on the tauri crate's minor: a new CLI can move
+        # or rename what the bundler writes, and a release must not be the
+        # first run to meet it (2.13.0 put the linuxdeploy tools under
+        # bundle/appimage/tools). Raise it on a branch, not in a release.
+        run: cargo install tauri-cli --locked --version "=2.12.6"
 
       - name: Build desktop bundle (Linux)
         if: runner.os == 'Linux'
@@ -357,8 +359,12 @@ jobs:
         run: |
           appimage_path="$(
             (
-              find target -type f -path "*/release/bundle/appimage/*.AppImage" 2>/dev/null
-              find crates/izwi-desktop/target -type f -path "*/release/bundle/appimage/*.AppImage" 2>/dev/null
+              # Only the app's own AppImage, directly in bundle/appimage:
+              # the bundler's linuxdeploy tools are AppImages too, and a
+              # newer CLI keeps them in a folder beneath it.
+              find target crates/izwi-desktop/target -type f \
+                -path "*/release/bundle/appimage/*.AppImage" \
+                ! -path "*/release/bundle/appimage/*/*" 2>/dev/null
             ) | head -n 1
           )"
           if [ -z "$appimage_path" ]; then
