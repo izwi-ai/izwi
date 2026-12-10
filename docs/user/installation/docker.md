@@ -39,7 +39,7 @@ After changing the source, rebuild and restart with `docker compose up -d --buil
 Releases after 0.1.0 also ship signed images on the GitHub Container Registry, so you can skip the build. Verify the signature with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3 or newer, then tag the image as the one Compose uses:
 
 ```bash
-VERSION=0.1.1   # the release you want, from the Releases page
+VERSION=0.2.0   # the release you want, from the Releases page
 docker pull "ghcr.io/izwi-ai/izwi:${VERSION}"
 cosign verify "ghcr.io/izwi-ai/izwi:${VERSION}" \
   --certificate-identity-regexp '^https://github.com/izwi-ai/izwi/\.github/workflows/release\.yml@refs/tags/' \
