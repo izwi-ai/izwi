@@ -4,17 +4,24 @@ import { Button } from "@/components/ui/button";
 import { newItemShortcutTitle } from "@/hooks/useNewItemShortcut";
 import { isMacPlatform } from "@/lib/platform";
 
-/** A page's primary "New …" action, which Cmd/Ctrl+N also runs. */
+/**
+ * A page's "New …" action, which Cmd/Ctrl+N also runs. It is the primary
+ * button on a list page; a record page shows it as `outline`, since the
+ * record's own action (Export, Download) is the primary one there.
+ */
 export function NewItemButton({
   label,
   onClick,
+  variant = "default",
 }: {
   label: string;
   onClick: () => void;
+  variant?: "default" | "outline";
 }) {
   return (
     <Button
       type="button"
+      variant={variant}
       size="sm"
       className="h-9 gap-2"
       onClick={onClick}

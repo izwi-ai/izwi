@@ -125,6 +125,8 @@ interface TextToSpeechRecordDetailProps {
   live?: ReactNode;
   /** Route actions for the header menu (Models). */
   extraMenuItems?: RowMenuItem[];
+  /** The route's "New …" button, first in the header. */
+  newItemAction?: ReactNode;
 }
 
 export function TextToSpeechRecordDetail({
@@ -144,6 +146,7 @@ export function TextToSpeechRecordDetail({
   editedFrom = null,
   parentCrumb,
   extraMenuItems = [],
+  newItemAction,
   live = null,
 }: TextToSpeechRecordDetailProps) {
   const [copied, setCopied] = useState(false);
@@ -294,6 +297,7 @@ export function TextToSpeechRecordDetail({
       menuItems={menuItems}
       actions={
         <>
+          {newItemAction}
           {onEditTake ? (
             <Button
               type="button"

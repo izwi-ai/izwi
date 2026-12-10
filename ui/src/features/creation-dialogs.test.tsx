@@ -474,7 +474,7 @@ describe("viewport-safe creation dialogs", () => {
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
   });
 
-  it("gates the conflicting transcription options behind an explanation", () => {
+  it("turns streaming off when timestamps go on, and the reverse", () => {
     render(
       <NewTranscriptionModal
         isOpen
@@ -495,27 +495,59 @@ describe("viewport-safe creation dialogs", () => {
       name: /Include timestamps/i,
     });
 
-    // Streaming defaults on, so timestamps are disabled with an explanation
-    // instead of being allowed and silently flipping streaming off.
+    // Streaming defaults on. Timestamps stay available and say what turning
+    // them on will switch off.
     expect(streamToggle).toBeChecked();
-    expect(timestampToggle).toBeDisabled();
-    expect(
-      screen.getByText(
-        /Timestamps are unavailable while streaming is enabled/i,
-      ),
-    ).toBeInTheDocument();
-
-    fireEvent.click(streamToggle);
-    expect(streamToggle).not.toBeChecked();
     expect(timestampToggle).toBeEnabled();
+    expect(timestampToggle).not.toBeChecked();
+    expect(
+      screen.getByText(/Turning this on turns streaming off/i),
+    ).toBeInTheDocument();
 
     fireEvent.click(timestampToggle);
     expect(timestampToggle).toBeChecked();
-    expect(streamToggle).toBeDisabled();
-    expect(
-      screen.getByText(/Streaming is unavailable while timestamps are enabled/i),
-    ).toBeInTheDocument();
     expect(streamToggle).not.toBeChecked();
+    expect(streamToggle).toBeEnabled();
+    expect(
+      screen.getByText(/Turning this on turns timestamps off/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(streamToggle);
+    expect(streamToggle).toBeChecked();
+    expect(timestampToggle).not.toBeChecked();
+
+    // Both may be off.
+    fireEvent.click(streamToggle);
+    expect(streamToggle).not.toBeChecked();
+    expect(timestampToggle).not.toBeChecked();
+    expect(screen.queryByText(/Turning this on/i)).not.toBeInTheDocument();
+  });
+
+  it("leaves streaming on when timestamps are refused for a missing aligner", () => {
+    const onTimestampAlignerRequired = vi.fn();
+    render(
+      <NewTranscriptionModal
+        isOpen
+        onClose={vi.fn()}
+        selectedModel="Parakeet-TDT-0.6B-v3"
+        selectedModelReady
+        timestampAlignerModelId="Qwen3-ForcedAligner-0.6B"
+        timestampAlignerReady={false}
+        onOpenModelManager={vi.fn()}
+        onModelRequired={vi.fn()}
+        onTimestampAlignerRequired={onTimestampAlignerRequired}
+        onCreated={vi.fn()}
+      />,
+    );
+
+    const timestampToggle = screen.getByRole("switch", {
+      name: /Include timestamps/i,
+    });
+    fireEvent.click(timestampToggle);
+
+    expect(onTimestampAlignerRequired).toHaveBeenCalled();
+    expect(timestampToggle).not.toBeChecked();
+    expect(screen.getByRole("switch", { name: /Stream results/i })).toBeChecked();
   });
 
   it("offers translation and keywords only to a model that takes them", () => {
@@ -548,9 +580,8 @@ describe("viewport-safe creation dialogs", () => {
     expect(translate).toBeEnabled();
     expect(screen.getByRole("textbox", { name: "Keywords" })).toBeEnabled();
 
-    // Timestamps time the audio's own words, so turning them on (streaming
-    // off first) disables translation with an explanation.
-    fireEvent.click(screen.getByRole("switch", { name: /Stream results/i }));
+    // Timestamps time the audio's own words, so turning them on disables
+    // translation with an explanation.
     fireEvent.click(screen.getByRole("switch", { name: /Include timestamps/i }));
     expect(translate).toBeDisabled();
     expect(

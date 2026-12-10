@@ -1399,6 +1399,21 @@ describe("TextToSpeechPage", () => {
     expect(screen.queryByText(/Saved voice:\s*voice-1/i)).not.toBeInTheDocument();
   });
 
+  it("offers New generation on a record page, beside the record's own primary action", async () => {
+    apiMocks.getTextToSpeechRecord.mockResolvedValue(
+      buildRecord({ processing_status: "ready" }),
+    );
+
+    renderRoute("/text-to-speech/tts-1");
+
+    await screen.findByRole("navigation", { name: "Breadcrumb" });
+    fireEvent.click(screen.getByRole("button", { name: /New generation/i }));
+
+    expect(
+      await screen.findByRole("heading", { name: "New text-to-speech job" }),
+    ).toBeInTheDocument();
+  });
+
   it("uses built-in speaker display names on detail headers", async () => {
     apiMocks.getTextToSpeechRecord.mockResolvedValue(
       buildRecord({

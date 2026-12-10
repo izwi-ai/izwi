@@ -36,6 +36,8 @@ pub(crate) struct History {
     owner: TenantScope,
     session_id: tokio::sync::Mutex<Option<String>>,
     turns: AtomicU64,
+    /// Turns being written in the background; `close` waits for them.
+    writes: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl History {
@@ -52,6 +54,7 @@ impl History {
             owner,
             session_id: tokio::sync::Mutex::new(None),
             turns: AtomicU64::new(0),
+            writes: std::sync::Mutex::new(tokio::task::JoinSet::new()),
         })
     }
 
@@ -105,7 +108,13 @@ impl History {
         speaker: Option<String>,
     ) {
         let history = self.clone();
-        tokio::spawn(async move {
+        let mut writes = self
+            .writes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // Forget the writes that have finished.
+        while writes.try_join_next().is_some() {}
+        writes.spawn(async move {
             if let Err(err) = history
                 .write_turn(user_text, assistant_text, status, speaker)
                 .await
@@ -185,8 +194,17 @@ impl History {
         Ok(())
     }
 
-    /// End the session's record, if it has one.
+    /// End the session's record, if it has one, once the turns still being
+    /// written are in it: a turn written after the close would open a
+    /// session that nothing ends.
     pub(crate) async fn close(&self) {
+        let mut writes = std::mem::take(
+            &mut *self
+                .writes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        while writes.join_next().await.is_some() {}
         if let Some(session_id) = self.session_id.lock().await.take() {
             if let Err(err) = self
                 .state

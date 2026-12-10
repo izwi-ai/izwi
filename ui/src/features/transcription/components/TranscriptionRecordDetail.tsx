@@ -64,6 +64,8 @@ interface TranscriptionRecordDetailProps {
   parentCrumb: Breadcrumb;
   /** Route actions for the header menu (Models). */
   extraMenuItems?: RowMenuItem[];
+  /** The route's "New …" button, first in the header. */
+  newItemAction?: ReactNode;
 }
 
 function progressPhaseLabel(
@@ -191,6 +193,7 @@ export function TranscriptionRecordDetail({
   summaryRefreshError = null,
   parentCrumb,
   extraMenuItems = [],
+  newItemAction,
 }: TranscriptionRecordDetailProps) {
   const [copied, setCopied] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
@@ -323,6 +326,7 @@ export function TranscriptionRecordDetail({
       menuItems={menuItems}
       actions={
         <>
+          {newItemAction}
           <Button
             type="button"
             variant="outline"

@@ -528,6 +528,13 @@ export function TextToSpeechPage({
           <TextToSpeechRecordDetail
             parentCrumb={{ label: "Text to Speech", to: "/text-to-speech" }}
             live={livePanel}
+            newItemAction={
+              <NewItemButton
+                label="New generation"
+                variant="outline"
+                onClick={() => setIsNewTextToSpeechModalOpen(true)}
+              />
+            }
             extraMenuItems={[
               {
                 id: "models",

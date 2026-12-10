@@ -239,6 +239,8 @@ export function NewTranscriptionModal({
     return true;
   }, [modelRequiredError, onModelRequired, selectedModel, selectedModelReady]);
 
+  // Timestamps and streaming cannot be combined, so turning one on turns
+  // the other off; both may be off.
   const handleIncludeTimestampsChange = useCallback(
     (nextValue: boolean) => {
       if (!nextValue) {
@@ -251,6 +253,7 @@ export function NewTranscriptionModal({
         (timestampAlignerModelId && timestampAlignerReady)
       ) {
         setIncludeTimestamps(true);
+        setStreamingEnabled(false);
         return;
       }
 
@@ -267,20 +270,18 @@ export function NewTranscriptionModal({
 
   const handleStreamingEnabledChange = useCallback((nextValue: boolean) => {
     setStreamingEnabled(nextValue);
+    if (nextValue) {
+      setIncludeTimestamps(false);
+    }
   }, []);
 
   const translating =
     selectedModelSupportsTranslation && translationTarget !== NO_TRANSLATION;
-  const streamingUnavailableReason = includeTimestamps
-    ? "Streaming is unavailable while timestamps are enabled. Turn timestamps off to stream."
-    : null;
   // A translation's words are not the audio's, so neither the aligner nor
   // the model can time them; the server refuses the combination.
   const timestampsUnavailableReason = translating
     ? "Timestamps are unavailable for a translation. Turn translation off to add timestamps."
-    : streamingEnabled
-      ? "Timestamps are unavailable while streaming is enabled. Turn streaming off to add timestamps."
-      : null;
+    : null;
   const translationUnavailableReason = includeTimestamps
     ? "Translation is unavailable while timestamps are enabled. Turn timestamps off to translate."
     : null;
@@ -871,13 +872,15 @@ export function NewTranscriptionModal({
                 title="Include timestamps"
                 description={
                   timestampsUnavailableReason ??
-                  (timestampsNeedAligner
-                    ? "Segment and word times for review and subtitles."
-                    : "Segment and word times. This model times words itself, so no aligner is needed.")
+                  `${
+                    timestampsNeedAligner
+                      ? "Segment and word times for review and subtitles."
+                      : "Segment and word times. This model times words itself, so no aligner is needed."
+                  }${streamingEnabled ? " Turning this on turns streaming off." : ""}`
                 }
                 checked={includeTimestamps}
                 onCheckedChange={handleIncludeTimestampsChange}
-                disabled={isSubmitting || streamingEnabled || translating}
+                disabled={isSubmitting || translating}
               />
               {includeTimestamps && timestampsNeedAligner ? (
                 <CreationField label="Timestamp aligner">
@@ -911,12 +914,12 @@ export function NewTranscriptionModal({
               ) : null}
               <CreationOption
                 title="Stream results"
-                description={
-                  streamingUnavailableReason ?? "See text as it is recognised."
-                }
+                description={`See text as it is recognised.${
+                  includeTimestamps ? " Turning this on turns timestamps off." : ""
+                }`}
                 checked={streamingEnabled}
                 onCheckedChange={handleStreamingEnabledChange}
-                disabled={isSubmitting || includeTimestamps}
+                disabled={isSubmitting}
               />
             </>
           ) : null}
