@@ -70,7 +70,8 @@
     "macOS": {
       "entitlements": "Entitlements.plist",
       "infoPlist": "Info.plist",
-      "minimumSystemVersion": "13.3"
+      "minimumSystemVersion": "13.3",
+      "signingIdentity": "-"
     }
   },
   "plugins": {

@@ -178,8 +178,16 @@ Linux `.deb` installs:
 
 ## Signing and notarization
 
-A stable release must be signed and notarized on macOS: its build fails
-without the Apple secrets. Prereleases build unsigned when they are missing.
+With the Apple secrets set, the macOS build is signed with the Developer ID
+and notarized. Without them, any release (stable included) ships a build that
+is signed ad hoc and not notarized: macOS reports an unverified developer on
+first launch and the user chooses **Open Anyway** in Privacy & Security.
+
+The ad hoc signature comes from `signingIdentity: "-"` in
+`crates/izwi-desktop/tauri.conf.json`; the `APPLE_SIGNING_IDENTITY` secret
+overrides it. Do not remove it: a bundle with no seal is reported as damaged
+on Apple Silicon, with no way to open it. The release workflow checks the
+bundle with `codesign --verify --deep --strict`.
 
 The repository secrets:
 
