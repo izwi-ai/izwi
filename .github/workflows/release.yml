@@ -302,7 +302,10 @@ jobs:
 
       # Without the Apple secrets, any release (stable included) ships a macOS
       # build that is not notarized: first launch needs Open Anyway in
-      # Privacy & Security (docs/user/installation/macos.md).
+      # Privacy & Security (docs/user/installation/macos.md). The bundle is
+      # still signed ad hoc (signingIdentity "-" in tauri.conf.json): with no
+      # seal at all, Apple Silicon calls a downloaded app damaged and offers
+      # only the Bin.
       - name: Build desktop bundle (unsigned macOS)
         if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY == ''
         env:
@@ -340,7 +343,7 @@ jobs:
             --bundles app,${{ matrix.bundle_kind }} \
             --config crates/izwi-desktop/tauri.macos.conf.json
 
-      - name: Verify macOS bundle deployment floor
+      - name: Verify macOS bundle deployment floor and signature
         if: runner.os == 'macOS'
         run: |
           app_path="$(find target crates/izwi-desktop/target -type d -path '*/release/bundle/macos/*.app' | head -n 1)"
@@ -351,6 +354,13 @@ jobs:
           minos="$(plutil -extract LSMinimumSystemVersion raw -o - "$app_path/Contents/Info.plist")"
           if [[ "$minos" != "13.3" ]]; then
             echo "::error::$app_path has LSMinimumSystemVersion '$minos', expected 13.3."
+            exit 1
+          fi
+          # The whole bundle must be sealed, by a Developer ID or ad hoc. A
+          # bundle whose only signature is the linker's on the main binary
+          # fails here, and is the one macOS reports as damaged.
+          if ! codesign --verify --deep --strict --verbose=2 "$app_path"; then
+            echo "::error::$app_path has no valid bundle signature; a downloaded copy would be reported as damaged."
             exit 1
           fi
 
