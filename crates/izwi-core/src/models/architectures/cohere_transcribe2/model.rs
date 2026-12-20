@@ -32,7 +32,7 @@ use super::config::{
     cohere_transcribe2_encoder_frames, CohereTranscribe2Config, CohereTranscribe2GenerationConfig,
     CohereTranscribe2ProcessorConfig,
 };
-use super::decoder::{CrossMemory, DecodeState, Decoder};
+use super::decoder::{CrossMemory, DecodeState, Decoder, LanguageSlot};
 use super::encoder::{Encoder, EncoderOutput};
 use super::frontend::{
     CohereTranscribe2Features, CohereTranscribe2Frontend, COHERE_TRANSCRIBE2_MAX_CHUNK_SECONDS,
@@ -45,7 +45,8 @@ use super::precision::{cohere_transcribe2_load_precision, LoadPrecision, WeightF
 use super::prompt::{
     build_cohere_transcribe2_prompt, join_cohere_transcribe2_chunks,
     resolve_cohere_transcribe2_language, CohereTranscribe2Prompt, CohereTranscribe2PromptOptions,
-    CohereTranscribe2TranscriptMode, COHERE_TRANSCRIBE2_PROMPT_TOKENS,
+    CohereTranscribe2TranscriptMode, COHERE_TRANSCRIBE2_LANGUAGES,
+    COHERE_TRANSCRIBE2_PROMPT_TOKENS,
 };
 use super::state::{
     cohere_transcribe2_invocation_contract, cohere_transcribe2_physical_state_spec,
@@ -150,6 +151,15 @@ pub(crate) struct DecodedRow {
     pub(crate) finished: bool,
     /// The smallest margin between a step's pick and its runner-up.
     pub(crate) min_margin: f32,
+    /// The row's language: the request's, or the one the decoder heard.
+    pub(crate) language: Option<&'static str>,
+}
+
+/// The language tokens the decoder scores at the prompt's language slot,
+/// `[languages]` U32 on the model's device, and their codes in that order.
+struct LanguageTokens {
+    tokens: Tensor,
+    codes: Vec<&'static str>,
 }
 
 pub struct CohereTranscribe2AsrModel {
@@ -167,6 +177,7 @@ pub struct CohereTranscribe2AsrModel {
     gauge: StreamGauge,
     weights: WeightForm,
     max_length: usize,
+    languages: LanguageTokens,
 }
 
 impl CohereTranscribe2AsrModel {
@@ -249,6 +260,14 @@ impl CohereTranscribe2AsrModel {
             precision.weights.as_str(),
             gauge.scale()
         );
+        let (codes, ids): (Vec<_>, Vec<_>) = COHERE_TRANSCRIBE2_LANGUAGES
+            .iter()
+            .filter_map(|(code, _)| Some((*code, *tokenizer.specials().languages.get(*code)?)))
+            .unzip();
+        let languages = LanguageTokens {
+            tokens: Tensor::from_vec(ids, codes.len(), &device.device)?,
+            codes,
+        };
         Ok(Self {
             model_identity: NEXT_MODEL_IDENTITY.fetch_add(1, Ordering::Relaxed),
             model_dir: model_dir.to_path_buf(),
@@ -264,7 +283,39 @@ impl CohereTranscribe2AsrModel {
             splitter,
             gauge,
             weights: precision.weights,
+            languages,
         })
+    }
+
+    /// The language read for a step over prompt tokens
+    /// `span_start..span_end`: set when the request asked for detection and
+    /// the span holds the token before the language slot. The decoder
+    /// scores the language token there from what it hears, whatever the
+    /// slot is then fed (28 of 28 reference clips, margins of 8 logits and
+    /// more).
+    pub(crate) fn language_slot(
+        &self,
+        prompt: &CohereTranscribe2Prompt,
+        span_start: usize,
+        span_end: usize,
+    ) -> Option<LanguageSlot<'_>> {
+        let before = COHERE_TRANSCRIBE2_PROMPT_TOKENS - 2;
+        (prompt.language.is_none()
+            && !self.languages.codes.is_empty()
+            && (span_start..span_end).contains(&before))
+        .then(|| LanguageSlot {
+            before: before - span_start,
+            tokens: &self.languages.tokens,
+        })
+    }
+
+    /// The language codes a language read picked, one per row.
+    pub(crate) fn picked_languages(&self, picked: &Tensor) -> Result<Vec<Option<&'static str>>> {
+        Ok(picked
+            .to_vec1::<u32>()?
+            .into_iter()
+            .map(|index| self.languages.codes.get(index as usize).copied())
+            .collect())
     }
 
     pub fn config(&self) -> &CohereTranscribe2Config {
@@ -560,10 +611,24 @@ impl CohereTranscribe2AsrModel {
                 ids: Vec::new(),
                 finished: false,
                 min_margin: f32::INFINITY,
+                language: None,
             };
             rows
         ];
-        let mut logits = self.decoder.step(&tokens, &mut state, memory)?;
+        // One read serves every row that asked for detection.
+        let slot = prompts
+            .iter()
+            .find_map(|prompt| self.language_slot(prompt, 0, prompt.ids.len()));
+        let (mut logits, picked) = self
+            .decoder
+            .step_with_language(&tokens, &mut state, memory, slot)?;
+        let heard = match &picked {
+            Some(picked) => self.picked_languages(picked)?,
+            None => vec![None; rows],
+        };
+        for ((row, prompt), heard) in decoded.iter_mut().zip(prompts).zip(heard) {
+            row.language = prompt.language.or(heard);
+        }
         let budget = max_new_tokens.min(self.max_length - COHERE_TRANSCRIBE2_PROMPT_TOKENS);
         for generated in 0..=budget {
             let picks = greedy(&logits)?;
@@ -685,7 +750,16 @@ impl CohereTranscribe2AsrModel {
         let mut min_margin = f32::INFINITY;
         let mut incremental = IncrementalDecoder::new(true);
         let mut streamed = String::new();
-        let mut logits = self.decoder.step_physical(&prompt.ids, cache, &memory)?;
+        let (mut logits, picked) = self.decoder.step_physical_with_language(
+            &prompt.ids,
+            cache,
+            &memory,
+            self.language_slot(&prompt, 0, prompt.ids.len()),
+        )?;
+        let language = match (prompt.language, &picked) {
+            (None, Some(picked)) => self.picked_languages(picked)?.pop().flatten(),
+            (language, _) => language,
+        };
         for generated in 0..=budget {
             let (id, margin) = greedy(&logits)?.pop().ok_or_else(|| {
                 Error::InferenceError("Cohere Transcribe 2 decode lost its row".into())
@@ -731,7 +805,7 @@ impl CohereTranscribe2AsrModel {
             "pieces_at_token_limit": usize::from(!finished),
             "min_greedy_margin": if min_margin.is_finite() { Some(min_margin) } else { None },
             "transcript_mode": prompt.mode.as_str(),
-            "language": prompt.language,
+            "language": language,
             "encoder_frames": encoded.frames.first().copied(),
             "features_ms": features_ms,
             "encode_ms": encode_ms,
@@ -746,7 +820,7 @@ impl CohereTranscribe2AsrModel {
         }
         Ok(CohereTranscribe2Transcription {
             text,
-            language: prompt.language.map(str::to_string),
+            language: language.map(str::to_string),
             diagnostics: Some(diagnostics),
         })
     }
@@ -773,6 +847,8 @@ impl CohereTranscribe2AsrModel {
         let mut tokens = 0usize;
         let mut unfinished = 0usize;
         let mut min_margin = f32::INFINITY;
+        // A request without a language reports its first piece's.
+        let mut language = prompt.language;
         for batch in chunks.chunks(LONG_AUDIO_BATCH_ROWS) {
             let features = batch
                 .iter()
@@ -784,13 +860,14 @@ impl CohereTranscribe2AsrModel {
                 tokens += row.ids.len();
                 unfinished += usize::from(!row.finished);
                 min_margin = min_margin.min(row.min_margin);
+                language = language.or(row.language);
                 texts.push(text);
             }
         }
         let text = join_cohere_transcribe2_chunks(&texts, prompt.language);
         Ok(CohereTranscribe2Transcription {
             text,
-            language: prompt.language.map(str::to_string),
+            language: language.map(str::to_string),
             diagnostics: Some(json!({
                 "pieces": chunks.len(),
                 "generated_tokens": tokens,

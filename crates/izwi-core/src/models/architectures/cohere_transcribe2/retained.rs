@@ -246,6 +246,9 @@ pub(crate) struct CohereTranscribe2DecodeStep {
 struct DecodeProgress {
     prefill_progress: usize,
     pending_logits: Option<Tensor>,
+    /// The language the decoder heard, when the request asked for
+    /// detection: a one-element index tensor read once the row reports.
+    heard_language: Option<Tensor>,
     generated: Vec<u32>,
     incremental: IncrementalDecoder,
     streamed: String,
@@ -829,6 +832,7 @@ impl CohereTranscribe2AsrModel {
             progress: DecodeProgress {
                 prefill_progress: 0,
                 pending_logits: None,
+                heard_language: None,
                 generated: Vec::new(),
                 incremental: IncrementalDecoder::new(true),
                 streamed: String::new(),
@@ -858,12 +862,16 @@ impl CohereTranscribe2AsrModel {
             ));
         }
         let sequence = state.sequence()?;
-        let logits = self.decoder().step_retained(
+        let (logits, heard) = self.decoder().step_retained(
             &state.prompt.ids[span_start..span_end],
             &mut state.self_kv,
             state.cross_runtime.as_ref(),
             sequence,
+            self.language_slot(&state.prompt, span_start, span_end),
         )?;
+        if heard.is_some() {
+            state.progress.heard_language = heard;
+        }
         let complete = span_end == state.prompt.ids.len();
         state.progress.prefill_progress = span_end;
         state.progress.pending_logits = if complete { Some(logits.get(0)?) } else { None };
@@ -1123,7 +1131,7 @@ impl CohereTranscribe2AsrModel {
                 None
             },
             "transcript_mode": state.prompt.mode.as_str(),
-            "language": state.prompt.language,
+            "language": self.retained_language(state)?,
             "encoder_frames": state.window.memory_tokens,
         });
         if self.device().device.is_cuda() {
@@ -1145,9 +1153,16 @@ impl CohereTranscribe2AsrModel {
         Ok(diagnostics)
     }
 
-    /// The forced language of a retained row, if any.
-    pub(crate) fn retained_language(&self, state: &CohereTranscribe2DecodeState) -> Option<String> {
-        state.prompt.language.map(str::to_string)
+    /// A retained row's language: the request's, or the one the decoder
+    /// heard when the request asked for detection.
+    pub(crate) fn retained_language(
+        &self,
+        state: &CohereTranscribe2DecodeState,
+    ) -> Result<Option<&'static str>> {
+        match (state.prompt.language, &state.progress.heard_language) {
+            (None, Some(heard)) => Ok(self.picked_languages(heard)?.pop().flatten()),
+            (language, _) => Ok(language),
+        }
     }
 }
 

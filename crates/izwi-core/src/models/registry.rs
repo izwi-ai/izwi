@@ -2623,20 +2623,6 @@ impl NativeAsrModel {
         }
     }
 
-    /// The language of a retained Cohere Transcribe 2 row, when the request
-    /// named one.
-    pub(crate) fn cohere_transcribe2_retained_language(
-        &self,
-        state: &NativeAsrDecodeState,
-    ) -> Option<String> {
-        match (self, state) {
-            (Self::CohereTranscribe2(model), NativeAsrDecodeState::CohereTranscribe2(state)) => {
-                model.retained_language(state)
-            }
-            _ => None,
-        }
-    }
-
     pub(crate) fn cohere_transcribe2_physical_state_spec(
         &self,
         stage_graphs: &[&[StageDescriptor]],

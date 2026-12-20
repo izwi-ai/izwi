@@ -385,6 +385,18 @@ impl Decoder {
         state: &mut DecodeState,
         memory: &CrossMemory,
     ) -> Result<Tensor> {
+        self.step_with_language(tokens, state, memory, None)
+            .map(|(logits, _)| logits)
+    }
+
+    /// [`Self::step`], also reading each row's language at `language`.
+    pub(crate) fn step_with_language(
+        &self,
+        tokens: &[u32],
+        state: &mut DecodeState,
+        memory: &CrossMemory,
+        language: Option<LanguageSlot<'_>>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let rows = memory.rows;
         let start = state.tokens;
         if state.layers.is_empty() && start != 0 {
@@ -417,7 +429,7 @@ impl Decoder {
         let first_step = state.layers.is_empty();
         let positions = lockstep_positions(rows, start, new);
         let cross = |index: usize, queries: &Tensor| self.attend_memory(memory, index, queries);
-        let logits = self.run_layers(tokens, rows, positions, cross, |index, q, k, v| {
+        let run = |index: usize, q: &Tensor, k: &Tensor, v: &Tensor| -> Result<Tensor> {
             let new_keys = k
                 .reshape((rows, new, self.kv_heads, self.head_dim))?
                 .permute((0, 2, 3, 1))?;
@@ -454,9 +466,11 @@ impl Decoder {
                 state.layers[index] = (keys, values);
             }
             Ok(mixed)
-        })?;
+        };
+        let output =
+            self.run_layers_with_language(tokens, rows, positions, language, cross, run)?;
         state.tokens = start + new;
-        Ok(logits)
+        Ok(output)
     }
 
     /// [`Self::step`] for one row whose self-attention keys and values live
@@ -468,6 +482,19 @@ impl Decoder {
         cache: &mut PhysicalPagedKvCache,
         memory: &CrossMemory,
     ) -> Result<Tensor> {
+        self.step_physical_with_language(tokens, cache, memory, None)
+            .map(|(logits, _)| logits)
+    }
+
+    /// [`Self::step_physical`], also reading the row's language at
+    /// `language`.
+    pub(crate) fn step_physical_with_language(
+        &self,
+        tokens: &[u32],
+        cache: &mut PhysicalPagedKvCache,
+        memory: &CrossMemory,
+        language: Option<LanguageSlot<'_>>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         if memory.rows != 1 {
             return Err(Error::InferenceError(format!(
                 "Cohere Transcribe 2 paged decode step takes one row, got {}",
@@ -486,9 +513,16 @@ impl Decoder {
         let mut prepared = cache.prepare_append(start, new)?;
         let cross = |index: usize, queries: &Tensor| self.attend_memory(memory, index, queries);
         let positions = lockstep_positions(1, start, new);
-        let logits = self.run_layers(tokens, 1, positions, cross, |index, q, k, v| {
-            cache.write_and_attend(index, &mut prepared, q, k, v, self.scale as f32)
-        });
+        let logits = self.run_layers_with_language(
+            tokens,
+            1,
+            positions,
+            language,
+            cross,
+            |index, q, k, v| {
+                cache.write_and_attend(index, &mut prepared, q, k, v, self.scale as f32)
+            },
+        );
         match logits {
             Ok(logits) => {
                 cache.commit_prepared(prepared)?;
@@ -603,14 +637,17 @@ impl Decoder {
     /// [`Self::step_physical`] for one retained row whose cross-attention
     /// memory is installed under `sequence` of `cross`: `tokens` follow the
     /// positions `cache` holds. Returns the last token's logits, `[1,
-    /// vocab]`. The cache advances only when the whole step succeeds.
+    /// vocab]`, and the row's language at `language` when the step holds
+    /// the token before the slot. The cache advances only when the whole
+    /// step succeeds.
     pub(crate) fn step_retained(
         &self,
         tokens: &[u32],
         cache: &mut PhysicalPagedKvCache,
         cross: &RetainedStaticAttentionRuntimeV2,
         sequence: RetainedStaticAttentionSequenceId,
-    ) -> Result<Tensor> {
+        language: Option<LanguageSlot<'_>>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         self.check_retained_cache(cache)?;
         if cross.read(sequence)?.is_none() {
             return Err(Error::InferenceError(
@@ -640,9 +677,16 @@ impl Decoder {
         };
         let mut prepared = cache.prepare_append(start, new)?;
         let positions = lockstep_positions(1, start, new);
-        let logits = self.run_layers(tokens, 1, positions, cross_attend, |index, q, k, v| {
-            cache.write_and_attend_row_invariant(index, &mut prepared, q, k, v, scale)
-        });
+        let logits = self.run_layers_with_language(
+            tokens,
+            1,
+            positions,
+            language,
+            cross_attend,
+            |index, q, k, v| {
+                cache.write_and_attend_row_invariant(index, &mut prepared, q, k, v, scale)
+            },
+        );
         match logits {
             Ok(logits) => {
                 cache.commit_prepared(prepared)?;
@@ -1014,11 +1058,34 @@ impl Decoder {
         cross_attend: impl FnMut(usize, &Tensor) -> Result<Tensor>,
         self_attend: impl FnMut(usize, &Tensor, &Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
+        self.run_layers_with_language(tokens, rows, positions, None, cross_attend, self_attend)
+            .map(|(logits, _)| logits)
+    }
+
+    /// [`Self::run_layers`] with [`Self::layers_from_with_language`]'s
+    /// language read.
+    fn run_layers_with_language(
+        &self,
+        tokens: &[u32],
+        rows: usize,
+        positions: Vec<u32>,
+        language: Option<LanguageSlot<'_>>,
+        cross_attend: impl FnMut(usize, &Tensor) -> Result<Tensor>,
+        self_attend: impl FnMut(usize, &Tensor, &Tensor, &Tensor) -> Result<Tensor>,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let new = tokens.len() / rows;
         let count = rows * new;
         let ids = Tensor::from_vec(tokens.to_vec(), count, &self.device)?;
         let positions = Tensor::from_vec(positions, count, &self.device)?;
-        self.layers_from(&ids, &positions, rows, new, cross_attend, self_attend)
+        self.layers_from_with_language(
+            &ids,
+            &positions,
+            rows,
+            new,
+            language,
+            cross_attend,
+            self_attend,
+        )
     }
 
     /// [`Self::run_layers`] from device token ids and positions (U32,
@@ -1030,9 +1097,28 @@ impl Decoder {
         positions: &Tensor,
         rows: usize,
         new: usize,
+        cross_attend: impl FnMut(usize, &Tensor) -> Result<Tensor>,
+        self_attend: impl FnMut(usize, &Tensor, &Tensor, &Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        self.layers_from_with_language(ids, positions, rows, new, None, cross_attend, self_attend)
+            .map(|(logits, _)| logits)
+    }
+
+    /// [`Self::layers_from`], also returning each row's best language at
+    /// `language` (U32 `[rows]`, an index into its tokens) when the step
+    /// holds the token before the slot. The logits are the same with and
+    /// without it.
+    #[allow(clippy::too_many_arguments)]
+    fn layers_from_with_language(
+        &self,
+        ids: &Tensor,
+        positions: &Tensor,
+        rows: usize,
+        new: usize,
+        language: Option<LanguageSlot<'_>>,
         mut cross_attend: impl FnMut(usize, &Tensor) -> Result<Tensor>,
         mut self_attend: impl FnMut(usize, &Tensor, &Tensor, &Tensor) -> Result<Tensor>,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let count = rows * new;
         let mut stream = self.embedding.index_select(ids, 0)?;
         for (index, layer) in self.layers.iter().enumerate() {
@@ -1071,6 +1157,22 @@ impl Decoder {
             let gated = swiglu(&layer.gate_up.forward(&normed)?, DType::F32)?;
             stream = (stream + layer.down.forward(&gated)?)?;
         }
+        let picked = match language {
+            Some(slot) if slot.before < new => {
+                let before = stream
+                    .reshape((rows, new, self.hidden))?
+                    .narrow(1, slot.before, 1)?
+                    .reshape((rows, self.hidden))?;
+                let normed = rms_norm(&before, &self.final_gain, self.stream_eps, DType::F32)?;
+                Some(
+                    self.head
+                        .forward(&normed)?
+                        .index_select(slot.tokens, 1)?
+                        .argmax(1)?,
+                )
+            }
+            _ => None,
+        };
         // Only each row's last new position reaches the head.
         let last = if new == 1 {
             stream
@@ -1081,8 +1183,19 @@ impl Decoder {
                 .reshape((rows, self.hidden))?
         };
         let normed = rms_norm(&last, &self.final_gain, self.stream_eps, DType::F32)?;
-        self.head.forward(&normed)
+        Ok((self.head.forward(&normed)?, picked))
     }
+}
+
+/// Where a step also reads which language the decoder hears: the model
+/// scores the language token at the prompt's language slot from the encoder
+/// memory even when the request left the slot at detection.
+#[derive(Clone, Copy)]
+pub(crate) struct LanguageSlot<'a> {
+    /// Index among the step's new tokens of the token before the slot.
+    pub(crate) before: usize,
+    /// The language tokens, U32 `[languages]` on the decoder's device.
+    pub(crate) tokens: &'a Tensor,
 }
 
 /// Positions `start..start + new` for each of `rows` rows.

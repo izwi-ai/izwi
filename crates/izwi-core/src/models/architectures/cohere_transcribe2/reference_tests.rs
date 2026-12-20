@@ -420,3 +420,34 @@ fn padded_batches_match_solo_rows_on_cuda() {
         padded_batches_match_solo_rows(profile);
     }
 }
+
+/// A request that asks for detection reports the language of each
+/// reference clip, and transcribes it as it does without the report.
+fn detected_languages_match(profile: DeviceProfile) {
+    let model = load(profile);
+    let fixture = fixture(&model);
+    let generation = CohereTranscribe2GenerationOptions::default();
+    let options = CohereTranscribe2RequestOptions {
+        language: None,
+        mode: CohereTranscribe2TranscriptMode::Verbatim,
+    };
+    let mut failures = Vec::new();
+    for sample in &fixture.samples {
+        let transcription = model
+            .transcribe(&clip(sample), 16_000, &options, &generation)
+            .unwrap();
+        if transcription.language.as_deref() != Some(sample.language.as_str()) {
+            failures.push(format!(
+                "{}: {:?} for {}",
+                sample.sample_id, transcription.language, sample.language
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn detected_languages_match_on_cpu() {
+    detected_languages_match(DeviceProfile::cpu());
+}

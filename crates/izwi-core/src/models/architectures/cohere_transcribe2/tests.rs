@@ -110,7 +110,8 @@ fn the_synthetic_checkpoint_loads_and_transcribes_deterministically() {
             &generation,
         )
         .unwrap();
-    assert_eq!(detected.language, None);
+    // The language the decoder hears, of the two this checkpoint knows.
+    assert!(matches!(detected.language.as_deref(), Some("en" | "ja")));
 }
 
 #[test]
@@ -817,4 +818,40 @@ fn rows_of_one_encoder_bucket_never_pad_past_their_useful_work() {
             );
         }
     }
+}
+
+/// A request that asks for detection reports a language the model knows,
+/// the one its decoder scores highest at the prompt's language slot; a
+/// request that names its language reports that one.
+#[test]
+fn a_request_without_a_language_reports_the_one_the_decoder_hears() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let audio = (0..16_000 * 2)
+        .map(|index| (index as f32 * 0.02).sin() * 0.3)
+        .collect::<Vec<_>>();
+    let generation = CohereTranscribe2GenerationOptions::default();
+    let transcribe = |language: Option<&str>| {
+        model
+            .transcribe(
+                &audio,
+                16_000,
+                &CohereTranscribe2RequestOptions {
+                    language: language.map(str::to_string),
+                    mode: CohereTranscribe2TranscriptMode::Verbatim,
+                },
+                &generation,
+            )
+            .unwrap()
+    };
+    let heard = transcribe(None);
+    let language = heard.language.as_deref().expect("a detected language");
+    assert!(["en", "ja"].contains(&language), "{language}");
+    // `auto` is the same request.
+    let auto = transcribe(Some("auto"));
+    assert_eq!(
+        (auto.text, auto.language),
+        (heard.text.clone(), heard.language.clone())
+    );
+    assert_eq!(transcribe(Some("ja")).language.as_deref(), Some("ja"));
 }
