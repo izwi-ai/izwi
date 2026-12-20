@@ -42,6 +42,20 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Sets the preferred long-form ASR chunk length in seconds before silence-split search; also used by diarization and LFM2.5.",
     ),
     CoreEnvVar::new(
+        "IZWI_ASR_ENCODER_LATE_BINDING",
+        Flag,
+        "true on CUDA, false on CPU and Metal",
+        Once,
+        "Whisper's and Cohere Transcribe 2's encoder passes take their device turn before they pick their rows, so a pass holds every request that arrived while it waited for the device; false picks the rows first, as before. One request alone is encoded the same either way.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_ASR_ENCODER_PACE_PERCENT",
+        Int,
+        "100",
+        Once,
+        "While a paced ASR encoder holds requests back (IZWI_WHISPER_ENCODER_MAX_WAIT_MS, IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS), the device time its decode is owed after each encoder pass, as a percentage of that pass's own time. Higher values give wider passes and a longer wait in front of the encoder under load.",
+    ),
+    CoreEnvVar::new(
         "IZWI_ASR_LONG_FORM_FANOUT",
         Flag,
         "true",
@@ -348,6 +362,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "1",
         Load,
         "Decode steps one Cohere Transcribe 2 row may run per engine step (1 to 64) while no request waits. A request that arrives during a quantum waits it out, and on an L40S a quantum of 8 served one request at a time 11% faster and 8 or 32 in flight 23% to 34% slower, so the default is one. Greedy decoding makes the transcript the same at any value; values outside that range are ignored.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS",
+        Duration,
+        "0",
+        Once,
+        "On CUDA, sets the longest a Cohere Transcribe 2 request waits in front of the audio encoder for a wider pass, in milliseconds. A request is held back only while at least a pass's worth of encoded requests is still decoding, and only until the decode has had its share of the device (IZWI_ASR_ENCODER_PACE_PERCENT) or the pass is full, so one request alone is encoded at once. 0 never holds a request back.",
     ),
     CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_ENCODER_TF32",
@@ -3658,6 +3679,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "family default (F16 on Metal; backend default elsewhere)",
         Load,
         "Forces the Whisper weight and activation dtype (f32, f16, bf16; BF16 runs F16 on Metal).",
+    ),
+    CoreEnvVar::new(
+        "IZWI_WHISPER_ENCODER_MAX_WAIT_MS",
+        Duration,
+        "0",
+        Once,
+        "On CUDA, sets the longest a Whisper request waits in front of the audio encoder for a wider pass, in milliseconds. A request is held back only while at least a pass's worth of encoded requests is still decoding, and only until the decode has had its share of the device (IZWI_ASR_ENCODER_PACE_PERCENT) or the pass is full, so one request alone is encoded at once. 0 never holds a request back.",
     ),
     CoreEnvVar::new(
         "IZWI_WHISPER_INITIAL_PROMPT_MAX_TOKENS",

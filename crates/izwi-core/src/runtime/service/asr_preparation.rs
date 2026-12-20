@@ -542,7 +542,7 @@ impl RuntimeService {
         let features = features.ok_or_else(|| {
             Error::InferenceError("Whisper normal route lost its host features".into())
         })?;
-        let outcome = self
+        let (outcome, encoder_binding) = self
             .whisper_encoder_batcher
             .submit(WhisperEncoderPending {
                 job: prep_job,
@@ -603,7 +603,13 @@ impl RuntimeService {
             drop(bridge);
             return Err(error);
         }
-        if let Err(error) = prepared.install_prepared_whisper_window(variant, Arc::new(artifact)) {
+        let artifact = Arc::new(artifact);
+        // The request holds the window until it finishes; the encoder's
+        // pacing counts it as decoding until then.
+        self.whisper_encoder_batcher
+            .pacer
+            .track(&encoder_binding, &artifact);
+        if let Err(error) = prepared.install_prepared_whisper_window(variant, artifact) {
             drop(prepared);
             drop(bridge);
             return Err(error);
@@ -821,7 +827,7 @@ impl RuntimeService {
         let features = features.ok_or_else(|| {
             Error::InferenceError("Cohere Transcribe 2 normal route lost its host features".into())
         })?;
-        let outcome = self
+        let (outcome, encoder_binding) = self
             .cohere_transcribe2_encoder_batcher
             .submit(CohereTranscribe2EncoderPending {
                 job: prep_job,
@@ -884,8 +890,14 @@ impl RuntimeService {
             drop(bridge);
             return Err(error);
         }
+        let artifact = Arc::new(artifact);
+        // The request holds the window until it finishes; the encoder's
+        // pacing counts it as decoding until then.
+        self.cohere_transcribe2_encoder_batcher
+            .pacer
+            .track(&encoder_binding, &artifact);
         if let Err(error) =
-            prepared.install_prepared_cohere_transcribe2_window(variant, Arc::new(artifact))
+            prepared.install_prepared_cohere_transcribe2_window(variant, artifact)
         {
             drop(prepared);
             drop(bridge);

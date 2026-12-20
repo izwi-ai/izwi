@@ -1793,6 +1793,70 @@ impl InferenceCoordinator {
         .await
     }
 
+    /// Take the device turn of a native preparation stage before its batch
+    /// is formed, so the batch can hold every row that arrived while the
+    /// turn was awaited. `weight` and `deadline` are those of the rows
+    /// waiting now. `None` when the stage's dispatch is sized by its rows
+    /// (request-parallel work) or the turn cannot be had by `deadline`; the
+    /// batch then takes its own turn in
+    /// [`Self::run_loaded_native_preparation_batch`], which also settles its
+    /// expired rows.
+    pub(crate) async fn acquire_preparation_dispatch(
+        self: &Arc<Self>,
+        contract: &LoadedExecutionContract,
+        work: &WorkUnit,
+        deadline: Option<Instant>,
+        weight: u64,
+    ) -> Option<PreparationDispatch> {
+        let binding = self.validate_loaded_execution_contract(contract).ok()?;
+        let stage = binding.stage_for_work(work).ok()?;
+        if stage.selector != crate::engine::StageWorkSelector::PreSequencePreparation
+            || stage.batch_mode == NativeBatchMode::None
+        {
+            return None;
+        }
+        let execution = self
+            .acquire_physical_dispatch(
+                binding.execution_group_id,
+                binding.model_instance_id,
+                stage.physical_launch_policy,
+                stage.batch_mode,
+                1,
+                deadline,
+                weight,
+            )
+            .await
+            .ok()?;
+        Some(PreparationDispatch {
+            binding: binding.key_for_stage(stage.id).ok()?,
+            execution,
+        })
+    }
+
+    /// [`Self::run_loaded_native_preparation_batch`] on a device turn taken
+    /// with [`Self::acquire_preparation_dispatch`] for the same stage.
+    pub(crate) async fn run_loaded_native_preparation_batch_dispatched<T, F>(
+        self: &Arc<Self>,
+        rows: Vec<PreparationBatchRow>,
+        contract: LoadedExecutionContract,
+        work: WorkUnit,
+        dispatch: Option<PreparationDispatch>,
+        operation: F,
+    ) -> Result<Vec<PreparationRowOutcome<T>>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&[usize]) -> Result<Vec<Result<PreparationArtifact<T>>>> + Send + 'static,
+    {
+        let mut operation = Some(operation);
+        self.run_native_preparation_batch_jobs(rows, contract, work, dispatch, move |live| {
+            let operation = operation.take().ok_or_else(|| {
+                Error::InferenceError("native preparation ran after it completed".to_string())
+            })?;
+            operation(live).map(PreparationStep::Complete)
+        })
+        .await
+    }
+
     /// [`Self::run_loaded_native_preparation_batch`] for an operation that
     /// may stop between its own units of work: each `Yielded` ends the
     /// device job and releases the physical dispatch, so waiting work of
@@ -1807,6 +1871,25 @@ impl InferenceCoordinator {
         rows: Vec<PreparationBatchRow>,
         contract: LoadedExecutionContract,
         work: WorkUnit,
+        operation: F,
+    ) -> Result<Vec<PreparationRowOutcome<T>>>
+    where
+        T: Send + 'static,
+        F: FnMut(&[usize]) -> Result<PreparationStep<T>> + Send + 'static,
+    {
+        self.run_native_preparation_batch_jobs(rows, contract, work, None, operation)
+            .await
+    }
+
+    /// The device jobs of one native preparation batch. `dispatch` is the
+    /// first job's device turn when the caller took it before forming the
+    /// batch; every later job, and the first without one, takes its own.
+    async fn run_native_preparation_batch_jobs<T, F>(
+        self: &Arc<Self>,
+        rows: Vec<PreparationBatchRow>,
+        contract: LoadedExecutionContract,
+        work: WorkUnit,
+        mut dispatch: Option<PreparationDispatch>,
         operation: F,
     ) -> Result<Vec<PreparationRowOutcome<T>>>
     where
@@ -1841,6 +1924,14 @@ impl InferenceCoordinator {
             ));
         }
         let expected_binding = binding.key_for_stage(stage.id)?;
+        if dispatch
+            .as_ref()
+            .is_some_and(|dispatch| dispatch.binding != expected_binding)
+        {
+            return Err(Error::InvalidInput(
+                "native preparation device turn belongs to a different loaded stage".to_string(),
+            ));
+        }
         let mut request_ids = std::collections::HashSet::with_capacity(rows.len());
         for row in &rows {
             if !Arc::ptr_eq(self, &row.job._inner.coordinator)
@@ -1987,17 +2078,21 @@ impl InferenceCoordinator {
         // next job needs.
         let mut parts = (operation, live, outcomes, rows, contract, work);
         let physical = loop {
-            let execution = self
-                .acquire_physical_dispatch(
-                    binding.execution_group_id,
-                    binding.model_instance_id,
-                    stage.physical_launch_policy,
-                    stage.batch_mode,
-                    parts.1.len(),
-                    deadline,
-                    tag.weight,
-                )
-                .await?;
+            let execution = match dispatch.take() {
+                Some(dispatch) => dispatch.execution,
+                None => {
+                    self.acquire_physical_dispatch(
+                        binding.execution_group_id,
+                        binding.model_instance_id,
+                        stage.physical_launch_policy,
+                        stage.batch_mode,
+                        parts.1.len(),
+                        deadline,
+                        tag.weight,
+                    )
+                    .await?
+                }
+            };
             let batch_id = BatchId::new(NEXT_DIRECT_BATCH_ID.fetch_add(1, Ordering::Relaxed));
             let workspace_lease =
                 self.reserve_batch_workspace(binding.execution_group_id, batch_id, workspace)?;
@@ -2882,6 +2977,14 @@ impl Drop for ActiveJobGuard {
             self.coordinator.idle.notify_waiters();
         }
     }
+}
+
+/// A native preparation stage's device turn, taken before its batch is
+/// formed ([`InferenceCoordinator::acquire_preparation_dispatch`]).
+#[derive(Debug)]
+pub(crate) struct PreparationDispatch {
+    binding: AdapterBindingKey,
+    execution: PhysicalExecutionLease,
 }
 
 #[derive(Debug)]
