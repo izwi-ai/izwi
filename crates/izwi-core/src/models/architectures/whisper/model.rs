@@ -239,9 +239,16 @@ impl MultiHeadAttention {
         let qkv = self_qkv.forward(x)?;
         let chunks = qkv.chunk(3, D::Minus1)?;
         let q = reshape_head_major(&chunks[0], self.n_head)?;
-        let k = reshape_head_major(&chunks[1], self.n_head)?.contiguous()?;
-        let v = reshape_head_major(&chunks[2], self.n_head)?.contiguous()?;
-        Ok((q, k, v))
+        let k = reshape_head_major(&chunks[1], self.n_head)?;
+        let v = reshape_head_major(&chunks[2], self.n_head)?;
+        // CUDA's fused attention lays q, k and v out token-major itself,
+        // from any layout: a head-major copy of k and v first is two
+        // copies of the window it then undoes (1.9 of an encoder row's
+        // 33 ms on an L40S).
+        if qkv.device().is_cuda() {
+            return Ok((q, k, v));
+        }
+        Ok((q, k.contiguous()?, v.contiguous()?))
     }
 
     fn project_self_attention_qkv_token_major(
@@ -2301,7 +2308,6 @@ mod tests {
         time("mlp fc2 5120 -> 1280", 1.0, &|| fc2.forward(&wide).unwrap());
         println!("sum of the listed ops (attention parts counted twice): {total:.1} ms per layer");
     }
-}
 
     /// Where a 30 s encoder window spends its time on CUDA: each op of one
     /// Large v3 Turbo encoder layer at its real shape, synchronized, in
@@ -2424,3 +2430,4 @@ mod tests {
             );
         }
     }
+}
