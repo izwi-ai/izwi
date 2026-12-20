@@ -3828,6 +3828,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Scales the peak-relative threshold for Whisper silence-trim detection.",
     ),
     CoreEnvVar::new(
+        "IZWI_WHISPER_STATIC_PREFILL",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, where the engine serves several Whisper rows, one prompt-prefill service admits every encoded request that waits (up to the engine rows) instead of one. Each row still prefills through the scalar path on its own state. Any false value keeps the scalar prefill stage, which other backends always use.",
+    ),
+    CoreEnvVar::new(
         "IZWI_WHISPER_SUPPRESS_BLANK",
         Flag,
         "true",

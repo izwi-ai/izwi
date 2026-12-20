@@ -1533,7 +1533,18 @@ impl LoadedExecutionAdapter for WhisperAsrExecutionAdapter {
         execution_profile.mode = ExecutionMode::Sequence;
         execution_profile.prefill = PrefillMode::Incremental;
         execution_profile.incremental_decode = true;
-        execution_profile.prefill_batch = NativeBatchMode::None;
+        // Where the load declares it (CUDA) and the engine serves several
+        // rows, one prefill dispatch admits every encoded request that
+        // waits; otherwise the prompt prefill is a scalar stage.
+        let static_prefill = self.max_batch_size > 1
+            && crate::models::architectures::whisper::asr::whisper_static_prefill(
+                self.backend_kind,
+            );
+        execution_profile.prefill_batch = if static_prefill {
+            NativeBatchMode::Static
+        } else {
+            NativeBatchMode::None
+        };
         execution_profile.decode_batch = NativeBatchMode::Continuous;
         execution_profile.cache_mode = CacheMode::ExternalPaged;
         execution_profile.cache_namespace = Some(format!(
@@ -1548,7 +1559,7 @@ impl LoadedExecutionAdapter for WhisperAsrExecutionAdapter {
         execution_profile.cache_release_safe = true;
         execution_profile.prefix_reuse_safe = false;
         // The encoder batches at the engine rows and the decode at its own
-        // width; the prompt prefill stays scalar.
+        // width.
         execution_profile.max_batch_size = self.decode_batch_size;
         execution_profile.resolved_from_loaded_model = true;
 
@@ -1567,16 +1578,35 @@ impl LoadedExecutionAdapter for WhisperAsrExecutionAdapter {
         preparation.max_workspace_bytes = seal.max_workspace_bytes;
         preparation.output_visibility = OutputVisibility::AfterQuantumCommit;
 
-        let mut prefill = StageDescriptor::from_execution_profile(
-            StageId::new(1),
-            "asr.prefill.scalar",
-            &execution_profile,
-            NativeBatchMode::None,
-        );
-        prefill.selector = StageWorkSelector::SequencePrefill;
-        prefill.max_batch_size = 1;
-        prefill.concurrency = ConcurrencyClass::Exclusive;
-        prefill.shape_policy = StageShapePolicy::Exact;
+        // A batch of prefill rows is never padded: each row runs its own
+        // prompt through the scalar handler. The scalar stage bounds neither
+        // work units nor workspace, and so neither does a batch of its rows.
+        let prefill = if static_prefill {
+            let mut prefill = StageDescriptor::from_execution_profile(
+                StageId::new(1),
+                crate::models::architectures::whisper::asr::WHISPER_STATIC_PREFILL_STAGE,
+                &execution_profile,
+                NativeBatchMode::Static,
+            );
+            prefill.selector = StageWorkSelector::SequencePrefill;
+            prefill.max_batch_size = self.max_batch_size;
+            prefill.concurrency = ConcurrencyClass::Batchable;
+            prefill.shape_policy = StageShapePolicy::Ragged;
+            prefill.max_padding_basis_points = 0;
+            prefill
+        } else {
+            let mut prefill = StageDescriptor::from_execution_profile(
+                StageId::new(1),
+                "asr.prefill.scalar",
+                &execution_profile,
+                NativeBatchMode::None,
+            );
+            prefill.selector = StageWorkSelector::SequencePrefill;
+            prefill.max_batch_size = 1;
+            prefill.concurrency = ConcurrencyClass::Exclusive;
+            prefill.shape_policy = StageShapePolicy::Exact;
+            prefill
+        };
 
         let mut decode = StageDescriptor::from_execution_profile(
             StageId::new(2),

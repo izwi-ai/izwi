@@ -1089,6 +1089,30 @@ fn whisper_prefill_service_decode_steps(backend: BackendKind) -> usize {
         .unwrap_or(WHISPER_CUDA_PREFILL_SERVICE_STEPS)
 }
 
+/// The retained graph's batched prefill stage: one prefill dispatch admits
+/// several rows, each prefilling its prompt through the scalar handler on
+/// its own state exactly as it does alone.
+pub(crate) const WHISPER_STATIC_PREFILL_STAGE: &str = "asr.prefill.whisper.tensor_static";
+
+/// `IZWI_WHISPER_STATIC_PREFILL`: on CUDA, where the engine serves several
+/// rows, a prefill service admits every encoded request that waits (up to
+/// the engine rows) instead of one. L40S, 112 real-speech clips, 32 in
+/// flight, scalar against batched at the same service bound: 421 -> 428
+/// audio-s/s on 3 to 35 s clips and 36.5 -> 37.6 requests/s on 2 to 8 s
+/// cuts, in 17% and 43% fewer engine steps (decode rows a step 17 -> 21
+/// and 11 -> 19); the encoder bounds both. Other backends keep the scalar
+/// stage; `0` keeps it on CUDA too.
+pub(crate) const WHISPER_STATIC_PREFILL_ENV: &str = "IZWI_WHISPER_STATIC_PREFILL";
+const WHISPER_CUDA_STATIC_PREFILL: bool = true;
+
+/// Whether a Whisper load on `backend` declares the batched prefill stage.
+pub(crate) fn whisper_static_prefill(backend: BackendKind) -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> = crate::env::ReadOnce::new(|| {
+        crate::env::flag_or(WHISPER_STATIC_PREFILL_ENV, WHISPER_CUDA_STATIC_PREFILL)
+    });
+    backend == BackendKind::Cuda && ENABLED.get()
+}
+
 fn whisper_device_diagnostics(
     device_kind: DeviceKind,
     model_dtype: DType,
@@ -2384,6 +2408,12 @@ impl WhisperTurboAsrModel {
 
     pub(crate) fn supports_continuous_decode_batch(&self) -> bool {
         true
+    }
+
+    /// Whether this load prefills rows together in one dispatch
+    /// ([`whisper_static_prefill`]).
+    pub(crate) fn supports_static_prefill_batch(&self) -> bool {
+        whisper_static_prefill(self.device.kind.into())
     }
 
     /// Decode-only steps an encoded request waits for its prompt prefill

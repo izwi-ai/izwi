@@ -4229,7 +4229,26 @@ impl ModelExecutor for NativeExecutor {
                         }) && request.uses_asr_retained_sequence()
                     }) =>
                 {
-                    self.execute_static_cohere_transcribe2_asr_prefill_requests_with_rows(
+                    self.execute_static_scalar_asr_prefill_requests_with_rows(
+                        execution.requests,
+                        execution.scheduled,
+                        Some(&execution.batch.rows),
+                    )
+                }
+                NativeBatchRoute::Audio {
+                    task: TaskType::ASR,
+                    stage: NativeAudioStage::SequencePrefill,
+                    mode: NativeBatchMode::Static,
+                    ..
+                } if execution.batch.lane.kernel_mode
+                    == crate::models::architectures::whisper::asr::WHISPER_STATIC_PREFILL_STAGE
+                    && execution.requests.iter().all(|request| {
+                        request.model_variant.is_some_and(|variant| {
+                            variant.family() == crate::catalog::ModelFamily::WhisperAsr
+                        }) && request.uses_asr_retained_sequence()
+                    }) =>
+                {
+                    self.execute_static_scalar_asr_prefill_requests_with_rows(
                         execution.requests,
                         execution.scheduled,
                         Some(&execution.batch.rows),
@@ -7068,6 +7087,49 @@ mod tests {
             ModelVariant::CohereTranscribe2,
             StageWorkSelector::SequencePrefill,
             crate::models::architectures::cohere_transcribe2::COHERE_TRANSCRIBE2_STATIC_PREFILL_STAGE,
+            NativeBatchMode::Static,
+            SequencePhase::Prefill,
+        );
+        let requests = [&request];
+        let scheduled = [scheduled];
+        let execution = PhysicalBatchExecution {
+            batch: &batch,
+            requests: &requests,
+            scheduled: &scheduled,
+        };
+        assert_eq!(
+            NativeBatchRoute::resolve(&execution).unwrap(),
+            NativeBatchRoute::Audio {
+                task: TaskType::ASR,
+                stage: NativeAudioStage::SequencePrefill,
+                mode: NativeBatchMode::Static,
+                stage_id: StageId::new(7),
+            }
+        );
+        let mut executor = NativeExecutor::new(WorkerConfig::default());
+        executor.initialized = true;
+        let error = executor.execute_physical_batch(execution).unwrap_err();
+        assert!(
+            error
+                .error
+                .to_string()
+                .contains("loaded audio stage has no registered native model call"),
+            "{}",
+            error.error
+        );
+    }
+
+    /// Whisper's batched prefill stage resolves to the static prefill
+    /// route, and the executor serves it (a request with no retained row
+    /// shape is refused before any model call).
+    #[test]
+    fn native_route_authenticates_whisper_static_prefill() {
+        let (request, scheduled, batch) = native_route_fixture(
+            TaskType::ASR,
+            "asr",
+            ModelVariant::WhisperLargeV3Turbo,
+            StageWorkSelector::SequencePrefill,
+            crate::models::architectures::whisper::asr::WHISPER_STATIC_PREFILL_STAGE,
             NativeBatchMode::Static,
             SequencePhase::Prefill,
         );

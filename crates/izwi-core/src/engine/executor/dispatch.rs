@@ -1085,13 +1085,14 @@ impl NativeExecutor {
         )
     }
 
-    /// Cohere Transcribe 2's batched prefill: one dispatch prefills every
-    /// row of the batch, each through the scalar retained-row handler, in
-    /// batch order. A row computes what it computes prefilled alone, on its
-    /// own state lease and cross-attention slot, and settles alone: its
-    /// error or cancellation is its own result and leaves the other rows'
-    /// prefill and managed-cache completions untouched.
-    pub(super) fn execute_static_cohere_transcribe2_asr_prefill_requests_with_rows(
+    /// The batched prefill of a retained ASR family whose rows prefill
+    /// through its scalar handler (Cohere Transcribe 2, Whisper): one
+    /// dispatch prefills every row of the batch, in batch order. A row
+    /// computes what it computes prefilled alone, on its own state lease and
+    /// cross-attention slot, and settles alone: its error or cancellation is
+    /// its own result and leaves the other rows' prefill and managed-cache
+    /// completions untouched.
+    pub(super) fn execute_static_scalar_asr_prefill_requests_with_rows(
         &self,
         requests: &[&EngineCoreRequest],
         scheduled: &[ScheduledRequest],

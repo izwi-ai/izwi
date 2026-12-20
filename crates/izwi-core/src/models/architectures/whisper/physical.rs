@@ -112,9 +112,14 @@ pub(crate) fn whisper_physical_state_spec(
                     }
                 }
                 StageWorkSelector::SequencePrefill => {
-                    if stage.batch_mode != NativeBatchMode::None {
+                    // Rows prefill in one dispatch, each on its own state.
+                    let batched = stage.batch_mode == NativeBatchMode::Static
+                        && stage.name == super::asr::WHISPER_STATIC_PREFILL_STAGE
+                        && stage.concurrency == ConcurrencyClass::Batchable
+                        && stage.max_batch_size > 1;
+                    if stage.batch_mode != NativeBatchMode::None && !batched {
                         return Err(model_load(
-                            "Whisper prompt prefill is scalar and cannot advertise native batching",
+                            "Whisper prompt prefill batches only as its static prefill stage",
                         ));
                     }
                 }
@@ -756,6 +761,54 @@ mod tests {
         ));
         assert!(profiles[0].stages[1].domains.is_empty());
         assert!(profiles[0].stages[2].domains.is_empty());
+    }
+
+    /// The prompt prefill batches only as the family's static prefill
+    /// stage: several rows in one dispatch, each on its own state.
+    #[test]
+    fn normal_graph_accepts_the_static_prefill_stage_and_no_other_batched_prefill() {
+        let mut encoder = stage(64);
+        encoder.selector = StageWorkSelector::PreSequencePreparation;
+        encoder.batch_mode = NativeBatchMode::Static;
+        encoder.max_batch_size = 4;
+        encoder.max_work_units = 4;
+        encoder.concurrency = ConcurrencyClass::Batchable;
+        encoder.shape_policy = StageShapePolicy::Padded;
+
+        let mut scalar = stage(0);
+        scalar.id = StageId::new(2);
+        scalar.selector = StageWorkSelector::SequencePrefill;
+        scalar.progress = StageProgressKind::Iterative;
+        let mut decode = scalar.clone();
+        decode.id = StageId::new(3);
+        decode.selector = StageWorkSelector::SequenceDecode;
+
+        let mut prefill = scalar;
+        prefill.name = super::super::asr::WHISPER_STATIC_PREFILL_STAGE.into();
+        prefill.batch_mode = NativeBatchMode::Static;
+        prefill.concurrency = ConcurrencyClass::Batchable;
+        prefill.max_batch_size = 4;
+        prefill.shape_policy = StageShapePolicy::Ragged;
+        prefill.max_padding_basis_points = 0;
+
+        let stages = [encoder.clone(), prefill.clone(), decode.clone()];
+        whisper_physical_state_spec(&config(), DType::F16, BackendKind::Cuda, &[&stages])
+            .expect("batched prefill stage");
+
+        let mut renamed = prefill.clone();
+        renamed.name = "asr.prefill.other.tensor_static".into();
+        let mut one_row = prefill;
+        one_row.max_batch_size = 1;
+        for refused in [renamed, one_row] {
+            let stages = [encoder.clone(), refused, decode.clone()];
+            assert!(whisper_physical_state_spec(
+                &config(),
+                DType::F16,
+                BackendKind::Cuda,
+                &[&stages]
+            )
+            .is_err());
+        }
     }
 
     #[test]

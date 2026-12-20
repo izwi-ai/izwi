@@ -1027,7 +1027,8 @@ fn batched_asr_families_decode_at_the_asr_width_and_prepare_at_the_engine_rows()
         (ModelVariant::VibeVoiceAsr, 1, 8),
         (ModelVariant::ParakeetTdt06BV3, 8, 8),
         (ModelVariant::Nemotron35AsrStreaming06B, 8, 8),
-        (ModelVariant::WhisperLargeV3Turbo, 8, 1),
+        // Whisper batches its prefill on CUDA, the backend of this test.
+        (ModelVariant::WhisperLargeV3Turbo, 8, 8),
         (ModelVariant::GraniteSpeech412BPlus, 8, 1),
     ]
     .into_iter()
@@ -3279,6 +3280,71 @@ fn rumble_asr_offers_its_retained_graph_and_chunked_atomic_graph() {
                 rumble_test_physical_state_spec(&[normal.stages.as_ref(), long.stages.as_ref()])
                     .unwrap();
             assert!(spec.retained.is_some());
+        }
+    }
+}
+
+/// Whisper declares its batched prefill stage on CUDA where the engine
+/// serves several rows, and the scalar stage everywhere else.
+#[test]
+fn whisper_prefills_at_the_engine_rows_on_cuda() {
+    use crate::models::architectures::whisper::asr::WHISPER_STATIC_PREFILL_STAGE;
+    assert_eq!(
+        WHISPER_STATIC_PREFILL_STAGE,
+        "asr.prefill.whisper.tensor_static"
+    );
+    for (backend, engine_rows, batched) in [
+        (BackendKind::Cpu, 4, false),
+        (BackendKind::Metal, 4, false),
+        (BackendKind::Cuda, 1, false),
+        (BackendKind::Cuda, 4, true),
+    ] {
+        let draft = LoadedModelBundleDraft::build(
+            &RuntimeAdapterRegistry::built_in_with_execution_limits(engine_rows, 1).unwrap(),
+            ExecutionGroupId::new(44),
+            ModelInstanceId::new(1),
+            ModelVariant::WhisperLargeV3Turbo,
+            backend,
+        )
+        .unwrap();
+        install_test_preparation_seals(&draft, backend, engine_rows);
+        let contract = draft
+            .execution_contracts(CapabilityKind::Asr)
+            .unwrap()
+            .remove(0);
+        let context = format!("{backend:?} engine rows {engine_rows}");
+        let prefill = &contract.stages[1];
+        assert_eq!(
+            prefill.selector,
+            StageWorkSelector::SequencePrefill,
+            "{context}"
+        );
+        if batched {
+            assert_eq!(
+                contract.execution_profile.prefill_batch,
+                NativeBatchMode::Static,
+                "{context}"
+            );
+            assert_eq!(prefill.name.as_str(), WHISPER_STATIC_PREFILL_STAGE);
+            assert_eq!(prefill.batch_mode, NativeBatchMode::Static);
+            assert_eq!(prefill.max_batch_size, engine_rows);
+            assert_eq!(prefill.concurrency, ConcurrencyClass::Batchable);
+            assert_eq!(prefill.shape_policy, StageShapePolicy::Ragged);
+            assert_eq!(prefill.max_padding_basis_points, 0);
+        } else {
+            assert_eq!(
+                contract.execution_profile.prefill_batch,
+                NativeBatchMode::None,
+                "{context}"
+            );
+            assert_eq!(prefill.name.as_str(), "asr.prefill.scalar", "{context}");
+            assert_eq!(prefill.batch_mode, NativeBatchMode::None, "{context}");
+            assert_eq!(prefill.max_batch_size, 1, "{context}");
+            assert_eq!(
+                prefill.concurrency,
+                ConcurrencyClass::Exclusive,
+                "{context}"
+            );
         }
     }
 }

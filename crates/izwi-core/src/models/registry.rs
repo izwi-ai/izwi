@@ -3961,6 +3961,7 @@ impl NativeAsrModel {
                 | Self::SovTranscribe(_)
                 | Self::CohereTranscribe2(_)
         ) || matches!(self, Self::Rumble(model) if model.supports_static_prefill_batch())
+            || matches!(self, Self::WhisperTurbo(model) if model.supports_static_prefill_batch())
     }
 
     pub fn continuous_decode_is_tensor_batched(&self) -> bool {

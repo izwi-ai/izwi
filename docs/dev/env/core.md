@@ -550,6 +550,7 @@ Booleans (`flag`) accept `true`, `1`, `yes`, `on` or `false`, `0`, `no`, `off`, 
 | `IZWI_WHISPER_SILENCE_TRIM_MIN_LEADING_MS` | integer | `500` | model load | Sets the minimum leading silence in ms that Whisper trims. |
 | `IZWI_WHISPER_SILENCE_TRIM_MIN_TRAILING_MS` | integer | `160` | model load | Sets the minimum trailing silence in ms that Whisper trims. |
 | `IZWI_WHISPER_SILENCE_TRIM_THRESHOLD_SCALE` | number | `0.02` | model load | Scales the peak-relative threshold for Whisper silence-trim detection. |
+| `IZWI_WHISPER_STATIC_PREFILL` | flag | `true` | first use | On CUDA, where the engine serves several Whisper rows, one prompt-prefill service admits every encoded request that waits (up to the engine rows) instead of one. Each row still prefills through the scalar path on its own state. Any false value keeps the scalar prefill stage, which other backends always use. |
 | `IZWI_WHISPER_SUPPRESS_BLANK` | flag | `true` | model load | Suppresses blank tokens at the start of Whisper decoding. |
 | `IZWI_WHISPER_SUPPRESS_NUMERALS` | flag | `false` | model load | Suppresses numeral and symbol tokens in Whisper decoding. |
 | `IZWI_WHISPER_TRIM_SILENCE` | flag | `true` | model load | Trims leading and trailing silence from audio before Whisper decoding. |
