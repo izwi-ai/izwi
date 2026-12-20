@@ -103,7 +103,20 @@ pieces.
    of one length bucket (the power of two of its mel frames) that time
    their words or do not, so a short clip does not pay for a full window
    and no row is padded to twice its length: the stage refuses a batch
-   whose padding exceeds its useful work, all rows at once. Each row leaves with its cross-attention keys and values
+   whose padding exceeds its useful work, all rows at once. On CUDA a pass
+   is sized by its working memory, not its row count: it carries the engine
+   rows of full windows and up to four times as many rows of shorter clips
+   (32 at the default eight), which share the pass's fixed cost
+   (`catalog::asr_encoder_pass_rows`, `IZWI_COHERE_TRANSCRIBE2_ENCODER_PASS_ROWS`;
+   `izwi_asr_encoder_pass_rows` reports rows per pass by length bucket).
+   A pass takes its rows when it reaches the device, not when the first of
+   them was queued, and on CUDA it is paced against the decode: while at
+   least eight encoded requests are still decoding, the next pass waits
+   until the decode has had twice the last pass's time or a request has
+   waited 250 ms (`IZWI_ASR_ENCODER_PACE_PERCENT`,
+   `IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS`), so the requests that
+   arrive meanwhile share it. A lone request is encoded at once. Each row
+   leaves with its cross-attention keys and values
    per decoder layer and, when word timestamps were asked for, its two
    tapped encoder streams. On CUDA the two stride-2 depthwise convolutions
    of the subsampling run as one launch each
@@ -117,10 +130,15 @@ pieces.
    prompt tokens. Its first span installs the cross-attention memory in a
    static-attention slot the row owns until it ends. A prefill dispatch
    takes up to the engine rows and prefills them one after another through
-   the single-row path, so a row computes what it computes alone. The
-   scheduler serves a waiting prefill once every eight decode-only steps;
-   one row per service held decode near five rows on an L40S with 30
-   encoded requests waiting.
+   the single-row path, so a row computes what it computes alone. A
+   prefill never shares a transaction with decode rows: the scheduler
+   serves waiting prefills once every eight decode-only steps, and on CUDA
+   the family asks for every four
+   (`ExecutionProfile::prefill_service_decode_steps`,
+   `IZWI_COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS`). A request that names
+   no language also reads, in this pass, which language token the decoder
+   scores highest at the prompt's language slot, and reports it as its
+   `language`.
 3. **Decode** (`asr.decode.cohere_transcribe2.tensor_continuous`). Every
    live row decodes one token per step in one model call: one embedding
    gather, one paged append and attention per layer for self attention, one
@@ -165,7 +183,7 @@ memory is held for the call.
 |---------|---------------|-------------|
 | CPU | 1 | 1 |
 | Metal | the engine rows (2) | 2 |
-| CUDA | the engine rows (8) | 32 |
+| CUDA | the engine rows (8) of full windows, up to 32 of shorter clips | 32 |
 
 The CPU serves one row (`catalog::asr_encoder_width`): the encoder is nearly
 all of the arithmetic and already uses every core, so two rows a pass were
@@ -219,6 +237,15 @@ GiB:
 | CPU | 9.5 GiB | 3.0 GiB |
 | Metal | 5.5 GiB | 2.5 GiB |
 | CUDA | 8.5 GiB | 2.0 GiB |
+
+On CUDA the load widens the checkpoint's BF16 weights to F32.
+`IZWI_COHERE_TRANSCRIBE2_WEIGHTS=bf16` keeps the encoder's projections as
+stored and multiplies them by activations rounded to BF16, with an F32
+result (`kernels::cuda::bf16_gemm`); the decoder and the heads stay F32. On
+an L40S that took 2.0 from 8.66 to 4.39 GiB resident and served 12% more
+audio under load. It is not the default: the rounding changed 1 of the 56
+reference transcripts and 4 of 112 long benchmark clips, and padded passes
+no longer match solo rows.
 
 ## What is verified
 
@@ -383,6 +410,17 @@ GiB:
   2.0 Nano. The first pass found the encoder queue's 10 s buckets letting
   a batch exceed the stage's padding budget (5 requests of 128 refused at
   64 in flight); the buckets are a power of two of mel frames since.
+
+- **L40S service pass of 2026-12-20** (2.0, production image, 64 admitted,
+  112 real-speech requests of 3 to 35 s, the tracked benchmark of
+  `docs/dev/SERVING_BENCHMARK.md`, against v0.2.1): 32 in flight 387 to
+  479 audio-s/s, 64 in flight 421 to 513, the same clips cut to 5 s 49.9
+  to 83.1 requests/s, one at a time unchanged at 95; at 24 requests/s
+  offered p50 falls from 4.2 to 0.85 s. Requests per encoder pass at 32
+  in flight rose from 1.5 to about 4. The three reference tests pass on
+  CUDA with the default weights (56 of 56 transcripts) and, as recorded
+  under Memory, not with `bf16`. With phase sync at 32 in flight the
+  encoder takes 2.02 s and the decode 1.42 s of 3.99 s of wall time.
 
 - On an NVIDIA L40S (sm_89, F32 weights), both checkpoints: all 56
   transcripts equal the reference's (2.0 Nano 199 times real time, 2.0 91
