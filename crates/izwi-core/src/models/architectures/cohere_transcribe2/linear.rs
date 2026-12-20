@@ -58,6 +58,23 @@ impl<'a> WeightSource<'a> {
     }
 }
 
+/// `IZWI_COHERE_TRANSCRIBE2_FUSED_BIAS`: on CUDA a dense layer's bias is
+/// added to its product in place in one launch
+/// ([`crate::kernels::cuda::bias_rows`]) instead of Candle's broadcast add,
+/// which reads the product and writes a new tensor: an encoder block has
+/// eight of them. The bits are the same; `0` keeps the broadcast add. Other
+/// backends always run Candle's.
+pub(crate) const COHERE_TRANSCRIBE2_FUSED_BIAS_ENV: &str = "IZWI_COHERE_TRANSCRIBE2_FUSED_BIAS";
+
+fn fuses_bias(product: &Tensor) -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(COHERE_TRANSCRIBE2_FUSED_BIAS_ENV, true));
+    product.device().is_cuda()
+        && product.is_contiguous()
+        && crate::kernels::cuda::bias_rows::serves(product.device(), product.dtype())
+        && ENABLED.get()
+}
+
 /// `y = x W^T + b`.
 #[derive(Debug, Clone)]
 pub(crate) struct Dense {
@@ -199,3 +216,9 @@ impl Dense {
         }
     }
 }
+            // The product is this call's own tensor, so on CUDA the bias is
+            // added to it in place in one launch, with the same bits.
+            Some(bias) if fuses_bias(&product) => {
+                crate::kernels::cuda::bias_rows::add_bias(&product, bias, false)?;
+                Ok(product)
+            }

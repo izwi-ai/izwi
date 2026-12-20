@@ -385,6 +385,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Runs the F32 projections of Cohere Transcribe 2's encoder on CUDA tensor cores in TF32 (F32 tensors, inputs rounded to a 10-bit mantissa inside the multiply, which holds the checkpoint's BF16 weights exactly).",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_FUSED_BIAS",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, Cohere Transcribe 2 adds a dense layer's bias to its product in place in one launch instead of Candle's broadcast add. The bits are the same. Any false value runs the broadcast add.",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_METAL_CONV",
         Flag,
         "true (Metal only)",
