@@ -2399,13 +2399,42 @@ impl NativeAsrModel {
         }
     }
 
+    /// Seconds of audio `mel_frames` of a Cohere Transcribe 2 clip cover;
+    /// zero for another model.
+    pub(crate) fn cohere_transcribe2_mel_frames_seconds(&self, mel_frames: usize) -> f64 {
+        match self {
+            Self::CohereTranscribe2(model) => model.mel_frames_seconds(mel_frames),
+            _ => 0.0,
+        }
+    }
+
+    /// The most rows of an encoder-batch bucket one pass carries.
+    pub(crate) fn cohere_transcribe2_encoder_pass_rows_for_bucket(
+        &self,
+        bucket: usize,
+        max_rows: usize,
+        max_workspace_bytes: u64,
+    ) -> Result<usize> {
+        match self {
+            Self::CohereTranscribe2(model) => {
+                model.encoder_pass_rows_for_bucket(bucket, max_rows, max_workspace_bytes)
+            }
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 pass width was requested from another ASR model".into(),
+            )),
+        }
+    }
+
     pub(crate) fn cohere_transcribe2_window_preparation_stage_seal(
         &self,
         backend: crate::backends::BackendKind,
         width: usize,
+        pass_rows: usize,
     ) -> Result<CohereTranscribe2AudioPreparationStageSeal> {
         match self {
-            Self::CohereTranscribe2(model) => model.window_preparation_stage_seal(backend, width),
+            Self::CohereTranscribe2(model) => {
+                model.window_preparation_stage_seal(backend, width, pass_rows)
+            }
             _ => Err(Error::InvalidInput(
                 "Cohere Transcribe 2 preparation seal was requested from another ASR model".into(),
             )),

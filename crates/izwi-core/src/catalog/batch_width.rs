@@ -223,6 +223,39 @@ pub(crate) const fn asr_encoder_width(
     }
 }
 
+/// The most rows one encoder pass of an ASR model of `family` carries, given
+/// its encoder width ([`asr_encoder_width`]). A pass is sized by its working
+/// memory, which is priced for `encoder_width` rows of the longest window;
+/// Cohere Transcribe 2 on CUDA fits more rows of shorter clips into the same
+/// memory, up to four times the width and the CUDA ceiling, and its pass's
+/// fixed cost (about 20 ms on an L40S, from some 2,000 small launches) is
+/// then shared by all of them: a 3 s clip cost 23 ms alone, 4.9 ms in a
+/// pass of 8 and 3.3 ms in a pass of 32. Every other family and backend
+/// keeps its encoder width.
+pub(crate) const fn asr_encoder_pass_rows(
+    family: ModelFamily,
+    backend: BackendKind,
+    encoder_width: usize,
+) -> usize {
+    match (backend, family) {
+        // A load that serves one row keeps its unbatched encoder.
+        (BackendKind::Cuda, ModelFamily::CohereTranscribe2Asr) if encoder_width > 1 => {
+            let widened = encoder_width.saturating_mul(4);
+            let capped = if widened > CUDA_MAX_WIDTH {
+                CUDA_MAX_WIDTH
+            } else {
+                widened
+            };
+            if capped > encoder_width {
+                capped
+            } else {
+                encoder_width
+            }
+        }
+        _ => encoder_width,
+    }
+}
+
 /// The continuous decode width a TTS model of `family` loads with: the TTS
 /// engine width (the CUDA ceiling when no width is fixed) for the families
 /// whose decode steps every row in one launch per op on CUDA, padded to one
@@ -337,6 +370,29 @@ mod tests {
     use super::*;
 
     const BACKENDS: [BackendKind; 3] = [BackendKind::Cpu, BackendKind::Metal, BackendKind::Cuda];
+
+    /// Only Cohere Transcribe 2 on CUDA widens its encoder pass, and only a
+    /// load that batches at all.
+    #[test]
+    fn only_cohere_transcribe2_on_cuda_widens_its_encoder_pass() {
+        let cohere = ModelFamily::CohereTranscribe2Asr;
+        assert_eq!(asr_encoder_pass_rows(cohere, BackendKind::Cuda, 8), 32);
+        assert_eq!(asr_encoder_pass_rows(cohere, BackendKind::Cuda, 4), 16);
+        assert_eq!(asr_encoder_pass_rows(cohere, BackendKind::Cuda, 1), 1);
+        assert_eq!(
+            asr_encoder_pass_rows(cohere, BackendKind::Cuda, CUDA_MAX_WIDTH * 2),
+            CUDA_MAX_WIDTH * 2
+        );
+        for backend in [BackendKind::Cpu, BackendKind::Metal] {
+            assert_eq!(asr_encoder_pass_rows(cohere, backend, 8), 8);
+        }
+        for backend in BACKENDS {
+            assert_eq!(
+                asr_encoder_pass_rows(ModelFamily::WhisperAsr, backend, 8),
+                8
+            );
+        }
+    }
 
     /// The engine ceiling is the widest certified family, but for Rumble's
     /// ASR decode on CUDA, which only the ASR engine width reaches.

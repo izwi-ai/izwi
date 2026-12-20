@@ -371,6 +371,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, sets the longest a Cohere Transcribe 2 request waits in front of the audio encoder for a wider pass, in milliseconds. A request is held back only while at least a pass's worth of encoded requests is still decoding, and only until the decode has had its share of the device (IZWI_ASR_ENCODER_PACE_PERCENT) or the pass is full, so one request alone is encoded at once. 0 never holds a request back.",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_ENCODER_PASS_ROWS",
+        Int,
+        "CUDA: four times the encoder rows, at most 32",
+        Load,
+        "On CUDA, sets the most requests one Cohere Transcribe 2 encoder pass carries. A pass's working memory is priced for the encoder rows (8) of the longest window, so a pass of shorter clips takes more of them in the same memory, up to this many; the encoder rows themselves keep every pass at its width before passes widened. Values are clamped between the encoder rows and 32.",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_ENCODER_TF32",
         Flag,
         "true",

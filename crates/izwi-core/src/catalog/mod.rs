@@ -11,8 +11,8 @@ mod batch_width;
 mod mixed_step;
 
 pub(crate) use batch_width::{
-    asr_decode_width, asr_encoder_width, asr_engine_width, certified_decode_width,
-    chat_engine_width, engine_row_width, fit_asr_decode_width, max_certified_decode_width,
+    asr_decode_width, asr_encoder_pass_rows, asr_encoder_width, asr_engine_width,
+    certified_decode_width, chat_engine_width, engine_row_width, fit_asr_decode_width, max_certified_decode_width,
     non_chat_row_width, tts_decode_width, tts_engine_width, CUDA_DEFAULT_WIDTH,
     EXPLICIT_WIDTH_CEILING,
 };

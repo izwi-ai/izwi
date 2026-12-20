@@ -1613,6 +1613,32 @@ impl LoadedExecutionAdapter for WhisperAsrExecutionAdapter {
     }
 }
 
+/// Overrides the most rows one Cohere Transcribe 2 encoder pass carries on
+/// CUDA ([`crate::catalog::asr_encoder_pass_rows`]).
+const COHERE_TRANSCRIBE2_ENCODER_PASS_ROWS_ENV: &str = "IZWI_COHERE_TRANSCRIBE2_ENCODER_PASS_ROWS";
+
+/// The most rows one encoder pass carries: the catalog's width for the
+/// backend, or on CUDA an operator's own between the encoder width (the
+/// width before passes widened) and the CUDA ceiling.
+fn cohere_transcribe2_encoder_pass_rows(backend: BackendKind, encoder_width: usize) -> usize {
+    let automatic = crate::catalog::asr_encoder_pass_rows(
+        crate::catalog::ModelFamily::CohereTranscribe2Asr,
+        backend,
+        encoder_width,
+    );
+    if backend != BackendKind::Cuda {
+        return automatic;
+    }
+    crate::env::value(COHERE_TRANSCRIBE2_ENCODER_PASS_ROWS_ENV)
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .map_or(automatic, |rows| {
+            rows.clamp(
+                encoder_width,
+                crate::catalog::EXPLICIT_WIDTH_CEILING.max(encoder_width),
+            )
+        })
+}
+
 #[derive(Debug)]
 pub(super) struct CohereTranscribe2AsrExecutionAdapter {
     pub(super) execution_group_id: ExecutionGroupId,
@@ -1621,7 +1647,13 @@ pub(super) struct CohereTranscribe2AsrExecutionAdapter {
     pub(super) metadata: AdapterMetadata,
     pub(super) backend_kind: BackendKind,
     /// The encoder preparation's width: the engine rows, one on the CPU.
+    /// The stage's workspace is priced for this many rows of the longest
+    /// window, and the prefill admits this many rows a dispatch.
     pub(super) max_batch_size: usize,
+    /// The most rows one encoder pass carries
+    /// ([`crate::catalog::asr_encoder_pass_rows`]): more rows of shorter
+    /// clips in the same workspace.
+    pub(super) encoder_pass_rows: usize,
     /// The continuous decode's width, at least `max_batch_size`.
     pub(super) decode_batch_size: usize,
     pub(super) audio_preparation:
@@ -1651,6 +1683,7 @@ impl CohereTranscribe2AsrExecutionAdapter {
             metadata,
             backend_kind,
             max_batch_size,
+            encoder_pass_rows: cohere_transcribe2_encoder_pass_rows(backend_kind, max_batch_size),
             decode_batch_size: max_batch_size,
             audio_preparation: OnceLock::new(),
         }
@@ -1687,7 +1720,11 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
         &self,
         model: &crate::models::architectures::cohere_transcribe2::CohereTranscribe2AsrModel,
     ) -> Result<()> {
-        let seal = model.window_preparation_stage_seal(self.backend_kind, self.max_batch_size)?;
+        let seal = model.window_preparation_stage_seal(
+            self.backend_kind,
+            self.max_batch_size,
+            self.encoder_pass_rows,
+        )?;
         if let Some(existing) = self.audio_preparation.get() {
             return if existing == &seal {
                 Ok(())
@@ -1716,8 +1753,12 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
                 crate::models::architectures::cohere_transcribe2::CohereTranscribe2AudioPreparationStageSeal {
                     backend,
                     dtype: "f32".into(),
-                    // The adapter's own width: one row on the CPU.
-                    max_batch_size: max_batch_size.min(self.max_batch_size),
+                    // The adapter's own pass width: one row on the CPU.
+                    max_batch_size: if max_batch_size >= self.max_batch_size {
+                        self.encoder_pass_rows
+                    } else {
+                        max_batch_size
+                    },
                     max_workspace_bytes: 64 * 1024 * 1024,
                     decode_workspace_per_row_bytes: 8_192,
                 },
@@ -1779,7 +1820,7 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
             )
         })?;
         if seal.backend != self.backend_kind
-            || seal.max_batch_size != self.max_batch_size
+            || seal.max_batch_size != self.encoder_pass_rows
             || seal.dtype.is_empty()
             || seal.decode_workspace_per_row_bytes == 0
         {

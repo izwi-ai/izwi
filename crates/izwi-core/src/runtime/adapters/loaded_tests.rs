@@ -3362,8 +3362,15 @@ fn cohere_transcribe2_prefills_at_the_engine_rows_where_it_serves_several() {
                     ],
                     "{context}"
                 );
+                // An encoder pass carries more rows of shorter clips than
+                // the prefill admits: four times the rows on CUDA.
                 let preparation = &normal.stages[0];
-                assert_eq!(preparation.max_batch_size, rows, "{context}");
+                let pass_rows = if backend == BackendKind::Cuda && rows > 1 {
+                    rows * 4
+                } else {
+                    rows
+                };
+                assert_eq!(preparation.max_batch_size, pass_rows, "{context}");
                 let prefill = &normal.stages[1];
                 assert_eq!(prefill.max_batch_size, rows, "{context}");
                 // Neither stage bounds work units or workspace: a batch of

@@ -241,6 +241,10 @@ struct QueuedEncoderRow<P> {
 /// chose to wait looks at its queue again.
 const PACED_ENCODER_POLL: Duration = Duration::from_millis(1);
 
+/// Encoded rows still decoding from which a pass is paced, for a
+/// family whose pass is wider than its prefill.
+const PACED_ENCODER_HOLD_ROWS: usize = 8;
+
 /// What a key's waiting rows ask of the device.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EncoderQueueDemand {
@@ -1891,7 +1895,13 @@ impl CohereTranscribe2EncoderBatcher {
             // full window.
             mel_frame_bucket: pending.geometry.batch_bucket(),
         };
-        let max_width = stage.max_batch_size.max(1);
+        // A pass's working memory is priced for the stage's rows of the
+        // longest window; a bucket of shorter rows fits more of them.
+        let max_width = pending.model.cohere_transcribe2_encoder_pass_rows_for_bucket(
+            key.mel_frame_bucket,
+            stage.max_batch_size.max(1),
+            stage.max_workspace_bytes,
+        )?;
         let cancellation = pending.cancellation.clone();
         let (sender, receiver) = oneshot::channel();
         pending.response = Some(sender);
@@ -1902,7 +1912,9 @@ impl CohereTranscribe2EncoderBatcher {
         let pacing = if late_binding && backend == BackendKind::Cuda {
             EncoderPacing {
                 max_wait: cohere_transcribe2_encoder_max_wait(),
-                hold_rows: max_width,
+                // The decode keeps the device busy from a prefill's worth
+                // of rows, however many rows of this bucket fill a pass.
+                hold_rows: max_width.min(PACED_ENCODER_HOLD_ROWS),
                 owed_percent: asr_encoder_pace_percent(),
             }
         } else {
@@ -1973,6 +1985,7 @@ impl CohereTranscribe2EncoderBatcher {
         let contract = first.contract.clone();
         let model = first.model.clone();
         let model_label = first.model_label;
+        let first_geometry = first.geometry;
         let geometries = rows.iter().map(|row| row.geometry).collect::<Vec<_>>();
         let batch_geometry =
             match model.cohere_transcribe2_window_preparation_batch_geometry(&geometries) {
@@ -2038,6 +2051,9 @@ impl CohereTranscribe2EncoderBatcher {
             inputs.push((row.features, row.retained_host_bytes));
         }
         let physical = model.clone();
+        // Rows of one pass come from one length queue.
+        let queue_max_seconds = model
+            .cohere_transcribe2_mel_frames_seconds(first_geometry.bucket_max_mel_frames());
         let result = self
             .coordinator
             .run_loaded_native_preparation_batch_dispatched(
@@ -2051,6 +2067,11 @@ impl CohereTranscribe2EncoderBatcher {
                         .map(|index| &inputs[*index].0)
                         .collect::<Vec<_>>();
                     crate::engine::metrics::record_asr_preparation_batch_rows(model_label, live.len());
+                    crate::engine::metrics::record_asr_encoder_pass_rows(
+                        model_label,
+                        queue_max_seconds,
+                        live.len(),
+                    );
                     let encode_started = Instant::now();
                     let prepared =
                         physical.prepare_cohere_transcribe2_window_batch_from_features(&selected)?;

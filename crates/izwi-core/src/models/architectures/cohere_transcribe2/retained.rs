@@ -113,6 +113,21 @@ impl CohereTranscribe2WindowGeometry {
         let octave = (usize::BITS - self.mel_frames.leading_zeros()) as usize;
         2 * octave + usize::from(self.word_timestamps)
     }
+
+    /// The most mel frames a row queued with this one has.
+    pub(crate) fn bucket_max_mel_frames(&self) -> usize {
+        Self::bucket_bounds(self.batch_bucket()).0
+    }
+
+    /// The most mel frames a row of `bucket` has, and whether its words
+    /// are timed.
+    fn bucket_bounds(bucket: usize) -> (usize, bool) {
+        let octave = u32::try_from(bucket / 2).unwrap_or(u32::MAX);
+        let frames = 1_usize
+            .checked_shl(octave)
+            .map_or(usize::MAX, |next| next - 1);
+        (frames, bucket % 2 == 1)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,10 +599,53 @@ impl CohereTranscribe2AsrModel {
         )
     }
 
+    /// Seconds of audio `mel_frames` cover, capped at the longest window.
+    pub(crate) fn mel_frames_seconds(&self, mel_frames: usize) -> f64 {
+        let samples = mel_frames
+            .saturating_mul(self.frontend().hop())
+            .min(self.frontend().max_chunk_samples());
+        samples as f64 / f64::from(COHERE_TRANSCRIBE2_SAMPLE_RATE)
+    }
+
+    /// The most rows of `bucket` ([`CohereTranscribe2WindowGeometry::batch_bucket`])
+    /// one encoder pass carries: as many of the bucket's longest row as fit
+    /// `max_workspace_bytes`, at most `max_rows` and at least one. The
+    /// stage prices its workspace for its width of the longest window, so
+    /// a bucket of shorter rows takes more of them in the same memory.
+    pub(crate) fn encoder_pass_rows_for_bucket(
+        &self,
+        bucket: usize,
+        max_rows: usize,
+        max_workspace_bytes: u64,
+    ) -> Result<usize> {
+        let (frames, word_timestamps) = CohereTranscribe2WindowGeometry::bucket_bounds(bucket);
+        let samples = frames
+            .saturating_mul(self.frontend().hop())
+            .clamp(1, self.frontend().max_chunk_samples());
+        let row = self.window_preparation_geometry(
+            samples,
+            COHERE_TRANSCRIBE2_SAMPLE_RATE,
+            word_timestamps,
+        )?;
+        let mut rows = max_rows.max(1);
+        while rows > 1
+            && self
+                .window_preparation_batch_geometry(&vec![row; rows])?
+                .workspace_bytes
+                > max_workspace_bytes
+        {
+            rows -= 1;
+        }
+        Ok(rows)
+    }
+
+    /// The seal of a load whose encoder passes carry up to `pass_rows` rows
+    /// in the workspace of `width` rows of the longest window.
     pub(crate) fn window_preparation_stage_seal(
         &self,
         backend: BackendKind,
         width: usize,
+        pass_rows: usize,
     ) -> Result<CohereTranscribe2AudioPreparationStageSeal> {
         let loaded = backend_kind_for_device(&self.device().device);
         if backend != loaded {
@@ -598,7 +656,7 @@ impl CohereTranscribe2AsrModel {
         Ok(CohereTranscribe2AudioPreparationStageSeal {
             backend,
             dtype: self.weight_form().as_str().to_string(),
-            max_batch_size: width,
+            max_batch_size: pass_rows.max(width),
             max_workspace_bytes: self.window_max_batch_workspace_bytes(width)?,
             decode_workspace_per_row_bytes: self.continuous_decode_workspace_per_row_bytes()?,
         })
