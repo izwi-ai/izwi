@@ -2109,6 +2109,18 @@ fn price_cohere_transcribe2(
                 CohereTranscribe2WeightForm::F16 => {
                     ledger.host_converted_through(tensor, Some(DType::F32), DType::F16)?
                 }
+                // The encoder's projections end in BF16; the decoder's stay
+                // F32, as under the F32 form.
+                CohereTranscribe2WeightForm::Bf16 => {
+                    let encoder = name.starts_with("encoder.");
+                    let chain: &[DType] = match (encoder, rewritten) {
+                        (true, true) => &[DType::F32, DType::F32, DType::BF16],
+                        (true, false) => &[DType::F32, DType::BF16],
+                        (false, true) => &[DType::F32; 3],
+                        (false, false) => &[DType::F32; 2],
+                    };
+                    ledger.var(tensor, Source::Mapped, chain)?
+                }
             },
             CohereTranscribe2TensorUse::Plain { rewritten: true } => {
                 ledger.var(tensor, Source::Mapped, &[DType::F32; 2])?

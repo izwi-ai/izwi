@@ -403,7 +403,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Choice,
         "Metal: f16; CPU and CUDA: f32",
         Load,
-        "Overrides how Cohere Transcribe 2 keeps its dense projection weights (f32 or f16). F16 weights run with F32 activations and load on the checkpoint's declared residual-stream scale, which moves the weights that write to the stream into F16's normal range without changing a mantissa bit.",
+        "Overrides how Cohere Transcribe 2 keeps its dense projection weights (f32, f16, or on CUDA bf16). F16 weights run with F32 activations and load on the checkpoint's declared residual-stream scale, which moves the weights that write to the stream into F16's normal range without changing a mantissa bit. bf16 keeps the encoder's projections as the checkpoint stores them, which takes the resident weights from 8.7 GiB to 4.4 on an L40S: each product rounds its activations to BF16 and accumulates and writes F32. That rounding is coarser than the default's, so transcripts can differ (1 of the 56 reference transcripts did); check it against your own accuracy set before serving with it.",
     ),
     CoreEnvVar::new(
         "IZWI_CORS",
@@ -3702,11 +3702,11 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, sets the longest a Whisper request waits in front of the audio encoder for a wider pass, in milliseconds. A request is held back only while at least a pass's worth of encoded requests is still decoding, and only until the decode has had its share of the device (IZWI_ASR_ENCODER_PACE_PERCENT) or the pass is full, so one request alone is encoded at once. 0 never holds a request back.",
     ),
     CoreEnvVar::new(
-        "IZWI_WHISPER_INITIAL_PROMPT_MAX_TOKENS",
-        Int,
-        "224",
-        Load,
-        "Caps the initial-prompt tokens fed to the Whisper decoder.",
+        "IZWI_WHISPER_FUSED_BIAS",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, Whisper adds a linear layer's bias, and applies the GELU after it, to the product in place in one launch instead of Candle's broadcast add and GELU. The bits are the same. Any false value runs Candle's ops.",
     ),
     CoreEnvVar::new(
         "IZWI_WHISPER_MAX_FALLBACK_RETRIES",
@@ -3716,11 +3716,11 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Sets the number of temperature-fallback retries in Whisper decoding.",
     ),
     CoreEnvVar::new(
-        "IZWI_WHISPER_FUSED_BIAS",
-        Flag,
-        "true",
-        Once,
-        "On CUDA, Whisper adds a linear layer's bias, and applies the GELU after it, to the product in place in one launch instead of Candle's broadcast add and GELU. The bits are the same. Any false value runs Candle's ops.",
+        "IZWI_WHISPER_INITIAL_PROMPT_MAX_TOKENS",
+        Int,
+        "224",
+        Load,
+        "Caps the initial-prompt tokens fed to the Whisper decoder.",
     ),
     CoreEnvVar::new(
         "IZWI_WHISPER_MAX_NEW_TOKENS_BUFFER",

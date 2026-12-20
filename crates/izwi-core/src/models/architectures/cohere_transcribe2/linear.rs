@@ -97,6 +97,9 @@ enum DenseWeight {
     /// The weight `[out, in]`, contiguous, in F32 on CUDA: its products run
     /// in TF32 on tensor cores.
     Tf32(Tensor),
+    /// The weight `[out, in]`, contiguous, in BF16 on CUDA: a product rounds
+    /// its rows to BF16 and accumulates and writes F32.
+    Bf16(Tensor),
 }
 
 impl Dense {
@@ -131,7 +134,18 @@ impl Dense {
                 ),
                 f32_bias()?,
             ),
-            WeightForm::F32 | WeightForm::Tf32 => (
+            // The checkpoint is BF16 and the loader only joins weights or
+            // scales them by powers of two, so the cast back loses nothing.
+            WeightForm::Bf16 if crate::kernels::cuda::bf16_gemm::serves(device) => (
+                DenseWeight::Bf16(
+                    weight
+                        .to_device(device)?
+                        .to_dtype(DType::BF16)?
+                        .contiguous()?,
+                ),
+                f32_bias()?,
+            ),
+            WeightForm::F32 | WeightForm::Tf32 | WeightForm::Bf16 => (
                 DenseWeight::F32(
                     weight
                         .to_device(device)?
@@ -187,6 +201,7 @@ impl Dense {
                 weight.elem_count() * 4
             }
             DenseWeight::F16(linear) => linear.resident_bytes(),
+            DenseWeight::Bf16(weight) => weight.elem_count() * 2,
         };
         weight + self.bias.as_ref().map_or(0, |bias| bias.elem_count() * 4)
     }
@@ -209,16 +224,27 @@ impl Dense {
                 }
                 product.reshape(shape)?
             }
+            DenseWeight::Bf16(weight) => {
+                let mut shape = rows.dims().to_vec();
+                let flat = rows
+                    .reshape((rows.elem_count() / self.in_features, self.in_features))?
+                    .to_dtype(DType::BF16)?;
+                let product = crate::kernels::cuda::bf16_gemm::matmul_t(&flat, weight)?;
+                if let Some(last) = shape.last_mut() {
+                    *last = self.out_features;
+                }
+                product.reshape(shape)?
+            }
         };
         match &self.bias {
-            Some(bias) => Ok(product.broadcast_add(bias)?),
-            None => Ok(product),
-        }
-    }
-}
             // The product is this call's own tensor, so on CUDA the bias is
             // added to it in place in one launch, with the same bits.
             Some(bias) if fuses_bias(&product) => {
                 crate::kernels::cuda::bias_rows::add_bias(&product, bias, false)?;
                 Ok(product)
             }
+            Some(bias) => Ok(product.broadcast_add(bias)?),
+            None => Ok(product),
+        }
+    }
+}

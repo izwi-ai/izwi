@@ -112,7 +112,7 @@ impl Layer {
         Ok(Self {
             self_qkv: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.decoder_weights(),
                 &Tensor::cat(
                     &[
                         weight("self_attention.q_proj", query, hidden)?,
@@ -126,7 +126,7 @@ impl Layer {
             .for_decode_steps()?,
             self_out: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.decoder_weights(),
                 &(weight("self_attention.o_proj", hidden, query)? * writer)?,
                 None,
             )?
@@ -135,26 +135,26 @@ impl Layer {
             self_k_gain: gain("self_attention.k_norm", config.head_dim)?,
             cross_q: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.decoder_weights(),
                 &weight("cross_attention.q_proj", query, hidden)?,
                 None,
             )?
             .for_decode_steps()?,
             cross_k: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.decoder_weights(),
                 &weight("cross_attention.k_proj", query, hidden)?,
                 None,
             )?,
             cross_v: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.decoder_weights(),
                 &weight("cross_attention.v_proj", query, hidden)?,
                 None,
             )?,
             cross_out: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.decoder_weights(),
                 &(weight("cross_attention.o_proj", hidden, query)? * writer)?,
                 None,
             )?
@@ -163,7 +163,7 @@ impl Layer {
             cross_k_gain: gain("cross_attention.k_norm", config.head_dim)?,
             gate_up: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.decoder_weights(),
                 &Tensor::cat(
                     &[
                         weight("ffn.gate_proj", config.intermediate_size, hidden)?,
@@ -176,7 +176,7 @@ impl Layer {
             .for_decode_steps()?,
             down: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.decoder_weights(),
                 &(weight("ffn.down_proj", hidden, config.intermediate_size)? * writer)?,
                 None,
             )?
@@ -262,7 +262,7 @@ impl Decoder {
             head: Dense::new(&device, WeightForm::F32, &table, None)?.for_decode_steps()?,
             bridge: Dense::new(
                 vb.device(),
-                precision.weights,
+                precision.decoder_weights(),
                 &root
                     .pp("encoder_bridge")
                     .dense((hidden, decoder.encoder_hidden_size), "weight")?,
