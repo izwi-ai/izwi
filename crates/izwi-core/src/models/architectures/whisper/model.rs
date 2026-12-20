@@ -260,6 +260,38 @@ impl MultiHeadAttention {
         })
     }
 
+    /// [`Self::project_cross_attention_memory`] for every row of an encoder
+    /// batch (`[rows, tokens, d]`): one key and one value product over all
+    /// rows, each row then copied into storage of its own.
+    fn project_cross_attention_memory_rows(
+        &self,
+        model_layer: u32,
+        audio_features: &Tensor,
+    ) -> Result<Vec<StaticAttentionLayerValue>> {
+        let AttentionProjections::Cross { key, value, .. } = &self.projections else {
+            return Err(Error::InferenceError(
+                "Whisper self-attention projections were used for cross attention".into(),
+            ));
+        };
+        let keys = key.forward(audio_features)?;
+        let values = value.forward(audio_features)?;
+        (0..audio_features.dim(0)?)
+            .map(|row| {
+                Ok(StaticAttentionLayerValue {
+                    model_layer,
+                    keys: deep_copy_tensor_storage(&reshape_token_major(
+                        &keys.narrow(0, row, 1)?,
+                        self.n_head,
+                    )?)?,
+                    values: deep_copy_tensor_storage(&reshape_token_major(
+                        &values.narrow(0, row, 1)?,
+                        self.n_head,
+                    )?)?,
+                })
+            })
+            .collect()
+    }
+
     fn project_output_token_major(&self, x: &Tensor) -> Result<Tensor> {
         Ok(self.out.forward(&flatten_token_major(x)?)?)
     }
@@ -464,6 +496,17 @@ impl ResidualAttentionBlock {
             keys: deep_copy_tensor_storage(&projected.keys)?,
             values: deep_copy_tensor_storage(&projected.values)?,
         })
+    }
+
+    fn project_cross_attention_memory_rows(
+        &self,
+        model_layer: u32,
+        audio_features: &Tensor,
+    ) -> Result<Vec<StaticAttentionLayerValue>> {
+        let (cross_attn, _) = self.cross_attn.as_ref().ok_or_else(|| {
+            Error::InvalidInput("Whisper decoder layer has no cross-attention projection".into())
+        })?;
+        cross_attn.project_cross_attention_memory_rows(model_layer, audio_features)
     }
 
     /// One decoder block over token-major rows `x` (`[1, tokens, d]`):
@@ -921,6 +964,38 @@ impl TextDecoder {
                 block.project_cross_attention_memory(model_layer, audio_features)
             })
             .collect()
+    }
+
+    /// [`Self::prepare_cross_attention_memory`] for every row of an encoder
+    /// batch, as each row's layers: a layer projects all the rows in one
+    /// key and one value product instead of one pair per row.
+    pub(crate) fn prepare_cross_attention_memory_rows(
+        &self,
+        audio_features: &Tensor,
+    ) -> Result<Vec<Vec<StaticAttentionLayerValue>>> {
+        let (rows, memory_tokens, _) = audio_features.dims3()?;
+        if rows == 0 || memory_tokens == 0 {
+            return Err(Error::InvalidInput(format!(
+                "Whisper cross attention requires non-empty encoder rows, got {rows} rows of {memory_tokens} tokens"
+            )));
+        }
+        // One row alone is projected as it always was.
+        if rows == 1 {
+            return Ok(vec![self.prepare_cross_attention_memory(audio_features)?]);
+        }
+        let mut memory = (0..rows)
+            .map(|_| Vec::with_capacity(self.blocks.len()))
+            .collect::<Vec<_>>();
+        for (model_layer, block) in self.blocks.iter().enumerate() {
+            let model_layer = u32::try_from(model_layer)
+                .map_err(|_| Error::InvalidInput("Whisper layer index exceeds u32".into()))?;
+            let layer_rows =
+                block.project_cross_attention_memory_rows(model_layer, audio_features)?;
+            for (row, layer) in memory.iter_mut().zip(layer_rows) {
+                row.push(layer);
+            }
+        }
+        Ok(memory)
     }
 
     pub(crate) fn forward_physical_at(
@@ -1944,6 +2019,57 @@ mod tests {
             );
         }
         largest
+    }
+
+    /// The cross-attention memory of an encoder batch, projected for all
+    /// rows at once, is each row's own projection to rounding (one product
+    /// over all rows sums in a different order than a product per row); a
+    /// batch of one row takes the per-row path and is the same bits.
+    #[test]
+    fn cross_attention_memory_of_a_batch_matches_rows_alone_on_cpu() {
+        use super::test_fixture::{tiny_config, tiny_tensors};
+        use crate::kernels::numeric_check::xorshift_tensor;
+
+        let config = tiny_config();
+        let device = Device::Cpu;
+        let vb =
+            candle_nn::VarBuilder::from_tensors(tiny_tensors(&config, 0.2), DType::F32, &device);
+        let whisper = super::Whisper::load(&vb, config.clone()).expect("tiny whisper");
+        let decoder = &whisper.decoder;
+        let features = xorshift_tensor(
+            &[3, config.max_source_positions, config.d_model],
+            71,
+            1.0,
+            &device,
+        )
+        .unwrap();
+        let batched = decoder
+            .prepare_cross_attention_memory_rows(&features)
+            .unwrap();
+        assert_eq!(batched.len(), 3);
+        let flat = |tensor: &Tensor| tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let close = |left: &Tensor, right: &Tensor| {
+            flat(left)
+                .iter()
+                .zip(flat(right))
+                .all(|(left, right)| (left - right).abs() <= 1e-5 * (1.0 + right.abs()))
+        };
+        for (row, layers) in batched.iter().enumerate() {
+            let lone = features.narrow(0, row, 1).unwrap();
+            let alone = decoder.prepare_cross_attention_memory(&lone).unwrap();
+            assert_eq!(layers.len(), alone.len());
+            for (batched, alone) in layers.iter().zip(&alone) {
+                assert_eq!(batched.model_layer, alone.model_layer);
+                assert_eq!(batched.keys.dims(), alone.keys.dims());
+                assert!(close(&batched.keys, &alone.keys), "row {row} keys");
+                assert!(close(&batched.values, &alone.values), "row {row} values");
+            }
+            let single = decoder.prepare_cross_attention_memory_rows(&lone).unwrap();
+            for (single, alone) in single[0].iter().zip(&alone) {
+                assert_eq!(flat(&single.keys), flat(&alone.keys), "lone row {row} keys");
+                assert_eq!(flat(&single.values), flat(&alone.values));
+            }
+        }
     }
 
     #[test]

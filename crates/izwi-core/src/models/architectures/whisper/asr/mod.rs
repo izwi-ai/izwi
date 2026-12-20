@@ -968,6 +968,17 @@ impl WhisperModel {
         }
     }
 
+    fn prepare_cross_attention_memory_rows(
+        &self,
+        audio_features: &Tensor,
+    ) -> Result<Vec<Vec<StaticAttentionLayerValue>>> {
+        match self {
+            Self::Local(model) => model
+                .decoder
+                .prepare_cross_attention_memory_rows(audio_features),
+        }
+    }
+
     fn install_cross_attention_memory(
         &self,
         audio_features: &Tensor,
@@ -1707,13 +1718,14 @@ impl WhisperTurboAsrModel {
         let mel_refs = mels.iter().collect::<Vec<_>>();
         let mel_batch = Tensor::cat(&mel_refs, 0)?;
         let encoded = self.whisper.encoder_forward_batch(&mel_batch)?;
+        let memory_tokens = encoded.dim(1)?;
+        // Each decoder layer projects every row's keys and values in one
+        // product apiece.
+        let memory = self.whisper.prepare_cross_attention_memory_rows(&encoded)?;
         let mut prepared = Vec::with_capacity(rows.len());
-        for (index, (source_identity, input_samples, input_sample_rate)) in
-            identities.into_iter().enumerate()
+        for ((source_identity, input_samples, input_sample_rate), layers) in
+            identities.into_iter().zip(memory)
         {
-            let features = encoded.narrow(0, index, 1)?;
-            let memory_tokens = features.dim(1)?;
-            let layers = self.whisper.prepare_cross_attention_memory(&features)?;
             prepared.push(WhisperPreparedWindow {
                 preparation_id: self.preparation_id,
                 source_identity,
