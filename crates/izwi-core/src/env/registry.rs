@@ -399,6 +399,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On Metal, Cohere Transcribe 2's encoder runs its stem convolution, the two stride-2 depthwise convolutions of the subsampling and each block's depthwise convolution as one compute kernel each. The depthwise kernels give the bits of the shared compositions they replace (two padded copies and two element-wise launches per tap); the stem kernel sums its nine taps directly instead of Candle's im2col and GEMM. Any false value keeps the compositions and Candle's convolution.",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS",
+        Int,
+        "4",
+        Load,
+        "On CUDA, sets the most decode-only steps Cohere Transcribe 2 requests that are encoded and waiting for their prompt prefill sit out before the scheduler serves them (1 to 64). One service admits up to the engine rows. 0 keeps the engine's bound of 8.",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_WEIGHTS",
         Choice,
         "Metal: f16; CPU and CUDA: f32",
@@ -3709,18 +3716,18 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, Whisper adds a linear layer's bias, and applies the GELU after it, to the product in place in one launch instead of Candle's broadcast add and GELU. The bits are the same. Any false value runs Candle's ops.",
     ),
     CoreEnvVar::new(
-        "IZWI_WHISPER_MAX_FALLBACK_RETRIES",
-        Int,
-        "1",
-        Load,
-        "Sets the number of temperature-fallback retries in Whisper decoding.",
-    ),
-    CoreEnvVar::new(
         "IZWI_WHISPER_INITIAL_PROMPT_MAX_TOKENS",
         Int,
         "224",
         Load,
         "Caps the initial-prompt tokens fed to the Whisper decoder.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_WHISPER_MAX_FALLBACK_RETRIES",
+        Int,
+        "1",
+        Load,
+        "Sets the number of temperature-fallback retries in Whisper decoding.",
     ),
     CoreEnvVar::new(
         "IZWI_WHISPER_MAX_NEW_TOKENS_BUFFER",
@@ -3763,6 +3770,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "false",
         Load,
         "Disables Whisper temperature fallback retries.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_WHISPER_PREFILL_SERVICE_STEPS",
+        Int,
+        "1",
+        Load,
+        "On CUDA, sets the most decode-only steps a Whisper request that is encoded and waiting for its prompt prefill sits out before the scheduler serves it (1 to 64). Whisper's prefill admits one request per service, so this caps how fast requests reach the decode. 0 keeps the engine's bound of 8.",
     ),
     CoreEnvVar::new(
         "IZWI_WHISPER_PROFILE_SYNC",

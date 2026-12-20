@@ -1064,6 +1064,31 @@ fn use_cuda_whisper_dtype_shim(device: &candle_core::Device) -> bool {
     device.is_cuda()
 }
 
+/// `IZWI_WHISPER_PREFILL_SERVICE_STEPS`: the most decode-only steps an
+/// encoded Whisper request waits for its prompt prefill on CUDA
+/// (`ExecutionProfile::prefill_service_decode_steps`; 0 keeps the engine's
+/// 8). The prefill is a scalar stage and never shares a transaction with
+/// decode rows, so at the engine's bound one request reaches the decode per
+/// nine engine steps however many are encoded and waiting: under load most
+/// in-flight requests sat in front of the prefill and a decode step carried
+/// 3 to 7 rows of its 32. L40S, 112 real-speech clips, 32 in flight, bound
+/// 8 / 4 / 2 / 1: 377 / 408 / 416 / 421 audio-s/s on 3 to 35 s clips and
+/// 28.6 / 32.8 / 35.0 / 36.5 requests/s on 2 to 8 s cuts (decode rows a
+/// step 7 / 12 / 16 / 17 and 2.7 / 4.7 / 7.5 / 10.8); one request at a time
+/// is unchanged. CUDA serves a waiting prefill after one decode-only step.
+pub(crate) const WHISPER_PREFILL_SERVICE_STEPS_ENV: &str = "IZWI_WHISPER_PREFILL_SERVICE_STEPS";
+const WHISPER_CUDA_PREFILL_SERVICE_STEPS: usize = 1;
+
+fn whisper_prefill_service_decode_steps(backend: BackendKind) -> usize {
+    if backend != BackendKind::Cuda {
+        return 0;
+    }
+    crate::env::value(WHISPER_PREFILL_SERVICE_STEPS_ENV)
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|steps| *steps <= 64)
+        .unwrap_or(WHISPER_CUDA_PREFILL_SERVICE_STEPS)
+}
+
 fn whisper_device_diagnostics(
     device_kind: DeviceKind,
     model_dtype: DType,
@@ -2359,6 +2384,12 @@ impl WhisperTurboAsrModel {
 
     pub(crate) fn supports_continuous_decode_batch(&self) -> bool {
         true
+    }
+
+    /// Decode-only steps an encoded request waits for its prompt prefill
+    /// ([`whisper_prefill_service_decode_steps`]).
+    pub(crate) fn prefill_service_decode_steps(&self) -> usize {
+        whisper_prefill_service_decode_steps(self.device.kind.into())
     }
 
     /// Bytes one row of a continuous decode step uses beside its retained

@@ -1327,6 +1327,14 @@ pub struct ExecutionProfile {
     /// 3.5 Transcribe).
     #[serde(default)]
     pub prefill_grid_tokens: usize,
+    /// The most decode-only steps a waiting prefill of this model sits out
+    /// before the scheduler serves one (0: the engine's bound, 8). A model
+    /// whose prefill is a scalar stage admits one request per such service,
+    /// so the bound caps how fast requests reach its decode however many
+    /// are encoded and waiting; a model sets it lower when that cap, not
+    /// its device time, limits it.
+    #[serde(default)]
+    pub prefill_service_decode_steps: usize,
     pub resolved_from_loaded_model: bool,
     pub compute_dtype: String,
     pub kv_dtype: String,
@@ -1378,6 +1386,7 @@ impl ExecutionProfile {
             preferred_prefill_tokens: 0,
             prefill_spans_required: false,
             prefill_grid_tokens: 0,
+            prefill_service_decode_steps: 0,
             resolved_from_loaded_model: false,
             compute_dtype: "unknown".to_string(),
             kv_dtype: "none".to_string(),

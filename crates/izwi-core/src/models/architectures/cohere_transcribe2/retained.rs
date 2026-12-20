@@ -230,6 +230,30 @@ pub(crate) fn cohere_transcribe2_decode_quantum(backend: crate::backends::Backen
         })
 }
 
+/// `IZWI_COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS`: the most decode-only
+/// steps encoded requests wait for their prompt prefill on CUDA
+/// (`ExecutionProfile::prefill_service_decode_steps`; 0 keeps the engine's
+/// 8). A prefill never shares a transaction with decode rows; one service
+/// admits up to the engine rows, so the bound matters less than it does for
+/// a scalar prefill. L40S, 112 real-speech clips, bound 8 / 4 / 2 / 1: 2 to
+/// 8 s cuts at 64 in flight 70 / 73.7 / 73.1 / 73.7 requests/s, at 32 in
+/// flight 66 / 66.7 / 66.1 / 69.6; 3 to 35 s clips at 32 and 64 in flight
+/// within noise of each other (468 to 482 and 484 to 508 audio-s/s). CUDA
+/// serves waiting prefills after four decode-only steps.
+pub(crate) const COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS_ENV: &str =
+    "IZWI_COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS";
+const COHERE_TRANSCRIBE2_CUDA_PREFILL_SERVICE_STEPS: usize = 4;
+
+fn cohere_transcribe2_prefill_service_decode_steps(backend: crate::backends::BackendKind) -> usize {
+    if backend != crate::backends::BackendKind::Cuda {
+        return 0;
+    }
+    crate::env::value(COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS_ENV)
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|steps| *steps <= 64)
+        .unwrap_or(COHERE_TRANSCRIBE2_CUDA_PREFILL_SERVICE_STEPS)
+}
+
 /// What one decode step did to a row.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CohereTranscribe2DecodeStep {
@@ -888,6 +912,14 @@ impl CohereTranscribe2AsrModel {
     /// waits ([`cohere_transcribe2_decode_quantum`]).
     pub(crate) fn decode_quantum(&self) -> usize {
         cohere_transcribe2_decode_quantum(crate::backends::BackendKind::from(self.device().kind))
+    }
+
+    /// Decode-only steps encoded requests wait for their prompt prefill
+    /// ([`cohere_transcribe2_prefill_service_decode_steps`]).
+    pub(crate) fn prefill_service_decode_steps(&self) -> usize {
+        cohere_transcribe2_prefill_service_decode_steps(crate::backends::BackendKind::from(
+            self.device().kind,
+        ))
     }
 
     /// One decode step of one retained row.

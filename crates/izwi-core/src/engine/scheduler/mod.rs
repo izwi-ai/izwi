@@ -799,6 +799,8 @@ struct RequestCachePolicy {
     prefill_spans_required: bool,
     /// The family's own prefill grid (`ExecutionProfile::prefill_grid_tokens`).
     prefill_grid_tokens: usize,
+    /// `ExecutionProfile::prefill_service_decode_steps` (0: the engine's).
+    prefill_service_decode_steps: usize,
 }
 
 impl Default for RequestCachePolicy {
@@ -820,6 +822,7 @@ impl Default for RequestCachePolicy {
             mixed_step: false,
             prefill_spans_required: false,
             prefill_grid_tokens: 0,
+            prefill_service_decode_steps: 0,
         }
     }
 }
@@ -1392,6 +1395,7 @@ impl Scheduler {
             } else {
                 0
             },
+            prefill_service_decode_steps: profile.prefill_service_decode_steps,
         };
         metadata.managed_snapshot_prefill_interval = profile.managed_snapshot_prefill_interval;
         true
@@ -1527,7 +1531,7 @@ impl Scheduler {
         let waiting_full_prefill = self.has_eligible_full_prefill(scheduling_now, lanes);
         let force_full_prefill_service = waiting_full_prefill
             && debts.decode_only_steps_with_waiting_full_prefill
-                >= MAX_DECODE_ONLY_STEPS_WITH_WAITING_FULL_PREFILL;
+                >= self.full_prefill_service_bound(scheduling_now, lanes);
         let waiting_incremental_prefill =
             self.has_eligible_incremental_prefill(scheduling_now, lanes);
         let force_incremental_prefill_service = !force_full_prefill_service
@@ -4427,6 +4431,36 @@ impl Scheduler {
             })
     }
 
+    /// Decode-only steps after which a waiting full prefill in `lanes` is
+    /// served: the lowest bound an eligible one's model declares
+    /// (`ExecutionProfile::prefill_service_decode_steps`), else the engine's.
+    fn full_prefill_service_bound(&self, now: Instant, lanes: &LaneSelection) -> usize {
+        let declared = |request_id: &RequestId, waiting: bool| {
+            self.requests.get(request_id).and_then(|metadata| {
+                (lanes.admits(metadata.lane)
+                    && metadata.cache_policy.prefill == PrefillMode::Full
+                    && metadata.cache_policy.prefill_service_decode_steps > 0
+                    && !self.capacity_waiting(metadata)
+                    && metadata.retry_not_before.is_none_or(|retry| retry <= now)
+                    && !(waiting && self.reserve_defers(metadata, now)))
+                .then_some(metadata.cache_policy.prefill_service_decode_steps)
+            })
+        };
+        let running = self
+            .running
+            .iter()
+            .filter(|(_, running)| !running.prefill_complete && !running.prefill_in_flight)
+            .filter_map(|(request_id, _)| declared(request_id, false));
+        let waiting = self
+            .waiting_members
+            .iter()
+            .filter_map(|request_id| declared(request_id, true));
+        running
+            .chain(waiting)
+            .min()
+            .unwrap_or(MAX_DECODE_ONLY_STEPS_WITH_WAITING_FULL_PREFILL)
+    }
+
     fn has_pending_full_prefill(&self, lanes: &LaneSelection) -> bool {
         self.running.iter().any(|(request_id, running)| {
             !running.prefill_complete
@@ -4685,6 +4719,7 @@ mod tests {
                 mixed_step: false,
                 prefill_spans_required: false,
                 prefill_grid_tokens: 0,
+                prefill_service_decode_steps: 0,
             },
             retry_not_before: None,
             replay_prompt_tokens: None,
@@ -6928,6 +6963,21 @@ mod tests {
 
     #[test]
     fn waiting_full_prefill_gets_bounded_service_among_decode_steps() {
+        full_prefill_is_served_within(0, MAX_DECODE_ONLY_STEPS_WITH_WAITING_FULL_PREFILL);
+    }
+
+    /// A model whose requests wait at the prefill, not for the device,
+    /// declares a lower bound, and its waiting prefill is served after that
+    /// many decode-only steps.
+    #[test]
+    fn a_model_can_declare_a_tighter_prefill_service_bound() {
+        full_prefill_is_served_within(1, 1);
+        full_prefill_is_served_within(3, 3);
+    }
+
+    /// A waiting full prefill whose model declares `declared` decode-only
+    /// steps is served alone at step `bound`, not before.
+    fn full_prefill_is_served_within(declared: usize, bound: usize) {
         let mut scheduler = Scheduler::new(SchedulerConfig {
             max_batch_size: 2,
             max_tokens_per_step: 16,
@@ -6948,14 +6998,21 @@ mod tests {
         let full_id = "bounded-full-prefill".to_string();
         let full = build_request(TaskType::Chat, &full_id, Priority::Normal);
         assert!(scheduler.add_request(&full));
+        let epoch = scheduler.get_sequence_id(&full_id).unwrap();
+        let mut profile =
+            ExecutionProfile::fail_closed(BackendKind::Cpu, None, ExecutionMode::Sequence);
+        profile.prefill_service_decode_steps = declared;
+        assert!(
+            scheduler.update_execution_profile(&SessionKey::new(full_id.clone(), epoch), &profile)
+        );
 
-        for step in 0..=MAX_DECODE_ONLY_STEPS_WITH_WAITING_FULL_PREFILL {
+        for step in 0..=bound {
             let scheduled = scheduler.schedule();
             if !scheduled.prefill_requests.is_empty() {
                 assert_eq!(scheduled.prefill_requests.len(), 1);
                 assert_eq!(scheduled.prefill_requests[0].request_id, full_id);
                 assert!(scheduled.decode_requests.is_empty());
-                assert_eq!(step, MAX_DECODE_ONLY_STEPS_WITH_WAITING_FULL_PREFILL);
+                assert_eq!(step, bound);
                 return;
             }
             assert_eq!(

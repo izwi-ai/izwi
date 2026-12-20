@@ -2567,6 +2567,16 @@ impl NativeAsrModel {
         }
     }
 
+    /// `ExecutionProfile::prefill_service_decode_steps` of this model (0:
+    /// the engine's bound).
+    pub(crate) fn prefill_service_decode_steps(&self) -> usize {
+        match self {
+            Self::WhisperTurbo(model) => model.prefill_service_decode_steps(),
+            Self::CohereTranscribe2(model) => model.prefill_service_decode_steps(),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn cohere_transcribe2_decode_quantum(&self) -> Option<usize> {
         match self {
             Self::CohereTranscribe2(model) => Some(model.decode_quantum()),

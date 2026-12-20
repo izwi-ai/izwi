@@ -3987,6 +3987,13 @@ impl ModelExecutor for NativeExecutor {
                 profile.speculative_decode_batch = true;
             }
         }
+        // An ASR model may ask that its encoded requests wait fewer
+        // decode-only steps for their prompt prefill than the engine's bound.
+        if request.task_type == super::types::TaskType::ASR {
+            if let Some(model) = request.prepared_asr_model_for_executor().ok().flatten() {
+                profile.prefill_service_decode_steps = model.prefill_service_decode_steps();
+            }
+        }
         // A SOV-Transcribe row prefills on its model's span grid and decodes
         // several steps per quantum while nothing waits, as Nemotron 3.5
         // Transcribe does.
