@@ -483,6 +483,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Enables on-device token sampling on CUDA (auto/off mode).",
     ),
     CoreEnvVar::new(
+        "IZWI_CUDA_FLASH_ROWS_TOGETHER",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, a batch-invariant decode that runs outside graph capture and whose rows flash-attention serves (Whisper's decoder self-attention) runs them in one call instead of one call a row. An arena trusts such calls after 16 of them matched the rows served alone bit for bit, and goes back to a call a row on a mismatch. Any false value keeps a call a row.",
+    ),
+    CoreEnvVar::new(
         "IZWI_CUDA_FUSED_DECODE",
         Mode,
         "auto",

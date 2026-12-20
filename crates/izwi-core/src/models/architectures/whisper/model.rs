@@ -1231,8 +1231,11 @@ impl TextDecoder {
         )?;
         let (step, logits) = {
             let refs = caches.iter().map(|cache| &**cache).collect::<Vec<_>>();
-            let mut step =
-                PreparedPhysicalMixedStep::new(&refs, layout)?.with_row_invariant_decode();
+            // The attention calls of a step run between its graphed
+            // segments, never inside a capture.
+            let mut step = PreparedPhysicalMixedStep::new(&refs, layout)?
+                .with_row_invariant_decode()
+                .with_eager_decode();
             let logits =
                 (|| -> Result<Tensor> {
                     if let Some((graphs, width, positions)) = graphed {

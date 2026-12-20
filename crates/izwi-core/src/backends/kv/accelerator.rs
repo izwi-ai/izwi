@@ -82,6 +82,38 @@ pub const fn candle_accelerator_kv_support(backend: BackendKind) -> CandleAccele
 
 /// Return whether Candle FlashAttention can consume this physical paged layout.
 ///
+/// `IZWI_CUDA_FLASH_ROWS_TOGETHER`: an eager batch-invariant decode whose
+/// rows flash-attention serves runs them in one call instead of one call a
+/// row (Whisper's decoder, whose head dimension the split decode kernel does
+/// not cover, made four launches a row and layer). `0` keeps a call a row.
+#[allow(dead_code)]
+pub(crate) const FLASH_ROWS_TOGETHER_ENV: &str = "IZWI_CUDA_FLASH_ROWS_TOGETHER";
+/// Calls checked against the rows served alone before an arena trusts them.
+#[allow(dead_code)]
+const FLASH_ROWS_TOGETHER_CHECKS: u32 = 16;
+#[allow(dead_code)]
+const FLASH_ROWS_TOGETHER_OFF: u32 = u32::MAX;
+
+/// Whether two tensors of one shape and type hold the same bits (read back
+/// to the host, so never inside a graph capture).
+#[cfg(all(feature = "cuda", feature = "flash-attn"))]
+fn tensors_have_the_same_bits(a: &Tensor, b: &Tensor) -> Result<bool> {
+    if a.dims() != b.dims() || a.dtype() != b.dtype() {
+        return Ok(false);
+    }
+    // F16 and BF16 widen to F32 exactly.
+    let bits = |tensor: &Tensor| -> Result<Vec<u32>> {
+        Ok(tensor
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect())
+    };
+    Ok(bits(a)? == bits(b)?)
+}
+
 /// Keep every runtime call site on this predicate. In particular, Candle's
 /// paged FA2 binding rejects head dimensions that are not multiples of eight;
 /// those otherwise-valid arenas must use izwi's native paged kernel instead.
@@ -784,6 +816,11 @@ pub struct CandleAcceleratorKvArena {
     metal_native_attention_dispatches: AtomicU64,
     #[cfg(feature = "cuda")]
     cuda_split_decode: Mutex<CudaSplitDecodeGate>,
+    /// Row-invariant decodes that flash-attention served in one call and
+    /// that matched the rows served alone bit for bit
+    /// ([`FLASH_ROWS_TOGETHER_CHECKS`] of them before it is trusted), or
+    /// [`FLASH_ROWS_TOGETHER_OFF`] after a mismatch.
+    cuda_flash_rows_together: AtomicU32,
     cuda_graph_warmups: AtomicU64,
     cuda_graph_captures: AtomicU64,
     cuda_graph_replays: AtomicU64,
@@ -908,6 +945,7 @@ impl CandleAcceleratorKvArena {
                     && optimized_provider_enabled
                     && crate::kernels::cuda::split_decode::enabled(),
             )),
+            cuda_flash_rows_together: AtomicU32::new(0),
             cuda_graph_warmups: AtomicU64::new(0),
             cuda_graph_captures: AtomicU64::new(0),
             cuda_graph_replays: AtomicU64::new(0),
@@ -1731,6 +1769,7 @@ impl CandleAcceleratorKvArena {
         layer: &AcceleratorLayerStorage,
         args: PagedKvDecodeArgs<'_>,
         partitioning: crate::kernels::cuda::split_decode::SplitDecodePartitioning,
+        eager: bool,
     ) -> Result<Tensor> {
         use crate::kernels::cuda::split_decode::SplitDecodePartitioning;
         let device_metadata = self.cached_decode_plan(args.batch)?;
@@ -1740,27 +1779,96 @@ impl CandleAcceleratorKvArena {
             return Ok(output);
         }
         if partitioning == SplitDecodePartitioning::RowLength && args.batch.sequences.len() > 1 {
-            // The providers below size their partitions by the batch, so a
-            // batch-invariant decode the split kernel cannot serve runs them
-            // one row at a time: each call sees its own context only.
-            let mut outputs = Vec::with_capacity(args.batch.sequences.len());
-            for (row, sequence) in args.batch.sequences.iter().enumerate() {
-                let batch = KvDecodeBatchMetadata {
-                    sequences: vec![sequence.clone()],
-                };
-                let queries = args.queries.narrow(0, row, 1)?;
-                let row_args = PagedKvDecodeArgs {
-                    queries: &queries,
-                    batch: &batch,
-                    softmax_scale: args.softmax_scale,
-                    softcap: args.softcap,
-                };
-                let metadata = self.cached_decode_plan(&batch)?;
-                outputs.push(self.cuda_provider_paged_decode(layer, &row_args, &metadata)?);
+            // Flash-attention computes each row from its own context, so one
+            // call serves the rows of an eager caller once such calls have
+            // matched the rows served alone.
+            #[cfg(feature = "flash-attn")]
+            if eager && self.cuda_flash_serves_rows_together(layer, &args, &device_metadata) {
+                let together = self.cuda_provider_paged_decode(layer, &args, &device_metadata)?;
+                let checked = self.cuda_flash_rows_together.load(Ordering::Relaxed);
+                if checked >= FLASH_ROWS_TOGETHER_CHECKS {
+                    return Ok(together);
+                }
+                let alone = self.cuda_paged_decode_rows_alone(layer, &args)?;
+                if tensors_have_the_same_bits(&together, &alone)? {
+                    self.cuda_flash_rows_together
+                        .store(checked + 1, Ordering::Relaxed);
+                    return Ok(together);
+                }
+                self.cuda_flash_rows_together
+                    .store(FLASH_ROWS_TOGETHER_OFF, Ordering::Relaxed);
+                tracing::warn!(
+                    rows = args.batch.sequences.len(),
+                    "one flash-attention call over decode rows differs from the rows served \
+                     alone; this arena serves them one at a time"
+                );
+                return Ok(alone);
             }
-            return Ok(Tensor::cat(&outputs, 0)?);
+            #[cfg(not(feature = "flash-attn"))]
+            let _ = eager;
+            return self.cuda_paged_decode_rows_alone(layer, &args);
         }
         self.cuda_provider_paged_decode(layer, &args, &device_metadata)
+    }
+
+    /// The providers size their partitions by the batch, so a
+    /// batch-invariant decode the split kernel cannot serve runs them one
+    /// row at a time: each call sees its own context only.
+    #[cfg(feature = "cuda")]
+    fn cuda_paged_decode_rows_alone(
+        &self,
+        layer: &AcceleratorLayerStorage,
+        args: &PagedKvDecodeArgs<'_>,
+    ) -> Result<Tensor> {
+        let mut outputs = Vec::with_capacity(args.batch.sequences.len());
+        for (row, sequence) in args.batch.sequences.iter().enumerate() {
+            let batch = KvDecodeBatchMetadata {
+                sequences: vec![sequence.clone()],
+            };
+            let queries = args.queries.narrow(0, row, 1)?;
+            let row_args = PagedKvDecodeArgs {
+                queries: &queries,
+                batch: &batch,
+                softmax_scale: args.softmax_scale,
+                softcap: args.softcap,
+            };
+            let metadata = self.cached_decode_plan(&batch)?;
+            outputs.push(self.cuda_provider_paged_decode(layer, &row_args, &metadata)?);
+        }
+        Ok(Tensor::cat(&outputs, 0)?)
+    }
+
+    /// Whether flash-attention would serve this batch, and each of its rows
+    /// alone, and has not failed the rows-together check on this arena
+    /// (`IZWI_CUDA_FLASH_ROWS_TOGETHER=0` keeps one call per row).
+    #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+    fn cuda_flash_serves_rows_together(
+        &self,
+        layer: &AcceleratorLayerStorage,
+        args: &PagedKvDecodeArgs<'_>,
+        device_metadata: &DecodeDeviceMetadata,
+    ) -> bool {
+        static ENABLED: crate::env::ReadOnce<bool> =
+            crate::env::ReadOnce::new(|| crate::env::flag_or(FLASH_ROWS_TOGETHER_ENV, true));
+        ENABLED.get()
+            && self.cuda_flash_rows_together.load(Ordering::Relaxed) != FLASH_ROWS_TOGETHER_OFF
+            && self.optimized_provider_enabled
+            && self
+                .cuda_paged_tuning(
+                    layer.key_head_dim,
+                    layer.value_head_dim,
+                    args.batch.sequences.len(),
+                    args.queries.dims()[1],
+                    device_metadata.max_context,
+                )
+                .flash_attention_allowed
+            && cuda_flash_paged_attention_eligible(
+                self.storage_dtype,
+                self.config.page_tokens,
+                layer.key_head_dim,
+                layer.value_head_dim,
+                device_metadata.all_first_page_offsets_zero,
+            )
     }
 
     /// The split decode kernel, on by default (`IZWI_CUDA_SPLIT_DECODE=0` or
@@ -1872,6 +1980,7 @@ impl CandleAcceleratorKvArena {
         binding: KvLayerBinding,
         args: PagedKvDecodeArgs<'_>,
         partitioning: crate::kernels::cuda::split_decode::SplitDecodePartitioning,
+        eager: bool,
     ) -> Result<Tensor> {
         probe_device_op("kv.paged_decode");
         if !candle_accelerator_kv_support(self.backend).direct_paged_attention {
@@ -1892,13 +2001,13 @@ impl CandleAcceleratorKvArena {
 
         #[cfg(feature = "cuda")]
         if self.backend == BackendKind::Cuda {
-            let output = self.cuda_paged_decode(layer, args, partitioning)?;
+            let output = self.cuda_paged_decode(layer, args, partitioning, eager)?;
             self.paged_decode_dispatches.fetch_add(1, Ordering::Relaxed);
             return Ok(output);
         }
 
         #[cfg(not(feature = "cuda"))]
-        let _ = partitioning;
+        let _ = (partitioning, eager);
         #[cfg(feature = "metal")]
         if self.backend == BackendKind::Metal {
             let output = self.metal_paged_decode(layer, args)?;
@@ -2831,6 +2940,7 @@ impl KvArena for CandleAcceleratorKvArena {
             binding,
             args,
             crate::kernels::cuda::split_decode::SplitDecodePartitioning::Occupancy,
+            false,
         )
     }
 
@@ -2843,6 +2953,20 @@ impl KvArena for CandleAcceleratorKvArena {
             binding,
             args,
             crate::kernels::cuda::split_decode::SplitDecodePartitioning::RowLength,
+            false,
+        )
+    }
+
+    fn paged_decode_row_invariant_eager(
+        &self,
+        binding: KvLayerBinding,
+        args: PagedKvDecodeArgs<'_>,
+    ) -> Result<Tensor> {
+        self.paged_decode_partitioned(
+            binding,
+            args,
+            crate::kernels::cuda::split_decode::SplitDecodePartitioning::RowLength,
+            true,
         )
     }
 

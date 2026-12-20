@@ -105,6 +105,9 @@ pub(crate) struct PreparedPhysicalMixedStep {
     completions: KvWriteCompletionCollector,
     /// Decode rows attend through `KvArena::paged_decode_row_invariant`.
     row_invariant_decode: bool,
+    /// The step runs outside any device graph capture
+    /// (`KvArena::paged_decode_row_invariant_eager`).
+    eager_decode: bool,
 }
 
 impl PreparedPhysicalMixedStep {
@@ -147,6 +150,7 @@ impl PreparedPhysicalMixedStep {
             views,
             completions,
             row_invariant_decode: false,
+            eager_decode: false,
         })
     }
 
@@ -156,6 +160,15 @@ impl PreparedPhysicalMixedStep {
     /// others. Prefill spans are unaffected.
     pub(crate) fn with_row_invariant_decode(mut self) -> Self {
         self.row_invariant_decode = true;
+        self
+    }
+
+    /// Declare that this step's attention runs outside any device graph
+    /// capture, so a batch-invariant decode may check a faster provider
+    /// call against its rows served alone
+    /// (`KvArena::paged_decode_row_invariant_eager`).
+    pub(crate) fn with_eager_decode(mut self) -> Self {
+        self.eager_decode = true;
         self
     }
 
@@ -275,6 +288,7 @@ impl PreparedPhysicalMixedStep {
         }
         let views = &self.views[views];
         let row_invariant_decode = self.row_invariant_decode;
+        let eager_decode = self.eager_decode;
         let decode_tokens = self.layout.decode_tokens();
         let (output, completion) = submit_ordered_after_write(completion, || {
             let decode = (decode_tokens > 0)
@@ -286,7 +300,11 @@ impl PreparedPhysicalMixedStep {
                         softmax_scale,
                         softcap,
                     };
-                    if row_invariant_decode {
+                    if row_invariant_decode && eager_decode {
+                        cache
+                            .arena()
+                            .paged_decode_row_invariant_eager(binding, args)
+                    } else if row_invariant_decode {
                         cache.arena().paged_decode_row_invariant(binding, args)
                     } else {
                         cache.arena().paged_decode(binding, args)

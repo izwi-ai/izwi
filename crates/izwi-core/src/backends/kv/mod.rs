@@ -861,6 +861,19 @@ pub trait KvArena: Send + Sync {
         self.paged_decode(layer, args)
     }
 
+    /// [`Self::paged_decode_row_invariant`] for a caller that is not inside
+    /// a device graph capture. A backend may then serve the rows in one call
+    /// of a provider that computes each row from its own context, once it
+    /// has checked such calls bit for bit against the rows served alone;
+    /// the check reads both results back, which a capture forbids.
+    fn paged_decode_row_invariant_eager(
+        &self,
+        layer: KvLayerBinding,
+        args: PagedKvDecodeArgs<'_>,
+    ) -> Result<Tensor> {
+        self.paged_decode_row_invariant(layer, args)
+    }
+
     fn operation_stats(&self) -> KvArenaOperationStats {
         KvArenaOperationStats::default()
     }

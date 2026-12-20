@@ -512,6 +512,11 @@ served per second where the server fell behind the offered rate):
 | Cohere 2.0, word timestamps | before | 0.24 / 0.47 | 0.82 / 2.23 | 6.6 / 10.2 (19.4 served) |
 | | after | 0.23 / 0.46 | 0.61 / 1.47 | 1.17 / 2.39 |
 
+The Whisper rows predate one further change, a single self-attention call
+for all decode rows of a step (`IZWI_CUDA_FLASH_ROWS_TOGETHER`). On the same
+clips, two runs a point, with it off and on: 427 to 468 audio-s/s at 32 in
+flight, 411 to 451 at 64, and 37.3 to 39.3 requests/s on 2 to 8 s cuts.
+
 So for clips of this length one L40S serves about 24 requests a second of
 either model with a p95 near 2 s, text only; Whisper with word timestamps
 keeps up with about 14. Under load 333 to 335 of 336 transcripts equal the
@@ -520,6 +525,13 @@ ones that differ are clips with a near-tie token, and the result file names
 them. With `IZWI_ASR_PHASE_SYNC=1`, at 32 in flight the device is busy for
 all but 6 to 8% of the wall time, about half of it in the encoder (Whisper
 2.34 s of 4.74 s, Cohere 2.02 s of 3.99 s) and the rest in the decode.
+
+Both models fit on the one GPU (20.7 GiB in use with both loaded). A
+model serves as fast as above while the other is loaded and idle. With 16
+requests in flight on each at the same time they share the device about
+evenly: 198 audio-s/s of Whisper and 196 of Cohere 2.0, against 415 and 366
+for either alone at 16 in flight. `IZWI_LANE_STEP_DRIVERS=1` gave 206 and
+203, within run-to-run noise, so it stays off.
 
 Run the rate sweep before changing a service image's admission cap: the
 highest rate whose achieved rate matches the offered one and whose
