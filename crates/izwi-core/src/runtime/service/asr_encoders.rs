@@ -178,6 +178,12 @@ pub(super) trait EncoderBatchRow {
     fn deadline(&self) -> Option<Instant> {
         None
     }
+
+    /// The model's catalog name, which labels how long the row waited for
+    /// its batch.
+    fn model_label(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 macro_rules! encoder_batch_row {
@@ -189,6 +195,10 @@ macro_rules! encoder_batch_row {
 
             fn deadline(&self) -> Option<Instant> {
                 self.job.spec.deadline
+            }
+
+            fn model_label(&self) -> Option<&'static str> {
+                Some(self.model_label)
             }
         }
     )+};
@@ -472,7 +482,16 @@ impl<K: Eq + std::hash::Hash, P: EncoderBatchRow> EncoderBatchFormation<K, P> {
         let mut batch = taken
             .into_iter()
             .rev()
-            .filter_map(|row| queue.remove(row).map(|queued| queued.row))
+            .filter_map(|row| queue.remove(row))
+            .map(|queued| {
+                if let Some(model) = queued.row.model_label() {
+                    crate::engine::metrics::record_asr_encoder_queue_wait(
+                        model,
+                        queued.queued_at.elapsed(),
+                    );
+                }
+                queued.row
+            })
             .collect::<Vec<_>>();
         batch.reverse();
         batch
