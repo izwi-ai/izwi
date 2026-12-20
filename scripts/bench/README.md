@@ -467,6 +467,54 @@ chunks that stopped on their token budget, and the peak footprint per model.
 Run it with the same matrix before and after a change and compare the summaries;
 the deterministic scorer checks live in `test-score-asr-matrix.py`.
 
+## ASR service benchmark
+
+`run-asr-service-benchmark.py` measures `/v1/audio/transcriptions` on a
+running server with real speech, one model at a time. `--audio-dir` is a
+directory of WAV clips, for example FLEURS utterances. The `mix` set is every
+clip `--repeats` times, each repeat with a seeded 0–250 ms trim off the front
+so no two requests carry the same samples; `short` is the first
+`--short-seconds` of each clip; `--long-file` adds a one-file `long` set.
+
+```bash
+python3 scripts/bench/run-asr-service-benchmark.py \
+    --base http://127.0.0.1:8080 \
+    --models Whisper-Large-v3-Turbo,Parakeet-TDT-0.6B-v3 \
+    --audio-dir ~/bench/fleurs-clips \
+    --points mix:1,mix:8,mix:32,mix:64,short:32 --rates 4,8,12,16 \
+    --out target/asr-service.json
+python3 scripts/bench/run-asr-service-benchmark.py \
+    --compare target/asr-service-baseline.json --compare-only target/asr-service.json
+python3 scripts/bench/test-asr-service-benchmark.py
+```
+
+- **Closed loop** (`--points set:concurrency`): the whole set at a fixed
+  concurrency, `--runs` times. A record holds the median run and every run:
+  audio seconds per second, requests per second, latency p50/p95/p99, errors
+  and empty transcripts.
+- **Rate sweep** (`--rates`): Poisson arrivals over `mix` for
+  `--rate-seconds` each: achieved rate, latency p50/p95/p99, errors and the
+  most requests in flight.
+- **Parity**: every distinct clip is first transcribed alone. Each loaded
+  point reports how many transcripts equal the solo text of the same clip
+  after whitespace normalisation (`parity_same`, `parity_total`) and up to 10
+  clip ids that differ.
+- **Server counters**: per run, the change in the server's Prometheus
+  counters (ASR phase seconds, encoder batch rows, encoder queue wait, engine
+  batch rows and steps), plus `nvidia-smi` samples and host CPU where those
+  exist.
+- **Compare gate**: `--compare BASELINE.json` prints the change in audio
+  seconds per second and p95 for each matching record and exits 3 when any
+  record lost more than `--tolerance` (default 0.05) of its audio seconds per
+  second.
+
+`--words 0,1` runs each point without and with word timestamps, `--language`
+sets a language code (default `auto`), `--stream` requests streamed
+responses, and `--keep-loaded` leaves each model loaded. The output is one
+JSON object with `meta` and `records`, and one table line per record on
+stdout. It is standard-library Python. See
+[docs/dev/SERVING_BENCHMARK.md](../../docs/dev/SERVING_BENCHMARK.md).
+
 ## Live TTS matrix
 
 `run-tts-matrix.sh` runs a fixed set of text cases for every listed TTS model

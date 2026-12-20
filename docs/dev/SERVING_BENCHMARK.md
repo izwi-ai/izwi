@@ -319,6 +319,105 @@ mixed inputs rarely are. Qwen3-TTS gains about 45%. Before the Metal GQA
 decode kernel split each row by its own context, four of its twelve greedy
 outputs differed from their solo audio.
 
+## ASR service benchmark
+
+`scripts/bench/run-asr-service-benchmark.py` measures
+`/v1/audio/transcriptions` as a service on real speech, one model at a time.
+It reports throughput and latency at fixed concurrency, latency at fixed
+arrival rates, whether transcripts stay the same under load, and the
+server's own counters for each point. Its compare mode is the release gate
+for transcription throughput. It is standard-library Python in one file.
+
+The clip sets are built from `--audio-dir`, a directory of real-speech WAV
+files (for example FLEURS utterances in several languages and lengths):
+
+- `mix`: every clip, `--repeats` times (default 4). The first pass sends each
+  clip whole; later passes drop a random 0–250 ms from the front, so no two
+  requests of a pass carry the same samples. The set is then shuffled. Trims
+  and order come from `--seed` (default 23).
+- `short`: the first `--short-seconds` (default 5.0) of each clip, built the
+  same way.
+- `long`: the one WAV given as `--long-file`, sent whole. `long:4` sends
+  four copies at once.
+
+```bash
+python3 scripts/bench/run-asr-service-benchmark.py \
+  --base http://127.0.0.1:8080 \
+  --models Whisper-Large-v3-Turbo,Parakeet-TDT-0.6B-v3 \
+  --audio-dir ~/bench/fleurs-clips \
+  --points mix:1,mix:8,mix:32,mix:64,short:32 --rates 4,8,12,16 \
+  --out asr-service.json
+```
+
+Each model is loaded through `/v1/admin/models/<model>/load` before its
+points and unloaded after them; `--keep-loaded` skips the unload. `--words
+0,1` (the default) runs everything without and then with word timestamps
+(`response_format=verbose_json`, `timestamp_granularities[]=word`).
+`--language` is `auto` (no `language` field, the default) or a language
+code. `--stream` sends `stream=true` and takes the text of the
+`transcript.text.done` event.
+
+**Closed loop.** A point `set:concurrency` sends every clip of the set once
+with at most `concurrency` requests in flight, `--runs` times (default 3).
+The record carries the median run, chosen by audio seconds per second, and
+every run under `runs`: `audio_s_per_s`, `req_per_s`, latency `p50`, `p95`
+and `p99` in seconds, `errors` and `empty` (completed requests with an empty
+transcript). Only completed requests count towards throughput.
+
+**Rate sweep.** `--rates 4,8,12,16` sends Poisson arrivals at each rate
+over the `mix` set for `--rate-seconds` (default 60), cycling the set and
+never waiting for a response. A rate record adds `offered` (requests sent),
+`achieved_rate` (completed requests per second of wall time) and
+`max_in_flight`. A server that keeps up shows an achieved rate near the
+offered one and a flat `max_in_flight`; one that does not shows both
+latency and `max_in_flight` growing with the rate.
+
+**Parity.** Before the points of a model and word-timestamp setting, every
+distinct clip of each set is transcribed alone. Each loaded run then
+compares every transcript with the solo text of the same clip, after
+collapsing whitespace and nothing else: `parity_same` of `parity_total`
+matched, and `parity_differing` lists up to 10 clip ids that did not. A clip
+whose solo request failed is left out. On a record, `errors`, `empty` and
+the parity fields are totals over all its runs, so a difference in any run
+is visible.
+
+**Server counters.** Around every run the script reads
+`/internal/metrics/prometheus` and stores the change under `server`:
+`phases` (seconds and calls of `izwi_asr_phase_seconds` by phase),
+`encoder_passes` and `rows_per_pass` (`izwi_asr_preparation_batch_rows`),
+`encoder_queue_waits` and `encoder_queue_wait_mean_s`
+(`izwi_asr_encoder_queue_wait_seconds`), and `engine_steps` and
+`rows_per_step` (`izwi_engine_batch_rows`). The engine counters are not per
+model, so they include any other work the server did during the run. The
+ASR families are matched on their `model` label, which is the model's
+directory name; a model named another way in `--models` gets null figures.
+A family the server does not export is recorded as null. Where `nvidia-smi`
+exists, a run also has mean GPU utilisation, memory utilisation and power
+and peak memory in use; where `/proc/stat` exists, host CPU use.
+
+The result is one JSON object: `meta` (arguments, the server's `version` and
+`build_git_sha` from `/v1/health`, the start time, the size of each clip set
+and each model's load time) and `records`, one per model, word-timestamp
+setting and point or rate. The file is rewritten after every record, and
+each record prints one table line.
+
+**Compare gate.** `--compare BASELINE.json` compares the run that just
+finished with an earlier result; with `--compare-only CURRENT.json` it
+compares two saved results and runs nothing:
+
+```bash
+python3 scripts/bench/run-asr-service-benchmark.py \
+  --compare asr-service-baseline.json --compare-only asr-service.json
+```
+
+Records match on model, point, word-timestamp setting, language and
+streaming. For each match it prints the change in audio seconds per second
+and in p95. The exit status is 3 when any record lost more than
+`--tolerance` (default 0.05, a fraction) of its audio seconds per second,
+and 2 when no record matched; p95 is reported but not gated. Records present
+in only one file are listed. Compare results taken on the same hardware,
+backend and clip directory.
+
 ## Regression check per backend
 
 `--profile regression` is a small deterministic profile. It uses 24 seeded
@@ -369,3 +468,66 @@ server. It runs in the `hygiene` lane of `scripts/ci/check-backend-truth.sh`.
 WAV handling, the parity checks, the repeatability guard, and end-to-end runs
 against a fake server that corrupts a response whenever requests overlap. It
 runs in the same lane.
+
+### Capacity on one L40S
+
+One NVIDIA L40S (48 GB), the production CUDA image, `IZWI_MAX_CONCURRENT=64`,
+one model loaded, language detected per request. The clips are 28 FLEURS
+utterances in 14 languages, 3 to 35 s (17.4 s mean); `mix` is 112 requests
+and 1,943 s of audio, `short` their first 5 s. Median of three runs; rates
+are 40 s of Poisson arrivals. "Before" is v0.2.1 (c531f78a7); "after" adds
+the encoder pacing and wider passes, in-place bias kernels, prefill
+admission and batched Whisper prefill of 2026-12-20. Every request of both
+runs completed except where noted.
+
+Text only, audio seconds per second (requests per second for `short`):
+
+| Model | | 1 in flight | 8 | 32 | 64 | `short`, 32 in flight |
+|---|---|---|---|---|---|---|
+| Whisper Large v3 Turbo | before | 133 | 279 | 299 | 301 | 20.8 req/s |
+| | after | 146 | 367 | 428 | 417 | 37.6 req/s |
+| Cohere Transcribe 2.0 | before | 95 | 252 | 387 | 421 | 49.9 req/s |
+| | after | 95 | 269 | 479 | 513 | 83.1 req/s |
+
+With word timestamps:
+
+| Model | | 1 in flight | 8 | 32 | 64 | `short`, 32 in flight |
+|---|---|---|---|---|---|---|
+| Whisper Large v3 Turbo | before | 107 | 190 | 199 | 200 | 15.9 req/s |
+| | after | 115 | 224 | 248 | 243 | 23.2 req/s |
+| Cohere Transcribe 2.0 | before | 91 | 238 | 356 | 381 | 40.2 req/s |
+| | after | 94 | 253 | 426 | 447 | 67.8 req/s |
+
+Latency under Poisson arrivals over `mix`, p50 / p95 in seconds (requests
+served per second where the server fell behind the offered rate):
+
+| Model | | 4 req/s | 16 req/s | 24 req/s |
+|---|---|---|---|---|
+| Whisper, text | before | 0.16 / 0.30 | 1.16 / 2.66 | 10.5 / 17.3 (16.7 served) |
+| | after | 0.12 / 0.27 | 0.26 / 0.74 | 0.97 / 2.37 |
+| Whisper, word timestamps | before | 0.20 / 0.40 | 12.2 / 17.7 (11.3 served) | 21.6 / 35.3 (11.3 served, 131 requests failed) |
+| | after | 0.17 / 0.34 | 5.5 / 8.5 (13.9 served) | 15.5 / 27.5 (14.0 served) |
+| Cohere 2.0, text | before | 0.23 / 0.46 | 0.64 / 1.88 | 4.2 / 6.4 (21.2 served) |
+| | after | 0.22 / 0.45 | 0.53 / 1.26 | 0.85 / 1.82 |
+| Cohere 2.0, word timestamps | before | 0.24 / 0.47 | 0.82 / 2.23 | 6.6 / 10.2 (19.4 served) |
+| | after | 0.23 / 0.46 | 0.61 / 1.47 | 1.17 / 2.39 |
+
+So for clips of this length one L40S serves about 24 requests a second of
+either model with a p95 near 2 s, text only; Whisper with word timestamps
+keeps up with about 14. Under load 333 to 335 of 336 transcripts equal the
+same clip served alone (v0.2.1: 330 of 336 for Whisper, 336 for Cohere); the
+ones that differ are clips with a near-tie token, and the result file names
+them. With `IZWI_ASR_PHASE_SYNC=1`, at 32 in flight the device is busy for
+all but 6 to 8% of the wall time, about half of it in the encoder (Whisper
+2.34 s of 4.74 s, Cohere 2.02 s of 3.99 s) and the rest in the decode.
+
+Run the rate sweep before changing a service image's admission cap: the
+highest rate whose achieved rate matches the offered one and whose
+`max_in_flight` stays flat is that model's capacity for those clips.
+
+`scripts/bench/test-asr-service-benchmark.py` covers clip-set construction
+(seeded, trimmed repeats, the `short` cut), the percentile and median-run
+helpers, Prometheus counter deltas including a missing family, parity
+counting, the Poisson schedule, the compare gate's exit status, and
+end-to-end runs against a fake server with the same overlap corruption. It
+needs no server and no GPU: `python3 scripts/bench/test-asr-service-benchmark.py`.
