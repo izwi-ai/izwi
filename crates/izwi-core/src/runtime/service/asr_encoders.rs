@@ -508,15 +508,26 @@ pub(super) const ASR_ENCODER_LATE_BINDING_ENV: &str = "IZWI_ASR_ENCODER_LATE_BIN
 /// Decode time a paced encoder owes after each pass, as a percentage of
 /// the pass's own time.
 pub(super) const ASR_ENCODER_PACE_PERCENT_ENV: &str = "IZWI_ASR_ENCODER_PACE_PERCENT";
-const ASR_ENCODER_DEFAULT_PACE_PERCENT: u32 = 100;
-/// The longest a Whisper row waits in front of the encoder on CUDA.
+const ASR_ENCODER_DEFAULT_PACE_PERCENT: u32 = 200;
+/// The longest a Whisper row waits in front of the encoder on CUDA. Off:
+/// Whisper pads every clip to its 30 s window, and on an L40S its encoder
+/// takes about 30 ms a row at any pass width, so a wider pass buys nothing
+/// (17.2 requests/s on real speech at 32 in flight with a 100 or 250 ms
+/// wait, as without one).
 pub(super) const WHISPER_ENCODER_MAX_WAIT_ENV: &str = "IZWI_WHISPER_ENCODER_MAX_WAIT_MS";
 const WHISPER_ENCODER_DEFAULT_MAX_WAIT: Duration = Duration::ZERO;
 /// The longest a Cohere Transcribe 2 row waits in front of the encoder on
-/// CUDA.
+/// CUDA. Its encoder pass costs about 20 ms whatever it carries, and
+/// passes that start as rows arrive carry under two. L40S, real speech of
+/// 3 to 35 s, 64 admitted, against no wait: 32 in flight 446 against 390
+/// audio-s/s, and clips cut to 2 to 8 s 61.5 against 44 requests/s; Poisson
+/// arrivals at 24 requests/s, p50 0.98 s against 2.48 s (26 served at 28
+/// offered against 22); at 4 requests/s and for one request alone,
+/// unchanged. Owing the decode four times the pass (400 ms) measured the
+/// same within noise; owing it once, less (410 audio-s/s, p50 1.44 s).
 pub(super) const COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_ENV: &str =
     "IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS";
-const COHERE_TRANSCRIBE2_ENCODER_DEFAULT_MAX_WAIT: Duration = Duration::ZERO;
+const COHERE_TRANSCRIBE2_ENCODER_DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
 
 fn asr_encoder_late_binding(backend: BackendKind) -> bool {
     static SETTING: crate::env::ReadOnce<Option<bool>> =

@@ -51,7 +51,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     CoreEnvVar::new(
         "IZWI_ASR_ENCODER_PACE_PERCENT",
         Int,
-        "100",
+        "200",
         Once,
         "While a paced ASR encoder holds requests back (IZWI_WHISPER_ENCODER_MAX_WAIT_MS, IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS), the device time its decode is owed after each encoder pass, as a percentage of that pass's own time. Higher values give wider passes and a longer wait in front of the encoder under load.",
     ),
@@ -366,7 +366,7 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS",
         Duration,
-        "0",
+        "250",
         Once,
         "On CUDA, sets the longest a Cohere Transcribe 2 request waits in front of the audio encoder for a wider pass, in milliseconds. A request is held back only while at least a pass's worth of encoded requests is still decoding, and only until the decode has had its share of the device (IZWI_ASR_ENCODER_PACE_PERCENT) or the pass is full, so one request alone is encoded at once. 0 never holds a request back.",
     ),
