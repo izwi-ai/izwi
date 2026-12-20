@@ -533,6 +533,7 @@ Booleans (`flag`) accept `true`, `1`, `yes`, `on` or `false`, `0`, `no`, `off`, 
 | `IZWI_WHISPER_ENCODER_MAX_WAIT_MS` | duration | `0` | first use | On CUDA, sets the longest a Whisper request waits in front of the audio encoder for a wider pass, in milliseconds. A request is held back only while at least a pass's worth of encoded requests is still decoding, and only until the decode has had its share of the device (IZWI_ASR_ENCODER_PACE_PERCENT) or the pass is full, so one request alone is encoded at once. 0 never holds a request back. |
 | `IZWI_WHISPER_INITIAL_PROMPT_MAX_TOKENS` | integer | `224` | model load | Caps the initial-prompt tokens fed to the Whisper decoder. |
 | `IZWI_WHISPER_MAX_FALLBACK_RETRIES` | integer | `1` | model load | Sets the number of temperature-fallback retries in Whisper decoding. |
+| `IZWI_WHISPER_FUSED_BIAS` | flag | `true` | first use | On CUDA, Whisper adds a linear layer's bias, and applies the GELU after it, to the product in place in one launch instead of Candle's broadcast add and GELU. The bits are the same. Any false value runs Candle's ops. |
 | `IZWI_WHISPER_MAX_NEW_TOKENS_BUFFER` | integer | `8` | model load | Adds buffer tokens to the Whisper adaptive decode budget. |
 | `IZWI_WHISPER_MAX_NEW_TOKENS_CAP` | integer | `448` | model load | Caps Whisper max new tokens per decode window. |
 | `IZWI_WHISPER_MAX_NEW_TOKENS_PER_SECOND` | number | `12.0` | model load | Sets tokens per audio second for the Whisper adaptive decode budget. |

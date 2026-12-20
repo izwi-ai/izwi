@@ -56,8 +56,36 @@ impl Module for Linear {
                 None => Ok(product),
             };
         }
+        if fuses_bias(x) {
+            return crate::kernels::cuda::bias_rows::linear_forward(&self.inner, x, false);
+        }
         self.inner.forward(x)
     }
+}
+
+impl Linear {
+    /// [`Module::forward`], then the exact GELU.
+    fn forward_gelu(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        if fuses_bias(x) {
+            return crate::kernels::cuda::bias_rows::linear_forward(&self.inner, x, true);
+        }
+        self.forward(x)?.gelu_erf()
+    }
+}
+
+/// `IZWI_WHISPER_FUSED_BIAS`: on CUDA a linear layer's bias, and the GELU
+/// after it, are applied to the product in place in one launch
+/// ([`crate::kernels::cuda::bias_rows`]) instead of Candle's broadcast add
+/// and GELU, each of which reads the product and writes a new tensor. The
+/// bits are the same. On an L40S the adds and the GELU were 9 of the 33 ms
+/// an encoder row takes (32 layers of 1500 positions); `0` keeps Candle's
+/// ops. Other backends always run Candle's.
+pub(crate) const WHISPER_FUSED_BIAS_ENV: &str = "IZWI_WHISPER_FUSED_BIAS";
+
+fn fuses_bias(x: &Tensor) -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(WHISPER_FUSED_BIAS_ENV, true));
+    x.device().is_cuda() && ENABLED.get()
 }
 
 fn linear(in_features: usize, out_features: usize, vb: VarBuilder) -> Result<Linear> {
@@ -452,9 +480,9 @@ impl ResidualAttentionBlock {
             .attn
             .forward_dense_self_attention(&self.attn_ln.forward(x)?)?;
         let x = (x + attn)?;
-        let mlp = self.mlp_linear2.forward(&gelu(
-            &self.mlp_linear1.forward(&self.mlp_ln.forward(&x)?)?,
-        )?)?;
+        let mlp = self
+            .mlp_linear2
+            .forward(&self.mlp_linear1.forward_gelu(&self.mlp_ln.forward(&x)?)?)?;
         Ok((x + mlp)?)
     }
 
@@ -476,9 +504,9 @@ impl ResidualAttentionBlock {
         let cross =
             cross_attn.forward_dense_cross_attention(&cross_ln.forward(&x)?, audio_features)?;
         let x = (x + cross)?;
-        let mlp = self.mlp_linear2.forward(&gelu(
-            &self.mlp_linear1.forward(&self.mlp_ln.forward(&x)?)?,
-        )?)?;
+        let mlp = self
+            .mlp_linear2
+            .forward(&self.mlp_linear1.forward_gelu(&self.mlp_ln.forward(&x)?)?)?;
         Ok((x + mlp)?)
     }
 
@@ -556,9 +584,9 @@ impl ResidualAttentionBlock {
         let (cross_attn, _) = self.decoder_cross_attention()?;
         let x = (x + cross_attn.project_output_token_major(cross_attended)?)?;
 
-        let mlp = self.mlp_linear2.forward(&gelu(
-            &self.mlp_linear1.forward(&self.mlp_ln.forward(&x)?)?,
-        )?)?;
+        let mlp = self
+            .mlp_linear2
+            .forward(&self.mlp_linear1.forward_gelu(&self.mlp_ln.forward(&x)?)?)?;
         Ok((x + mlp)?)
     }
 
@@ -2274,3 +2302,125 @@ mod tests {
         println!("sum of the listed ops (attention parts counted twice): {total:.1} ms per layer");
     }
 }
+
+    /// Where a 30 s encoder window spends its time on CUDA: each op of one
+    /// Large v3 Turbo encoder layer at its real shape, synchronized, in
+    /// F16, at 1 and 8 rows a pass, beside the fused bias kernels that
+    /// could replace Candle's bias adds. Build with the server's features
+    /// so attention takes the fused path, and run it by hand:
+    /// `cargo test -p izwi-core --release --lib --features cuda,cudnn,flash-attn -- --ignored --nocapture cuda_encoder_layer_op_timings`
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "a timing probe, not an assertion"]
+    fn cuda_encoder_layer_op_timings() {
+        use super::{AttentionProjections, Linear, MultiHeadAttention};
+        use crate::kernels::cuda::bias_rows;
+        use candle_nn::Module;
+        use std::time::Instant;
+        let device = Device::new_cuda(0).expect("a CUDA device");
+        let dtype = DType::F16;
+        let (frames, width, heads, layers) = (1500usize, 1280usize, 20usize, 32.0f64);
+        let head_dim = width / heads;
+        let rand = |shape: &[usize]| {
+            Tensor::randn(0f32, 0.2, shape, &device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let lin =
+            |inp: usize, out: usize| Linear::from_weights(rand(&[out, inp]), Some(rand(&[out])));
+        let fc1 = lin(width, width * 4);
+        let fc2 = lin(width * 4, width);
+        let qkv = lin(width, width * 3);
+        let out = lin(width, width);
+        let ln = candle_nn::LayerNorm::new(rand(&[width]), rand(&[width]), 1e-5);
+        let attention = MultiHeadAttention {
+            projections: AttentionProjections::SelfQkv(qkv.clone()),
+            out: out.clone(),
+            n_head: heads,
+            span: tracing::span!(tracing::Level::TRACE, "probe"),
+            softmax_span: tracing::span!(tracing::Level::TRACE, "probe"),
+            matmul_span: tracing::span!(tracing::Level::TRACE, "probe"),
+        };
+        for rows in [1usize, 8] {
+            let x = rand(&[rows, frames, width]);
+            let wide = rand(&[rows, frames, width * 4]);
+            let packed = rand(&[rows, frames, width * 3]);
+            let q = rand(&[rows, heads, frames, head_dim]);
+            let k = rand(&[rows, heads, frames, head_dim]);
+            let v = rand(&[rows, heads, frames, head_dim]);
+            let fc1_weight = fc1.inner.weight().t().unwrap().contiguous().unwrap();
+            let fc2_weight = fc2.inner.weight().t().unwrap().contiguous().unwrap();
+            let qkv_weight = qkv.inner.weight().t().unwrap().contiguous().unwrap();
+            let flat = x.reshape((rows * frames, width)).unwrap();
+            let flat_wide = wide.reshape((rows * frames, width * 4)).unwrap();
+            device.synchronize().unwrap();
+            println!("--- {rows} row(s) a pass; ms per pass, then per row over {layers} layers");
+            let mut total = 0.0f64;
+            let mut time = |name: &str, per_layer: f64, op: &dyn Fn() -> Tensor| {
+                for _ in 0..3 {
+                    drop(op());
+                }
+                device.synchronize().unwrap();
+                let runs = 20;
+                let started = Instant::now();
+                for _ in 0..runs {
+                    drop(op());
+                }
+                device.synchronize().unwrap();
+                let ms = started.elapsed().as_secs_f64() * 1e3 / runs as f64;
+                if per_layer > 0.0 {
+                    total += ms * per_layer;
+                }
+                println!(
+                    "{name:<52} {ms:8.3} ms  x{per_layer:<3} = {:7.2} ms a row over the encoder",
+                    ms * per_layer.abs() * layers / rows as f64
+                );
+            };
+            time("layer norm", 2.0, &|| ln.forward(&x).unwrap());
+            time("qkv linear 1280 -> 3840 (product + bias)", 1.0, &|| {
+                qkv.forward(&x).unwrap()
+            });
+            time("  product alone", -1.0, &|| {
+                flat.matmul(&qkv_weight).unwrap()
+            });
+            time("  bias add alone (Candle broadcast)", -1.0, &|| {
+                packed.broadcast_add(qkv.inner.bias().unwrap()).unwrap()
+            });
+            time("  product + fused bias kernel", -1.0, &|| {
+                bias_rows::linear_forward(&qkv.inner, &x, false).unwrap()
+            });
+            time("k and v made contiguous (2 copies)", 1.0, &|| {
+                let k = k.transpose(1, 2).unwrap().contiguous().unwrap();
+                drop(k);
+                v.transpose(1, 2).unwrap().contiguous().unwrap()
+            });
+            time("dense attention (as the encoder runs it)", 1.0, &|| {
+                attention.dense_attention(&q, &k, &v).unwrap()
+            });
+            time("attention out linear 1280 -> 1280", 1.0, &|| {
+                out.forward(&x).unwrap()
+            });
+            time("residual add", 2.0, &|| (&x + &x).unwrap());
+            time("mlp fc1 1280 -> 5120 (product + bias)", 1.0, &|| {
+                fc1.forward(&x).unwrap()
+            });
+            time("  product alone", -1.0, &|| {
+                flat.matmul(&fc1_weight).unwrap()
+            });
+            time("exact GELU [.., 5120]", 1.0, &|| gelu(&wide).unwrap());
+            time("  fc1 product + fused bias and GELU kernel", -1.0, &|| {
+                bias_rows::linear_forward(&fc1.inner, &x, true).unwrap()
+            });
+            time("mlp fc2 5120 -> 1280 (product + bias)", 1.0, &|| {
+                fc2.forward(&wide).unwrap()
+            });
+            time("  product alone", -1.0, &|| {
+                flat_wide.matmul(&fc2_weight).unwrap()
+            });
+            println!(
+                "sum of the ops the encoder runs: {total:.2} ms per layer per pass, {:.1} ms a row over the encoder",
+                total * layers / rows as f64
+            );
+        }
+    }

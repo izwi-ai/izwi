@@ -3709,6 +3709,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Sets the number of temperature-fallback retries in Whisper decoding.",
     ),
     CoreEnvVar::new(
+        "IZWI_WHISPER_FUSED_BIAS",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, Whisper adds a linear layer's bias, and applies the GELU after it, to the product in place in one launch instead of Candle's broadcast add and GELU. The bits are the same. Any false value runs Candle's ops.",
+    ),
+    CoreEnvVar::new(
         "IZWI_WHISPER_MAX_NEW_TOKENS_BUFFER",
         Int,
         "8",
