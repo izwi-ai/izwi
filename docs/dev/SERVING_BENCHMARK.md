@@ -543,11 +543,14 @@ and the branch of 2026-12-20:
   87 s for Cohere 2.0 (76 s with BF16 weights).
 - One FLEURS Arabic file is truncated as published and is refused with a
   400; it counts as failed in every run.
-- Whisper returned an empty transcript for 25 clips (19 Japanese, 3 English,
-  3 Korean) on both builds: the whole-input no-speech gate found too little
-  speech evidence in very quiet recordings (peak below 0.03 of full scale).
-  Cohere 2.0, which the gate does not cover, transcribed them. They are
-  about half of Whisper's 1,275 Japanese character errors.
+- On both builds Whisper returned an empty transcript for 25 clips (19
+  Japanese, 3 English, 3 Korean): recordings that peak below 3% of full
+  scale, in which the whole-input no-speech gate found too little speech
+  evidence because the VAD model's score falls with input level. The gate
+  now scores a quiet input scaled up to a fixed peak. With that, none is
+  empty and Whisper's rates are 4.37 for Japanese (from 8.64), 5.64 for
+  FLEURS English (from 6.27) and 14.46 for Korean (from 15.19); no other
+  group moved more than 0.01 points.
 
 ## Regression check per backend
 
