@@ -466,6 +466,11 @@ for all decode rows of a step (`IZWI_CUDA_FLASH_ROWS_TOGETHER`). On the same
 clips, two runs a point, with it off and on: 427 to 468 audio-s/s at 32 in
 flight, 411 to 451 at 64, and 37.3 to 39.3 requests/s on 2 to 8 s cuts.
 
+Cohere 2.0's rows also predate BF16 encoder weights becoming its CUDA
+default. Same clips, two runs a point, `f32` against the default: 472 to 535
+audio-s/s at 32 in flight, 502 to 571 at 64, and 73.3 to 83.0 requests/s on
+2 to 8 s cuts at 64 in flight.
+
 So for clips of this length one L40S serves about 24 requests a second of
 either model with a p95 near 2 s, text only; Whisper with word timestamps
 keeps up with about 14. Under load 333 to 335 of 336 transcripts equal the
@@ -537,8 +542,9 @@ and the branch of 2026-12-20:
   of Cohere's; a second run of the branch changed 1 of 6,598.
 - One at a time against 32 in flight, same build: 7 Whisper transcripts and
   1 Cohere transcript changed, no rate by more than 0.01 points.
-- `IZWI_COHERE_TRANSCRIBE2_WEIGHTS=bf16`: 5 of 3,299 transcripts changed and
-  no group moved more than 0.04 points.
+- Cohere 2.0 with BF16 encoder weights, which then became CUDA's default: 5
+  of 3,299 transcripts changed and no group moved more than 0.04 points.
+  2.0 Nano: 15 changed, no group by more than 0.04 points.
 - The set took 171 s on v0.2.1 and 98 s on the branch for Whisper, 118 s and
   87 s for Cohere 2.0 (76 s with BF16 weights).
 - One FLEURS Arabic file is truncated as published and is refused with a

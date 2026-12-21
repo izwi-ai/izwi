@@ -4228,8 +4228,9 @@ pub(super) mod tests {
     }
 
     /// Both published checkpoints priced as the loader holds them: F32 on the
-    /// CPU and CUDA, F16 projections on Metal, the token table twice, and
-    /// nothing for the tensors the loader leaves unread.
+    /// CPU, F16 projections on Metal, the encoder's projections in BF16 on
+    /// CUDA, the token table twice, and nothing for the tensors the loader
+    /// leaves unread.
     #[test]
     fn cohere_transcribe2_prices_its_published_census_per_backend() {
         let _env = env_lock();
@@ -4241,12 +4242,18 @@ pub(super) mod tests {
             let tensors = by_name(&files);
             assert_eq!(tensors.len(), count);
             let (mut projections, mut plain, mut table) = (0u64, 0u64, 0u64);
+            let mut encoder_projections = 0u64;
             for (name, tensor) in &tensors {
                 let elements = tensor.elements();
                 match cohere_transcribe2_tensor_use(name, &tensor.shape) {
                     CohereTranscribe2TensorUse::Unread | CohereTranscribe2TensorUse::Folded => {}
                     CohereTranscribe2TensorUse::TokenTable => table += elements,
-                    CohereTranscribe2TensorUse::Projection { .. } => projections += elements,
+                    CohereTranscribe2TensorUse::Projection { .. } => {
+                        projections += elements;
+                        if name.starts_with("encoder.") {
+                            encoder_projections += elements;
+                        }
+                    }
                     CohereTranscribe2TensorUse::Plain { .. } => plain += elements,
                 }
             }
@@ -4255,8 +4262,19 @@ pub(super) mod tests {
             assert!(projections > 10 * plain, "{name}: the projections dominate");
             let cpu = cohere_transcribe2(name, BackendKind::Cpu).logical_resident_bytes;
             assert_eq!(cpu, 4 * (projections + plain + 2 * table));
+            // CUDA keeps the encoder's projections in BF16: most of the
+            // checkpoint, at half of F32's size.
+            assert!(2 * encoder_projections > projections, "{name}");
             let cuda = cohere_transcribe2(name, BackendKind::Cuda).logical_resident_bytes;
-            assert_eq!(cuda, cpu);
+            assert_eq!(cuda, cpu - 2 * encoder_projections);
+            let cuda_f32 = price_cohere_transcribe2(
+                &files,
+                BackendKind::Cuda,
+                CohereTranscribe2WeightForm::F32,
+            )
+            .unwrap()
+            .logical_resident_bytes;
+            assert_eq!(cuda_f32, cpu);
             let metal = cohere_transcribe2(name, BackendKind::Metal).logical_resident_bytes;
             assert_eq!(metal, 2 * projections + 4 * (plain + 2 * table));
         }

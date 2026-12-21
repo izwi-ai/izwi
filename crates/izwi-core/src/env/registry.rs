@@ -408,9 +408,9 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
     CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_WEIGHTS",
         Choice,
-        "Metal: f16; CPU and CUDA: f32",
+        "Metal: f16; CUDA: bf16; CPU: f32",
         Load,
-        "Overrides how Cohere Transcribe 2 keeps its dense projection weights (f32, f16, or on CUDA bf16). F16 weights run with F32 activations and load on the checkpoint's declared residual-stream scale, which moves the weights that write to the stream into F16's normal range without changing a mantissa bit. bf16 keeps the encoder's projections as the checkpoint stores them, which takes the resident weights from 8.7 GiB to 4.4 on an L40S: each product rounds its activations to BF16 and accumulates and writes F32. That rounding is coarser than the default's, so transcripts can differ (1 of the 56 reference transcripts did); check it against your own accuracy set before serving with it.",
+        "Overrides how Cohere Transcribe 2 keeps its dense projection weights (f32, f16, or on CUDA bf16). F16 weights run with F32 activations and load on the checkpoint's declared residual-stream scale, which moves the weights that write to the stream into F16's normal range without changing a mantissa bit. bf16 keeps the encoder's projections as the checkpoint stores them (the decoder stays F32): each product rounds its activations to BF16 and accumulates and writes F32, and 2.0's resident weights are 4.4 GiB on an L40S where f32 takes 8.7. On CUDA f32 is the opt-out: it matches the reference runtime's transcripts on every reference clip, where bf16 moves a near-tie token on a few.",
     ),
     CoreEnvVar::new(
         "IZWI_CORS",

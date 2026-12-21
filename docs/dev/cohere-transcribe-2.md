@@ -58,9 +58,11 @@ The module names no other family's module and no other family names it;
 |--------|-------------------|-----------------|
 | CPU | F32 | F32 |
 | Metal | F16 weights, F32 activations (`F16WeightLinear`), on a stream gauge of 64 | F32 |
-| CUDA | F32 | F32 |
+| CUDA | The encoder's in BF16 as stored, with activations rounded to BF16 and F32 accumulation (`kernels::cuda::bf16_gemm`); the decoder's in F32 | F32 |
 
-`IZWI_COHERE_TRANSCRIBE2_WEIGHTS` (`f32` or `f16`) overrides the choice.
+`IZWI_COHERE_TRANSCRIBE2_WEIGHTS` (`f32`, `f16`, or on CUDA `bf16`)
+overrides the choice. A CUDA device whose cuBLAS does not multiply BF16
+operands loads F32, where the encoder's projections multiply in TF32.
 
 As stored, a few percent of the weights that write to the residual stream
 are below F16's smallest normal value. Every reader of the stream is an
@@ -236,16 +238,29 @@ GiB:
 |---------|-----|----------|
 | CPU | 9.5 GiB | 3.0 GiB |
 | Metal | 5.5 GiB | 2.5 GiB |
-| CUDA | 8.5 GiB | 2.0 GiB |
+| CUDA | 4.5 GiB | 1.5 GiB |
 
-On CUDA the load widens the checkpoint's BF16 weights to F32.
-`IZWI_COHERE_TRANSCRIBE2_WEIGHTS=bf16` keeps the encoder's projections as
-stored and multiplies them by activations rounded to BF16, with an F32
-result (`kernels::cuda::bf16_gemm`); the decoder and the heads stay F32. On
-an L40S that took 2.0 from 8.66 to 4.39 GiB resident and served 12% more
-audio under load. It is not the default: the rounding changed 1 of the 56
-reference transcripts and 4 of 112 long benchmark clips, and padded passes
-no longer match solo rows.
+On CUDA the load keeps the encoder's projections as the checkpoint stores
+them, in BF16, and multiplies them by activations rounded to BF16 with an
+F32 result (`kernels::cuda::bf16_gemm`); the decoder and the heads are
+widened to F32. `IZWI_COHERE_TRANSCRIBE2_WEIGHTS=f32` widens everything,
+which needs 8.5 and 2.0 GiB. On an L40S BF16 took 2.0 from 8.66 to 4.39 GiB
+resident. One binary with BF16 against `f32`, 112 real-speech clips, 64
+admitted: 2.0 served 535 against 472 audio-s/s at 32 in flight and 571
+against 502 at 64, and 83.0 against 73.3 requests/s on 2 to 8 s cuts; 2.0
+Nano 993 against 960 and 1,065 against 1,017.
+
+The rounding is coarser than F32's, so a near-tie token can fall the other
+way. On the accuracy set of `docs/dev/SERVING_BENCHMARK.md` (3,299 scored
+utterances in eleven groups) it changed 5 of 2.0's transcripts and 15 of
+Nano's, and no group's error rate by more than 0.04 points in either
+direction. Against the publisher's 28 reference clips on an L40S, F32
+matches all 56 transcripts, every padded row and every word time for both
+checkpoints. With BF16, 2.0 differs on one English transcript in one mode
+(and on that clip's padded row) and times one word of a Mandarin clip
+0.24 s early; 2.0 Nano matches every transcript and padded row and places
+two words of a Vietnamese clip 0.09 s from the reference. `reference_tests.rs`
+holds F32 to zero differences and the default to those counts.
 
 ## What is verified
 

@@ -96,6 +96,18 @@ fn load(profile: DeviceProfile) -> CohereTranscribe2AsrModel {
         .expect("the published Cohere Transcribe 2 checkpoint loads")
 }
 
+/// The checkpoint with F32 weights on the stream as stored, whatever the
+/// backend's default: the form the reference runtime computes in.
+#[cfg(feature = "cuda")]
+fn load_full_precision(profile: DeviceProfile) -> CohereTranscribe2AsrModel {
+    CohereTranscribe2AsrModel::load_with_precision(
+        &model_dir(),
+        profile,
+        Some(super::precision::LoadPrecision::stored()),
+    )
+    .expect("the published Cohere Transcribe 2 checkpoint loads")
+}
+
 fn fixture(model: &CohereTranscribe2AsrModel) -> Fixture {
     let raw = match model.config().encoder_config.num_hidden_layers {
         24 => NANO_FIXTURE,
@@ -127,8 +139,8 @@ fn modes(sample: &Sample) -> [(CohereTranscribe2TranscriptMode, &Output); 2] {
     ]
 }
 
-fn reference_transcripts_match(profile: DeviceProfile) {
-    let model = load(profile);
+/// Every transcript equals the reference's, but for `allowed` of them.
+fn reference_transcripts_match(model: CohereTranscribe2AsrModel, allowed: usize) {
     let fixture = fixture(&model);
     let generation = CohereTranscribe2GenerationOptions::default();
     let mut failures = Vec::new();
@@ -174,8 +186,8 @@ fn reference_transcripts_match(profile: DeviceProfile) {
         audio_seconds / elapsed
     );
     assert!(
-        failures.is_empty(),
-        "{} of {cases} transcripts differ from the reference:\n{}",
+        failures.len() <= allowed,
+        "{} of {cases} transcripts differ from the reference ({allowed} allowed):\n{}",
         failures.len(),
         failures.join("\n")
     );
@@ -186,9 +198,8 @@ fn reference_transcripts_match(profile: DeviceProfile) {
 /// placed times within one 80 ms encoder frame. The reference ran with
 /// dithered features, so a near tie moves a boundary by a frame on a few
 /// words.
-fn word_times_match(profile: DeviceProfile) {
+fn word_times_match(model: CohereTranscribe2AsrModel, allowed: usize) {
     const FRAME_TOLERANCE_SECONDS: f64 = 0.0801;
-    let model = load(profile);
     let fixture = fixture(&model);
     let generation = CohereTranscribe2GenerationOptions::default();
     let mut failures = Vec::new();
@@ -270,15 +281,14 @@ fn word_times_match(profile: DeviceProfile) {
     );
     assert!(cases > 40, "only {cases} transcripts matched the reference");
     assert!(
-        failures.is_empty(),
-        "{} word times differ from the reference:\n{}",
+        failures.len() <= allowed,
+        "{} word times differ from the reference ({allowed} allowed):\n{}",
         failures.len(),
         failures.join("\n")
     );
 }
 
-fn padded_batches_match_solo_rows(profile: DeviceProfile) {
-    let model = load(profile);
+fn padded_batches_match_solo_rows(model: CohereTranscribe2AsrModel, allowed: usize) {
     let fixture = fixture(&model);
     let generation = CohereTranscribe2GenerationOptions::default();
     let mode = CohereTranscribe2TranscriptMode::Verbatim;
@@ -320,12 +330,36 @@ fn padded_batches_match_solo_rows(profile: DeviceProfile) {
             }
         }
     }
+    eprintln!(
+        "{} of {} padded rows differ from their solo rows",
+        failures.len(),
+        fixture.samples.len()
+    );
     assert!(
-        failures.is_empty(),
-        "padded batches differ from solo rows:\n{}",
+        failures.len() <= allowed,
+        "{} padded rows differ from their solo rows ({allowed} allowed):\n{}",
+        failures.len(),
         failures.join("\n")
     );
 }
+
+// CUDA's default keeps the encoder's projections in BF16, whose products
+// round activations to BF16. That moves a near-tie token or boundary on a
+// few clips, so the `_with_bf16_encoder_weights` tests hold the default to
+// the reference within the counts measured on an L40S, and the tests
+// without the suffix load F32 and hold the port itself to zero.
+//
+// Measured with BF16: 2.0 differs on one English transcript in one mode
+// (and on that clip's padded row) and on one word of a Mandarin clip, 0.24 s
+// early in the CTC times and the placed times of both modes; 2.0 Nano
+// matches every transcript and padded row and places two words of a
+// Vietnamese clip 0.09 s apart in both modes.
+#[cfg(feature = "cuda")]
+const BF16_TRANSCRIPTS_ALLOWED: usize = 1;
+#[cfg(feature = "cuda")]
+const BF16_WORD_TIMES_ALLOWED: usize = 4;
+#[cfg(feature = "cuda")]
+const BF16_PADDED_ROWS_ALLOWED: usize = 1;
 
 #[cfg(any(feature = "metal", feature = "cuda"))]
 fn accelerator(test: &str) -> Option<DeviceProfile> {
@@ -346,19 +380,19 @@ fn accelerator(test: &str) -> Option<DeviceProfile> {
 #[test]
 #[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
 fn the_reference_transcripts_match_on_cpu() {
-    reference_transcripts_match(DeviceProfile::cpu());
+    reference_transcripts_match(load(DeviceProfile::cpu()), 0);
 }
 
 #[test]
 #[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
 fn padded_batches_match_solo_rows_on_cpu() {
-    padded_batches_match_solo_rows(DeviceProfile::cpu());
+    padded_batches_match_solo_rows(load(DeviceProfile::cpu()), 0);
 }
 
 #[test]
 #[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
 fn word_times_match_on_cpu() {
-    word_times_match(DeviceProfile::cpu());
+    word_times_match(load(DeviceProfile::cpu()), 0);
 }
 
 #[cfg(feature = "metal")]
@@ -368,7 +402,7 @@ fn word_times_match_on_metal() {
     let test = "word_times_match_on_metal";
     let _lease = crate::backends::metal_test_device_or_skip(test);
     if let Some(profile) = accelerator(test) {
-        word_times_match(profile);
+        word_times_match(load(profile), 0);
     }
 }
 
@@ -377,7 +411,16 @@ fn word_times_match_on_metal() {
 #[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
 fn word_times_match_on_cuda() {
     if let Some(profile) = accelerator("word_times_match_on_cuda") {
-        word_times_match(profile);
+        word_times_match(load_full_precision(profile), 0);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn word_times_match_on_cuda_with_bf16_encoder_weights() {
+    if let Some(profile) = accelerator("word_times_match_on_cuda_with_bf16_encoder_weights") {
+        word_times_match(load(profile), BF16_WORD_TIMES_ALLOWED);
     }
 }
 
@@ -388,7 +431,7 @@ fn the_reference_transcripts_match_on_metal() {
     let test = "the_reference_transcripts_match_on_metal";
     let _lease = crate::backends::metal_test_device_or_skip(test);
     if let Some(profile) = accelerator(test) {
-        reference_transcripts_match(profile);
+        reference_transcripts_match(load(profile), 0);
     }
 }
 
@@ -399,7 +442,7 @@ fn padded_batches_match_solo_rows_on_metal() {
     let test = "padded_batches_match_solo_rows_on_metal";
     let _lease = crate::backends::metal_test_device_or_skip(test);
     if let Some(profile) = accelerator(test) {
-        padded_batches_match_solo_rows(profile);
+        padded_batches_match_solo_rows(load(profile), 0);
     }
 }
 
@@ -408,7 +451,17 @@ fn padded_batches_match_solo_rows_on_metal() {
 #[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
 fn the_reference_transcripts_match_on_cuda() {
     if let Some(profile) = accelerator("the_reference_transcripts_match_on_cuda") {
-        reference_transcripts_match(profile);
+        reference_transcripts_match(load_full_precision(profile), 0);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn the_reference_transcripts_match_on_cuda_with_bf16_encoder_weights() {
+    let test = "the_reference_transcripts_match_on_cuda_with_bf16_encoder_weights";
+    if let Some(profile) = accelerator(test) {
+        reference_transcripts_match(load(profile), BF16_TRANSCRIPTS_ALLOWED);
     }
 }
 
@@ -417,7 +470,17 @@ fn the_reference_transcripts_match_on_cuda() {
 #[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
 fn padded_batches_match_solo_rows_on_cuda() {
     if let Some(profile) = accelerator("padded_batches_match_solo_rows_on_cuda") {
-        padded_batches_match_solo_rows(profile);
+        padded_batches_match_solo_rows(load_full_precision(profile), 0);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a Cohere Transcribe 2 checkpoint and the reference clips"]
+fn padded_batches_match_solo_rows_on_cuda_with_bf16_encoder_weights() {
+    let test = "padded_batches_match_solo_rows_on_cuda_with_bf16_encoder_weights";
+    if let Some(profile) = accelerator(test) {
+        padded_batches_match_solo_rows(load(profile), BF16_PADDED_ROWS_ALLOWED);
     }
 }
 

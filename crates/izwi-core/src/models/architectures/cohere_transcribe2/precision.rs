@@ -12,15 +12,18 @@
 //! mantissa bit (see `gauge.rs`); BF16's eight mantissa bits then fit F16's
 //! ten.
 //!
-//! Metal keeps F16 weights by default; CPU and CUDA keep F32. On CUDA the
-//! encoder's F32 projections multiply in TF32 on tensor cores.
+//! Metal keeps F16 weights by default and the CPU keeps F32.
 //!
-//! CUDA can also keep the encoder's projections as stored, in BF16
-//! (`bf16`): nine tenths of the checkpoint, so the resident weights fall
-//! from 8.7 GiB to 4.7. Their products then take activations rounded to
-//! BF16 and accumulate and write F32. That rounding is two bits coarser
-//! than TF32's, so the form is an opt-in until it is checked against a
-//! scored accuracy set.
+//! CUDA keeps the encoder's projections as stored, in BF16: nine tenths of
+//! the checkpoint, so 2.0's resident weights are 4.7 GiB where F32 takes
+//! 8.7. Their products take activations rounded to BF16 and accumulate and
+//! write F32; the decoder and the heads stay F32. That rounding is two bits
+//! coarser than TF32's. On a scored set of 3,299 utterances in eleven
+//! groups it changed 5 of 2.0's transcripts and no group's error rate by
+//! more than 0.04 points, and it serves about a tenth more audio. A device
+//! whose cuBLAS does not take BF16 operands loads F32 instead, and `f32`
+//! asks for that: the encoder's F32 projections then multiply in TF32 on
+//! tensor cores.
 
 use crate::backends::{DeviceKind, DeviceProfile};
 use crate::error::{Error, Result};
@@ -128,10 +131,12 @@ fn parse_weight_form(raw: &str) -> Result<WeightForm> {
 }
 
 /// The weight form `kind` loads with: the override when one is set, else
-/// F16 on Metal and F32 elsewhere.
+/// F16 on Metal, BF16 encoder weights on a CUDA device that has BF16
+/// (`cuda_bf16`), and F32 elsewhere.
 pub(crate) fn cohere_transcribe2_weight_form(
     kind: DeviceKind,
     requested: Option<&str>,
+    cuda_bf16: bool,
 ) -> Result<WeightForm> {
     match requested.map(str::trim).filter(|raw| !raw.is_empty()) {
         Some(raw) => match parse_weight_form(raw)? {
@@ -142,6 +147,7 @@ pub(crate) fn cohere_transcribe2_weight_form(
         },
         None => Ok(match kind {
             DeviceKind::Metal => WeightForm::F16,
+            DeviceKind::Cuda if cuda_bf16 => WeightForm::Bf16,
             _ => WeightForm::F32,
         }),
     }
@@ -151,8 +157,18 @@ pub(crate) fn cohere_transcribe2_weight_form(
 pub(crate) fn cohere_transcribe2_selected_weight_form(
     device: &DeviceProfile,
 ) -> Result<WeightForm> {
-    let requested = std::env::var(COHERE_TRANSCRIBE2_WEIGHTS_ENV).ok();
-    cohere_transcribe2_weight_form(device.kind, requested.as_deref())
+    cohere_transcribe2_weight_form(
+        device.kind,
+        requested_weight_form().as_deref(),
+        device.capabilities.supports_bf16,
+    )
+}
+
+/// The override, when one is set to something.
+fn requested_weight_form() -> Option<String> {
+    std::env::var(COHERE_TRANSCRIBE2_WEIGHTS_ENV)
+        .ok()
+        .filter(|raw| !raw.trim().is_empty())
 }
 
 /// What the loader does with one tensor of the file, for pricing a load.
@@ -211,24 +227,47 @@ pub(crate) fn cohere_transcribe2_tensor_use(name: &str, shape: &[usize]) -> Tens
 }
 
 /// The precision `device` loads with. `declared_scale` is the checkpoint's
-/// `residual_stream_scale`; F16 weights load on that gauge.
+/// `residual_stream_scale`; F16 weights load on that gauge. BF16 weights
+/// need the device's cuBLAS to multiply them: when it does not, the default
+/// loads F32 and a requested `bf16` fails the load.
 pub(crate) fn cohere_transcribe2_load_precision(
     device: &DeviceProfile,
     declared_scale: f64,
 ) -> Result<LoadPrecision> {
     let weights = cohere_transcribe2_selected_weight_form(device)?;
-    let gauge = match weights {
-        WeightForm::F32 | WeightForm::Tf32 => StreamGauge::stored(),
-        WeightForm::F16 => StreamGauge::scaled(declared_scale)?,
+    let bf16_products =
+        weights != WeightForm::Bf16 || crate::kernels::cuda::bf16_gemm::verified(&device.device);
+    resolve_load_precision(
+        weights,
+        bf16_products,
+        requested_weight_form().is_some(),
+        declared_scale,
+    )
+}
+
+fn resolve_load_precision(
+    weights: WeightForm,
+    bf16_products: bool,
+    requested: bool,
+    declared_scale: f64,
+) -> Result<LoadPrecision> {
+    let (weights, gauge) = match weights {
+        WeightForm::F32 | WeightForm::Tf32 => (weights, StreamGauge::stored()),
+        WeightForm::F16 => (weights, StreamGauge::scaled(declared_scale)?),
         // BF16 has F32's exponent range, so the stream stays as stored.
+        WeightForm::Bf16 if bf16_products => (weights, StreamGauge::stored()),
+        WeightForm::Bf16 if requested => {
+            return Err(Error::ModelLoadError(format!(
+                "{COHERE_TRANSCRIBE2_WEIGHTS_ENV}=bf16: this device's cuBLAS did not \
+                 multiply BF16 operands into F32"
+            )));
+        }
         WeightForm::Bf16 => {
-            if !crate::kernels::cuda::bf16_gemm::verified(&device.device) {
-                return Err(Error::ModelLoadError(format!(
-                    "{COHERE_TRANSCRIBE2_WEIGHTS_ENV}=bf16: this device's cuBLAS did not \
-                     multiply BF16 operands into F32"
-                )));
-            }
-            StreamGauge::stored()
+            tracing::warn!(
+                "Cohere Transcribe 2: this device's cuBLAS did not multiply BF16 operands \
+                 into F32; loading F32 weights"
+            );
+            (WeightForm::F32, StreamGauge::stored())
         }
     };
     Ok(LoadPrecision { weights, gauge })
@@ -239,16 +278,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metal_keeps_f16_weights_and_the_others_f32() {
-        let form = |kind| cohere_transcribe2_weight_form(kind, None).unwrap();
-        assert_eq!(form(DeviceKind::Metal), WeightForm::F16);
-        assert_eq!(form(DeviceKind::Cpu), WeightForm::F32);
-        assert_eq!(form(DeviceKind::Cuda), WeightForm::F32);
+    fn metal_keeps_f16_weights_cuda_bf16_and_the_cpu_f32() {
+        let form = |kind, bf16| cohere_transcribe2_weight_form(kind, None, bf16).unwrap();
+        assert_eq!(form(DeviceKind::Metal, false), WeightForm::F16);
+        assert_eq!(form(DeviceKind::Cpu, false), WeightForm::F32);
+        assert_eq!(form(DeviceKind::Cuda, true), WeightForm::Bf16);
+        // A CUDA device without BF16 keeps F32, and BF16 support elsewhere
+        // changes nothing.
+        assert_eq!(form(DeviceKind::Cuda, false), WeightForm::F32);
+        assert_eq!(form(DeviceKind::Metal, true), WeightForm::F16);
+        assert_eq!(form(DeviceKind::Cpu, true), WeightForm::F32);
     }
 
     #[test]
-    fn bf16_weights_are_a_cuda_opt_in_for_the_encoder() {
-        let form = |kind| cohere_transcribe2_weight_form(kind, Some("bf16"));
+    fn f32_on_cuda_is_the_opt_out() {
+        let form = cohere_transcribe2_weight_form(DeviceKind::Cuda, Some("f32"), true).unwrap();
+        assert_eq!(form, WeightForm::F32);
+    }
+
+    #[test]
+    fn a_device_that_cannot_multiply_bf16_loads_f32_unless_bf16_was_asked_for() {
+        let load = |products, requested| {
+            resolve_load_precision(WeightForm::Bf16, products, requested, 64.0)
+        };
+        assert_eq!(load(true, false).unwrap().weights, WeightForm::Bf16);
+        assert_eq!(load(true, true).unwrap().weights, WeightForm::Bf16);
+        let fallback = load(false, false).unwrap();
+        assert_eq!(fallback, LoadPrecision::stored());
+        assert!(load(false, true).is_err());
+    }
+
+    #[test]
+    fn bf16_weights_are_a_cuda_form_for_the_encoder() {
+        let form = |kind| cohere_transcribe2_weight_form(kind, Some("bf16"), false);
         assert_eq!(form(DeviceKind::Cuda).unwrap(), WeightForm::Bf16);
         assert!(form(DeviceKind::Cpu).is_err());
         assert!(form(DeviceKind::Metal).is_err());
@@ -336,7 +398,7 @@ mod tests {
 
     #[test]
     fn the_override_wins_and_a_bad_one_fails_the_load() {
-        let form = |raw| cohere_transcribe2_weight_form(DeviceKind::Metal, Some(raw));
+        let form = |raw| cohere_transcribe2_weight_form(DeviceKind::Metal, Some(raw), false);
         assert_eq!(form("f32").unwrap(), WeightForm::F32);
         assert_eq!(form(" F16 ").unwrap(), WeightForm::F16);
         assert_eq!(form("").unwrap(), WeightForm::F16);
