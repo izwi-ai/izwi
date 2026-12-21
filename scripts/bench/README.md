@@ -515,6 +515,38 @@ JSON object with `meta` and `records`, and one table line per record on
 stdout. It is standard-library Python. See
 [docs/dev/SERVING_BENCHMARK.md](../../docs/dev/SERVING_BENCHMARK.md).
 
+## ASR accuracy
+
+`run-asr-accuracy.py` sends speech that has reference transcripts through
+`/v1/audio/transcriptions` at a fixed concurrency and reports an error rate
+per group: `--librispeech DIR` (the extracted LibriSpeech archive, one
+English group) and `--fleurs DIR` (`<language>/test.tsv` beside that
+language's audio, one group per language).
+
+```bash
+python3 scripts/bench/run-asr-accuracy.py \
+    --base http://127.0.0.1:8080 --models Whisper-Large-v3-Turbo \
+    --librispeech ~/wer/librispeech --fleurs ~/wer/fleurs \
+    --per-group 300 --concurrency 32 --out target/asr-accuracy.json
+python3 scripts/bench/run-asr-accuracy.py \
+    --compare target/asr-accuracy-baseline.json --compare-only target/asr-accuracy.json
+python3 scripts/bench/test-asr-accuracy.py
+```
+
+- **Sample**: `--per-group` keeps a seeded sample of each group (0 keeps
+  all); every group's requests go out in one seeded shuffled order.
+- **Score**: reference and transcript are normalised the same way (NFKC,
+  case folded, punctuation to spaces) and compared by word, or by character
+  for the languages of `--char-languages`. Numbers and spellings are not
+  rewritten, so rates read higher than published ones.
+- **Compare gate**: `--compare BASELINE.json` prints each group's change and
+  how many transcripts changed, and exits 3 when a group's error rate rose
+  more than `--tolerance` percentage points (default 0.3).
+
+`--language given` names each request's corpus language instead of letting
+the server detect it. Standard-library Python. See
+[docs/dev/SERVING_BENCHMARK.md](../../docs/dev/SERVING_BENCHMARK.md).
+
 ## Live TTS matrix
 
 `run-tts-matrix.sh` runs a fixed set of text cases for every listed TTS model

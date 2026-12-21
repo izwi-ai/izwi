@@ -418,57 +418,6 @@ and 2 when no record matched; p95 is reported but not gated. Records present
 in only one file are listed. Compare results taken on the same hardware,
 backend and clip directory.
 
-## Regression check per backend
-
-`--profile regression` is a small deterministic profile. It uses 24 seeded
-synthetic prompts of 128 words and 32 output tokens, greedy decoding, and 2
-warmup requests. It runs two points: `concurrency=1` (single-stream TTFT and
-TPOT) and `concurrency=4` (batching). Explicit flags override the profile.
-
-```bash
-# Once per backend/hardware, on a quiet machine:
-python3 scripts/bench/run-serving-benchmark.py --profile regression \
-  --base-url http://127.0.0.1:8080 --model LFM2.5-1.2B-Instruct-GGUF \
-  --output benchmarks/baselines/serving/m1pro-metal-lfm25.json
-
-# After a change:
-python3 scripts/bench/run-serving-benchmark.py --profile regression \
-  --base-url http://127.0.0.1:8080 --model LFM2.5-1.2B-Instruct-GGUF \
-  --baseline benchmarks/baselines/serving/m1pro-metal-lfm25.json \
-  --output current.json
-
-# Re-compare saved files without running anything:
-python3 scripts/bench/run-serving-benchmark.py --current current.json \
-  --baseline benchmarks/baselines/serving/m1pro-metal-lfm25.json --tolerance-percent 10
-```
-
-The comparison matches points by name. It checks request and output-token
-throughput (higher is better) and TTFT p50/p95, TPOT p50, ITL p95 and e2e p95
-(lower is better) against `--tolerance-percent` (default 10). It notes a
-different model, backend, CPU, profile, dataset, lengths or seed. It is
-report-only: the exit status is 0 unless `--fail-on-regression` is given, in
-which case a regression exits 3. CI does not gate on timing, because shared
-runners are too noisy. `izwi bench compare` reads the same files and checks
-TTFT p95, e2e p95 and request throughput; it exits non-zero on a regression.
-
-Wall-clock numbers move by 2× on a loaded machine. Treat a regression as a
-reason to rerun on a quiet machine. Back performance claims with an
-interleaved A/B or a counted metric (`device_readbacks_per_token`,
-`host_us_per_step`), not with a single timing.
-
-## Tests
-
-`scripts/bench/test-serving-benchmark.py` covers the arrival process (Poisson
-mean and spread), percentile math, the SSE parser (every split point, CR/LF
-variants), goodput, Prometheus deltas and histogram quantiles, the result
-schema, the comparison, and an end-to-end run against a local fake SSE
-server. It runs in the `hygiene` lane of `scripts/ci/check-backend-truth.sh`.
-
-`scripts/bench/test-audio-load.py` covers clip cutting, TTS input lengths,
-WAV handling, the parity checks, the repeatability guard, and end-to-end runs
-against a fake server that corrupts a response whenever requests overlap. It
-runs in the same lane.
-
 ### Capacity on one L40S
 
 One NVIDIA L40S (48 GB), the production CUDA image, `IZWI_MAX_CONCURRENT=64`,
@@ -537,9 +486,128 @@ Run the rate sweep before changing a service image's admission cap: the
 highest rate whose achieved rate matches the offered one and whose
 `max_in_flight` stays flat is that model's capacity for those clips.
 
+### Accuracy under load
+
+`scripts/bench/run-asr-accuracy.py` scores transcripts against references,
+which the service benchmark's parity count cannot do: parity says a
+transcript under load equals the same clip served alone, not that either is
+right. It reads LibriSpeech (`--librispeech`, the extracted archive) and
+FLEURS (`--fleurs`, one directory per language holding `test.tsv` and that
+language's audio), keeps a seeded `--per-group` sample of each, and sends
+all of it in one shuffled order at `--concurrency`:
+
+```bash
+python3 scripts/bench/run-asr-accuracy.py --base http://127.0.0.1:8080 \
+  --models Whisper-Large-v3-Turbo,Cohere-Transcribe-2.0 \
+  --librispeech ~/wer/librispeech --fleurs ~/wer/fleurs \
+  --per-group 300 --concurrency 32 --out asr-accuracy.json \
+  --compare asr-accuracy-baseline.json
+```
+
+Reference and transcript go through one normalisation (NFKC, case folded,
+apostrophes dropped, other punctuation to spaces) and are compared by word,
+or by character for languages written without spaces (`--char-languages`).
+A group's rate is its summed edit distance over its reference units; a
+failed request or an empty transcript counts every unit of its reference.
+Numbers and spellings are not rewritten ("20" against "twenty" is an
+error), so the rates read higher than published ones and are for comparing
+two runs of one set. `--compare` prints each group's change and the number
+of transcripts that changed, and exits 3 when a group rose more than
+`--tolerance` percentage points (default 0.3).
+
+One L40S, 300 utterances a group (3,300 requests, 10.0 hours of audio),
+language detected per request, 32 in flight. Error rate in percent, v0.2.1
+and the branch of 2026-12-20:
+
+| Group | Unit | Whisper Large v3 Turbo | Cohere Transcribe 2.0 |
+|---|---|---|---|
+| LibriSpeech test-clean | word | 2.65 → 2.65 | 1.88 → 1.88 |
+| FLEURS English | word | 6.27 → 6.27 | 3.55 → 3.55 |
+| FLEURS German | word | 4.16 → 4.14 | 2.68 → 2.68 |
+| FLEURS French | word | 5.73 → 5.77 | 3.31 → 3.31 |
+| FLEURS Spanish | word | 2.80 → 2.80 | 2.12 → 2.12 |
+| FLEURS Dutch | word | 6.08 → 6.08 | 3.64 → 3.64 |
+| FLEURS Polish | word | 4.99 → 4.97 | 2.59 → 2.59 |
+| FLEURS Greek | word | 13.64 → 13.64 | 4.18 → 4.18 |
+| FLEURS Arabic | word | 15.36 → 15.34 | 10.16 → 10.16 |
+| FLEURS Korean | word | 15.17 → 15.19 | 9.28 → 9.28 |
+| FLEURS Japanese | character | 8.64 → 8.64 | 2.10 → 2.10 |
+
+- Between the two builds 35 of Whisper's 3,299 transcripts changed and none
+  of Cohere's; a second run of the branch changed 1 of 6,598.
+- One at a time against 32 in flight, same build: 7 Whisper transcripts and
+  1 Cohere transcript changed, no rate by more than 0.01 points.
+- `IZWI_COHERE_TRANSCRIBE2_WEIGHTS=bf16`: 5 of 3,299 transcripts changed and
+  no group moved more than 0.04 points.
+- The set took 171 s on v0.2.1 and 98 s on the branch for Whisper, 118 s and
+  87 s for Cohere 2.0 (76 s with BF16 weights).
+- One FLEURS Arabic file is truncated as published and is refused with a
+  400; it counts as failed in every run.
+- Whisper returned an empty transcript for 25 clips (19 Japanese, 3 English,
+  3 Korean) on both builds: the whole-input no-speech gate found too little
+  speech evidence in very quiet recordings (peak below 0.03 of full scale).
+  Cohere 2.0, which the gate does not cover, transcribed them. They are
+  about half of Whisper's 1,275 Japanese character errors.
+
+## Regression check per backend
+
+`--profile regression` is a small deterministic profile. It uses 24 seeded
+synthetic prompts of 128 words and 32 output tokens, greedy decoding, and 2
+warmup requests. It runs two points: `concurrency=1` (single-stream TTFT and
+TPOT) and `concurrency=4` (batching). Explicit flags override the profile.
+
+```bash
+# Once per backend/hardware, on a quiet machine:
+python3 scripts/bench/run-serving-benchmark.py --profile regression \
+  --base-url http://127.0.0.1:8080 --model LFM2.5-1.2B-Instruct-GGUF \
+  --output benchmarks/baselines/serving/m1pro-metal-lfm25.json
+
+# After a change:
+python3 scripts/bench/run-serving-benchmark.py --profile regression \
+  --base-url http://127.0.0.1:8080 --model LFM2.5-1.2B-Instruct-GGUF \
+  --baseline benchmarks/baselines/serving/m1pro-metal-lfm25.json \
+  --output current.json
+
+# Re-compare saved files without running anything:
+python3 scripts/bench/run-serving-benchmark.py --current current.json \
+  --baseline benchmarks/baselines/serving/m1pro-metal-lfm25.json --tolerance-percent 10
+```
+
+The comparison matches points by name. It checks request and output-token
+throughput (higher is better) and TTFT p50/p95, TPOT p50, ITL p95 and e2e p95
+(lower is better) against `--tolerance-percent` (default 10). It notes a
+different model, backend, CPU, profile, dataset, lengths or seed. It is
+report-only: the exit status is 0 unless `--fail-on-regression` is given, in
+which case a regression exits 3. CI does not gate on timing, because shared
+runners are too noisy. `izwi bench compare` reads the same files and checks
+TTFT p95, e2e p95 and request throughput; it exits non-zero on a regression.
+
+Wall-clock numbers move by 2× on a loaded machine. Treat a regression as a
+reason to rerun on a quiet machine. Back performance claims with an
+interleaved A/B or a counted metric (`device_readbacks_per_token`,
+`host_us_per_step`), not with a single timing.
+
+## Tests
+
+`scripts/bench/test-serving-benchmark.py` covers the arrival process (Poisson
+mean and spread), percentile math, the SSE parser (every split point, CR/LF
+variants), goodput, Prometheus deltas and histogram quantiles, the result
+schema, the comparison, and an end-to-end run against a local fake SSE
+server. It runs in the `hygiene` lane of `scripts/ci/check-backend-truth.sh`.
+
+`scripts/bench/test-audio-load.py` covers clip cutting, TTS input lengths,
+WAV handling, the parity checks, the repeatability guard, and end-to-end runs
+against a fake server that corrupts a response whenever requests overlap. It
+runs in the same lane.
+
 `scripts/bench/test-asr-service-benchmark.py` covers clip-set construction
 (seeded, trimmed repeats, the `short` cut), the percentile and median-run
 helpers, Prometheus counter deltas including a missing family, parity
 counting, the Poisson schedule, the compare gate's exit status, and
 end-to-end runs against a fake server with the same overlap corruption. It
 needs no server and no GPU: `python3 scripts/bench/test-asr-service-benchmark.py`.
+
+`scripts/bench/test-asr-accuracy.py` covers the normalisation, the edit
+distance, both corpus readers, the per-group records, the compare gate and
+end-to-end runs against a fake server that answers with each reference. It
+runs in the same lane.
