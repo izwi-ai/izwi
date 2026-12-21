@@ -557,7 +557,7 @@ impl NativeExecutor {
     /// row the terminal policy accepts or skips publishes its transcript and
     /// releases its state; a row the fallback policy rejects commits its
     /// retry intent and restarts its sequence (the scheduler then prefills
-    /// the next temperature's attempt on the scalar prefill stage); a
+    /// the next temperature's attempt on the prefill stage); a
     /// cancelled row rolls back to its checkpoint. Rows never fail each
     /// other once the model call succeeded.
     pub(super) fn whisper_asr_decode_batch_with_managed(

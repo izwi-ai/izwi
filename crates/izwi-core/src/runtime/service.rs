@@ -144,7 +144,8 @@ use crate::runtime::audio_io::decode_reference_audio_base64;
 use crate::runtime::broker::{InferenceBroker, InferenceBrokerObservation};
 use crate::runtime::coordinator::{
     CoordinatorLane, CoordinatorSnapshot, InferenceCoordinator, JobLease, JobResourceObservation,
-    JobSpec, PreparationArtifact, PreparationCancellation, PreparationRowOutcome, PreparationStep,
+    JobSpec, PreparationArtifact, PreparationCancellation, PreparationDispatch,
+    PreparationRowOutcome, PreparationStep,
 };
 use crate::runtime::health::RuntimeHealth;
 use crate::runtime::lifecycle::controller::ModelLifecycleController;

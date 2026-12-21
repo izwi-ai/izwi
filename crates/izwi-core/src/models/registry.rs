@@ -2399,13 +2399,42 @@ impl NativeAsrModel {
         }
     }
 
+    /// Seconds of audio `mel_frames` of a Cohere Transcribe 2 clip cover;
+    /// zero for another model.
+    pub(crate) fn cohere_transcribe2_mel_frames_seconds(&self, mel_frames: usize) -> f64 {
+        match self {
+            Self::CohereTranscribe2(model) => model.mel_frames_seconds(mel_frames),
+            _ => 0.0,
+        }
+    }
+
+    /// The most rows of an encoder-batch bucket one pass carries.
+    pub(crate) fn cohere_transcribe2_encoder_pass_rows_for_bucket(
+        &self,
+        bucket: usize,
+        max_rows: usize,
+        max_workspace_bytes: u64,
+    ) -> Result<usize> {
+        match self {
+            Self::CohereTranscribe2(model) => {
+                model.encoder_pass_rows_for_bucket(bucket, max_rows, max_workspace_bytes)
+            }
+            _ => Err(Error::InvalidInput(
+                "Cohere Transcribe 2 pass width was requested from another ASR model".into(),
+            )),
+        }
+    }
+
     pub(crate) fn cohere_transcribe2_window_preparation_stage_seal(
         &self,
         backend: crate::backends::BackendKind,
         width: usize,
+        pass_rows: usize,
     ) -> Result<CohereTranscribe2AudioPreparationStageSeal> {
         match self {
-            Self::CohereTranscribe2(model) => model.window_preparation_stage_seal(backend, width),
+            Self::CohereTranscribe2(model) => {
+                model.window_preparation_stage_seal(backend, width, pass_rows)
+            }
             _ => Err(Error::InvalidInput(
                 "Cohere Transcribe 2 preparation seal was requested from another ASR model".into(),
             )),
@@ -2538,6 +2567,16 @@ impl NativeAsrModel {
         }
     }
 
+    /// `ExecutionProfile::prefill_service_decode_steps` of this model (0:
+    /// the engine's bound).
+    pub(crate) fn prefill_service_decode_steps(&self) -> usize {
+        match self {
+            Self::WhisperTurbo(model) => model.prefill_service_decode_steps(),
+            Self::CohereTranscribe2(model) => model.prefill_service_decode_steps(),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn cohere_transcribe2_decode_quantum(&self) -> Option<usize> {
         match self {
             Self::CohereTranscribe2(model) => Some(model.decode_quantum()),
@@ -2591,20 +2630,6 @@ impl NativeAsrModel {
             _ => Err(Error::InvalidInput(
                 "Cohere Transcribe 2 terminal state was routed to another ASR model".into(),
             )),
-        }
-    }
-
-    /// The language of a retained Cohere Transcribe 2 row, when the request
-    /// named one.
-    pub(crate) fn cohere_transcribe2_retained_language(
-        &self,
-        state: &NativeAsrDecodeState,
-    ) -> Option<String> {
-        match (self, state) {
-            (Self::CohereTranscribe2(model), NativeAsrDecodeState::CohereTranscribe2(state)) => {
-                model.retained_language(state)
-            }
-            _ => None,
         }
     }
 
@@ -3936,6 +3961,7 @@ impl NativeAsrModel {
                 | Self::SovTranscribe(_)
                 | Self::CohereTranscribe2(_)
         ) || matches!(self, Self::Rumble(model) if model.supports_static_prefill_batch())
+            || matches!(self, Self::WhisperTurbo(model) if model.supports_static_prefill_batch())
     }
 
     pub fn continuous_decode_is_tensor_batched(&self) -> bool {

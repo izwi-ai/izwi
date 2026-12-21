@@ -1249,10 +1249,10 @@ impl ModelVariant {
             // staged uploads until the fence), a BF16 decoder and an F32
             // audio tower on CUDA.
             Self::Rumble2Flash => [3.5, 4.0, 2.0],
-            // 2.15B and 0.46B parameters: F32 on CPU and CUDA, F16
-            // projections on Metal.
-            Self::CohereTranscribe2 => [9.5, 5.5, 8.5],
-            Self::CohereTranscribe2Nano => [3.0, 2.5, 2.0],
+            // 2.15B and 0.46B parameters: F32 on CPU, F16 projections on
+            // Metal, the encoder's projections in BF16 on CUDA.
+            Self::CohereTranscribe2 => [9.5, 5.5, 4.5],
+            Self::CohereTranscribe2Nano => [3.0, 2.5, 1.5],
             Self::VibeVoiceAsr => [32.5, 17.5, 16.0],
             Self::VoxtralMini4BRealtime2602 => [18.5, 10.0, 9.0],
             Self::Lfm25Audio15BGguf => [2.5, 2.5, 1.5],

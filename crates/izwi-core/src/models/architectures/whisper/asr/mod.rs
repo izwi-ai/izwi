@@ -968,6 +968,17 @@ impl WhisperModel {
         }
     }
 
+    fn prepare_cross_attention_memory_rows(
+        &self,
+        audio_features: &Tensor,
+    ) -> Result<Vec<Vec<StaticAttentionLayerValue>>> {
+        match self {
+            Self::Local(model) => model
+                .decoder
+                .prepare_cross_attention_memory_rows(audio_features),
+        }
+    }
+
     fn install_cross_attention_memory(
         &self,
         audio_features: &Tensor,
@@ -1051,6 +1062,55 @@ fn elapsed_ms(started: Instant) -> f64 {
 
 fn use_cuda_whisper_dtype_shim(device: &candle_core::Device) -> bool {
     device.is_cuda()
+}
+
+/// `IZWI_WHISPER_PREFILL_SERVICE_STEPS`: the most decode-only steps an
+/// encoded Whisper request waits for its prompt prefill on CUDA
+/// (`ExecutionProfile::prefill_service_decode_steps`; 0 keeps the engine's
+/// 8). The prefill is a scalar stage and never shares a transaction with
+/// decode rows, so at the engine's bound one request reaches the decode per
+/// nine engine steps however many are encoded and waiting: under load most
+/// in-flight requests sat in front of the prefill and a decode step carried
+/// 3 to 7 rows of its 32. L40S, 112 real-speech clips, 32 in flight, bound
+/// 8 / 4 / 2 / 1: 377 / 408 / 416 / 421 audio-s/s on 3 to 35 s clips and
+/// 28.6 / 32.8 / 35.0 / 36.5 requests/s on 2 to 8 s cuts (decode rows a
+/// step 7 / 12 / 16 / 17 and 2.7 / 4.7 / 7.5 / 10.8); one request at a time
+/// is unchanged. CUDA serves a waiting prefill after one decode-only step.
+pub(crate) const WHISPER_PREFILL_SERVICE_STEPS_ENV: &str = "IZWI_WHISPER_PREFILL_SERVICE_STEPS";
+const WHISPER_CUDA_PREFILL_SERVICE_STEPS: usize = 1;
+
+fn whisper_prefill_service_decode_steps(backend: BackendKind) -> usize {
+    if backend != BackendKind::Cuda {
+        return 0;
+    }
+    crate::env::value(WHISPER_PREFILL_SERVICE_STEPS_ENV)
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|steps| *steps <= 64)
+        .unwrap_or(WHISPER_CUDA_PREFILL_SERVICE_STEPS)
+}
+
+/// The retained graph's batched prefill stage: one prefill dispatch admits
+/// several rows, each prefilling its prompt through the scalar handler on
+/// its own state exactly as it does alone.
+pub(crate) const WHISPER_STATIC_PREFILL_STAGE: &str = "asr.prefill.whisper.tensor_static";
+
+/// `IZWI_WHISPER_STATIC_PREFILL`: on CUDA, where the engine serves several
+/// rows, a prefill service admits every encoded request that waits (up to
+/// the engine rows) instead of one. L40S, 112 real-speech clips, 32 in
+/// flight, scalar against batched at the same service bound: 421 -> 428
+/// audio-s/s on 3 to 35 s clips and 36.5 -> 37.6 requests/s on 2 to 8 s
+/// cuts, in 17% and 43% fewer engine steps (decode rows a step 17 -> 21
+/// and 11 -> 19); the encoder bounds both. Other backends keep the scalar
+/// stage; `0` keeps it on CUDA too.
+pub(crate) const WHISPER_STATIC_PREFILL_ENV: &str = "IZWI_WHISPER_STATIC_PREFILL";
+const WHISPER_CUDA_STATIC_PREFILL: bool = true;
+
+/// Whether a Whisper load on `backend` declares the batched prefill stage.
+pub(crate) fn whisper_static_prefill(backend: BackendKind) -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> = crate::env::ReadOnce::new(|| {
+        crate::env::flag_or(WHISPER_STATIC_PREFILL_ENV, WHISPER_CUDA_STATIC_PREFILL)
+    });
+    backend == BackendKind::Cuda && ENABLED.get()
 }
 
 fn whisper_device_diagnostics(
@@ -1707,13 +1767,14 @@ impl WhisperTurboAsrModel {
         let mel_refs = mels.iter().collect::<Vec<_>>();
         let mel_batch = Tensor::cat(&mel_refs, 0)?;
         let encoded = self.whisper.encoder_forward_batch(&mel_batch)?;
+        let memory_tokens = encoded.dim(1)?;
+        // Each decoder layer projects every row's keys and values in one
+        // product apiece.
+        let memory = self.whisper.prepare_cross_attention_memory_rows(&encoded)?;
         let mut prepared = Vec::with_capacity(rows.len());
-        for (index, (source_identity, input_samples, input_sample_rate)) in
-            identities.into_iter().enumerate()
+        for ((source_identity, input_samples, input_sample_rate), layers) in
+            identities.into_iter().zip(memory)
         {
-            let features = encoded.narrow(0, index, 1)?;
-            let memory_tokens = features.dim(1)?;
-            let layers = self.whisper.prepare_cross_attention_memory(&features)?;
             prepared.push(WhisperPreparedWindow {
                 preparation_id: self.preparation_id,
                 source_identity,
@@ -2347,6 +2408,18 @@ impl WhisperTurboAsrModel {
 
     pub(crate) fn supports_continuous_decode_batch(&self) -> bool {
         true
+    }
+
+    /// Whether this load prefills rows together in one dispatch
+    /// ([`whisper_static_prefill`]).
+    pub(crate) fn supports_static_prefill_batch(&self) -> bool {
+        whisper_static_prefill(self.device.kind.into())
+    }
+
+    /// Decode-only steps an encoded request waits for its prompt prefill
+    /// ([`whisper_prefill_service_decode_steps`]).
+    pub(crate) fn prefill_service_decode_steps(&self) -> usize {
+        whisper_prefill_service_decode_steps(self.device.kind.into())
     }
 
     /// Bytes one row of a continuous decode step uses beside its retained

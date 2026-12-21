@@ -110,7 +110,8 @@ fn the_synthetic_checkpoint_loads_and_transcribes_deterministically() {
             &generation,
         )
         .unwrap();
-    assert_eq!(detected.language, None);
+    // The language the decoder hears, of the two this checkpoint knows.
+    assert!(matches!(detected.language.as_deref(), Some("en" | "ja")));
 }
 
 #[test]
@@ -698,6 +699,69 @@ fn retained_rows_against_the_atomic_route(one_encoder_pass: bool, quantum: usize
     }
 }
 
+/// A pass's workspace is priced for the encoder rows of the longest window.
+/// A bucket of shorter rows takes more of them, never past that workspace
+/// whatever rows of the bucket arrive, and the longest bucket keeps the
+/// encoder rows.
+#[test]
+fn an_encoder_pass_takes_more_rows_of_a_shorter_bucket_in_the_same_workspace() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let hop = model.frontend().hop();
+    let longest = model.frontend().max_chunk_samples();
+    let (encoder_rows, pass_rows) = (8, 32);
+    let budget = model
+        .window_max_batch_workspace_bytes(encoder_rows)
+        .unwrap();
+    let mut widths = Vec::new();
+    for words in [false, true] {
+        let mut samples = hop;
+        loop {
+            let samples_here = samples.min(longest);
+            let row = model
+                .window_preparation_geometry(samples_here, 16_000, words)
+                .unwrap();
+            let rows = model
+                .encoder_pass_rows_for_bucket(row.batch_bucket(), pass_rows, budget)
+                .unwrap();
+            assert!((1..=pass_rows).contains(&rows));
+            let batch = model
+                .window_preparation_batch_geometry(&vec![row; rows])
+                .unwrap();
+            assert!(
+                batch.workspace_bytes <= budget,
+                "{} mel frames at {rows} rows: {} of {budget} bytes",
+                row.mel_frames,
+                batch.workspace_bytes
+            );
+            widths.push((row.mel_frames, words, rows));
+            if samples_here == longest {
+                // The longest window is what the workspace is priced for.
+                assert!(rows >= encoder_rows, "{rows} rows of the longest window");
+                if words {
+                    assert_eq!(rows, encoder_rows);
+                }
+                break;
+            }
+            samples += (samples / 5).max(hop);
+        }
+    }
+    // Shorter rows never get a narrower pass, and the shortest fill it.
+    for pair in widths.windows(2) {
+        if pair[0].1 == pair[1].1 {
+            assert!(pair[0].2 >= pair[1].2, "{pair:?}");
+        }
+    }
+    assert_eq!(widths[0].2, pass_rows);
+    // A budget below one row still passes a row.
+    assert_eq!(
+        model
+            .encoder_pass_rows_for_bucket(40, pass_rows, 1)
+            .unwrap(),
+        1
+    );
+}
+
 /// A batch whose padding exceeds its useful work is refused whole by the
 /// preparation stage (`max_padding_basis_points`), so the batcher's bucket
 /// must rule such batches out: any rows of one bucket, at any width.
@@ -754,4 +818,40 @@ fn rows_of_one_encoder_bucket_never_pad_past_their_useful_work() {
             );
         }
     }
+}
+
+/// A request that asks for detection reports a language the model knows,
+/// the one its decoder scores highest at the prompt's language slot; a
+/// request that names its language reports that one.
+#[test]
+fn a_request_without_a_language_reports_the_one_the_decoder_hears() {
+    let checkpoint = SyntheticCohereTranscribe2Checkpoint::write();
+    let model = load(&checkpoint);
+    let audio = (0..16_000 * 2)
+        .map(|index| (index as f32 * 0.02).sin() * 0.3)
+        .collect::<Vec<_>>();
+    let generation = CohereTranscribe2GenerationOptions::default();
+    let transcribe = |language: Option<&str>| {
+        model
+            .transcribe(
+                &audio,
+                16_000,
+                &CohereTranscribe2RequestOptions {
+                    language: language.map(str::to_string),
+                    mode: CohereTranscribe2TranscriptMode::Verbatim,
+                },
+                &generation,
+            )
+            .unwrap()
+    };
+    let heard = transcribe(None);
+    let language = heard.language.as_deref().expect("a detected language");
+    assert!(["en", "ja"].contains(&language), "{language}");
+    // `auto` is the same request.
+    let auto = transcribe(Some("auto"));
+    assert_eq!(
+        (auto.text, auto.language),
+        (heard.text.clone(), heard.language.clone())
+    );
+    assert_eq!(transcribe(Some("ja")).language.as_deref(), Some("ja"));
 }

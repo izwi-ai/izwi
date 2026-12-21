@@ -10,9 +10,10 @@
 //! reach the speech planner's start threshold and rise 6 dB over the tracked
 //! noise floor (`izwi_asr_toolkit::scan_speech_presence`). The SNR condition is
 //! what rejects steady noise (pink, white, fan, hum) at any level, which the
-//! level-blind VAD model alone scores as speech. Tonal music and babble still
-//! pass. The gate never trims audio: any input with speech evidence reaches
-//! the model unchanged.
+//! VAD model alone scores as speech. The model's score does fall on very quiet
+//! input, so the scan scores a quiet input scaled up to a fixed peak. Tonal
+//! music and babble still pass. The gate never trims or scales the audio the
+//! model receives: any input with speech evidence reaches it unchanged.
 
 use std::time::Duration;
 
@@ -78,6 +79,7 @@ impl AsrNoSpeechGate {
                 "required_evidence_ms": self.scan.required_ms,
                 "peak_score": self.scan.peak_score,
                 "frames_scored": self.scan.frames_scored,
+                "input_gain_db": self.scan.input_gain_db,
                 "input_samples": self.input_samples,
                 "sample_rate": self.sample_rate,
                 "audio_seconds": self.duration_secs(),
@@ -226,6 +228,41 @@ pub(crate) mod tests {
                     "{name} at {db} dB must reach the model"
                 );
             }
+        }
+    }
+
+    /// FLEURS ships recordings that peak below 1% of full scale (25 of 3,000
+    /// sampled test clips, 19 of them Japanese). The VAD model scores speech
+    /// that quiet under its threshold, so the scan must not depend on level.
+    #[test]
+    fn very_quiet_speech_reaches_the_model() {
+        for name in ["fox.wav", "test.wav"] {
+            let (samples, sample_rate) = canonical_fixture(name);
+            for db in [-50.0, -60.0, -70.0] {
+                let quiet = attenuated(&samples, db);
+                assert!(
+                    AsrNoSpeechGate::evaluate(&quiet, sample_rate).is_none(),
+                    "{name} at {db} dB must reach the model"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn very_quiet_noise_is_still_gated() {
+        let len = SAMPLE_RATE as usize * 10;
+        for (name, samples) in [
+            ("pink 0.002", pink_noise(len, 0.002, 4)),
+            ("white 0.0005", white_noise(len, 0.0005, 4)),
+            ("fan 0.003", fan_noise(len, 0.003, 4)),
+            ("hum 0.003", mains_hum(len, 0.003)),
+            ("keyboard 0.005", keyboard_clicks(len, 0.005, 4)),
+            ("brown 0.003", brown_noise(len, 0.003, 4)),
+        ] {
+            assert!(
+                AsrNoSpeechGate::evaluate(&samples, SAMPLE_RATE).is_some(),
+                "{name} must be gated"
+            );
         }
     }
 

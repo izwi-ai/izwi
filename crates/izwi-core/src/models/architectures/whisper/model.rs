@@ -56,8 +56,36 @@ impl Module for Linear {
                 None => Ok(product),
             };
         }
+        if fuses_bias(x) {
+            return crate::kernels::cuda::bias_rows::linear_forward(&self.inner, x, false);
+        }
         self.inner.forward(x)
     }
+}
+
+impl Linear {
+    /// [`Module::forward`], then the exact GELU.
+    fn forward_gelu(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        if fuses_bias(x) {
+            return crate::kernels::cuda::bias_rows::linear_forward(&self.inner, x, true);
+        }
+        self.forward(x)?.gelu_erf()
+    }
+}
+
+/// `IZWI_WHISPER_FUSED_BIAS`: on CUDA a linear layer's bias, and the GELU
+/// after it, are applied to the product in place in one launch
+/// ([`crate::kernels::cuda::bias_rows`]) instead of Candle's broadcast add
+/// and GELU, each of which reads the product and writes a new tensor. The
+/// bits are the same. On an L40S the adds and the GELU were 9 of the 33 ms
+/// an encoder row takes (32 layers of 1500 positions); `0` keeps Candle's
+/// ops. Other backends always run Candle's.
+pub(crate) const WHISPER_FUSED_BIAS_ENV: &str = "IZWI_WHISPER_FUSED_BIAS";
+
+fn fuses_bias(x: &Tensor) -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(WHISPER_FUSED_BIAS_ENV, true));
+    x.device().is_cuda() && ENABLED.get()
 }
 
 fn linear(in_features: usize, out_features: usize, vb: VarBuilder) -> Result<Linear> {
@@ -211,9 +239,16 @@ impl MultiHeadAttention {
         let qkv = self_qkv.forward(x)?;
         let chunks = qkv.chunk(3, D::Minus1)?;
         let q = reshape_head_major(&chunks[0], self.n_head)?;
-        let k = reshape_head_major(&chunks[1], self.n_head)?.contiguous()?;
-        let v = reshape_head_major(&chunks[2], self.n_head)?.contiguous()?;
-        Ok((q, k, v))
+        let k = reshape_head_major(&chunks[1], self.n_head)?;
+        let v = reshape_head_major(&chunks[2], self.n_head)?;
+        // CUDA's fused attention lays q, k and v out token-major itself,
+        // from any layout: a head-major copy of k and v first is two
+        // copies of the window it then undoes (1.9 of an encoder row's
+        // 33 ms on an L40S).
+        if qkv.device().is_cuda() {
+            return Ok((q, k, v));
+        }
+        Ok((q, k.contiguous()?, v.contiguous()?))
     }
 
     fn project_self_attention_qkv_token_major(
@@ -258,6 +293,38 @@ impl MultiHeadAttention {
             keys: reshape_token_major(&key.forward(audio_features)?, self.n_head)?,
             values: reshape_token_major(&value.forward(audio_features)?, self.n_head)?,
         })
+    }
+
+    /// [`Self::project_cross_attention_memory`] for every row of an encoder
+    /// batch (`[rows, tokens, d]`): one key and one value product over all
+    /// rows, each row then copied into storage of its own.
+    fn project_cross_attention_memory_rows(
+        &self,
+        model_layer: u32,
+        audio_features: &Tensor,
+    ) -> Result<Vec<StaticAttentionLayerValue>> {
+        let AttentionProjections::Cross { key, value, .. } = &self.projections else {
+            return Err(Error::InferenceError(
+                "Whisper self-attention projections were used for cross attention".into(),
+            ));
+        };
+        let keys = key.forward(audio_features)?;
+        let values = value.forward(audio_features)?;
+        (0..audio_features.dim(0)?)
+            .map(|row| {
+                Ok(StaticAttentionLayerValue {
+                    model_layer,
+                    keys: deep_copy_tensor_storage(&reshape_token_major(
+                        &keys.narrow(0, row, 1)?,
+                        self.n_head,
+                    )?)?,
+                    values: deep_copy_tensor_storage(&reshape_token_major(
+                        &values.narrow(0, row, 1)?,
+                        self.n_head,
+                    )?)?,
+                })
+            })
+            .collect()
     }
 
     fn project_output_token_major(&self, x: &Tensor) -> Result<Tensor> {
@@ -420,9 +487,9 @@ impl ResidualAttentionBlock {
             .attn
             .forward_dense_self_attention(&self.attn_ln.forward(x)?)?;
         let x = (x + attn)?;
-        let mlp = self.mlp_linear2.forward(&gelu(
-            &self.mlp_linear1.forward(&self.mlp_ln.forward(&x)?)?,
-        )?)?;
+        let mlp = self
+            .mlp_linear2
+            .forward(&self.mlp_linear1.forward_gelu(&self.mlp_ln.forward(&x)?)?)?;
         Ok((x + mlp)?)
     }
 
@@ -444,9 +511,9 @@ impl ResidualAttentionBlock {
         let cross =
             cross_attn.forward_dense_cross_attention(&cross_ln.forward(&x)?, audio_features)?;
         let x = (x + cross)?;
-        let mlp = self.mlp_linear2.forward(&gelu(
-            &self.mlp_linear1.forward(&self.mlp_ln.forward(&x)?)?,
-        )?)?;
+        let mlp = self
+            .mlp_linear2
+            .forward(&self.mlp_linear1.forward_gelu(&self.mlp_ln.forward(&x)?)?)?;
         Ok((x + mlp)?)
     }
 
@@ -464,6 +531,17 @@ impl ResidualAttentionBlock {
             keys: deep_copy_tensor_storage(&projected.keys)?,
             values: deep_copy_tensor_storage(&projected.values)?,
         })
+    }
+
+    fn project_cross_attention_memory_rows(
+        &self,
+        model_layer: u32,
+        audio_features: &Tensor,
+    ) -> Result<Vec<StaticAttentionLayerValue>> {
+        let (cross_attn, _) = self.cross_attn.as_ref().ok_or_else(|| {
+            Error::InvalidInput("Whisper decoder layer has no cross-attention projection".into())
+        })?;
+        cross_attn.project_cross_attention_memory_rows(model_layer, audio_features)
     }
 
     /// One decoder block over token-major rows `x` (`[1, tokens, d]`):
@@ -513,9 +591,9 @@ impl ResidualAttentionBlock {
         let (cross_attn, _) = self.decoder_cross_attention()?;
         let x = (x + cross_attn.project_output_token_major(cross_attended)?)?;
 
-        let mlp = self.mlp_linear2.forward(&gelu(
-            &self.mlp_linear1.forward(&self.mlp_ln.forward(&x)?)?,
-        )?)?;
+        let mlp = self
+            .mlp_linear2
+            .forward(&self.mlp_linear1.forward_gelu(&self.mlp_ln.forward(&x)?)?)?;
         Ok((x + mlp)?)
     }
 
@@ -923,6 +1001,38 @@ impl TextDecoder {
             .collect()
     }
 
+    /// [`Self::prepare_cross_attention_memory`] for every row of an encoder
+    /// batch, as each row's layers: a layer projects all the rows in one
+    /// key and one value product instead of one pair per row.
+    pub(crate) fn prepare_cross_attention_memory_rows(
+        &self,
+        audio_features: &Tensor,
+    ) -> Result<Vec<Vec<StaticAttentionLayerValue>>> {
+        let (rows, memory_tokens, _) = audio_features.dims3()?;
+        if rows == 0 || memory_tokens == 0 {
+            return Err(Error::InvalidInput(format!(
+                "Whisper cross attention requires non-empty encoder rows, got {rows} rows of {memory_tokens} tokens"
+            )));
+        }
+        // One row alone is projected as it always was.
+        if rows == 1 {
+            return Ok(vec![self.prepare_cross_attention_memory(audio_features)?]);
+        }
+        let mut memory = (0..rows)
+            .map(|_| Vec::with_capacity(self.blocks.len()))
+            .collect::<Vec<_>>();
+        for (model_layer, block) in self.blocks.iter().enumerate() {
+            let model_layer = u32::try_from(model_layer)
+                .map_err(|_| Error::InvalidInput("Whisper layer index exceeds u32".into()))?;
+            let layer_rows =
+                block.project_cross_attention_memory_rows(model_layer, audio_features)?;
+            for (row, layer) in memory.iter_mut().zip(layer_rows) {
+                row.push(layer);
+            }
+        }
+        Ok(memory)
+    }
+
     pub(crate) fn forward_physical_at(
         &self,
         tokens: &Tensor,
@@ -1121,8 +1231,11 @@ impl TextDecoder {
         )?;
         let (step, logits) = {
             let refs = caches.iter().map(|cache| &**cache).collect::<Vec<_>>();
-            let mut step =
-                PreparedPhysicalMixedStep::new(&refs, layout)?.with_row_invariant_decode();
+            // The attention calls of a step run between its graphed
+            // segments, never inside a capture.
+            let mut step = PreparedPhysicalMixedStep::new(&refs, layout)?
+                .with_row_invariant_decode()
+                .with_eager_decode();
             let logits =
                 (|| -> Result<Tensor> {
                     if let Some((graphs, width, positions)) = graphed {
@@ -1946,6 +2059,57 @@ mod tests {
         largest
     }
 
+    /// The cross-attention memory of an encoder batch, projected for all
+    /// rows at once, is each row's own projection to rounding (one product
+    /// over all rows sums in a different order than a product per row); a
+    /// batch of one row takes the per-row path and is the same bits.
+    #[test]
+    fn cross_attention_memory_of_a_batch_matches_rows_alone_on_cpu() {
+        use super::test_fixture::{tiny_config, tiny_tensors};
+        use crate::kernels::numeric_check::xorshift_tensor;
+
+        let config = tiny_config();
+        let device = Device::Cpu;
+        let vb =
+            candle_nn::VarBuilder::from_tensors(tiny_tensors(&config, 0.2), DType::F32, &device);
+        let whisper = super::Whisper::load(&vb, config.clone()).expect("tiny whisper");
+        let decoder = &whisper.decoder;
+        let features = xorshift_tensor(
+            &[3, config.max_source_positions, config.d_model],
+            71,
+            1.0,
+            &device,
+        )
+        .unwrap();
+        let batched = decoder
+            .prepare_cross_attention_memory_rows(&features)
+            .unwrap();
+        assert_eq!(batched.len(), 3);
+        let flat = |tensor: &Tensor| tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let close = |left: &Tensor, right: &Tensor| {
+            flat(left)
+                .iter()
+                .zip(flat(right))
+                .all(|(left, right)| (left - right).abs() <= 1e-5 * (1.0 + right.abs()))
+        };
+        for (row, layers) in batched.iter().enumerate() {
+            let lone = features.narrow(0, row, 1).unwrap();
+            let alone = decoder.prepare_cross_attention_memory(&lone).unwrap();
+            assert_eq!(layers.len(), alone.len());
+            for (batched, alone) in layers.iter().zip(&alone) {
+                assert_eq!(batched.model_layer, alone.model_layer);
+                assert_eq!(batched.keys.dims(), alone.keys.dims());
+                assert!(close(&batched.keys, &alone.keys), "row {row} keys");
+                assert!(close(&batched.values, &alone.values), "row {row} values");
+            }
+            let single = decoder.prepare_cross_attention_memory_rows(&lone).unwrap();
+            for (single, alone) in single[0].iter().zip(&alone) {
+                assert_eq!(flat(&single.keys), flat(&alone.keys), "lone row {row} keys");
+                assert_eq!(flat(&single.values), flat(&alone.values));
+            }
+        }
+    }
+
     #[test]
     fn batched_retained_decode_matches_rows_alone_on_cpu() {
         let largest = retained_decode_rows_match_alone(&Device::Cpu, DType::F32, 1e-4);
@@ -2146,5 +2310,127 @@ mod tests {
         time("exact GELU [1500,5120]", 1.0, &|| gelu(&wide).unwrap());
         time("mlp fc2 5120 -> 1280", 1.0, &|| fc2.forward(&wide).unwrap());
         println!("sum of the listed ops (attention parts counted twice): {total:.1} ms per layer");
+    }
+
+    /// Where a 30 s encoder window spends its time on CUDA: each op of one
+    /// Large v3 Turbo encoder layer at its real shape, synchronized, in
+    /// F16, at 1 and 8 rows a pass, beside the fused bias kernels that
+    /// could replace Candle's bias adds. Build with the server's features
+    /// so attention takes the fused path, and run it by hand:
+    /// `cargo test -p izwi-core --release --lib --features cuda,cudnn,flash-attn -- --ignored --nocapture cuda_encoder_layer_op_timings`
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "a timing probe, not an assertion"]
+    fn cuda_encoder_layer_op_timings() {
+        use super::{AttentionProjections, Linear, MultiHeadAttention};
+        use crate::kernels::cuda::bias_rows;
+        use candle_nn::Module;
+        use std::time::Instant;
+        let device = Device::new_cuda(0).expect("a CUDA device");
+        let dtype = DType::F16;
+        let (frames, width, heads, layers) = (1500usize, 1280usize, 20usize, 32.0f64);
+        let head_dim = width / heads;
+        let rand = |shape: &[usize]| {
+            Tensor::randn(0f32, 0.2, shape, &device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let lin =
+            |inp: usize, out: usize| Linear::from_weights(rand(&[out, inp]), Some(rand(&[out])));
+        let fc1 = lin(width, width * 4);
+        let fc2 = lin(width * 4, width);
+        let qkv = lin(width, width * 3);
+        let out = lin(width, width);
+        let ln = candle_nn::LayerNorm::new(rand(&[width]), rand(&[width]), 1e-5);
+        let attention = MultiHeadAttention {
+            projections: AttentionProjections::SelfQkv(qkv.clone()),
+            out: out.clone(),
+            n_head: heads,
+            span: tracing::span!(tracing::Level::TRACE, "probe"),
+            softmax_span: tracing::span!(tracing::Level::TRACE, "probe"),
+            matmul_span: tracing::span!(tracing::Level::TRACE, "probe"),
+        };
+        for rows in [1usize, 8] {
+            let x = rand(&[rows, frames, width]);
+            let wide = rand(&[rows, frames, width * 4]);
+            let packed = rand(&[rows, frames, width * 3]);
+            let q = rand(&[rows, heads, frames, head_dim]);
+            let k = rand(&[rows, heads, frames, head_dim]);
+            let v = rand(&[rows, heads, frames, head_dim]);
+            let fc1_weight = fc1.inner.weight().t().unwrap().contiguous().unwrap();
+            let fc2_weight = fc2.inner.weight().t().unwrap().contiguous().unwrap();
+            let qkv_weight = qkv.inner.weight().t().unwrap().contiguous().unwrap();
+            let flat = x.reshape((rows * frames, width)).unwrap();
+            let flat_wide = wide.reshape((rows * frames, width * 4)).unwrap();
+            device.synchronize().unwrap();
+            println!("--- {rows} row(s) a pass; ms per pass, then per row over {layers} layers");
+            let mut total = 0.0f64;
+            let mut time = |name: &str, per_layer: f64, op: &dyn Fn() -> Tensor| {
+                for _ in 0..3 {
+                    drop(op());
+                }
+                device.synchronize().unwrap();
+                let runs = 20;
+                let started = Instant::now();
+                for _ in 0..runs {
+                    drop(op());
+                }
+                device.synchronize().unwrap();
+                let ms = started.elapsed().as_secs_f64() * 1e3 / runs as f64;
+                if per_layer > 0.0 {
+                    total += ms * per_layer;
+                }
+                println!(
+                    "{name:<52} {ms:8.3} ms  x{per_layer:<3} = {:7.2} ms a row over the encoder",
+                    ms * per_layer.abs() * layers / rows as f64
+                );
+            };
+            time("layer norm", 2.0, &|| ln.forward(&x).unwrap());
+            time("qkv linear 1280 -> 3840 (product + bias)", 1.0, &|| {
+                qkv.forward(&x).unwrap()
+            });
+            time("  product alone", -1.0, &|| {
+                flat.matmul(&qkv_weight).unwrap()
+            });
+            time("  bias add alone (Candle broadcast)", -1.0, &|| {
+                packed.broadcast_add(qkv.inner.bias().unwrap()).unwrap()
+            });
+            time("  product + fused bias kernel", -1.0, &|| {
+                bias_rows::linear_forward(&qkv.inner, &x, false).unwrap()
+            });
+            time("k and v made contiguous (2 copies)", 1.0, &|| {
+                let k = k.transpose(1, 2).unwrap().contiguous().unwrap();
+                drop(k);
+                v.transpose(1, 2).unwrap().contiguous().unwrap()
+            });
+            time("dense attention (as the encoder runs it)", 1.0, &|| {
+                attention.dense_attention(&q, &k, &v).unwrap()
+            });
+            time("attention out linear 1280 -> 1280", 1.0, &|| {
+                out.forward(&x).unwrap()
+            });
+            time("residual add", 2.0, &|| (&x + &x).unwrap());
+            time("mlp fc1 1280 -> 5120 (product + bias)", 1.0, &|| {
+                fc1.forward(&x).unwrap()
+            });
+            time("  product alone", -1.0, &|| {
+                flat.matmul(&fc1_weight).unwrap()
+            });
+            time("exact GELU [.., 5120]", 1.0, &|| gelu(&wide).unwrap());
+            time("  fc1 product + fused bias and GELU kernel", -1.0, &|| {
+                bias_rows::linear_forward(&fc1.inner, &x, true).unwrap()
+            });
+            time("mlp fc2 5120 -> 1280 (product + bias)", 1.0, &|| {
+                fc2.forward(&wide).unwrap()
+            });
+            time("  product alone", -1.0, &|| {
+                flat_wide.matmul(&fc2_weight).unwrap()
+            });
+            println!(
+                "sum of the ops the encoder runs: {total:.2} ms per layer per pass, {:.1} ms a row over the encoder",
+                total * layers / rows as f64
+            );
+        }
     }
 }

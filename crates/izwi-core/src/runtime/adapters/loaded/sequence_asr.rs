@@ -1533,7 +1533,18 @@ impl LoadedExecutionAdapter for WhisperAsrExecutionAdapter {
         execution_profile.mode = ExecutionMode::Sequence;
         execution_profile.prefill = PrefillMode::Incremental;
         execution_profile.incremental_decode = true;
-        execution_profile.prefill_batch = NativeBatchMode::None;
+        // Where the load declares it (CUDA) and the engine serves several
+        // rows, one prefill dispatch admits every encoded request that
+        // waits; otherwise the prompt prefill is a scalar stage.
+        let static_prefill = self.max_batch_size > 1
+            && crate::models::architectures::whisper::asr::whisper_static_prefill(
+                self.backend_kind,
+            );
+        execution_profile.prefill_batch = if static_prefill {
+            NativeBatchMode::Static
+        } else {
+            NativeBatchMode::None
+        };
         execution_profile.decode_batch = NativeBatchMode::Continuous;
         execution_profile.cache_mode = CacheMode::ExternalPaged;
         execution_profile.cache_namespace = Some(format!(
@@ -1548,7 +1559,7 @@ impl LoadedExecutionAdapter for WhisperAsrExecutionAdapter {
         execution_profile.cache_release_safe = true;
         execution_profile.prefix_reuse_safe = false;
         // The encoder batches at the engine rows and the decode at its own
-        // width; the prompt prefill stays scalar.
+        // width.
         execution_profile.max_batch_size = self.decode_batch_size;
         execution_profile.resolved_from_loaded_model = true;
 
@@ -1567,16 +1578,35 @@ impl LoadedExecutionAdapter for WhisperAsrExecutionAdapter {
         preparation.max_workspace_bytes = seal.max_workspace_bytes;
         preparation.output_visibility = OutputVisibility::AfterQuantumCommit;
 
-        let mut prefill = StageDescriptor::from_execution_profile(
-            StageId::new(1),
-            "asr.prefill.scalar",
-            &execution_profile,
-            NativeBatchMode::None,
-        );
-        prefill.selector = StageWorkSelector::SequencePrefill;
-        prefill.max_batch_size = 1;
-        prefill.concurrency = ConcurrencyClass::Exclusive;
-        prefill.shape_policy = StageShapePolicy::Exact;
+        // A batch of prefill rows is never padded: each row runs its own
+        // prompt through the scalar handler. The scalar stage bounds neither
+        // work units nor workspace, and so neither does a batch of its rows.
+        let prefill = if static_prefill {
+            let mut prefill = StageDescriptor::from_execution_profile(
+                StageId::new(1),
+                crate::models::architectures::whisper::asr::WHISPER_STATIC_PREFILL_STAGE,
+                &execution_profile,
+                NativeBatchMode::Static,
+            );
+            prefill.selector = StageWorkSelector::SequencePrefill;
+            prefill.max_batch_size = self.max_batch_size;
+            prefill.concurrency = ConcurrencyClass::Batchable;
+            prefill.shape_policy = StageShapePolicy::Ragged;
+            prefill.max_padding_basis_points = 0;
+            prefill
+        } else {
+            let mut prefill = StageDescriptor::from_execution_profile(
+                StageId::new(1),
+                "asr.prefill.scalar",
+                &execution_profile,
+                NativeBatchMode::None,
+            );
+            prefill.selector = StageWorkSelector::SequencePrefill;
+            prefill.max_batch_size = 1;
+            prefill.concurrency = ConcurrencyClass::Exclusive;
+            prefill.shape_policy = StageShapePolicy::Exact;
+            prefill
+        };
 
         let mut decode = StageDescriptor::from_execution_profile(
             StageId::new(2),
@@ -1613,6 +1643,32 @@ impl LoadedExecutionAdapter for WhisperAsrExecutionAdapter {
     }
 }
 
+/// Overrides the most rows one Cohere Transcribe 2 encoder pass carries on
+/// CUDA ([`crate::catalog::asr_encoder_pass_rows`]).
+const COHERE_TRANSCRIBE2_ENCODER_PASS_ROWS_ENV: &str = "IZWI_COHERE_TRANSCRIBE2_ENCODER_PASS_ROWS";
+
+/// The most rows one encoder pass carries: the catalog's width for the
+/// backend, or on CUDA an operator's own between the encoder width (the
+/// width before passes widened) and the CUDA ceiling.
+fn cohere_transcribe2_encoder_pass_rows(backend: BackendKind, encoder_width: usize) -> usize {
+    let automatic = crate::catalog::asr_encoder_pass_rows(
+        crate::catalog::ModelFamily::CohereTranscribe2Asr,
+        backend,
+        encoder_width,
+    );
+    if backend != BackendKind::Cuda {
+        return automatic;
+    }
+    crate::env::value(COHERE_TRANSCRIBE2_ENCODER_PASS_ROWS_ENV)
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .map_or(automatic, |rows| {
+            rows.clamp(
+                encoder_width,
+                crate::catalog::EXPLICIT_WIDTH_CEILING.max(encoder_width),
+            )
+        })
+}
+
 #[derive(Debug)]
 pub(super) struct CohereTranscribe2AsrExecutionAdapter {
     pub(super) execution_group_id: ExecutionGroupId,
@@ -1621,7 +1677,13 @@ pub(super) struct CohereTranscribe2AsrExecutionAdapter {
     pub(super) metadata: AdapterMetadata,
     pub(super) backend_kind: BackendKind,
     /// The encoder preparation's width: the engine rows, one on the CPU.
+    /// The stage's workspace is priced for this many rows of the longest
+    /// window, and the prefill admits this many rows a dispatch.
     pub(super) max_batch_size: usize,
+    /// The most rows one encoder pass carries
+    /// ([`crate::catalog::asr_encoder_pass_rows`]): more rows of shorter
+    /// clips in the same workspace.
+    pub(super) encoder_pass_rows: usize,
     /// The continuous decode's width, at least `max_batch_size`.
     pub(super) decode_batch_size: usize,
     pub(super) audio_preparation:
@@ -1651,6 +1713,7 @@ impl CohereTranscribe2AsrExecutionAdapter {
             metadata,
             backend_kind,
             max_batch_size,
+            encoder_pass_rows: cohere_transcribe2_encoder_pass_rows(backend_kind, max_batch_size),
             decode_batch_size: max_batch_size,
             audio_preparation: OnceLock::new(),
         }
@@ -1687,7 +1750,11 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
         &self,
         model: &crate::models::architectures::cohere_transcribe2::CohereTranscribe2AsrModel,
     ) -> Result<()> {
-        let seal = model.window_preparation_stage_seal(self.backend_kind, self.max_batch_size)?;
+        let seal = model.window_preparation_stage_seal(
+            self.backend_kind,
+            self.max_batch_size,
+            self.encoder_pass_rows,
+        )?;
         if let Some(existing) = self.audio_preparation.get() {
             return if existing == &seal {
                 Ok(())
@@ -1716,8 +1783,12 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
                 crate::models::architectures::cohere_transcribe2::CohereTranscribe2AudioPreparationStageSeal {
                     backend,
                     dtype: "f32".into(),
-                    // The adapter's own width: one row on the CPU.
-                    max_batch_size: max_batch_size.min(self.max_batch_size),
+                    // The adapter's own pass width: one row on the CPU.
+                    max_batch_size: if max_batch_size >= self.max_batch_size {
+                        self.encoder_pass_rows
+                    } else {
+                        max_batch_size
+                    },
                     max_workspace_bytes: 64 * 1024 * 1024,
                     decode_workspace_per_row_bytes: 8_192,
                 },
@@ -1779,7 +1850,7 @@ impl LoadedExecutionAdapter for CohereTranscribe2AsrExecutionAdapter {
             )
         })?;
         if seal.backend != self.backend_kind
-            || seal.max_batch_size != self.max_batch_size
+            || seal.max_batch_size != self.encoder_pass_rows
             || seal.dtype.is_empty()
             || seal.decode_workspace_per_row_bytes == 0
         {

@@ -401,6 +401,27 @@ pub struct SpeechPresenceScan {
     pub required_ms: f32,
     /// Frames scored before the scan stopped.
     pub frames_scored: usize,
+    /// Gain the scan applied to a quiet input before scoring it, in dB.
+    pub input_gain_db: f32,
+}
+
+/// Peak the presence scan raises a quieter input to before scoring it.
+const PRESENCE_SCAN_PEAK: f32 = 0.5;
+/// Most gain the presence scan applies (60 dB).
+const PRESENCE_SCAN_MAX_GAIN: f32 = 1000.0;
+
+/// Gain that brings a quiet input's peak to [`PRESENCE_SCAN_PEAK`]; 1 for
+/// silence and for input already that loud.
+fn presence_scan_gain(samples: &[f32]) -> f32 {
+    let peak = samples
+        .iter()
+        .filter(|sample| sample.is_finite())
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    if peak > 0.0 && peak < PRESENCE_SCAN_PEAK {
+        (PRESENCE_SCAN_PEAK / peak).min(PRESENCE_SCAN_MAX_GAIN)
+    } else {
+        1.0
+    }
 }
 
 /// Decide whether a whole input holds any speech: some one-second window
@@ -410,6 +431,11 @@ pub struct SpeechPresenceScan {
 /// frame nor a score without a level check is evidence. Short inputs need
 /// proportionally less. The scan stops once the evidence is found, so speech
 /// costs only the frames before it.
+///
+/// Earshot's score falls with input level: speech recorded with a peak under
+/// 1% of full scale stays below the start threshold. The scan therefore
+/// scores a quiet input scaled up to a peak of 0.5. The noise-floor margin
+/// does not depend on level, so steady noise is rejected as before.
 pub fn scan_speech_presence(
     samples: &[f32],
     sample_rate: u32,
@@ -422,6 +448,7 @@ pub fn scan_speech_presence(
         min_evidence_ms: secs_to_ms(speech_config.min_evidence_secs),
     });
     let config = evidence.config().clone();
+    let gain = presence_scan_gain(samples);
     let scan = |evidence: &SpeechEvidence, no_speech: bool| SpeechPresenceScan {
         no_speech,
         threshold: config.threshold,
@@ -434,13 +461,22 @@ pub fn scan_speech_presence(
             config.min_evidence_ms as f32
         },
         frames_scored: evidence.frames(),
+        input_gain_db: 20.0 * gain.log10(),
     };
     if sample_rate == 0 {
         return scan(&evidence, false);
     }
     let mut scorer = VadScorer::new();
+    let mut scaled = Vec::new();
     // About one second of input per push keeps the early exit cheap.
     for block in samples.chunks(sample_rate as usize) {
+        let block = if gain == 1.0 {
+            block
+        } else {
+            scaled.clear();
+            scaled.extend(block.iter().map(|sample| sample * gain));
+            &scaled[..]
+        };
         let Ok(frames) = scorer.push_f32(block, sample_rate) else {
             return scan(&evidence, false);
         };

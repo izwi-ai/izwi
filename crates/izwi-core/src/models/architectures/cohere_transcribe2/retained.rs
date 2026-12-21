@@ -113,6 +113,21 @@ impl CohereTranscribe2WindowGeometry {
         let octave = (usize::BITS - self.mel_frames.leading_zeros()) as usize;
         2 * octave + usize::from(self.word_timestamps)
     }
+
+    /// The most mel frames a row queued with this one has.
+    pub(crate) fn bucket_max_mel_frames(&self) -> usize {
+        Self::bucket_bounds(self.batch_bucket()).0
+    }
+
+    /// The most mel frames a row of `bucket` has, and whether its words
+    /// are timed.
+    fn bucket_bounds(bucket: usize) -> (usize, bool) {
+        let octave = u32::try_from(bucket / 2).unwrap_or(u32::MAX);
+        let frames = 1_usize
+            .checked_shl(octave)
+            .map_or(usize::MAX, |next| next - 1);
+        (frames, bucket % 2 == 1)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +230,30 @@ pub(crate) fn cohere_transcribe2_decode_quantum(backend: crate::backends::Backen
         })
 }
 
+/// `IZWI_COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS`: the most decode-only
+/// steps encoded requests wait for their prompt prefill on CUDA
+/// (`ExecutionProfile::prefill_service_decode_steps`; 0 keeps the engine's
+/// 8). A prefill never shares a transaction with decode rows; one service
+/// admits up to the engine rows, so the bound matters less than it does for
+/// a scalar prefill. L40S, 112 real-speech clips, bound 8 / 4 / 2 / 1: 2 to
+/// 8 s cuts at 64 in flight 70 / 73.7 / 73.1 / 73.7 requests/s, at 32 in
+/// flight 66 / 66.7 / 66.1 / 69.6; 3 to 35 s clips at 32 and 64 in flight
+/// within noise of each other (468 to 482 and 484 to 508 audio-s/s). CUDA
+/// serves waiting prefills after four decode-only steps.
+pub(crate) const COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS_ENV: &str =
+    "IZWI_COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS";
+const COHERE_TRANSCRIBE2_CUDA_PREFILL_SERVICE_STEPS: usize = 4;
+
+fn cohere_transcribe2_prefill_service_decode_steps(backend: crate::backends::BackendKind) -> usize {
+    if backend != crate::backends::BackendKind::Cuda {
+        return 0;
+    }
+    crate::env::value(COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS_ENV)
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|steps| *steps <= 64)
+        .unwrap_or(COHERE_TRANSCRIBE2_CUDA_PREFILL_SERVICE_STEPS)
+}
+
 /// What one decode step did to a row.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CohereTranscribe2DecodeStep {
@@ -231,6 +270,9 @@ pub(crate) struct CohereTranscribe2DecodeStep {
 struct DecodeProgress {
     prefill_progress: usize,
     pending_logits: Option<Tensor>,
+    /// The language the decoder heard, when the request asked for
+    /// detection: a one-element index tensor read once the row reports.
+    heard_language: Option<Tensor>,
     generated: Vec<u32>,
     incremental: IncrementalDecoder,
     streamed: String,
@@ -584,10 +626,53 @@ impl CohereTranscribe2AsrModel {
         )
     }
 
+    /// Seconds of audio `mel_frames` cover, capped at the longest window.
+    pub(crate) fn mel_frames_seconds(&self, mel_frames: usize) -> f64 {
+        let samples = mel_frames
+            .saturating_mul(self.frontend().hop())
+            .min(self.frontend().max_chunk_samples());
+        samples as f64 / f64::from(COHERE_TRANSCRIBE2_SAMPLE_RATE)
+    }
+
+    /// The most rows of `bucket` ([`CohereTranscribe2WindowGeometry::batch_bucket`])
+    /// one encoder pass carries: as many of the bucket's longest row as fit
+    /// `max_workspace_bytes`, at most `max_rows` and at least one. The
+    /// stage prices its workspace for its width of the longest window, so
+    /// a bucket of shorter rows takes more of them in the same memory.
+    pub(crate) fn encoder_pass_rows_for_bucket(
+        &self,
+        bucket: usize,
+        max_rows: usize,
+        max_workspace_bytes: u64,
+    ) -> Result<usize> {
+        let (frames, word_timestamps) = CohereTranscribe2WindowGeometry::bucket_bounds(bucket);
+        let samples = frames
+            .saturating_mul(self.frontend().hop())
+            .clamp(1, self.frontend().max_chunk_samples());
+        let row = self.window_preparation_geometry(
+            samples,
+            COHERE_TRANSCRIBE2_SAMPLE_RATE,
+            word_timestamps,
+        )?;
+        let mut rows = max_rows.max(1);
+        while rows > 1
+            && self
+                .window_preparation_batch_geometry(&vec![row; rows])?
+                .workspace_bytes
+                > max_workspace_bytes
+        {
+            rows -= 1;
+        }
+        Ok(rows)
+    }
+
+    /// The seal of a load whose encoder passes carry up to `pass_rows` rows
+    /// in the workspace of `width` rows of the longest window.
     pub(crate) fn window_preparation_stage_seal(
         &self,
         backend: BackendKind,
         width: usize,
+        pass_rows: usize,
     ) -> Result<CohereTranscribe2AudioPreparationStageSeal> {
         let loaded = backend_kind_for_device(&self.device().device);
         if backend != loaded {
@@ -598,7 +683,7 @@ impl CohereTranscribe2AsrModel {
         Ok(CohereTranscribe2AudioPreparationStageSeal {
             backend,
             dtype: self.weight_form().as_str().to_string(),
-            max_batch_size: width,
+            max_batch_size: pass_rows.max(width),
             max_workspace_bytes: self.window_max_batch_workspace_bytes(width)?,
             decode_workspace_per_row_bytes: self.continuous_decode_workspace_per_row_bytes()?,
         })
@@ -771,6 +856,7 @@ impl CohereTranscribe2AsrModel {
             progress: DecodeProgress {
                 prefill_progress: 0,
                 pending_logits: None,
+                heard_language: None,
                 generated: Vec::new(),
                 incremental: IncrementalDecoder::new(true),
                 streamed: String::new(),
@@ -800,12 +886,16 @@ impl CohereTranscribe2AsrModel {
             ));
         }
         let sequence = state.sequence()?;
-        let logits = self.decoder().step_retained(
+        let (logits, heard) = self.decoder().step_retained(
             &state.prompt.ids[span_start..span_end],
             &mut state.self_kv,
             state.cross_runtime.as_ref(),
             sequence,
+            self.language_slot(&state.prompt, span_start, span_end),
         )?;
+        if heard.is_some() {
+            state.progress.heard_language = heard;
+        }
         let complete = span_end == state.prompt.ids.len();
         state.progress.prefill_progress = span_end;
         state.progress.pending_logits = if complete { Some(logits.get(0)?) } else { None };
@@ -822,6 +912,14 @@ impl CohereTranscribe2AsrModel {
     /// waits ([`cohere_transcribe2_decode_quantum`]).
     pub(crate) fn decode_quantum(&self) -> usize {
         cohere_transcribe2_decode_quantum(crate::backends::BackendKind::from(self.device().kind))
+    }
+
+    /// Decode-only steps encoded requests wait for their prompt prefill
+    /// ([`cohere_transcribe2_prefill_service_decode_steps`]).
+    pub(crate) fn prefill_service_decode_steps(&self) -> usize {
+        cohere_transcribe2_prefill_service_decode_steps(crate::backends::BackendKind::from(
+            self.device().kind,
+        ))
     }
 
     /// One decode step of one retained row.
@@ -1065,7 +1163,7 @@ impl CohereTranscribe2AsrModel {
                 None
             },
             "transcript_mode": state.prompt.mode.as_str(),
-            "language": state.prompt.language,
+            "language": self.retained_language(state)?,
             "encoder_frames": state.window.memory_tokens,
         });
         if self.device().device.is_cuda() {
@@ -1087,9 +1185,16 @@ impl CohereTranscribe2AsrModel {
         Ok(diagnostics)
     }
 
-    /// The forced language of a retained row, if any.
-    pub(crate) fn retained_language(&self, state: &CohereTranscribe2DecodeState) -> Option<String> {
-        state.prompt.language.map(str::to_string)
+    /// A retained row's language: the request's, or the one the decoder
+    /// heard when the request asked for detection.
+    pub(crate) fn retained_language(
+        &self,
+        state: &CohereTranscribe2DecodeState,
+    ) -> Result<Option<&'static str>> {
+        match (state.prompt.language, &state.progress.heard_language) {
+            (None, Some(heard)) => Ok(self.picked_languages(heard)?.pop().flatten()),
+            (language, _) => Ok(language),
+        }
     }
 }
 

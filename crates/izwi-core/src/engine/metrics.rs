@@ -1613,6 +1613,40 @@ pub(crate) fn asr_preparation_batch_rows_totals(model: &str) -> (u64, f64) {
     (snapshot.count, snapshot.sum)
 }
 
+static ASR_ENCODER_PASS_ROWS: HistogramFamily = HistogramFamily::new(
+    "izwi_asr_encoder_pass_rows",
+    "Requests one ASR encoder pass carried, by the length bucket its rows were queued in (the bucket's longest clip, in seconds). Only families that queue by length report it.",
+    &["model", "max_audio_seconds"],
+    buckets::BATCH_ROWS,
+);
+
+/// Record the requests one encoder pass of `model` carried from the queue
+/// of clips up to `max_audio_seconds` long.
+pub(crate) fn record_asr_encoder_pass_rows(model: &str, max_audio_seconds: f64, rows: usize) {
+    ASR_ENCODER_PASS_ROWS.observe(&[model, &format!("{max_audio_seconds:.2}")], rows as f64);
+}
+
+static ASR_ENCODER_QUEUE_WAIT_SECONDS: HistogramFamily = HistogramFamily::new(
+    "izwi_asr_encoder_queue_wait_seconds",
+    "Seconds a request waited in front of its ASR encoder, from the end of its host features to the encoder batch that took it.",
+    &["model"],
+    buckets::STEP_SECONDS,
+);
+
+/// Record how long a request of `model` waited for its encoder batch.
+pub(crate) fn record_asr_encoder_queue_wait(model: &str, waited: Duration) {
+    ASR_ENCODER_QUEUE_WAIT_SECONDS.observe_duration(&[model], waited);
+}
+
+/// Observations of `model`'s encoder queue wait histogram.
+#[cfg(test)]
+pub(crate) fn asr_encoder_queue_wait_count(model: &str) -> u64 {
+    ASR_ENCODER_QUEUE_WAIT_SECONDS
+        .series(&[model])
+        .snapshot()
+        .count
+}
+
 static ASR_PHASE_SECONDS: HistogramFamily = HistogramFamily::new(
     "izwi_asr_phase_seconds",
     "Seconds an ASR model spent in one phase: per request for host work (decode_audio, features), per physical call for device-thread work (encoder, prefill, decode, detok). Device phases are device-thread time; IZWI_ASR_PHASE_SYNC=1 makes CUDA phases wait for the device first.",
@@ -1850,6 +1884,8 @@ pub fn push_engine_histograms(payload: &mut String) {
     ENGINE_MODEL_CALLS_PER_STEP.render(payload);
     ASR_PREPARATION_BATCH_ROWS.render(payload);
     ASR_PHASE_SECONDS.render(payload);
+    ASR_ENCODER_PASS_ROWS.render(payload);
+    ASR_ENCODER_QUEUE_WAIT_SECONDS.render(payload);
     ENGINE_MIXED_ROWS.render(payload);
     ENGINE_MIXED_TOKENS.render(payload);
     ENGINE_DEVICE_IDLE_SECONDS.render(payload);
@@ -2565,6 +2601,35 @@ mod tests {
         push_engine_histograms(&mut payload);
         assert!(payload.contains(&format!(
             "izwi_asr_preparation_batch_rows_count{{model=\"{model}\"}} 2"
+        )));
+    }
+
+    #[test]
+    fn asr_encoder_pass_rows_are_exported_per_length_bucket() {
+        let model = "asr-encoder-pass-rows-test";
+        record_asr_encoder_pass_rows(model, 5.11, 3);
+        record_asr_encoder_pass_rows(model, 5.11, 9);
+        record_asr_encoder_pass_rows(model, 20.47, 2);
+        let mut payload = String::new();
+        push_engine_histograms(&mut payload);
+        assert!(payload.contains(&format!(
+            "izwi_asr_encoder_pass_rows_sum{{model=\"{model}\",max_audio_seconds=\"5.11\"}} 12"
+        )));
+        assert!(payload.contains(&format!(
+            "izwi_asr_encoder_pass_rows_count{{model=\"{model}\",max_audio_seconds=\"20.47\"}} 1"
+        )));
+    }
+
+    #[test]
+    fn asr_encoder_queue_waits_are_exported_per_model() {
+        let model = "asr-encoder-queue-wait-test";
+        record_asr_encoder_queue_wait(model, Duration::from_millis(2));
+        record_asr_encoder_queue_wait(model, Duration::from_millis(40));
+        assert_eq!(asr_encoder_queue_wait_count(model), 2);
+        let mut payload = String::new();
+        push_engine_histograms(&mut payload);
+        assert!(payload.contains(&format!(
+            "izwi_asr_encoder_queue_wait_seconds_count{{model=\"{model}\"}} 2"
         )));
     }
 

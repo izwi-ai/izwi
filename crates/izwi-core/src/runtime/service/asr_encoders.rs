@@ -56,6 +56,8 @@ pub(super) struct WhisperEncoderQueueKey {
 
 pub(super) struct WhisperEncoderBatcher {
     pub(super) coordinator: Arc<InferenceCoordinator>,
+    /// Paces the encoder passes against the decode on CUDA.
+    pub(super) pacer: EncoderPassPacer<AdapterBindingKey, WhisperPreparedWindow>,
     pub(super) formation: EncoderBatchFormation<WhisperEncoderQueueKey, WhisperEncoderPending>,
 }
 
@@ -84,6 +86,8 @@ pub(super) struct CohereTranscribe2EncoderQueueKey {
 
 pub(super) struct CohereTranscribe2EncoderBatcher {
     pub(super) coordinator: Arc<InferenceCoordinator>,
+    /// Paces the encoder passes against the decode on CUDA.
+    pub(super) pacer: EncoderPassPacer<AdapterBindingKey, CohereTranscribe2PreparedWindow>,
     pub(super) formation:
         EncoderBatchFormation<CohereTranscribe2EncoderQueueKey, CohereTranscribe2EncoderPending>,
 }
@@ -167,6 +171,19 @@ pub(super) trait EncoderBatchRow {
     /// The workload class of the row's request, which orders the rows of a
     /// queue longer than one batch.
     fn workload_class(&self) -> WorkloadClass;
+
+    /// The request's deadline, which bounds how long a runner that takes
+    /// the device before its batch ([`EncoderBatchFormation::run_bound`])
+    /// waits for it.
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    /// The model's catalog name, which labels how long the row waited for
+    /// its batch.
+    fn model_label(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 macro_rules! encoder_batch_row {
@@ -174,6 +191,14 @@ macro_rules! encoder_batch_row {
         impl EncoderBatchRow for $pending {
             fn workload_class(&self) -> WorkloadClass {
                 self.job.spec.workload_class
+            }
+
+            fn deadline(&self) -> Option<Instant> {
+                self.job.spec.deadline
+            }
+
+            fn model_label(&self) -> Option<&'static str> {
+                Some(self.model_label)
             }
         }
     )+};
@@ -215,6 +240,22 @@ struct QueuedEncoderRow<P> {
 /// How often a paced runner ([`EncoderBatchFormation::run_paced`]) that
 /// chose to wait looks at its queue again.
 const PACED_ENCODER_POLL: Duration = Duration::from_millis(1);
+
+/// Encoded rows still decoding from which a pass is paced, for a
+/// family whose pass is wider than its prefill.
+const PACED_ENCODER_HOLD_ROWS: usize = 8;
+
+/// What a key's waiting rows ask of the device.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EncoderQueueDemand {
+    pub(super) rows: usize,
+    /// How long the oldest waiting row has waited.
+    pub(super) oldest_wait: Duration,
+    /// The service weight of the heaviest waiting workload class.
+    pub(super) weight: u64,
+    /// The latest deadline, when every waiting row has one.
+    pub(super) deadline: Option<Instant>,
+}
 
 /// What a paced runner does next.
 enum PacedEncoderBatch<P> {
@@ -325,6 +366,73 @@ impl<K: Eq + std::hash::Hash, P: EncoderBatchRow> EncoderBatchFormation<K, P> {
         abandon.armed = false;
     }
 
+    /// [`Self::run`] for a runner that takes the device before it forms a
+    /// batch. Each turn: `ready` is asked whether the waiting rows should
+    /// run now (asked again after [`PACED_ENCODER_POLL`] while it says no),
+    /// `acquire` awaits the device, and only then is the batch taken, so it
+    /// holds every row that arrived while the runner waited for either.
+    /// `run_batch` gets the batch and what `acquire` returned.
+    pub(super) async fn run_bound<R, A, AFut, D, F, Fut>(
+        &self,
+        key: &K,
+        max_width: usize,
+        mut ready: R,
+        mut acquire: A,
+        mut run_batch: F,
+    ) where
+        R: FnMut(EncoderQueueDemand) -> bool,
+        A: FnMut(EncoderQueueDemand) -> AFut,
+        AFut: std::future::Future<Output = D>,
+        F: FnMut(Vec<P>, D) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let mut abandon = AbandonEncoderRunner {
+            formation: self,
+            key,
+            armed: true,
+        };
+        yield_now().await;
+        while let Some(demand) = self.demand(key) {
+            if !ready(demand) {
+                tokio::time::sleep(PACED_ENCODER_POLL).await;
+                continue;
+            }
+            let dispatch = acquire(demand).await;
+            // Only this runner takes rows off its key, so the rows that
+            // asked for the device are still here.
+            let Some(batch) = self.next_batch(key, max_width) else {
+                break;
+            };
+            run_batch(batch, dispatch).await;
+        }
+        abandon.armed = false;
+    }
+
+    /// What the key's waiting rows ask of the device, or `None` after
+    /// retiring its empty queue.
+    fn demand(&self, key: &K) -> Option<EncoderQueueDemand> {
+        let mut queues = self.queues();
+        let queue = queues.get_mut(key)?;
+        let Some(oldest) = queue.iter().map(|queued| queued.queued_at).min() else {
+            queues.remove(key);
+            return None;
+        };
+        let deadlines = queue
+            .iter()
+            .map(|queued| queued.row.deadline())
+            .collect::<Option<Vec<_>>>();
+        Some(EncoderQueueDemand {
+            rows: queue.len(),
+            oldest_wait: oldest.elapsed(),
+            weight: queue
+                .iter()
+                .map(|queued| queued.row.workload_class().service_weight())
+                .max()
+                .unwrap_or(1),
+            deadline: deadlines.and_then(|deadlines| deadlines.into_iter().max()),
+        })
+    }
+
     /// The key's next batch, or `None` after retiring its empty queue.
     fn next_batch(&self, key: &K, max_width: usize) -> Option<Vec<P>> {
         let mut queues = self.queues();
@@ -378,10 +486,235 @@ impl<K: Eq + std::hash::Hash, P: EncoderBatchRow> EncoderBatchFormation<K, P> {
         let mut batch = taken
             .into_iter()
             .rev()
-            .filter_map(|row| queue.remove(row).map(|queued| queued.row))
+            .filter_map(|row| queue.remove(row))
+            .map(|queued| {
+                if let Some(model) = queued.row.model_label() {
+                    crate::engine::metrics::record_asr_encoder_queue_wait(
+                        model,
+                        queued.queued_at.elapsed(),
+                    );
+                }
+                queued.row
+            })
             .collect::<Vec<_>>();
         batch.reverse();
         batch
+    }
+}
+
+/// Whether Whisper's and Cohere Transcribe 2's encoder runners take the
+/// device before they form a batch ([`EncoderBatchFormation::run_bound`]).
+pub(super) const ASR_ENCODER_LATE_BINDING_ENV: &str = "IZWI_ASR_ENCODER_LATE_BINDING";
+/// Decode time a paced encoder owes after each pass, as a percentage of
+/// the pass's own time.
+pub(super) const ASR_ENCODER_PACE_PERCENT_ENV: &str = "IZWI_ASR_ENCODER_PACE_PERCENT";
+const ASR_ENCODER_DEFAULT_PACE_PERCENT: u32 = 200;
+/// The longest a Whisper row waits in front of the encoder on CUDA. Off:
+/// Whisper pads every clip to its 30 s window, and on an L40S its encoder
+/// takes about 30 ms a row at any pass width, so a wider pass buys nothing
+/// (17.2 requests/s on real speech at 32 in flight with a 100 or 250 ms
+/// wait, as without one).
+pub(super) const WHISPER_ENCODER_MAX_WAIT_ENV: &str = "IZWI_WHISPER_ENCODER_MAX_WAIT_MS";
+const WHISPER_ENCODER_DEFAULT_MAX_WAIT: Duration = Duration::ZERO;
+/// The longest a Cohere Transcribe 2 row waits in front of the encoder on
+/// CUDA. Its encoder pass costs about 20 ms whatever it carries, and
+/// passes that start as rows arrive carry under two. L40S, real speech of
+/// 3 to 35 s, 64 admitted, against no wait: 32 in flight 446 against 390
+/// audio-s/s, and clips cut to 2 to 8 s 61.5 against 44 requests/s; Poisson
+/// arrivals at 24 requests/s, p50 0.98 s against 2.48 s (26 served at 28
+/// offered against 22); at 4 requests/s and for one request alone,
+/// unchanged. Owing the decode four times the pass (400 ms) measured the
+/// same within noise; owing it once, less (410 audio-s/s, p50 1.44 s).
+pub(super) const COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_ENV: &str =
+    "IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS";
+const COHERE_TRANSCRIBE2_ENCODER_DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
+
+fn asr_encoder_late_binding(backend: BackendKind) -> bool {
+    static SETTING: crate::env::ReadOnce<Option<bool>> =
+        crate::env::ReadOnce::new(|| crate::env::flag(ASR_ENCODER_LATE_BINDING_ENV));
+    SETTING.get().unwrap_or(backend == BackendKind::Cuda)
+}
+
+fn asr_encoder_pace_percent() -> u32 {
+    static PERCENT: crate::env::ReadOnce<u32> = crate::env::ReadOnce::new(|| {
+        crate::env::value(ASR_ENCODER_PACE_PERCENT_ENV)
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .unwrap_or(ASR_ENCODER_DEFAULT_PACE_PERCENT)
+    });
+    PERCENT.get()
+}
+
+fn encoder_max_wait(name: &'static str, default: Duration) -> Duration {
+    crate::env::value(name)
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map_or(default, Duration::from_millis)
+}
+
+fn whisper_encoder_max_wait() -> Duration {
+    static WAIT: crate::env::ReadOnce<Duration> = crate::env::ReadOnce::new(|| {
+        encoder_max_wait(WHISPER_ENCODER_MAX_WAIT_ENV, WHISPER_ENCODER_DEFAULT_MAX_WAIT)
+    });
+    WAIT.get()
+}
+
+fn cohere_transcribe2_encoder_max_wait() -> Duration {
+    static WAIT: crate::env::ReadOnce<Duration> = crate::env::ReadOnce::new(|| {
+        encoder_max_wait(
+            COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_ENV,
+            COHERE_TRANSCRIBE2_ENCODER_DEFAULT_MAX_WAIT,
+        )
+    });
+    WAIT.get()
+}
+
+/// How a family's encoder passes share a device with its own decode.
+///
+/// An encoder pass is worth more per row the more rows it carries, and a
+/// pass that starts the moment a row arrives carries about one. While
+/// enough encoded rows are still decoding to keep the device busy
+/// (`hold_rows`), a pass waits until the decode has had `owed_percent` of
+/// the last pass's time, so the rows that arrive meanwhile share it. A
+/// full pass, a row that has waited `max_wait`, and a decode with few rows
+/// never wait, so one request alone is encoded at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EncoderPacing {
+    /// Zero never holds a row back.
+    pub(super) max_wait: Duration,
+    pub(super) hold_rows: usize,
+    pub(super) owed_percent: u32,
+}
+
+impl EncoderPacing {
+    pub(super) const OFF: Self = Self {
+        max_wait: Duration::ZERO,
+        hold_rows: 0,
+        owed_percent: 0,
+    };
+
+    /// Whether `queued` waiting rows run now. `outstanding` rows are
+    /// encoded and unfinished, `full_width` rows fill a pass, and the
+    /// binding's last pass ran for `last_pass.1` and ended `last_pass.0`
+    /// ago.
+    fn ready(
+        self,
+        queued: usize,
+        full_width: usize,
+        oldest_wait: Duration,
+        outstanding: usize,
+        last_pass: Option<(Duration, Duration)>,
+    ) -> bool {
+        self.max_wait.is_zero()
+            || queued >= full_width
+            || outstanding < self.hold_rows
+            || oldest_wait >= self.max_wait
+            || last_pass.is_none_or(|(since, ran)| {
+                since.as_nanos().saturating_mul(100)
+                    >= ran.as_nanos().saturating_mul(u128::from(self.owed_percent))
+            })
+    }
+}
+
+/// One loaded encoder stage's pacing state.
+struct PacedEncoderBinding<A> {
+    /// Encoded rows whose artifacts are still alive: decoding, or waiting
+    /// to.
+    outstanding: Vec<std::sync::Weak<A>>,
+    /// A pass of any of the binding's queues holds or awaits the device.
+    pass_running: bool,
+    /// When the last pass ended and how long it ran.
+    last_pass: Option<(Instant, Duration)>,
+}
+
+impl<A> Default for PacedEncoderBinding<A> {
+    fn default() -> Self {
+        Self {
+            outstanding: Vec::new(),
+            pass_running: false,
+            last_pass: None,
+        }
+    }
+}
+
+/// Paces the encoder passes of each loaded model of one family
+/// ([`EncoderPacing`]). A binding's queues (its length buckets) share one
+/// pacing state, so the decode is owed its time after a pass of any of
+/// them.
+pub(super) struct EncoderPassPacer<B, A> {
+    bindings: std::sync::Mutex<HashMap<B, PacedEncoderBinding<A>>>,
+}
+
+impl<B: Eq + std::hash::Hash + Clone, A> EncoderPassPacer<B, A> {
+    pub(super) fn new() -> Self {
+        Self {
+            bindings: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn bindings(&self) -> std::sync::MutexGuard<'_, HashMap<B, PacedEncoderBinding<A>>> {
+        self.bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Count `artifact` as an encoded row until it is dropped.
+    pub(super) fn track(&self, binding: &B, artifact: &Arc<A>) {
+        let mut bindings = self.bindings();
+        let paced = bindings.entry(binding.clone()).or_default();
+        paced.outstanding.retain(|row| row.strong_count() > 0);
+        paced.outstanding.push(Arc::downgrade(artifact));
+    }
+
+    /// Whether the waiting rows of one of `binding`'s queues run now; a
+    /// yes claims the binding's next pass until [`Self::finish_pass`].
+    pub(super) fn claim_pass(
+        &self,
+        binding: &B,
+        pacing: EncoderPacing,
+        demand: EncoderQueueDemand,
+        full_width: usize,
+    ) -> bool {
+        if pacing.max_wait.is_zero() {
+            return true;
+        }
+        let mut bindings = self.bindings();
+        let paced = bindings.entry(binding.clone()).or_default();
+        paced.outstanding.retain(|row| row.strong_count() > 0);
+        let overdue = demand.oldest_wait >= pacing.max_wait;
+        // Another queue's pass is ahead: its rows are encoded first, and
+        // this queue's batch is bound when its own turn comes.
+        if paced.pass_running && !overdue {
+            return false;
+        }
+        let now = Instant::now();
+        let ready = pacing.ready(
+            demand.rows,
+            full_width,
+            demand.oldest_wait,
+            paced.outstanding.len(),
+            paced
+                .last_pass
+                .map(|(ended, ran)| (now.saturating_duration_since(ended), ran)),
+        );
+        if ready {
+            paced.pass_running = true;
+        }
+        ready
+    }
+
+    /// Record that a claimed pass of `binding` ran for `ran` and ended now.
+    pub(super) fn finish_pass(&self, binding: &B, ran: Duration) {
+        let mut bindings = self.bindings();
+        let Some(paced) = bindings.get_mut(binding) else {
+            return;
+        };
+        paced.outstanding.retain(|row| row.strong_count() > 0);
+        paced.pass_running = false;
+        paced.last_pass = Some((Instant::now(), ran));
+        // A binding with no encoded rows left paces nothing: its next pass
+        // runs at once either way, and an unloaded model's entry goes here.
+        if paced.outstanding.is_empty() {
+            bindings.remove(binding);
+        }
     }
 }
 
@@ -1309,6 +1642,7 @@ impl WhisperEncoderBatcher {
     pub(super) fn new(coordinator: Arc<InferenceCoordinator>) -> Self {
         Self {
             coordinator,
+            pacer: EncoderPassPacer::new(),
             formation: EncoderBatchFormation::new(),
         }
     }
@@ -1316,7 +1650,7 @@ impl WhisperEncoderBatcher {
     pub(super) async fn submit(
         self: &Arc<Self>,
         mut pending: WhisperEncoderPending,
-    ) -> Result<WhisperEncoderOutcome> {
+    ) -> Result<(WhisperEncoderOutcome, AdapterBindingKey)> {
         let work = WorkUnit::PreSequencePreparation {
             kind: "asr.encoder.whisper".to_string(),
         };
@@ -1340,12 +1674,55 @@ impl WhisperEncoderBatcher {
         pending.response = Some(sender);
         // A row waits for its bucket's running batch and joins the next one,
         // so requests that arrive while the device is busy still batch.
+        let backend = pending.contract.execution_profile.backend;
+        let late_binding = asr_encoder_late_binding(backend);
+        let pacing = if late_binding && backend == BackendKind::Cuda {
+            EncoderPacing {
+                max_wait: whisper_encoder_max_wait(),
+                hold_rows: max_width,
+                owed_percent: asr_encoder_pace_percent(),
+            }
+        } else {
+            EncoderPacing::OFF
+        };
+        let contract = pending.contract.clone();
+        let stage_binding = key.binding.clone();
         if self.formation.push(key.clone(), pending) {
             let batcher = self.clone();
             tokio::spawn(async move {
+                if !late_binding {
+                    batcher
+                        .formation
+                        .run(&key, max_width, |batch| batcher.run_batch(batch, None))
+                        .await;
+                    return;
+                }
+                // The device turn comes first and the batch second, so a
+                // pass holds every row that arrived while it waited.
                 batcher
                     .formation
-                    .run(&key, max_width, |batch| batcher.run_batch(batch))
+                    .run_bound(
+                        &key,
+                        max_width,
+                        |demand| {
+                            batcher
+                                .pacer
+                                .claim_pass(&key.binding, pacing, demand, max_width)
+                        },
+                        |demand| {
+                            batcher.coordinator.acquire_preparation_dispatch(
+                                &contract,
+                                &work,
+                                demand.deadline,
+                                demand.weight,
+                            )
+                        },
+                        |batch, dispatch| async {
+                            let started = Instant::now();
+                            batcher.run_batch(batch, dispatch).await;
+                            batcher.pacer.finish_pass(&key.binding, started.elapsed());
+                        },
+                    )
                     .await;
             });
         }
@@ -1357,10 +1734,14 @@ impl WhisperEncoderBatcher {
             Error::InferenceError("Whisper encoder batch worker stopped before reply".into())
         })?;
         guard.armed = false;
-        Ok(outcome)
+        Ok((outcome, stage_binding))
     }
 
-    pub(super) async fn run_batch(&self, mut rows: Vec<WhisperEncoderPending>) {
+    pub(super) async fn run_batch(
+        &self,
+        mut rows: Vec<WhisperEncoderPending>,
+        dispatch: Option<PreparationDispatch>,
+    ) {
         let Some(first) = rows.first() else {
             return;
         };
@@ -1433,33 +1814,39 @@ impl WhisperEncoderBatcher {
         let physical = model.clone();
         let result = self
             .coordinator
-            .run_loaded_native_preparation_batch(sealed, contract, work, move |live| {
-                let selected = live
-                    .iter()
-                    .map(|index| &inputs[*index].0)
-                    .collect::<Vec<_>>();
-                crate::engine::metrics::record_asr_preparation_batch_rows(model_label, live.len());
-                let encode_started = Instant::now();
-                let prepared = physical.prepare_whisper_window_batch_from_features(&selected)?;
-                crate::engine::metrics::record_asr_device_phase(
-                    model_label,
-                    crate::engine::metrics::AsrPhase::Encoder,
-                    encode_started,
-                );
-                Ok(prepared
-                    .into_iter()
-                    .zip(live)
-                    .map(|(artifact, index)| {
-                        Ok(PreparationArtifact {
-                            retained: JobResourceObservation {
-                                host_bytes: inputs[*index].1,
-                                accelerator_bytes: artifact.resident_tensor_bytes()?,
-                            },
-                            value: artifact,
+            .run_loaded_native_preparation_batch_dispatched(
+                sealed,
+                contract,
+                work,
+                dispatch,
+                move |live| {
+                    let selected = live
+                        .iter()
+                        .map(|index| &inputs[*index].0)
+                        .collect::<Vec<_>>();
+                    crate::engine::metrics::record_asr_preparation_batch_rows(model_label, live.len());
+                    let encode_started = Instant::now();
+                    let prepared = physical.prepare_whisper_window_batch_from_features(&selected)?;
+                    crate::engine::metrics::record_asr_device_phase(
+                        model_label,
+                        crate::engine::metrics::AsrPhase::Encoder,
+                        encode_started,
+                    );
+                    Ok(prepared
+                        .into_iter()
+                        .zip(live)
+                        .map(|(artifact, index)| {
+                            Ok(PreparationArtifact {
+                                retained: JobResourceObservation {
+                                    host_bytes: inputs[*index].1,
+                                    accelerator_bytes: artifact.resident_tensor_bytes()?,
+                                },
+                                value: artifact,
+                            })
                         })
-                    })
-                    .collect::<Vec<Result<PreparationArtifact<WhisperPreparedWindow>>>>())
-            })
+                        .collect::<Vec<Result<PreparationArtifact<WhisperPreparedWindow>>>>())
+                },
+            )
             .await;
         match result {
             Ok(outcomes) => {
@@ -1492,6 +1879,7 @@ impl CohereTranscribe2EncoderBatcher {
     pub(super) fn new(coordinator: Arc<InferenceCoordinator>) -> Self {
         Self {
             coordinator,
+            pacer: EncoderPassPacer::new(),
             formation: EncoderBatchFormation::new(),
         }
     }
@@ -1499,7 +1887,7 @@ impl CohereTranscribe2EncoderBatcher {
     pub(super) async fn submit(
         self: &Arc<Self>,
         mut pending: CohereTranscribe2EncoderPending,
-    ) -> Result<CohereTranscribe2EncoderOutcome> {
+    ) -> Result<(CohereTranscribe2EncoderOutcome, AdapterBindingKey)> {
         let work = WorkUnit::PreSequencePreparation {
             kind: "asr.encoder.cohere_transcribe2".to_string(),
         };
@@ -1518,18 +1906,69 @@ impl CohereTranscribe2EncoderBatcher {
             // full window.
             mel_frame_bucket: pending.geometry.batch_bucket(),
         };
-        let max_width = stage.max_batch_size.max(1);
+        // A pass's working memory is priced for the stage's rows of the
+        // longest window; a bucket of shorter rows fits more of them.
+        let max_width = pending.model.cohere_transcribe2_encoder_pass_rows_for_bucket(
+            key.mel_frame_bucket,
+            stage.max_batch_size.max(1),
+            stage.max_workspace_bytes,
+        )?;
         let cancellation = pending.cancellation.clone();
         let (sender, receiver) = oneshot::channel();
         pending.response = Some(sender);
         // A row waits for its bucket's running batch and joins the next one,
         // so requests that arrive while the device is busy still batch.
+        let backend = pending.contract.execution_profile.backend;
+        let late_binding = asr_encoder_late_binding(backend);
+        let pacing = if late_binding && backend == BackendKind::Cuda {
+            EncoderPacing {
+                max_wait: cohere_transcribe2_encoder_max_wait(),
+                // The decode keeps the device busy from a prefill's worth
+                // of rows, however many rows of this bucket fill a pass.
+                hold_rows: max_width.min(PACED_ENCODER_HOLD_ROWS),
+                owed_percent: asr_encoder_pace_percent(),
+            }
+        } else {
+            EncoderPacing::OFF
+        };
+        let contract = pending.contract.clone();
+        let stage_binding = key.binding.clone();
         if self.formation.push(key.clone(), pending) {
             let batcher = self.clone();
             tokio::spawn(async move {
+                if !late_binding {
+                    batcher
+                        .formation
+                        .run(&key, max_width, |batch| batcher.run_batch(batch, None))
+                        .await;
+                    return;
+                }
+                // The device turn comes first and the batch second, so a
+                // pass holds every row that arrived while it waited.
                 batcher
                     .formation
-                    .run(&key, max_width, |batch| batcher.run_batch(batch))
+                    .run_bound(
+                        &key,
+                        max_width,
+                        |demand| {
+                            batcher
+                                .pacer
+                                .claim_pass(&key.binding, pacing, demand, max_width)
+                        },
+                        |demand| {
+                            batcher.coordinator.acquire_preparation_dispatch(
+                                &contract,
+                                &work,
+                                demand.deadline,
+                                demand.weight,
+                            )
+                        },
+                        |batch, dispatch| async {
+                            let started = Instant::now();
+                            batcher.run_batch(batch, dispatch).await;
+                            batcher.pacer.finish_pass(&key.binding, started.elapsed());
+                        },
+                    )
                     .await;
             });
         }
@@ -1543,16 +1982,21 @@ impl CohereTranscribe2EncoderBatcher {
             )
         })?;
         guard.armed = false;
-        Ok(outcome)
+        Ok((outcome, stage_binding))
     }
 
-    pub(super) async fn run_batch(&self, mut rows: Vec<CohereTranscribe2EncoderPending>) {
+    pub(super) async fn run_batch(
+        &self,
+        mut rows: Vec<CohereTranscribe2EncoderPending>,
+        dispatch: Option<PreparationDispatch>,
+    ) {
         let Some(first) = rows.first() else {
             return;
         };
         let contract = first.contract.clone();
         let model = first.model.clone();
         let model_label = first.model_label;
+        let first_geometry = first.geometry;
         let geometries = rows.iter().map(|row| row.geometry).collect::<Vec<_>>();
         let batch_geometry =
             match model.cohere_transcribe2_window_preparation_batch_geometry(&geometries) {
@@ -1618,36 +2062,50 @@ impl CohereTranscribe2EncoderBatcher {
             inputs.push((row.features, row.retained_host_bytes));
         }
         let physical = model.clone();
+        // Rows of one pass come from one length queue.
+        let queue_max_seconds = model
+            .cohere_transcribe2_mel_frames_seconds(first_geometry.bucket_max_mel_frames());
         let result = self
             .coordinator
-            .run_loaded_native_preparation_batch(sealed, contract, work, move |live| {
-                let selected = live
-                    .iter()
-                    .map(|index| &inputs[*index].0)
-                    .collect::<Vec<_>>();
-                crate::engine::metrics::record_asr_preparation_batch_rows(model_label, live.len());
-                let encode_started = Instant::now();
-                let prepared =
-                    physical.prepare_cohere_transcribe2_window_batch_from_features(&selected)?;
-                crate::engine::metrics::record_asr_device_phase(
-                    model_label,
-                    crate::engine::metrics::AsrPhase::Encoder,
-                    encode_started,
-                );
-                Ok(prepared
-                    .into_iter()
-                    .zip(live)
-                    .map(|(artifact, index)| {
-                        Ok(PreparationArtifact {
-                            retained: JobResourceObservation {
-                                host_bytes: inputs[*index].1,
-                                accelerator_bytes: artifact.resident_tensor_bytes()?,
-                            },
-                            value: artifact,
+            .run_loaded_native_preparation_batch_dispatched(
+                sealed,
+                contract,
+                work,
+                dispatch,
+                move |live| {
+                    let selected = live
+                        .iter()
+                        .map(|index| &inputs[*index].0)
+                        .collect::<Vec<_>>();
+                    crate::engine::metrics::record_asr_preparation_batch_rows(model_label, live.len());
+                    crate::engine::metrics::record_asr_encoder_pass_rows(
+                        model_label,
+                        queue_max_seconds,
+                        live.len(),
+                    );
+                    let encode_started = Instant::now();
+                    let prepared =
+                        physical.prepare_cohere_transcribe2_window_batch_from_features(&selected)?;
+                    crate::engine::metrics::record_asr_device_phase(
+                        model_label,
+                        crate::engine::metrics::AsrPhase::Encoder,
+                        encode_started,
+                    );
+                    Ok(prepared
+                        .into_iter()
+                        .zip(live)
+                        .map(|(artifact, index)| {
+                            Ok(PreparationArtifact {
+                                retained: JobResourceObservation {
+                                    host_bytes: inputs[*index].1,
+                                    accelerator_bytes: artifact.resident_tensor_bytes()?,
+                                },
+                                value: artifact,
+                            })
                         })
-                    })
-                    .collect::<Vec<Result<PreparationArtifact<CohereTranscribe2PreparedWindow>>>>())
-            })
+                        .collect::<Vec<Result<PreparationArtifact<CohereTranscribe2PreparedWindow>>>>())
+                },
+            )
             .await;
         match result {
             Ok(outcomes) => {
@@ -2942,6 +3400,196 @@ mod tests {
             vec![vec![0, 1, 2, 3], vec![4, 5, 6]]
         );
         assert!(formation.push(5, 7));
+    }
+
+    /// A bound runner asks for the device first and takes its batch when
+    /// it has it, so rows that arrive while it waits for the device share
+    /// the pass; a batch taken when the runner starts would hold one row.
+    #[tokio::test]
+    async fn a_bound_runner_takes_its_batch_after_the_device_turn() {
+        let formation = Arc::new(EncoderBatchFormation::<u32, usize>::new());
+        let (asked, device) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        assert!(formation.push(9, 0));
+        let batches = Arc::new(Mutex::new(Vec::<(Vec<usize>, usize)>::new()));
+        let turns = Arc::new(AtomicUsize::new(0));
+        let runner = {
+            let (formation, recorded) = (formation.clone(), batches.clone());
+            let (asked, device, turns) = (asked.clone(), device.clone(), turns.clone());
+            tokio::spawn(async move {
+                formation
+                    .run_bound(
+                        &9,
+                        4,
+                        |_demand| true,
+                        |demand| {
+                            let (asked, device) = (asked.clone(), device.clone());
+                            let turn = turns.fetch_add(1, Ordering::SeqCst);
+                            async move {
+                                if turn == 0 {
+                                    asked.notify_one();
+                                    device.notified().await;
+                                }
+                                // The rows that asked for the turn.
+                                demand.rows
+                            }
+                        },
+                        |batch, asked_rows| {
+                            recorded.lock().unwrap().push((batch, asked_rows));
+                            async {}
+                        },
+                    )
+                    .await;
+            })
+        };
+        asked.notified().await;
+        for row in 1..6 {
+            assert!(!formation.push(9, row));
+        }
+        device.notify_one();
+        runner.await.unwrap();
+        // One row asked for the first turn; four shared its pass, and the
+        // two left asked for the next.
+        assert_eq!(
+            *batches.lock().unwrap(),
+            vec![(vec![0, 1, 2, 3], 1), (vec![4, 5], 2)]
+        );
+        assert!(formation.push(9, 6));
+    }
+
+    /// A bound runner whose policy holds its rows back does not ask for the
+    /// device until the policy lets them go.
+    #[tokio::test]
+    async fn a_bound_runner_waits_while_its_policy_holds_the_rows() {
+        let formation = Arc::new(EncoderBatchFormation::<u32, usize>::new());
+        assert!(formation.push(4, 1000));
+        let batches = Batches::default();
+        let (looks, turns) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let runner = {
+            let (formation, recorded) = (formation.clone(), batches.clone());
+            let (looks, turns) = (looks.clone(), turns.clone());
+            tokio::spawn(async move {
+                formation
+                    .run_bound(
+                        &4,
+                        8,
+                        |demand| {
+                            looks.fetch_add(1, Ordering::SeqCst);
+                            // The heaviest waiting class is real time.
+                            assert_eq!(demand.weight, WorkloadClass::Realtime.service_weight());
+                            assert_eq!(demand.deadline, None);
+                            demand.rows >= 3
+                        },
+                        |_demand| {
+                            turns.fetch_add(1, Ordering::SeqCst);
+                            async {}
+                        },
+                        |batch, ()| {
+                            recorded.lock().unwrap().push(batch);
+                            async {}
+                        },
+                    )
+                    .await;
+            })
+        };
+        while looks.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(turns.load(Ordering::SeqCst), 0, "held rows ask for no turn");
+        assert!(!formation.push(4, 1));
+        assert!(!formation.push(4, 2));
+        runner.await.unwrap();
+        assert_eq!(*batches.lock().unwrap(), vec![vec![1000, 1, 2]]);
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+    }
+
+    /// A paced pass runs at once unless enough encoded rows are still
+    /// decoding to keep the device busy; then it waits for a full pass, for
+    /// the decode's share of the device after the last pass, or for its
+    /// oldest row's limit.
+    #[test]
+    fn encoder_pacing_holds_a_pass_only_while_the_decode_is_busy() {
+        use super::EncoderPacing;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let pacing = EncoderPacing {
+            max_wait: ms(100),
+            hold_rows: 8,
+            owed_percent: 100,
+        };
+        let just_ran = Some((ms(5), ms(40)));
+        // One request alone, or a decode with few rows: at once.
+        assert!(pacing.ready(1, 8, ms(0), 0, None));
+        assert!(pacing.ready(1, 8, ms(0), 7, just_ran));
+        // A busy decode right after a 40 ms pass: the row waits.
+        assert!(!pacing.ready(1, 8, ms(0), 8, just_ran));
+        assert!(!pacing.ready(7, 8, ms(20), 30, Some((ms(39), ms(40)))));
+        // The decode has had the pass's time, or half of it at 50%.
+        assert!(pacing.ready(1, 8, ms(0), 30, Some((ms(40), ms(40)))));
+        let half = EncoderPacing {
+            owed_percent: 50,
+            ..pacing
+        };
+        assert!(half.ready(1, 8, ms(0), 30, Some((ms(20), ms(40)))));
+        assert!(!half.ready(1, 8, ms(0), 30, Some((ms(19), ms(40)))));
+        // A full pass and an overdue row never wait; nor does a first pass.
+        assert!(pacing.ready(8, 8, ms(0), 30, just_ran));
+        assert!(pacing.ready(1, 8, ms(100), 30, just_ran));
+        assert!(pacing.ready(1, 8, ms(0), 30, None));
+        // A zero limit never holds a row back.
+        assert!(EncoderPacing::OFF.ready(1, 8, ms(0), 30, just_ran));
+    }
+
+    /// A binding's queues share its pacing: while one queue's pass holds
+    /// the device another's rows wait for their own turn, encoded rows
+    /// count as decoding until their artifacts drop, and a binding with
+    /// none left is forgotten.
+    #[test]
+    fn an_encoder_pacer_owes_the_decode_its_share_after_each_pass() {
+        use super::{EncoderPacing, EncoderPassPacer, EncoderQueueDemand};
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let pacing = EncoderPacing {
+            max_wait: ms(10_000),
+            hold_rows: 2,
+            owed_percent: 100,
+        };
+        let demand = |rows, waited| EncoderQueueDemand {
+            rows,
+            oldest_wait: ms(waited),
+            weight: 1,
+            deadline: None,
+        };
+        let pacer = EncoderPassPacer::<u32, usize>::new();
+        // Nothing decodes: the first pass is claimed at once, and a second
+        // queue waits behind it unless its rows are overdue.
+        assert!(pacer.claim_pass(&1, pacing, demand(1, 0), 4));
+        assert!(!pacer.claim_pass(&1, pacing, demand(4, 0), 4));
+        assert!(pacer.claim_pass(&1, pacing, demand(1, 10_000), 4));
+        // Another binding paces apart.
+        assert!(pacer.claim_pass(&2, pacing, demand(1, 0), 4));
+        let rows = [Arc::new(0usize), Arc::new(1), Arc::new(2)];
+        for row in &rows {
+            pacer.track(&1, row);
+        }
+        // The pass ran for an hour: with three rows decoding the next one
+        // waits unless it is full.
+        pacer.finish_pass(&1, Duration::from_secs(3600));
+        assert!(!pacer.claim_pass(&1, pacing, demand(1, 0), 4));
+        assert!(pacer.claim_pass(&1, pacing, demand(4, 0), 4));
+        pacer.finish_pass(&1, Duration::from_secs(3600));
+        // Two rows finish: one decoding row is below the hold.
+        let mut rows = rows.into_iter();
+        let kept = rows.next().unwrap();
+        drop(rows);
+        assert!(pacer.claim_pass(&1, pacing, demand(1, 0), 4));
+        pacer.finish_pass(&1, Duration::from_secs(3600));
+        assert!(pacer.bindings().contains_key(&1));
+        drop(kept);
+        pacer.finish_pass(&1, Duration::ZERO);
+        assert!(!pacer.bindings().contains_key(&1));
+        // Pacing that is off claims nothing and holds nothing.
+        assert!(pacer.claim_pass(&3, EncoderPacing::OFF, demand(1, 0), 4));
+        assert!(!pacer.bindings().contains_key(&3));
     }
 
     /// Rumble's encoder pass runs at once while the decode has free rows;

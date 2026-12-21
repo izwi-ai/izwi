@@ -42,6 +42,20 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Sets the preferred long-form ASR chunk length in seconds before silence-split search; also used by diarization and LFM2.5.",
     ),
     CoreEnvVar::new(
+        "IZWI_ASR_ENCODER_LATE_BINDING",
+        Flag,
+        "true on CUDA, false on CPU and Metal",
+        Once,
+        "Whisper's and Cohere Transcribe 2's encoder passes take their device turn before they pick their rows, so a pass holds every request that arrived while it waited for the device; false picks the rows first, as before. One request alone is encoded the same either way.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_ASR_ENCODER_PACE_PERCENT",
+        Int,
+        "200",
+        Once,
+        "While a paced ASR encoder holds requests back (IZWI_WHISPER_ENCODER_MAX_WAIT_MS, IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS), the device time its decode is owed after each encoder pass, as a percentage of that pass's own time. Higher values give wider passes and a longer wait in front of the encoder under load.",
+    ),
+    CoreEnvVar::new(
         "IZWI_ASR_LONG_FORM_FANOUT",
         Flag,
         "true",
@@ -350,11 +364,32 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Decode steps one Cohere Transcribe 2 row may run per engine step (1 to 64) while no request waits. A request that arrives during a quantum waits it out, and on an L40S a quantum of 8 served one request at a time 11% faster and 8 or 32 in flight 23% to 34% slower, so the default is one. Greedy decoding makes the transcript the same at any value; values outside that range are ignored.",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS",
+        Duration,
+        "250",
+        Once,
+        "On CUDA, sets the longest a Cohere Transcribe 2 request waits in front of the audio encoder for a wider pass, in milliseconds. A request is held back only while at least a pass's worth of encoded requests is still decoding, and only until the decode has had its share of the device (IZWI_ASR_ENCODER_PACE_PERCENT) or the pass is full, so one request alone is encoded at once. 0 never holds a request back.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_ENCODER_PASS_ROWS",
+        Int,
+        "CUDA: four times the encoder rows, at most 32",
+        Load,
+        "On CUDA, sets the most requests one Cohere Transcribe 2 encoder pass carries. A pass's working memory is priced for the encoder rows (8) of the longest window, so a pass of shorter clips takes more of them in the same memory, up to this many; the encoder rows themselves keep every pass at its width before passes widened. Values are clamped between the encoder rows and 32.",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_ENCODER_TF32",
         Flag,
         "true",
         Load,
         "Runs the F32 projections of Cohere Transcribe 2's encoder on CUDA tensor cores in TF32 (F32 tensors, inputs rounded to a 10-bit mantissa inside the multiply, which holds the checkpoint's BF16 weights exactly).",
+    ),
+    CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_FUSED_BIAS",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, Cohere Transcribe 2 adds a dense layer's bias to its product in place in one launch instead of Candle's broadcast add. The bits are the same. Any false value runs the broadcast add.",
     ),
     CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_METAL_CONV",
@@ -364,11 +399,18 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On Metal, Cohere Transcribe 2's encoder runs its stem convolution, the two stride-2 depthwise convolutions of the subsampling and each block's depthwise convolution as one compute kernel each. The depthwise kernels give the bits of the shared compositions they replace (two padded copies and two element-wise launches per tap); the stem kernel sums its nine taps directly instead of Candle's im2col and GEMM. Any false value keeps the compositions and Candle's convolution.",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_PREFILL_SERVICE_STEPS",
+        Int,
+        "4",
+        Load,
+        "On CUDA, sets the most decode-only steps Cohere Transcribe 2 requests that are encoded and waiting for their prompt prefill sit out before the scheduler serves them (1 to 64). One service admits up to the engine rows. 0 keeps the engine's bound of 8.",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_WEIGHTS",
         Choice,
-        "Metal: f16; CPU and CUDA: f32",
+        "Metal: f16; CUDA: bf16; CPU: f32",
         Load,
-        "Overrides how Cohere Transcribe 2 keeps its dense projection weights (f32 or f16). F16 weights run with F32 activations and load on the checkpoint's declared residual-stream scale, which moves the weights that write to the stream into F16's normal range without changing a mantissa bit.",
+        "Overrides how Cohere Transcribe 2 keeps its dense projection weights (f32, f16, or on CUDA bf16). F16 weights run with F32 activations and load on the checkpoint's declared residual-stream scale, which moves the weights that write to the stream into F16's normal range without changing a mantissa bit. bf16 keeps the encoder's projections as the checkpoint stores them (the decoder stays F32): each product rounds its activations to BF16 and accumulates and writes F32, and 2.0's resident weights are 4.4 GiB on an L40S where f32 takes 8.7. On CUDA f32 is the opt-out: it matches the reference runtime's transcripts on every reference clip, where bf16 moves a near-tie token on a few.",
     ),
     CoreEnvVar::new(
         "IZWI_CORS",
@@ -439,6 +481,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "auto",
         Startup,
         "Enables on-device token sampling on CUDA (auto/off mode).",
+    ),
+    CoreEnvVar::new(
+        "IZWI_CUDA_FLASH_ROWS_TOGETHER",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, a batch-invariant decode that runs outside graph capture and whose rows flash-attention serves (Whisper's decoder self-attention) runs them in one call instead of one call a row. An arena trusts such calls after 16 of them matched the rows served alone bit for bit, and goes back to a call a row on a mismatch. Any false value keeps a call a row.",
     ),
     CoreEnvVar::new(
         "IZWI_CUDA_FUSED_DECODE",
@@ -3660,6 +3709,20 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Forces the Whisper weight and activation dtype (f32, f16, bf16; BF16 runs F16 on Metal).",
     ),
     CoreEnvVar::new(
+        "IZWI_WHISPER_ENCODER_MAX_WAIT_MS",
+        Duration,
+        "0",
+        Once,
+        "On CUDA, sets the longest a Whisper request waits in front of the audio encoder for a wider pass, in milliseconds. A request is held back only while at least a pass's worth of encoded requests is still decoding, and only until the decode has had its share of the device (IZWI_ASR_ENCODER_PACE_PERCENT) or the pass is full, so one request alone is encoded at once. 0 never holds a request back.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_WHISPER_FUSED_BIAS",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, Whisper adds a linear layer's bias, and applies the GELU after it, to the product in place in one launch instead of Candle's broadcast add and GELU. The bits are the same. Any false value runs Candle's ops.",
+    ),
+    CoreEnvVar::new(
         "IZWI_WHISPER_INITIAL_PROMPT_MAX_TOKENS",
         Int,
         "224",
@@ -3716,6 +3779,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Disables Whisper temperature fallback retries.",
     ),
     CoreEnvVar::new(
+        "IZWI_WHISPER_PREFILL_SERVICE_STEPS",
+        Int,
+        "1",
+        Load,
+        "On CUDA, sets the most decode-only steps a Whisper request that is encoded and waiting for its prompt prefill sits out before the scheduler serves it (1 to 64). Whisper's prefill admits one request per service, so this caps how fast requests reach the decode. 0 keeps the engine's bound of 8.",
+    ),
+    CoreEnvVar::new(
         "IZWI_WHISPER_PROFILE_SYNC",
         Flag,
         "false",
@@ -3763,6 +3833,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "0.02",
         Load,
         "Scales the peak-relative threshold for Whisper silence-trim detection.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_WHISPER_STATIC_PREFILL",
+        Flag,
+        "true",
+        Once,
+        "On CUDA, where the engine serves several Whisper rows, one prompt-prefill service admits every encoded request that waits (up to the engine rows) instead of one. Each row still prefills through the scalar path on its own state. Any false value keeps the scalar prefill stage, which other backends always use.",
     ),
     CoreEnvVar::new(
         "IZWI_WHISPER_SUPPRESS_BLANK",
