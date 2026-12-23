@@ -402,6 +402,11 @@ transcription jobs and the web UI, and 25 MiB by default for
 `/v1/audio/transcriptions` and `izwi transcribe` (set
 `IZWI_OPENAI_AUDIO_UPLOAD_LIMIT_MB` on the server to raise it).
 
+Audio longer than one hour is refused with `400`, whatever its size. Set
+`IZWI_ASR_MAX_AUDIO_SECS` on the server to raise that to at most four hours
+(`14400`). The server then needs about 1 GB of memory for each four-hour file
+it transcribes at once, beside the file itself.
+
 Uncompressed WAV is large: one hour at 16 kHz, mono, 16-bit is about 115 MB.
 A one-hour WAV is therefore refused, even with
 `Nemotron-3.5-Transcribe-30B-A4B-FP8`, which transcribes an hour in one pass.

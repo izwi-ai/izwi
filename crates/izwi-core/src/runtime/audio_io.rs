@@ -6,16 +6,41 @@ use crate::audio::AudioSourceMetadata;
 use crate::error::{Error, Result};
 
 const MIB: usize = 1024 * 1024;
-pub(crate) const MAX_AUDIO_SOURCE_BYTES: usize = 128 * MIB;
+/// The largest encoded file the engine takes. The HTTP routes have their own,
+/// smaller limits; this one is the last guard behind them.
+pub(crate) const MAX_AUDIO_SOURCE_BYTES: usize = 1024 * MIB;
+/// Native-rate decodes keep every sample at the source rate.
 const MAX_DECODED_AUDIO_BYTES: usize = 256 * MIB;
-const MAX_AUDIO_DURATION_SECONDS: u64 = 60 * 60;
+/// The longest audio, unless [`MAX_AUDIO_SECS_ENV`] allows more.
+const DEFAULT_MAX_AUDIO_DURATION_SECONDS: u64 = 60 * 60;
+/// What an operator can raise it to: four hours decode to 922 MB of
+/// canonical samples.
+const MAX_AUDIO_DURATION_SECONDS: u64 = 4 * 60 * 60;
+/// The longest audio transcription takes, in seconds, read once per process.
+pub(crate) const MAX_AUDIO_SECS_ENV: &str = "IZWI_ASR_MAX_AUDIO_SECS";
+
+fn max_audio_duration_seconds() -> u64 {
+    static SECONDS: crate::env::ReadOnce<u64> = crate::env::ReadOnce::new(|| {
+        audio_duration_limit(crate::env::value(MAX_AUDIO_SECS_ENV).as_deref())
+    });
+    SECONDS.get()
+}
+
+/// An hour unless the operator asks for more, and never above four.
+fn audio_duration_limit(configured: Option<&str>) -> u64 {
+    configured
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEFAULT_MAX_AUDIO_DURATION_SECONDS)
+        .min(MAX_AUDIO_DURATION_SECONDS)
+}
+
 const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
 const MAX_AUDIO_CHANNELS: u16 = 32;
 /// Canonical speech representation every ASR/diarization consumer converges on:
 /// all model families resample to 16 kHz internally with identity short-circuits,
 /// so decoding straight into this rate bounds the accumulation buffer to
-/// 64 KB/s (~68 minutes under the 256 MiB guard) instead of the source rate's
-/// ~25 minutes at 44.1 kHz.
+/// 64 KB/s whatever the source rate is.
 pub(crate) const CANONICAL_SPEECH_SAMPLE_RATE: u32 = 16_000;
 /// Native-rate mono frames staged between resampler pushes for the canonical
 /// decode path. Keeps the transient native-rate buffer bounded regardless of
@@ -134,9 +159,22 @@ impl AudioDecodeLimits {
         Self {
             max_source_bytes: MAX_AUDIO_SOURCE_BYTES,
             max_decoded_bytes: MAX_DECODED_AUDIO_BYTES,
-            max_duration_seconds: MAX_AUDIO_DURATION_SECONDS,
+            max_duration_seconds: DEFAULT_MAX_AUDIO_DURATION_SECONDS,
             max_sample_rate: MAX_AUDIO_SAMPLE_RATE,
             max_channels: MAX_AUDIO_CHANNELS,
+        }
+    }
+
+    /// Decodes to canonical speech: bounded by the duration, which bounds the
+    /// samples too.
+    fn canonical_speech(max_seconds: u64) -> Self {
+        let samples = max_seconds.saturating_mul(u64::from(CANONICAL_SPEECH_SAMPLE_RATE));
+        Self {
+            max_decoded_bytes: usize::try_from(samples)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(std::mem::size_of::<f32>()),
+            max_duration_seconds: max_seconds,
+            ..Self::inference()
         }
     }
 
@@ -389,7 +427,7 @@ pub(crate) fn decode_audio_bytes_canonical_with_metadata(
     decode_audio_bytes_with_metadata_and_limits(
         audio_bytes,
         error_mode,
-        AudioDecodeLimits::inference(),
+        AudioDecodeLimits::canonical_speech(max_audio_duration_seconds()),
         DecodeOutputRate::CanonicalSpeech,
     )
 }
@@ -785,7 +823,7 @@ fn decode_audio_bytes_symphonia_with_metadata(
 
     let container = detect_audio_container(audio_bytes).to_string();
     let media_source = MediaSourceStream::new(
-        Box::new(Cursor::new(audio_bytes.to_vec())),
+        Box::new(Cursor::new(audio_bytes)),
         Default::default(),
     );
     let hint = Hint::new();
@@ -1750,6 +1788,39 @@ mod tests {
         .expect("canonical accumulation must fit the same byte budget");
         assert_eq!(source.sample_rate, 44_100);
         assert_eq!(samples.len(), 40_000);
+    }
+
+    /// The last second decides: 8 kHz PCM16 keeps the source small.
+    #[test]
+    fn canonical_speech_decodes_up_to_the_configured_duration() {
+        let clip = |seconds: usize| pcm16_wav_bytes(1, 8_000, &vec![0_i16; seconds * 8_000]);
+        let decode = |bytes: &[u8], limit: u64| {
+            decode_audio_bytes_with_metadata_and_limits(
+                bytes,
+                DecodeErrorMode::Strict,
+                AudioDecodeLimits::canonical_speech(limit),
+                DecodeOutputRate::CanonicalSpeech,
+            )
+        };
+        let (samples, _) = decode(&clip(120), 120).expect("exactly at the limit");
+        assert_eq!(samples.len(), 120 * 16_000);
+        let error = decode(&clip(121), 120).expect_err("a second over the limit");
+        assert!(error.to_string().contains("production limit"), "{error}");
+        // The native-rate byte guard does not cut a long canonical decode short.
+        let limits = AudioDecodeLimits::canonical_speech(MAX_AUDIO_DURATION_SECONDS);
+        assert_eq!(
+            limits.max_mono_samples(CANONICAL_SPEECH_SAMPLE_RATE).unwrap(),
+            4 * 3_600 * 16_000
+        );
+    }
+
+    #[test]
+    fn the_audio_length_limit_is_an_hour_unless_the_operator_raises_it() {
+        assert_eq!(audio_duration_limit(None), 3_600);
+        assert_eq!(audio_duration_limit(Some("14400")), 14_400);
+        assert_eq!(audio_duration_limit(Some("999999")), 14_400);
+        assert_eq!(audio_duration_limit(Some("0")), 3_600);
+        assert_eq!(audio_duration_limit(Some("four hours")), 3_600);
     }
 
     #[test]

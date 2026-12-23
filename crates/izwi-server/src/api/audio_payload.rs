@@ -172,6 +172,18 @@ pub(crate) fn inspect_audio_payload_canonical_with_diagnostics(
     Ok(inspection)
 }
 
+/// [`inspect_audio_payload_canonical_with_diagnostics`] on a blocking thread:
+/// hours of audio take many seconds to decode, which would hold up every
+/// request that shares the async thread. The payload is handed back.
+pub(crate) async fn inspect_long_audio_payload(
+    route: &'static str,
+    payload: AudioPayload,
+) -> Result<AudioPayload, ApiError> {
+    decode_audio_payload_canonical_with_diagnostics(route, payload)
+        .await
+        .map(|(payload, _samples)| payload)
+}
+
 /// Strictly decode `payload` to canonical 16 kHz mono samples on a blocking
 /// thread, for a route that keeps the samples (PIPE-14): the decode that
 /// validates the upload is the job's only decode. The payload is handed back.

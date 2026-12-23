@@ -63,6 +63,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Transcribes a long file's chunks as concurrent requests (up to the ASR row width at once, committed in order) on Qwen3-ASR, Whisper, Nemotron ASR, Voxtral, SOV-Transcribe-1 and Rumble, so one file batches with itself and others wait at most one chunk; false runs each file's chunks one after another in one request.",
     ),
     CoreEnvVar::new(
+        "IZWI_ASR_MAX_AUDIO_SECS",
+        Int,
+        "3600",
+        Once,
+        "The longest audio a transcription takes, in seconds, up to 14400. A file is decoded whole: an hour holds 230 MB of memory while it is transcribed, four hours 922 MB, beside the encoded file.",
+    ),
+    CoreEnvVar::new(
         "IZWI_ASR_PHASE_SYNC",
         Flag,
         "false",

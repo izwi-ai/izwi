@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 use super::resolve_audio_upload_limit_bytes;
 use crate::api::asr_task::{split_keywords, validate_asr_task_request, KeywordsField};
 use crate::api::audio_payload::{
-    decode_base64_audio_payload, inspect_audio_payload_canonical_with_diagnostics,
+    decode_base64_audio_payload, inspect_long_audio_payload,
     read_multipart_audio_base64_payload, read_multipart_audio_file_payload, AudioPayload,
 };
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
@@ -1033,7 +1033,7 @@ pub(crate) async fn run_batch_line(
     translate: bool,
     service_tier: ServiceTier,
 ) -> Result<Response<Body>, ApiError> {
-    inspect_audio_payload_canonical_with_diagnostics("openai.audio.transcriptions", &audio)?;
+    let audio = inspect_long_audio_payload("openai.audio.transcriptions", audio).await?;
     let req = body.into_request(audio, service_tier);
     if translate {
         run_translation(state, caller, req).await
@@ -1062,7 +1062,8 @@ async fn parse_transcription_request(req: Request) -> Result<TranscriptionReques
             ApiError::bad_request("Invalid JSON payload: missing field `audio_base64`")
         })?;
         let audio_payload = decode_base64_audio_payload(audio_base64)?;
-        inspect_audio_payload_canonical_with_diagnostics("openai.audio.transcriptions", &audio_payload)?;
+        let audio_payload =
+            inspect_long_audio_payload("openai.audio.transcriptions", audio_payload).await?;
         return Ok(payload.into_request(audio_payload, service_tier));
     }
 
@@ -1092,11 +1093,10 @@ async fn parse_transcription_request(req: Request) -> Result<TranscriptionReques
                     )
                     .await?
                     {
-                        inspect_audio_payload_canonical_with_diagnostics(
-                            "openai.audio.transcriptions",
-                            &payload,
-                        )?;
-                        out.audio = Some(payload);
+                        out.audio = Some(
+                            inspect_long_audio_payload("openai.audio.transcriptions", payload)
+                                .await?,
+                        );
                     }
                 }
                 "audio_base64" => {
@@ -1108,11 +1108,10 @@ async fn parse_transcription_request(req: Request) -> Result<TranscriptionReques
                     )
                     .await?
                     {
-                        inspect_audio_payload_canonical_with_diagnostics(
-                            "openai.audio.transcriptions",
-                            &payload,
-                        )?;
-                        out.audio = Some(payload);
+                        out.audio = Some(
+                            inspect_long_audio_payload("openai.audio.transcriptions", payload)
+                                .await?,
+                        );
                     }
                 }
                 "model" => {
