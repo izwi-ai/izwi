@@ -48,6 +48,7 @@ Booleans (`flag`) accept `true`, `1`, `yes`, `on` or `false`, `0`, `no`, `off`, 
 | `IZWI_AUDIO8_SMOKE_TEMPERATURE` | number | `0.0` | test harness | Sampling temperature for the Audio8 smoke request. |
 | `IZWI_AUDIO8_SMOKE_TOP_P` | number | `1.0` | test harness | Top-p for the Audio8 smoke request. |
 | `IZWI_AUDIO8_TARGET_TEXT` | text | the reference transcript | test harness | Text the Audio8 smoke test synthesizes. |
+| `IZWI_AUDIO_DECODE_THREADS` | integer | `4` | first use | The most CPU threads one uploaded file of 1 MiB or more is decoded and resampled on (at most half the cores and one). All files together share half the cores. 1 decodes every file on one thread. The samples are the same either way. |
 | `IZWI_BACKEND` | choice | `auto` | startup | Selects the execution backend: auto, cpu, metal (alias mps) or cuda (alias gpu); unknown values ignored. |
 | `IZWI_BATCHED_DEVICE_SAMPLING` | flag | `true` | first use | Kill switch: false plans each sampled chat row's device candidates on its own in a batched decode step instead of in one pass for all rows (CUDA, Metal). |
 | `IZWI_BUFFER_POOL` | flag | `true` | model load | Enables the global pre-allocated inference buffer pool (initialized by Qwen3 ASR load). |

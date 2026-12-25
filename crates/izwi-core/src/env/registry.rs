@@ -273,6 +273,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Text the Audio8 smoke test synthesizes.",
     ),
     CoreEnvVar::new(
+        "IZWI_AUDIO_DECODE_THREADS",
+        Int,
+        "4",
+        Once,
+        "The most CPU threads one uploaded file of 1 MiB or more is decoded and resampled on (at most half the cores and one). All files together share half the cores. 1 decodes every file on one thread. The samples are the same either way.",
+    ),
+    CoreEnvVar::new(
         "IZWI_BACKEND",
         Choice,
         "auto",
