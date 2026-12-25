@@ -1,0 +1,275 @@
+//! An upload whose decode is under way.
+//!
+//! A long file takes a second or more to decode, and the model can start on
+//! its first chunks long before the last ones exist. The decode publishes the
+//! beginning of the file as it is produced ([`DecodeProgress::append`]); a
+//! transcription follows it ([`DecodingAudio::wait_for_more`]) and gets the
+//! whole at the end. Only the whole is authoritative: a decode may start over
+//! with another decoder, or fail after most of the file.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use super::canonical_sample;
+use crate::error::{Error, Result};
+
+/// Samples published at a time, at least: 30 s of canonical speech, one
+/// chunk.
+pub(super) const MIN_PUBLISHED_SAMPLES: usize = 30 * super::CANONICAL_SPEECH_SAMPLE_RATE as usize;
+
+/// The beginning of a file that is published while it is decoded, half an
+/// hour (115 MB): a GPU is busy with it for longer than the rest of a
+/// four-hour file takes to decode.
+const MAX_PUBLISHED_SAMPLES: usize = 30 * 60 * super::CANONICAL_SPEECH_SAMPLE_RATE as usize;
+
+#[derive(Debug, Default)]
+struct Progress {
+    /// Published samples nobody has taken yet; `taken` came before them.
+    waiting: Vec<f32>,
+    taken: usize,
+    /// Samples the current decoder has produced.
+    decoded: usize,
+    whole: Option<Whole>,
+}
+
+#[derive(Debug, Clone)]
+struct Whole {
+    /// `None` when the decode failed; whoever ran it knows why.
+    samples: Option<Arc<[f32]>>,
+    decode_time: Duration,
+}
+
+#[derive(Debug)]
+struct Shared {
+    started: Instant,
+    progress: Mutex<Progress>,
+    /// More samples, or the end.
+    grew: Condvar,
+    ended: tokio::sync::watch::Sender<bool>,
+}
+
+/// The canonical samples of an upload that is being decoded. One reader
+/// follows it; any number wait for the whole.
+#[derive(Debug, Clone)]
+pub struct DecodingAudio {
+    shared: Arc<Shared>,
+}
+
+/// Ends its decode when dropped: a decode that never finished has failed.
+#[derive(Debug)]
+pub struct DecodeProgress {
+    audio: DecodingAudio,
+}
+
+impl From<Arc<[f32]>> for DecodingAudio {
+    /// Audio whose decode is over.
+    fn from(samples: Arc<[f32]>) -> Self {
+        let (audio, progress) = Self::start();
+        progress.finish(samples);
+        audio
+    }
+}
+
+impl DecodingAudio {
+    /// The audio, and the handle its decode publishes through.
+    pub fn start() -> (Self, DecodeProgress) {
+        let audio = Self {
+            shared: Arc::new(Shared {
+                started: Instant::now(),
+                progress: Mutex::default(),
+                grew: Condvar::new(),
+                ended: tokio::sync::watch::Sender::new(false),
+            }),
+        };
+        let progress = DecodeProgress {
+            audio: audio.clone(),
+        };
+        (audio, progress)
+    }
+
+    fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.shared
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Append the next samples to the ones taken before, waiting for some.
+    /// `false` once the decode has ended or publishes no more.
+    pub(crate) fn wait_for_more(&self, samples: &mut Vec<f32>) -> bool {
+        let mut progress = self.progress();
+        loop {
+            if progress.whole.is_some() || progress.taken >= MAX_PUBLISHED_SAMPLES {
+                return false;
+            }
+            if !progress.waiting.is_empty() {
+                let more = std::mem::take(&mut progress.waiting);
+                progress.taken += more.len();
+                samples.extend_from_slice(&more);
+                return true;
+            }
+            progress = self
+                .shared
+                .grew
+                .wait(progress)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// All the samples, if the decode has ended well.
+    pub(crate) fn decoded(&self) -> Option<Arc<[f32]>> {
+        self.progress().whole.as_ref()?.samples.clone()
+    }
+
+    /// All the samples and the time their decode took, once it has ended.
+    pub async fn whole(&self) -> Result<(Arc<[f32]>, Duration)> {
+        // The sender lives in `shared`, so this ends only with the decode.
+        let _ = self.shared.ended.subscribe().wait_for(|ended| *ended).await;
+        Self::ended_with(self.progress().whole.clone())
+    }
+
+    /// [`Self::whole`] for a blocking thread.
+    pub(crate) fn wait_for_whole(&self) -> Result<(Arc<[f32]>, Duration)> {
+        let mut progress = self.progress();
+        while progress.whole.is_none() {
+            progress = self
+                .shared
+                .grew
+                .wait(progress)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        Self::ended_with(progress.whole.clone())
+    }
+
+    fn ended_with(whole: Option<Whole>) -> Result<(Arc<[f32]>, Duration)> {
+        whole
+            .and_then(|whole| whole.samples.map(|samples| (samples, whole.decode_time)))
+            .ok_or_else(|| Error::InvalidInput("The audio could not be decoded".to_string()))
+    }
+
+    fn end(&self, samples: Option<Arc<[f32]>>) {
+        {
+            let mut progress = self.progress();
+            if progress.whole.is_some() {
+                return;
+            }
+            progress.waiting = Vec::new();
+            progress.whole = Some(Whole {
+                samples,
+                decode_time: self.shared.started.elapsed(),
+            });
+        }
+        self.shared.grew.notify_all();
+        self.shared.ended.send_replace(true);
+    }
+}
+
+impl DecodeProgress {
+    /// A decoder starts on the file, or starts it over.
+    pub(super) fn begin(&self) {
+        self.audio.progress().decoded = 0;
+    }
+
+    /// More samples in stream order. What an earlier decoder published
+    /// already is not published again.
+    pub(crate) fn append(&self, samples: &[f32]) {
+        {
+            let mut progress = self.audio.progress();
+            let published = progress.taken + progress.waiting.len();
+            let start = published
+                .saturating_sub(progress.decoded)
+                .min(samples.len());
+            let end = MAX_PUBLISHED_SAMPLES
+                .saturating_sub(progress.decoded)
+                .min(samples.len())
+                .max(start);
+            progress
+                .waiting
+                .extend(samples[start..end].iter().copied().map(canonical_sample));
+            progress.decoded += samples.len();
+        }
+        self.audio.shared.grew.notify_all();
+    }
+
+    /// The decode ended with `samples`, the whole file.
+    pub fn finish(self, samples: Arc<[f32]>) {
+        self.audio.end(Some(samples));
+    }
+}
+
+impl Drop for DecodeProgress {
+    fn drop(&mut self) {
+        self.audio.end(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn readers_follow_a_decode_to_its_end() {
+        let (audio, progress) = DecodingAudio::start();
+        progress.begin();
+        progress.append(&[0.1, 2.0, f32::NAN]);
+        let mut samples = Vec::new();
+        assert!(audio.wait_for_more(&mut samples));
+        // Published as the whole will hold them: finite and within range.
+        assert_eq!(samples, [0.1, 1.0, 0.0]);
+
+        let reader = std::thread::spawn({
+            let audio = audio.clone();
+            let mut samples = samples.clone();
+            move || {
+                let more = audio.wait_for_more(&mut samples);
+                (more, samples)
+            }
+        });
+        progress.append(&[0.5]);
+        assert_eq!(reader.join().unwrap(), (true, vec![0.1, 1.0, 0.0, 0.5]));
+
+        progress.finish(vec![0.1, 1.0, 0.0, 0.5, 0.25].into());
+        assert!(!audio.wait_for_more(&mut samples));
+        assert_eq!(audio.whole().await.unwrap().0.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_decode_that_stops_short_has_failed() {
+        let (audio, progress) = DecodingAudio::start();
+        progress.append(&[0.1]);
+        let whole = tokio::spawn({
+            let audio = audio.clone();
+            async move { audio.whole().await }
+        });
+        drop(progress);
+        assert!(whole.await.unwrap().is_err());
+        assert!(!audio.wait_for_more(&mut Vec::new()));
+    }
+
+    #[test]
+    fn only_the_beginning_of_a_file_is_published() {
+        let (audio, progress) = DecodingAudio::start();
+        progress.append(&vec![0.1; MAX_PUBLISHED_SAMPLES - 1]);
+        progress.append(&[0.2, 0.3]);
+        progress.append(&[0.4]);
+        let mut samples = Vec::new();
+        assert!(audio.wait_for_more(&mut samples));
+        assert_eq!(samples.len(), MAX_PUBLISHED_SAMPLES);
+        assert_eq!(samples.last(), Some(&0.2));
+        assert!(!audio.wait_for_more(&mut samples));
+    }
+
+    /// A second decoder starts over; the reader waits until it passes it.
+    #[test]
+    fn a_decode_that_starts_over_is_followed_from_where_a_reader_is() {
+        let (audio, progress) = DecodingAudio::start();
+        progress.append(&[0.1, 0.2]);
+        let mut samples = Vec::new();
+        assert!(audio.wait_for_more(&mut samples));
+        progress.begin();
+        progress.append(&[0.1]);
+        progress.append(&[0.2, 0.3]);
+        assert!(audio.wait_for_more(&mut samples));
+        assert_eq!(samples, [0.1, 0.2, 0.3]);
+    }
+}

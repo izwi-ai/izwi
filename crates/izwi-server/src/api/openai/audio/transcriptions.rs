@@ -467,7 +467,7 @@ async fn transcribe(
         &task,
         timestamp_request.any(),
     )?;
-    let audio = req
+    let mut audio = req
         .audio
         .take()
         .ok_or_else(|| ApiError::bad_request("Missing audio input (`file` or `audio_base64`)"))?;
@@ -497,8 +497,6 @@ async fn transcribe(
     if req.stream {
         return transcriptions_stream(state, req, task, audio, caller).await;
     }
-    let audio_bytes = audio.payload.bytes;
-
     if timestamp_request.any() && response_format != "verbose_json" {
         return Err(ApiError::bad_request(
             "`timestamp_granularities` requires `response_format: \"verbose_json\"`",
@@ -518,7 +516,7 @@ async fn transcribe(
     let output = state
         .runtime
         .asr_transcribe_bytes_with_runtime_context_and_word_timestamps(
-            &audio.samples,
+            &audio.audio,
             req.model.as_deref(),
             req.language.as_deref(),
             req.prompt.as_deref(),
@@ -528,8 +526,9 @@ async fn transcribe(
             runtime_context,
             timestamp_request.any(),
         )
-        .await
-        .map_err(core_api_error)?;
+        .await;
+    audio.validated().await?;
+    let output = output.map_err(core_api_error)?;
     caller.record(req.model.as_deref(), &output);
 
     let mut words = None;
@@ -558,7 +557,7 @@ async fn transcribe(
         // word timings, not the transcript.
         match align_transcription_words(
             &state,
-            audio_bytes.as_slice(),
+            audio.payload.bytes.as_slice(),
             &output,
             req.language.as_deref(),
             req.aligner_model.as_deref(),
@@ -593,7 +592,7 @@ async fn transcribe(
         if subtitle_segments.is_none() {
             match align_transcription_words(
                 &state,
-                audio_bytes.as_slice(),
+                audio.payload.bytes.as_slice(),
                 &output,
                 req.language.as_deref(),
                 req.aligner_model.as_deref(),
@@ -831,7 +830,7 @@ async fn transcriptions_stream(
     state: AppState,
     req: TranscriptionRequest,
     task: AsrTaskOptions,
-    audio: DecodedAudioPayload,
+    mut audio: DecodedAudioPayload,
     caller: TranscriptionCaller,
 ) -> Result<Response<Body>, ApiError> {
     let correlation_id = caller.correlation_id.clone();
@@ -840,7 +839,7 @@ async fn transcriptions_stream(
     let prompt = req.prompt;
     let max_tokens = req.max_tokens;
     let service_tier = req.service_tier;
-    let samples = audio.samples;
+    let decoding = audio.audio.clone();
 
     // Admitted before the stream starts, so a request the server has no
     // room for is a plain `429`, not a stream.
@@ -857,7 +856,7 @@ async fn transcriptions_stream(
         let pending = Arc::new(PendingTranscriptText::default());
         let delta_pending = pending.clone();
         let generation = engine.asr_transcribe_streaming_bytes_with_runtime_context(
-            &samples,
+            &decoding,
             model.as_deref(),
             language.as_deref(),
             prompt.as_deref(),
@@ -884,6 +883,10 @@ async fn transcriptions_stream(
             send_transcription_terminal(event_tx, terminal).await;
         }
     });
+
+    // A file that does not decode is a plain `400`, not a stream; returning
+    // it closes the channel, which ends the transcription.
+    audio.validated().await?;
 
     let stream = async_stream::stream! {
         while let Some(payload) = event_rx.recv().await {

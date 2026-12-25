@@ -60,7 +60,7 @@ pub(crate) use asr::{
 pub(crate) use adapters::capability_rows;
 pub use adapters::CapabilityKind;
 pub use asr::{
-    asr_streams_live, validate_asr_language, validate_asr_task, AsrAudioInput,
+    asr_streams_live, validate_asr_language, validate_asr_task, AsrAudioInput, AsrAudioSource,
     RuntimeAsrRealtimeEvent, RuntimeAsrRealtimeStream,
 };
 pub(crate) use asr::{

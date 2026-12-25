@@ -56,6 +56,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "While a paced ASR encoder holds requests back (IZWI_WHISPER_ENCODER_MAX_WAIT_MS, IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS), the device time its decode is owed after each encoder pass, as a percentage of that pass's own time. Higher values give wider passes and a longer wait in front of the encoder under load.",
     ),
     CoreEnvVar::new(
+        "IZWI_ASR_LONG_FORM_EARLY_ROWS",
+        Flag,
+        "true",
+        Once,
+        "Starts transcribing a long upload's first chunks while the rest of the file is still being decoded. The transcript is the same either way: the chunks come from the plan of the whole file, and an early one it does not hold runs again. false waits for the whole file.",
+    ),
+    CoreEnvVar::new(
         "IZWI_ASR_LONG_FORM_FANOUT",
         Flag,
         "true",

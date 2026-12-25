@@ -46,8 +46,8 @@ use crate::runtime::adapters::{
 };
 use crate::runtime::audio_io::{
     base64_decode, decode_audio_bytes_canonical, validate_base64_audio_retained_size,
-    validate_base64_audio_source_size, wav_duration_seconds_fast, CANONICAL_SPEECH_SAMPLE_RATE,
-    MAX_AUDIO_SOURCE_BYTES,
+    validate_base64_audio_source_size, wav_duration_seconds_fast, DecodingAudio,
+    CANONICAL_SPEECH_SAMPLE_RATE, MAX_AUDIO_SOURCE_BYTES,
 };
 use crate::runtime::coordinator::{InferenceCoordinator, JobLease, JobResourceObservation};
 use crate::runtime::diarization::samples_to_ms;
@@ -150,6 +150,55 @@ impl<'a> From<&'a Vec<u8>> for AsrAudioInput<'a> {
 impl<'a> From<&'a Arc<[f32]>> for AsrAudioInput<'a> {
     fn from(samples: &'a Arc<[f32]>) -> Self {
         Self::Samples(samples)
+    }
+}
+
+/// Where a transcription's audio comes from: at hand, or still being decoded,
+/// in which case a long file's first chunks start on what is there.
+#[derive(Clone, Copy)]
+pub enum AsrAudioSource<'a> {
+    Ready(AsrAudioInput<'a>),
+    Decoding(&'a DecodingAudio),
+}
+
+impl<'a, T> From<&'a T> for AsrAudioSource<'a>
+where
+    T: ?Sized,
+    AsrAudioInput<'a>: From<&'a T>,
+{
+    fn from(audio: &'a T) -> Self {
+        Self::Ready(audio.into())
+    }
+}
+
+impl<'a> From<&'a DecodingAudio> for AsrAudioSource<'a> {
+    fn from(audio: &'a DecodingAudio) -> Self {
+        Self::Decoding(audio)
+    }
+}
+
+impl<'a> AsrAudioSource<'a> {
+    /// The audio as it is known now: a decode that has ended is ready.
+    /// `whole` keeps its samples.
+    fn settled(self, whole: &'a mut Option<Arc<[f32]>>) -> Self {
+        match self {
+            Self::Decoding(audio) => match audio.decoded() {
+                Some(samples) => Self::Ready(AsrAudioInput::Samples(whole.insert(samples))),
+                None => self,
+            },
+            ready => ready,
+        }
+    }
+
+    /// The audio once all of it is there. `whole` keeps a decode's samples.
+    async fn ready(self, whole: &'a mut Option<Arc<[f32]>>) -> Result<AsrAudioInput<'a>> {
+        match self {
+            Self::Decoding(audio) => {
+                let (samples, _) = audio.whole().await?;
+                Ok(AsrAudioInput::Samples(whole.insert(samples)))
+            }
+            Self::Ready(audio) => Ok(audio),
+        }
     }
 }
 

@@ -109,7 +109,7 @@ pub use runtime::{
     asr_streams_live, chat_supports_json_object, chat_supports_tool_constraint,
     chat_supports_tools, resolve_chat_max_tokens, resolve_chat_sampling, validate_asr_language,
     validate_asr_task, AlignedWindow, AlignmentSource, AlignmentWindow, AsrAudioInput,
-    AsrTranscription, ChatFinishReason, ChatGeneration, ChatGenerationControls,
+    AsrAudioSource, AsrTranscription, ChatFinishReason, ChatGeneration, ChatGenerationControls,
     ChatSamplingRequest, ChunkStats, DiarizationConfig, DiarizationPipelineOptions,
     DiarizationResult, DiarizationSegment, DiarizationTranscriptResult, DiarizationUtterance,
     DiarizationWord, GenerationRequest, GenerationResult, JobCancellation, ResolvedChatSampling,

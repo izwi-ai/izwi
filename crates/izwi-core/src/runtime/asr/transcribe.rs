@@ -308,7 +308,7 @@ impl RuntimeService {
     pub(crate) async fn asr_transcribe_bytes_with_variant_and_prompt_options_and_runtime_context(
         &self,
         variant: ModelVariant,
-        audio: AsrAudioInput<'_>,
+        audio: AsrAudioSource<'_>,
         language: Option<&str>,
         prompt: Option<&str>,
         task: AsrTaskOptions,
@@ -317,6 +317,8 @@ impl RuntimeService {
         runtime_context: RuntimeRequestContext,
         native_word_timestamps: bool,
     ) -> Result<AsrTranscription> {
+        let mut decoded = None;
+        let audio = audio.settled(&mut decoded);
         if let Some(transcription) = self
             .transcribe_in_chunk_rows(
                 variant,
@@ -336,6 +338,8 @@ impl RuntimeService {
         {
             return Ok(transcription);
         }
+        let mut whole = None;
+        let audio = audio.ready(&mut whole).await?;
         if let Some(translation) = self
             .translate_in_segments(
                 variant,
@@ -474,7 +478,7 @@ impl RuntimeService {
     pub(super) async fn asr_transcribe_bytes_with_variant_callback_and_prompt_options_with_progress<F, P>(
         &self,
         variant: ModelVariant,
-        audio: AsrAudioInput<'_>,
+        audio: AsrAudioSource<'_>,
         language: Option<&str>,
         prompt: Option<&str>,
         task: AsrTaskOptions,
@@ -490,6 +494,8 @@ impl RuntimeService {
         F: FnMut(String) + Send + 'static,
         P: FnMut(AsrProgress) + Send + 'static,
     {
+        let mut decoded = None;
+        let audio = audio.settled(&mut decoded);
         if let Some(transcription) = self
             .transcribe_in_chunk_rows(
                 variant,
@@ -509,6 +515,8 @@ impl RuntimeService {
         {
             return Ok(transcription);
         }
+        let mut whole = None;
+        let audio = audio.ready(&mut whole).await?;
         if let Some(translation) = self
             .translate_in_segments(
                 variant,
@@ -804,7 +812,7 @@ impl RuntimeService {
     #[allow(clippy::too_many_arguments)]
     pub async fn asr_transcribe_bytes_with_runtime_context_and_word_timestamps(
         &self,
-        audio: impl Into<AsrAudioInput<'_>>,
+        audio: impl Into<AsrAudioSource<'_>>,
         model_id: Option<&str>,
         language: Option<&str>,
         prompt: Option<&str>,
@@ -1021,7 +1029,7 @@ impl RuntimeService {
     #[allow(clippy::too_many_arguments)]
     pub async fn asr_transcribe_streaming_bytes_with_runtime_context<F>(
         &self,
-        audio: impl Into<AsrAudioInput<'_>>,
+        audio: impl Into<AsrAudioSource<'_>>,
         model_id: Option<&str>,
         language: Option<&str>,
         prompt: Option<&str>,

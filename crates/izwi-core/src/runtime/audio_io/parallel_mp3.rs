@@ -15,7 +15,7 @@ use symphonia::core::packet::Packet;
 
 use super::{
     downmix_decoded_packet, open_encoded_track, AudioDecodeLimits, CanonicalAccumulator,
-    EncodedTrack, CANONICAL_SPEECH_SAMPLE_RATE,
+    DecodeProgress, EncodedTrack, CANONICAL_SPEECH_SAMPLE_RATE,
 };
 use crate::audio::AudioSourceMetadata;
 use crate::error::{Error, Result};
@@ -95,6 +95,7 @@ pub(super) fn decode(
     audio_bytes: &[u8],
     limits: AudioDecodeLimits,
     threads: usize,
+    progress: Option<&DecodeProgress>,
 ) -> Result<Option<(Vec<f32>, AudioSourceMetadata)>> {
     let Ok(track) = open_encoded_track(audio_bytes) else {
         return Ok(None);
@@ -111,6 +112,7 @@ pub(super) fn decode(
     let mut accumulator = CanonicalAccumulator::new(
         limits.max_mono_samples(CANONICAL_SPEECH_SAMPLE_RATE)?,
         threads,
+        progress,
     );
     let mut source: Option<(u32, usize)> = None;
     // The window's packets, after the ones its first packet warms up on.
@@ -210,7 +212,7 @@ mod tests {
             bytes,
             mode,
             AudioDecodeLimits::canonical_speech(3600),
-            DecodeOutputRate::CanonicalSpeech,
+            DecodeOutputRate::CanonicalSpeech { progress: None },
             1,
         )
     }
@@ -233,9 +235,14 @@ mod tests {
         let bytes = speech();
         let expected = one_thread(&bytes, DecodeErrorMode::Strict).unwrap();
         for threads in [1, 3, 4] {
-            let decoded = decode(&bytes, AudioDecodeLimits::canonical_speech(3600), threads)
-                .unwrap()
-                .expect("an intact MP3 decodes on several threads");
+            let decoded = decode(
+                &bytes,
+                AudioDecodeLimits::canonical_speech(3600),
+                threads,
+                None,
+            )
+            .unwrap()
+            .expect("an intact MP3 decodes on several threads");
             assert_same(&decoded, &expected);
         }
     }
@@ -250,7 +257,7 @@ mod tests {
             let start = (bytes.len() as f64 * at) as usize;
             bytes[start..start + 3000].fill(0xA5);
             let limits = AudioDecodeLimits::canonical_speech(3600);
-            if let Some(decoded) = decode(&bytes, limits, 4).unwrap() {
+            if let Some(decoded) = decode(&bytes, limits, 4, None).unwrap() {
                 let expected = one_thread(&bytes, DecodeErrorMode::Permissive).unwrap();
                 assert_same(&decoded, &expected);
             }
@@ -259,7 +266,7 @@ mod tests {
 
     #[test]
     fn audio_past_the_duration_limit_is_refused() {
-        let error = decode(&speech(), AudioDecodeLimits::canonical_speech(60), 4)
+        let error = decode(&speech(), AudioDecodeLimits::canonical_speech(60), 4, None)
             .expect_err("116 s is past a 60 s limit");
         assert!(matches!(error, Error::InvalidInput(_)), "{error}");
     }
@@ -269,7 +276,7 @@ mod tests {
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let limits = AudioDecodeLimits::canonical_speech(3600);
         let wav = std::fs::read(data.join("fox.wav")).unwrap();
-        assert!(decode(&wav, limits, 4).unwrap().is_none());
-        assert!(decode(b"not audio", limits, 4).unwrap().is_none());
+        assert!(decode(&wav, limits, 4, None).unwrap().is_none());
+        assert!(decode(b"not audio", limits, 4, None).unwrap().is_none());
     }
 }

@@ -74,6 +74,18 @@ pub(crate) fn asr_route_plan(
     NativeExecutor::asr_route_plan(samples, sample_rate, capabilities, streaming)
 }
 
+/// [`asr_route_plan`] for audio that is still being decoded, planned again as
+/// it grows: `scores` keep the speech detector's work between plans.
+pub(crate) fn asr_route_plan_scored(
+    scores: &mut SpeechScores,
+    samples: &[f32],
+    sample_rate: u32,
+    capabilities: &AsrRouteCapabilities,
+    streaming: bool,
+) -> PlannedAsrChunks {
+    NativeExecutor::asr_route_plan_scored(scores, samples, sample_rate, capabilities, streaming)
+}
+
 /// Whether a non-streaming Qwen3 request needs the long-form route under an
 /// invocation limit of `model_max_chunk_secs`.
 #[cfg(test)]
@@ -120,6 +132,7 @@ use crate::models::registry::{AsrModelLease, NativeAsrModel, QwenTtsModelLease};
 use crate::models::shared::attention::physical::PhysicalPagedKvCache;
 use crate::models::ModelRegistry;
 use crate::runtime::{PhysicalExecutionAdmission, PhysicalExecutionLease};
+use izwi_asr_toolkit::SpeechScores;
 use state::{
     ActiveAsrDecode, ActiveAudio8TtsDecode, ActiveChatDecode, ActiveChatterboxTtsDecode,
     ActiveFishDrama3TtsDecode, ActiveFishS2TtsDecode, ActiveLfm25AsrDecode, ActiveLfm25TtsDecode,

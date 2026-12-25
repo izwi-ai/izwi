@@ -98,18 +98,21 @@ async fn run_finishing_in(
             .map(|_| None::<oneshot::Sender<String>>)
             .collect::<Vec<_>>(),
     );
-    let submit = |index: usize, _chunk: AudioChunk| {
+    let submit = |index: usize, _samples: Arc<[f32]>| {
         let (tx, rx) = oneshot::channel::<String>();
         senders.lock().unwrap()[index] = Some(tx);
         async move { Ok(row(&rx.await.expect("the test finishes every row"))) }
     };
+    let samples = vec![0.0; plan.input_samples];
     let mut deltas = Vec::new();
     let mut progress = Vec::new();
     let mut on_delta = |delta| deltas.push(delta);
     let mut on_progress = |event: AsrProgress| progress.push((event.phase, event.current_chunk));
     let run = run_chunk_rows(
         &plan,
-        plan.chunks.len(),
+        &samples,
+        FileChunkRows::new(plan.chunks.len()),
+        0,
         streaming.then_some(0),
         Instant::now(),
         submit,
@@ -306,7 +309,7 @@ async fn rows_in_flight_bound_the_rows_running_at_once() {
         .collect();
     plan.input_samples = 140;
     let counts = RowCounts::default();
-    let submit = |index: usize, _chunk: AudioChunk| {
+    let submit = |index: usize, _samples: Arc<[f32]>| {
         let counts = &counts;
         async move {
             let mut running = RunningRow::start(counts);
@@ -319,7 +322,9 @@ async fn rows_in_flight_bound_the_rows_running_at_once() {
     };
     let rows = run_chunk_rows(
         &plan,
-        3,
+        &vec![0.0; plan.input_samples],
+        FileChunkRows::new(3),
+        0,
         None,
         Instant::now(),
         submit,
@@ -337,6 +342,176 @@ async fn rows_in_flight_bound_the_rows_running_at_once() {
     assert_eq!(counts.dropped_unfinished.load(Ordering::SeqCst), 0);
 }
 
+/// Chunks cut while the file was being decoded, each with its samples.
+fn early_chunks(samples: &[f32], chunks: &[(usize, usize)]) -> Vec<EarlyChunk> {
+    chunks
+        .iter()
+        .map(|&(start_sample, end_sample)| EarlyChunk {
+            chunk: AudioChunk {
+                start_sample,
+                end_sample,
+            },
+            samples: samples[start_sample..end_sample].into(),
+        })
+        .collect()
+}
+
+/// Run [`plan`] after `early` rows of it (at most `limit` at once); the
+/// transcript, the rows kept, and the first sample of every row started.
+async fn run_after_early_rows(
+    samples: &[f32],
+    early: &[(usize, usize)],
+    limit: usize,
+) -> (String, usize, Vec<f32>) {
+    let plan = plan();
+    let started = Mutex::new(Vec::new());
+    let mut submit = |index: usize, samples: Arc<[f32]>| {
+        started.lock().unwrap().push(samples[0]);
+        async move {
+            tokio::task::yield_now().await;
+            Ok(row(TEXTS[index]))
+        }
+    };
+    let mut rows = FileChunkRows::new(limit);
+    rows.start_early(early_chunks(samples, early), &mut submit);
+    let whole = (0..160).map(|sample| sample as f32).collect::<Vec<_>>();
+    let kept = rows.settle(&plan, &whole);
+    let run = run_chunk_rows(
+        &plan,
+        &whole,
+        rows,
+        kept,
+        None,
+        Instant::now(),
+        submit,
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .await
+    .expect("rows finish");
+    (run.transcription.text, kept, started.into_inner().unwrap())
+}
+
+/// Rows started while the file was being decoded are kept as far as the
+/// whole file's plan has the same chunks of the same audio; the others run
+/// again. The transcript does not depend on it.
+#[tokio::test]
+async fn early_rows_are_kept_as_far_as_the_whole_plan_agrees() {
+    let audio = (0..160).map(|sample| sample as f32).collect::<Vec<_>>();
+    let mut other_audio = audio.clone();
+    other_audio[70] = 0.5;
+    for (samples, early, limit, kept, started) in [
+        (&audio, vec![(0, 60), (50, 110)], 3, 2, vec![0.0, 50.0, 100.0]),
+        // One place: the second chunk never started early.
+        (&audio, vec![(0, 60), (50, 110)], 1, 1, vec![0.0, 50.0, 100.0]),
+        // The second chunk ends elsewhere in the whole plan.
+        (
+            &audio,
+            vec![(0, 60), (50, 100)],
+            3,
+            1,
+            vec![0.0, 50.0, 50.0, 100.0],
+        ),
+        // The second chunk's audio came out differently.
+        (
+            &other_audio,
+            vec![(0, 60), (50, 110)],
+            3,
+            1,
+            vec![0.0, 50.0, 50.0, 100.0],
+        ),
+        // Nothing agrees, with every place taken.
+        (
+            &audio,
+            vec![(0, 50), (40, 110)],
+            2,
+            0,
+            vec![0.0, 40.0, 0.0, 50.0, 100.0],
+        ),
+    ] {
+        let outcome = run_after_early_rows(samples, &early, limit).await;
+        assert_eq!(outcome, (TRANSCRIPT.to_string(), kept, started), "{early:?}");
+    }
+}
+
+/// Early rows the whole plan does not have give up their places at once,
+/// though a kept row is still running.
+#[tokio::test]
+async fn a_discarded_early_row_frees_its_place_at_once() {
+    let audio = (0..160).map(|sample| sample as f32).collect::<Vec<_>>();
+    let mut rows = FileChunkRows::new(2);
+    let mut submit = |_: usize, _: Arc<[f32]>| std::future::pending::<Result<ChunkRow>>();
+    rows.start_early(early_chunks(&audio, &[(0, 60), (50, 100)]), &mut submit);
+    assert!(!rows.has_room());
+    assert_eq!(rows.settle(&plan(), &audio), 1);
+    assert!(rows.has_room());
+    assert_eq!(rows.running.len(), 1);
+}
+
+/// The chunks cut while a file is being decoded are the ones its whole plan
+/// begins with, for cuts at quiet points and at speech.
+#[test]
+fn early_chunks_are_the_beginning_of_the_whole_plan() {
+    let fox = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/fox.wav"),
+    )
+    .unwrap();
+    let (fox, _) = decode_audio_bytes_canonical(&fox).unwrap();
+    let mut samples = Vec::new();
+    let mut pause = 4_000;
+    while samples.len() < 150 * CANONICAL_SPEECH_SAMPLE_RATE as usize {
+        samples.extend_from_slice(&fox);
+        samples.resize(samples.len() + pause, 0.0);
+        pause = pause * 7 % 30_011;
+    }
+    for family in [ModelFamily::CohereTranscribe2Asr, ModelFamily::WhisperAsr] {
+        let capabilities = AsrRouteCapabilities::for_family(family, Some(30.0));
+        let (audio, progress) = DecodingAudio::start();
+        let (early_tx, mut early_rx) = tokio::sync::mpsc::unbounded_channel();
+        let planner_capabilities = capabilities.clone();
+        let planner = std::thread::spawn(move || {
+            plan_long_file(
+                PlanAudio::Decoding(audio),
+                &planner_capabilities,
+                false,
+                false,
+                &early_tx,
+            )
+        });
+        for piece in samples.chunks(7 * CANONICAL_SPEECH_SAMPLE_RATE as usize) {
+            progress.append(piece);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // The decode has not ended, and chunks arrive all the same.
+        let mut early = early_rx.blocking_recv().expect("early chunks");
+        progress.finish(samples.clone().into());
+        let planned = planner.join().unwrap().expect("a long file");
+        while let Some(more) = early_rx.blocking_recv() {
+            early.extend(more);
+        }
+        assert!(early.len() < planned.plan.chunks.len(), "{family:?}");
+        for (early, chunk) in early.iter().zip(&planned.plan.chunks) {
+            assert_eq!(early.chunk.start_sample, chunk.start_sample, "{family:?}");
+            assert_eq!(early.chunk.end_sample, chunk.end_sample, "{family:?}");
+            assert!(same_samples(
+                &early.samples,
+                &planned.samples[chunk.start_sample..chunk.end_sample]
+            ));
+        }
+        let at_once = crate::engine::asr_route_plan(
+            &samples,
+            CANONICAL_SPEECH_SAMPLE_RATE,
+            &capabilities,
+            false,
+        );
+        let bounds = |plan: &PlannedAsrChunks| {
+            let bounds = |chunk: &AudioChunk| (chunk.start_sample, chunk.end_sample);
+            plan.chunks.iter().map(bounds).collect::<Vec<_>>()
+        };
+        assert_eq!(bounds(&planned.plan), bounds(&at_once), "{family:?}");
+    }
+}
+
 /// Dropping the parent drops (cancels) its rows in flight, and no row
 /// starts after it.
 #[tokio::test]
@@ -349,9 +524,10 @@ async fn dropping_the_parent_cancels_its_rows_in_flight() {
         })
         .collect();
     plan.input_samples = 120;
+    let samples = vec![0.0; plan.input_samples];
     let counts = RowCounts::default();
     {
-        let submit = |_index: usize, _chunk: AudioChunk| {
+        let submit = |_index: usize, _samples: Arc<[f32]>| {
             let counts = &counts;
             async move {
                 let _running = RunningRow::start(counts);
@@ -362,7 +538,9 @@ async fn dropping_the_parent_cancels_its_rows_in_flight() {
         let mut progress = |_: AsrProgress| {};
         let run = run_chunk_rows(
             &plan,
-            4,
+            &samples,
+            FileChunkRows::new(4),
+            0,
             Some(0),
             Instant::now(),
             submit,
@@ -384,7 +562,7 @@ async fn dropping_the_parent_cancels_its_rows_in_flight() {
 #[tokio::test]
 async fn a_failed_row_fails_the_parent_and_cancels_the_rest() {
     let counts = RowCounts::default();
-    let submit = |index: usize, _chunk: AudioChunk| {
+    let submit = |index: usize, _samples: Arc<[f32]>| {
         let counts = &counts;
         async move {
             let mut running = RunningRow::start(counts);
@@ -397,7 +575,9 @@ async fn a_failed_row_fails_the_parent_and_cancels_the_rest() {
     };
     let error = run_chunk_rows(
         &plan(),
-        3,
+        &[0.0; 160],
+        FileChunkRows::new(3),
+        0,
         None,
         Instant::now(),
         submit,
