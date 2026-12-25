@@ -606,9 +606,11 @@ impl RuntimeService {
         let artifact = Arc::new(artifact);
         // The request holds the window until it finishes; the encoder's
         // pacing counts it as decoding until then.
-        self.whisper_encoder_batcher
-            .pacer
-            .track(&encoder_binding, &artifact);
+        self.whisper_encoder_batcher.pacer.track(
+            &encoder_binding,
+            prepared.workload_class,
+            &artifact,
+        );
         if let Err(error) = prepared.install_prepared_whisper_window(variant, artifact) {
             drop(prepared);
             drop(bridge);
@@ -893,9 +895,11 @@ impl RuntimeService {
         let artifact = Arc::new(artifact);
         // The request holds the window until it finishes; the encoder's
         // pacing counts it as decoding until then.
-        self.cohere_transcribe2_encoder_batcher
-            .pacer
-            .track(&encoder_binding, &artifact);
+        self.cohere_transcribe2_encoder_batcher.pacer.track(
+            &encoder_binding,
+            prepared.workload_class,
+            &artifact,
+        );
         if let Err(error) =
             prepared.install_prepared_cohere_transcribe2_window(variant, artifact)
         {

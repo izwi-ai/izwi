@@ -586,6 +586,10 @@ fn cohere_transcribe2_encoder_max_wait() -> Duration {
 /// the last pass's time, so the rows that arrive meanwhile share it. A
 /// full pass, a row that has waited `max_wait`, and a decode with few rows
 /// never wait, so one request alone is encoded at once.
+///
+/// A live row (a latency-sensitive class) is held only for live rows: a long
+/// file's chunks keep the decode busy by themselves, and a short request
+/// beside them is alone as far as it is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EncoderPacing {
     /// Zero never holds a row back.
@@ -626,11 +630,12 @@ impl EncoderPacing {
 
 /// One loaded encoder stage's pacing state.
 struct PacedEncoderBinding<A> {
-    /// Encoded rows whose artifacts are still alive: decoding, or waiting
-    /// to.
-    outstanding: Vec<std::sync::Weak<A>>,
-    /// A pass of any of the binding's queues holds or awaits the device.
-    pass_running: bool,
+    /// Encoded rows whose artifacts are still alive (decoding, or waiting
+    /// to), each with whether it is live.
+    outstanding: Vec<(bool, std::sync::Weak<A>)>,
+    /// Whether the pass, of any of the binding's queues, that holds or
+    /// awaits the device is for live rows; `None` without one.
+    pass_running: Option<bool>,
     /// When the last pass ended and how long it ran.
     last_pass: Option<(Instant, Duration)>,
 }
@@ -639,7 +644,7 @@ impl<A> Default for PacedEncoderBinding<A> {
     fn default() -> Self {
         Self {
             outstanding: Vec::new(),
-            pass_running: false,
+            pass_running: None,
             last_pass: None,
         }
     }
@@ -666,12 +671,15 @@ impl<B: Eq + std::hash::Hash + Clone, A> EncoderPassPacer<B, A> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Count `artifact` as an encoded row until it is dropped.
-    pub(super) fn track(&self, binding: &B, artifact: &Arc<A>) {
+    /// Count `artifact` as an encoded row of a request of `class` until it
+    /// is dropped.
+    pub(super) fn track(&self, binding: &B, class: WorkloadClass, artifact: &Arc<A>) {
         let mut bindings = self.bindings();
         let paced = bindings.entry(binding.clone()).or_default();
-        paced.outstanding.retain(|row| row.strong_count() > 0);
-        paced.outstanding.push(Arc::downgrade(artifact));
+        paced.outstanding.retain(|(_, row)| row.strong_count() > 0);
+        paced
+            .outstanding
+            .push((class.is_latency_sensitive(), Arc::downgrade(artifact)));
     }
 
     /// Whether the waiting rows of one of `binding`'s queues run now; a
@@ -688,25 +696,34 @@ impl<B: Eq + std::hash::Hash + Clone, A> EncoderPassPacer<B, A> {
         }
         let mut bindings = self.bindings();
         let paced = bindings.entry(binding.clone()).or_default();
-        paced.outstanding.retain(|row| row.strong_count() > 0);
+        paced.outstanding.retain(|(_, row)| row.strong_count() > 0);
         let overdue = demand.oldest_wait >= pacing.max_wait;
         // Another queue's pass is ahead: its rows are encoded first, and
-        // this queue's batch is bound when its own turn comes.
-        if paced.pass_running && !overdue {
+        // this queue's batch is bound when its own turn comes. A pass
+        // without live rows is not ahead of a live one: the device goes to
+        // the heavier of two that wait for it.
+        let live = demand.weight >= WorkloadClass::Streaming.service_weight();
+        let behind = paced.pass_running.is_some_and(|ahead| ahead || !live);
+        if behind && !overdue {
             return false;
         }
+        let decoding = paced
+            .outstanding
+            .iter()
+            .filter(|(row_live, _)| *row_live || !live)
+            .count();
         let now = Instant::now();
         let ready = pacing.ready(
             demand.rows,
             full_width,
             demand.oldest_wait,
-            paced.outstanding.len(),
+            decoding,
             paced
                 .last_pass
                 .map(|(ended, ran)| (now.saturating_duration_since(ended), ran)),
         );
         if ready {
-            paced.pass_running = true;
+            paced.pass_running = Some(live);
         }
         ready
     }
@@ -717,8 +734,8 @@ impl<B: Eq + std::hash::Hash + Clone, A> EncoderPassPacer<B, A> {
         let Some(paced) = bindings.get_mut(binding) else {
             return;
         };
-        paced.outstanding.retain(|row| row.strong_count() > 0);
-        paced.pass_running = false;
+        paced.outstanding.retain(|(_, row)| row.strong_count() > 0);
+        paced.pass_running = None;
         paced.last_pass = Some((Instant::now(), ran));
         // A binding with no encoded rows left paces nothing: its next pass
         // runs at once either way, and an unloaded model's entry goes here.
@@ -3611,7 +3628,7 @@ mod tests {
         assert!(pacer.claim_pass(&2, pacing, demand(1, 0), 4));
         let rows = [Arc::new(0usize), Arc::new(1), Arc::new(2)];
         for row in &rows {
-            pacer.track(&1, row);
+            pacer.track(&1, WorkloadClass::Background, row);
         }
         // The pass ran for an hour: with three rows decoding the next one
         // waits unless it is full.
@@ -3632,6 +3649,50 @@ mod tests {
         // Pacing that is off claims nothing and holds nothing.
         assert!(pacer.claim_pass(&3, EncoderPacing::OFF, demand(1, 0), 4));
         assert!(!pacer.bindings().contains_key(&3));
+    }
+
+    /// A long file's chunks hold back each other's next pass, not a short
+    /// request's: neither their decode nor their claimed pass is ahead of
+    /// it. Short requests still pace each other.
+    #[test]
+    fn a_short_request_is_not_paced_behind_a_long_file() {
+        use super::{EncoderPacing, EncoderPassPacer, EncoderQueueDemand};
+        use std::time::Duration;
+        let pacing = EncoderPacing {
+            max_wait: Duration::from_secs(10),
+            hold_rows: 2,
+            owed_percent: 100,
+        };
+        let one = |class: WorkloadClass| EncoderQueueDemand {
+            rows: 1,
+            oldest_wait: Duration::ZERO,
+            weight: class.service_weight(),
+            deadline: None,
+        };
+        let (short, chunk) = (WorkloadClass::Interactive, WorkloadClass::Online);
+        let pacer = EncoderPassPacer::<u32, usize>::new();
+        let chunks = [Arc::new(0usize), Arc::new(1)];
+        for row in &chunks {
+            pacer.track(&1, chunk, row);
+        }
+        pacer.finish_pass(&1, Duration::from_secs(3600));
+        assert!(!pacer.claim_pass(&1, pacing, one(chunk), 4));
+        assert!(pacer.claim_pass(&1, pacing, one(short), 4));
+        // The short request's pass is ahead of the file's and of another's.
+        assert!(!pacer.claim_pass(&1, pacing, one(chunk), 4));
+        assert!(!pacer.claim_pass(&1, pacing, one(short), 4));
+        // The file's claimed pass is not ahead of a short request.
+        pacer.finish_pass(&1, Duration::ZERO);
+        assert!(pacer.claim_pass(&1, pacing, one(chunk), 4));
+        assert!(pacer.claim_pass(&1, pacing, one(short), 4));
+        // Live rows decoding hold back the next live pass, as before,
+        // whichever of the live classes they are.
+        let shorts = [Arc::new(2usize), Arc::new(3)];
+        for row in &shorts {
+            pacer.track(&1, WorkloadClass::Streaming, row);
+        }
+        pacer.finish_pass(&1, Duration::from_secs(3600));
+        assert!(!pacer.claim_pass(&1, pacing, one(short), 4));
     }
 
     /// Rumble's encoder pass runs at once while the decode has free rows;
