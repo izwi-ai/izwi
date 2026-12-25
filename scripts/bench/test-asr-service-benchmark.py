@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import wave
 import zlib
 
@@ -182,10 +183,19 @@ class ServerCounters(unittest.TestCase):
         after = bench.asr_counters(scrape_text(MODEL, 8, 42, 42, 2.1, 30, 200), MODEL)
         self.assertEqual(bench.server_report(before, after), {
             "phases": {"decode": {"seconds": 0.1, "count": 10}, "encoder": {"seconds": 1.0, "count": 4}},
+            "file_stages": {},
             "encoder_passes": 4, "rows_per_pass": 8.0,
             "encoder_queue_waits": 32, "encoder_queue_wait_mean_s": 0.05,
             "engine_steps": 10, "rows_per_step": 14.0,
         })
+
+    def test_long_file_stages_are_reported_by_stage(self):
+        def scrape(files):
+            return bench.asr_counters(
+                f'izwi_asr_long_file_seconds_sum{{model="{MODEL}",stage="decode"}} {files * 1.5}\n'
+                f'izwi_asr_long_file_seconds_count{{model="{MODEL}",stage="decode"}} {files}\n', MODEL)
+        self.assertEqual(bench.server_report(scrape(2), scrape(4))["file_stages"],
+                         {"decode": {"seconds": 3.0, "count": 2}})
 
     def test_a_missing_family_is_none_not_a_failure(self):
         before = bench.asr_counters(scrape_text(MODEL, 4, 10, 0, 0, 20, 60, with_wait=False), MODEL)
@@ -197,8 +207,8 @@ class ServerCounters(unittest.TestCase):
 
     def test_no_metrics_endpoint_and_an_idle_family(self):
         empty = bench.server_report({}, {})
-        self.assertEqual(empty["phases"], {})
-        self.assertTrue(all(empty[key] is None for key in empty if key != "phases"))
+        self.assertEqual((empty["phases"], empty["file_stages"]), ({}, {}))
+        self.assertTrue(all(empty[key] is None for key in empty if key not in ("phases", "file_stages")))
         same = bench.asr_counters(scrape_text(MODEL, 4, 10, 10, 0.5, 20, 60), MODEL)
         idle = bench.server_report(same, same)
         self.assertEqual((idle["encoder_passes"], idle["rows_per_pass"]), (0, None))
@@ -405,7 +415,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
             server.forms.append(head)
         if b'name="stream"' in head:
             return self.reply(f'data: {json.dumps({"type": "transcript.text.done", "text": text})}\n\n'.encode())
-        self.reply(json.dumps({"text": text, "words": []}).encode())
+        self.reply(json.dumps({"text": text, "words": [], "duration": 90.0}).encode())
 
 
 @contextlib.contextmanager
@@ -469,6 +479,25 @@ class EndToEnd(AudioDir):
         self.assertEqual(rate["achieved_rate"], rate["req_per_s"])
         self.assertTrue(any(b"timestamp_granularities[]" in form for form in server.forms))
         self.assertFalse(any(b'name="language"' in form for form in server.forms))
+
+    def test_rates_beside_long_files_of_any_format(self):
+        song = self.dir / "talk.mp3"
+        song.write_bytes(b"\xff\xfb" + bytes(500))
+        with fake_server() as (server, base), unittest.mock.patch.object(bench, "FILES_LEAD_SECONDS", 0.0):
+            status, result, table = self.run_bench(base, "--words", "0", "--points", "long:1", "--rates", "40",
+                                                   "--rate-seconds", "0.5", "--rate-files", "2",
+                                                   "--long-file", str(song))
+        self.assertEqual(status, 0)
+        long, rate = result["records"]
+        self.assertEqual((long["point"], long["audio_s"]), ("long:1", 90.0), "the server says how long it is")
+        self.assertEqual((rate["point"], rate["files"], rate["files_failed"]), ("rate:40+long:2", 2, 0))
+        self.assertEqual(rate["requests"], rate["offered"], "the files are not among the requests")
+        self.assertGreaterEqual(rate["files_done"], 2)
+        self.assertGreater(rate["file_max"], 0)
+        self.assertIn("files ", table)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            bench.parse_args(["--models", MODEL, "--out", "x", "--audio-dir", "x", "--rates", "1",
+                              "--rate-files", "1"])
 
     def test_overlap_corruption_shows_as_parity_differences(self):
         with fake_server(corrupt_overlap=True) as (_, base):

@@ -337,8 +337,9 @@ files (for example FLEURS utterances in several languages and lengths):
   and order come from `--seed` (default 23).
 - `short`: the first `--short-seconds` (default 5.0) of each clip, built the
   same way.
-- `long`: the one WAV given as `--long-file`, sent whole. `long:4` sends
-  four copies at once.
+- `long`: the one file given as `--long-file`, sent whole, in any format the
+  server takes. `long:4` sends four copies at once. The length of a file
+  other than a WAV is what the server answers for it.
 
 ```bash
 python3 scripts/bench/run-asr-service-benchmark.py \
@@ -372,6 +373,11 @@ never waiting for a response. A rate record adds `offered` (requests sent),
 offered one and a flat `max_in_flight`; one that does not shows both
 latency and `max_in_flight` growing with the rate.
 
+`--rate-files N` keeps N copies of `--long-file` in flight during every
+rate, which shows what long files cost short requests: the record (point
+`rate:4+long:2`) has the latencies of the short requests alone, and
+`files_done`, `files_failed`, `file_p50` and `file_max` for the files.
+
 **Parity.** Before the points of a model and word-timestamp setting, every
 distinct clip of each set is transcribed alone. Each loaded run then
 compares every transcript with the solo text of the same clip, after
@@ -384,6 +390,8 @@ is visible.
 **Server counters.** Around every run the script reads
 `/internal/metrics/prometheus` and stores the change under `server`:
 `phases` (seconds and calls of `izwi_asr_phase_seconds` by phase),
+`file_stages` (the same of `izwi_asr_long_file_seconds` by stage: where the
+time of a long file went),
 `encoder_passes` and `rows_per_pass` (`izwi_asr_preparation_batch_rows`),
 `encoder_queue_waits` and `encoder_queue_wait_mean_s`
 (`izwi_asr_encoder_queue_wait_seconds`), and `engine_steps` and

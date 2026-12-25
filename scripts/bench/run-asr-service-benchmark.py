@@ -5,11 +5,13 @@ Drives `/v1/audio/transcriptions` one model at a time with clip sets built
 from a directory of real-speech WAV files: `mix` is every clip `--repeats`
 times (repeats lose a seeded 0-250 ms off the front, so no two requests of a
 pass carry the same samples), `short` the first `--short-seconds` of each
-clip, `long` the one `--long-file` (`long:4` sends four copies).
+clip, `long` the one `--long-file` in any format the server takes (`long:4`
+sends four copies).
 
 Closed loop (`--points set:concurrency`): the whole set, `--runs` times; a
 record is the median run by audio seconds per second, plus every run. Open
-loop (`--rates`): seeded Poisson arrivals over `mix` for `--rate-seconds`.
+loop (`--rates`): seeded Poisson arrivals over `mix` for `--rate-seconds`,
+with `--rate-files N` beside N copies of the long file, kept in flight.
 Every distinct clip first runs alone; each loaded run counts the transcripts
 equal to the solo text of the same clip after whitespace normalisation. A
 record's `errors`, `empty` and `parity_*` are totals over its runs.
@@ -29,6 +31,7 @@ import functools
 import http.client
 import io
 import json
+import mimetypes
 import os
 import pathlib
 import random
@@ -51,6 +54,7 @@ SCHEMA = "izwi.asr_service_benchmark"
 REGRESSION_EXIT = 3
 NO_MATCH_EXIT = 2
 MAX_TRIM_SECONDS = 0.25
+FILES_LEAD_SECONDS = 2.0
 PARITY_LIST_LIMIT = 10
 SET_NAMES = ("mix", "short", "long")
 DEFAULT_POINTS = "mix:1,mix:8,mix:32,mix:64,short:32"
@@ -104,11 +108,16 @@ def build_clip_set(set_name, sources, repeats, seed, max_seconds=None):
 
 
 def long_clip(path):
-    """The `long` set: one WAV file, sent byte for byte."""
+    """The `long` set: one file, sent byte for byte. The length of anything
+    but a WAV file is unknown (None) until the server has decoded it."""
     path = pathlib.Path(path).expanduser()
-    with wave.open(str(path), "rb") as handle:
-        audio_secs = handle.getnframes() / handle.getframerate()
-    return {"id": f"long/{path.stem}", "trim_secs": 0.0, "audio_secs": audio_secs, "wav": path.read_bytes()}
+    try:
+        with wave.open(str(path), "rb") as handle:
+            audio_secs = handle.getnframes() / handle.getframerate()
+    except (wave.Error, EOFError):
+        audio_secs = None
+    return {"id": f"long/{path.stem}", "trim_secs": 0.0, "audio_secs": audio_secs, "wav": path.read_bytes(),
+            "filename": path.name}
 
 
 def parse_points(raw):
@@ -207,7 +216,7 @@ _MODEL_FAMILIES = {"izwi_asr_preparation_batch_rows": "encoder_rows",
 
 def asr_counters(text, model):
     """The histogram sums and counts this benchmark reads from a Prometheus
-    scrape, as a flat dict: `model`'s ASR phase seconds, encoder batch rows
+    scrape, as a flat dict: `model`'s ASR phase and long-file stage seconds, encoder batch rows
     and encoder queue wait, and the engine's batch rows (one observation per
     engine step). A family the server does not export is simply absent."""
     counters = {}
@@ -221,6 +230,8 @@ def asr_counters(text, model):
             counters[f"engine_rows.{suffix}"] = float(value)
         elif labels.get("model") != model:
             continue
+        elif family == "izwi_asr_long_file_seconds":
+            counters[f"file.{labels.get('stage')}.{suffix}"] = float(value)
         elif family == "izwi_asr_phase_seconds":
             counters[f"phase.{labels.get('phase')}.{suffix}"] = float(value)
         elif family in _MODEL_FAMILIES:
@@ -241,11 +252,11 @@ def server_report(before, after):
     def mean(prefix, digits):
         return round(delta.get(prefix + ".sum", 0.0) / count(prefix), digits) if count(prefix) else None
 
-    phases = {}
-    for key in sorted(delta):
-        if key.startswith("phase.") and key.endswith(".sum"):
-            phases[key[6:-4]] = {"seconds": round(delta[key], 4), "count": count(key[:-4])}
-    return {"phases": phases,
+    def by_label(family):
+        return {key[len(family):-4]: {"seconds": round(delta[key], 4), "count": count(key[:-4])}
+                for key in sorted(delta) if key.startswith(family) and key.endswith(".sum")}
+
+    return {"phases": by_label("phase."), "file_stages": by_label("file."),
             "encoder_passes": count("encoder_rows"), "rows_per_pass": mean("encoder_rows", 2),
             "encoder_queue_waits": count("encoder_wait"), "encoder_queue_wait_mean_s": mean("encoder_wait", 4),
             "engine_steps": count("engine_rows"), "rows_per_step": mean("engine_rows", 2)}
@@ -321,12 +332,12 @@ def request_fields(model, words, language, stream):
     return fields
 
 
-def multipart(fields, payload):
+def multipart(fields, payload, filename="a.wav"):
     boundary = uuid.uuid4().hex
     parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
              for name, value in fields]
-    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
-                 f"Content-Type: audio/wav\r\n\r\n".encode())
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                 f"Content-Type: {mimetypes.guess_type(filename)[0] or 'application/octet-stream'}\r\n\r\n".encode())
     parts += [payload, f"\r\n--{boundary}--\r\n".encode()]
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
@@ -348,7 +359,8 @@ def stream_text(body):
 def transcribe(config, model, words, clip):
     """One request. Never raises: the result has `text` or `error`."""
     body, content_type = multipart(
-        request_fields(model, words, config["language"], config["stream"]), clip["wav"])
+        request_fields(model, words, config["language"], config["stream"]), clip["wav"],
+        clip.get("filename", "a.wav"))
     headers = dict(config["headers"], **{"Content-Type": content_type})
     request = urllib.request.Request(config["base"] + "/v1/audio/transcriptions", data=body,
                                      headers=headers, method="POST")
@@ -365,6 +377,18 @@ def transcribe(config, model, words, clip):
         result["error"] = f"{type(error).__name__}: {error}"[:200]
     result.setdefault("latency_s", time.monotonic() - started)
     return result
+
+
+def measure_long_clip(config, model, clip):
+    """Fills in the length of a long file only the server can decode."""
+    if clip["audio_secs"] is not None:
+        return
+    body, content_type = multipart([("model", model), ("response_format", "verbose_json")], clip["wav"],
+                                   clip["filename"])
+    request = urllib.request.Request(config["base"] + "/v1/audio/transcriptions", data=body,
+                                     headers=dict(config["headers"], **{"Content-Type": content_type}), method="POST")
+    with urllib.request.urlopen(request, timeout=config["timeout"]) as response:
+        clip["audio_secs"] = float(json.loads(response.read())["duration"])
 
 
 def fetch(config, path, method="GET", timeout=20):
@@ -448,6 +472,31 @@ def run_open_loop(send, items, offsets):
     for thread in threads:
         thread.join()
     return results, time.monotonic() - started, {"max_in_flight": flight["max"]}
+
+
+def run_beside_files(send, items, offsets, long_file, files):
+    """`run_open_loop` with `files` copies of `long_file` in flight from two
+    seconds before the first arrival until the last answer. The results are
+    the arrivals' alone; the files are reported as extra fields."""
+    done = []
+    stop = threading.Event()
+
+    def keep_sending():
+        while not stop.is_set():
+            done.append(send(long_file))
+
+    threads = [threading.Thread(target=keep_sending, daemon=True) for _ in range(files)]
+    for thread in threads:
+        thread.start()
+    time.sleep(FILES_LEAD_SECONDS)
+    results, wall_s, extra = run_open_loop(send, items, offsets)
+    stop.set()
+    for thread in threads:
+        thread.join()
+    walls = [result["latency_s"] for result in done if "text" in result]
+    extra.update(files_done=len(walls), files_failed=len(done) - len(walls),
+                 file_p50=percentile(walls, 50), file_max=max(walls, default=None))
+    return results, wall_s, extra
 
 
 def measured_run(config, model, solo, load):
@@ -558,6 +607,8 @@ def table_line(record):
             f"{record['errors']:>4} {record['empty']:>5} {parity:>9}")
     if record["kind"] == "rate":
         line += f"  max in flight {record['max_in_flight']}"
+        if record.get("files"):
+            line += f"  files {record['files_done']} p50 {cell(record['file_p50'], '.2f')} s"
     return line
 
 
@@ -567,12 +618,14 @@ def parse_args(argv=None):
     parser.add_argument("--models", help="comma-separated model ids, benchmarked one at a time")
     parser.add_argument("--out", help="write the JSON result here (rewritten after every record)")
     parser.add_argument("--audio-dir", help="directory of real-speech WAV clips")
-    parser.add_argument("--long-file", help="one WAV for the `long` set")
+    parser.add_argument("--long-file", help="one audio file for the `long` set")
     parser.add_argument("--api-key", default=os.environ.get("IZWI_BENCH_API_KEY"), help="bearer token")
     parser.add_argument("--points", default=DEFAULT_POINTS, help="closed-loop SET:CONCURRENCY points")
     parser.add_argument("--runs", type=int, default=3, help="runs per closed-loop point (default 3)")
     parser.add_argument("--rates", default="", help="open loop: comma-separated requests/s over `mix`")
     parser.add_argument("--rate-seconds", type=float, default=60.0, help="seconds of arrivals per rate (default 60)")
+    parser.add_argument("--rate-files", type=int, default=0,
+                        help="copies of --long-file kept in flight during the rates (default 0)")
     parser.add_argument("--repeats", type=int, default=4, help="passes over the clips per set (default 4)")
     parser.add_argument("--short-seconds", type=float, default=5.0, help="clip length of `short` (default 5.0)")
     parser.add_argument("--seed", type=int, default=23, help="seed of trims, shuffles and arrivals (default 23)")
@@ -600,8 +653,10 @@ def parse_args(argv=None):
         parser.error(str(error))
     if any(rate <= 0 for rate in args.rate_list) or args.runs < 1 or args.repeats < 1:
         parser.error("--rates, --runs and --repeats must be positive")
-    if any(name == "long" for name, _ in args.point_list) and not args.long_file:
-        parser.error("a `long` point needs --long-file")
+    if args.rate_files < 0 or (args.rate_files and not args.rate_list):
+        parser.error("--rate-files needs --rates and a positive number")
+    if (args.rate_files or any(name == "long" for name, _ in args.point_list)) and not args.long_file:
+        parser.error("a `long` point and --rate-files need --long-file")
     return args
 
 
@@ -616,7 +671,7 @@ def build_clip_sets(args):
         for name, seconds in (("mix", None), ("short", args.short_seconds)):
             if name in needed:
                 clip_sets[name] = build_clip_set(name, sources, args.repeats, args.seed, seconds)
-    if "long" in needed:
+    if "long" in needed or args.rate_files:
         clip_sets["long"] = [long_clip(args.long_file)]
     return clip_sets
 
@@ -629,6 +684,8 @@ def benchmark_model(config, args, clip_sets, model, emit):
     started = time.monotonic()
     admin(config, model, "load")
     load_s = round(time.monotonic() - started, 1)
+    for clip in clip_sets.get("long", []):
+        measure_long_clip(config, model, clip)
     for words in args.word_list:
         identity = {"model": model, "words": words, "language": args.language, "stream": args.stream}
         send = functools.partial(transcribe, config, model, words)
@@ -649,10 +706,15 @@ def benchmark_model(config, args, clip_sets, model, emit):
         for index, rate in enumerate(args.rate_list):
             offsets = poisson_schedule(rate, args.rate_seconds, random.Random(args.seed + 1000 * (index + 1)))
             load = functools.partial(run_open_loop, send, clip_sets["mix"], offsets)
+            point = f"rate:{rate:g}"
+            if args.rate_files:
+                load = functools.partial(run_beside_files, send, clip_sets["mix"], offsets,
+                                         clip_sets["long"][0], args.rate_files)
+                point += f"+long:{args.rate_files}"
             run = measured_run(config, model, solo, load)
             run.update(offered=len(offsets), achieved_rate=run["req_per_s"])
-            emit(point_record(dict(identity, kind="rate", point=f"rate:{rate:g}", set="mix", rate=rate,
-                                   rate_seconds=args.rate_seconds), [run]))
+            emit(point_record(dict(identity, kind="rate", point=point, set="mix", rate=rate,
+                                   rate_seconds=args.rate_seconds, files=args.rate_files), [run]))
     if not args.keep_loaded:
         admin(config, model, "unload")
     return load_s
@@ -672,7 +734,7 @@ def main(argv=None):
             "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "args": {key: value for key, value in vars(args).items() if key != "api_key"},
             "server": server_info(config),
-            "clip_sets": {name: {"clips": len(clips), "audio_s": round(sum(c["audio_secs"] for c in clips), 1)}
+            "clip_sets": {name: {"clips": len(clips), "audio_s": round(sum(c["audio_secs"] or 0.0 for c in clips), 1)}
                           for name, clips in clip_sets.items()},
             "model_load_s": {}}
     result = {"meta": meta, "records": []}
