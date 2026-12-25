@@ -27,6 +27,7 @@ use serde_json::json;
 
 use super::speaker_attribution::samples_to_seconds_f64;
 use super::*;
+use crate::engine::metrics::{record_asr_file_stage, AsrFileStage};
 use crate::engine::{
     timestamp_words_json, AsrChunkTranscription, AsrRouteCapabilities, AudioOutput, ChunkedAsrRun,
     ChunkedAsrTranscription, ExecutorOutput, LatencyBreakdown, NativeExecutor, OutputProcessor,
@@ -284,6 +285,8 @@ struct PlannedFile {
     samples: Arc<[f32]>,
     plan: PlannedAsrChunks,
     audio_decode_ms: f64,
+    /// From the end of the decode to the plan.
+    plan_ms: f64,
 }
 
 /// The audio a long file is planned from.
@@ -350,6 +353,7 @@ fn plan_long_file(
             (samples, decode_time.as_secs_f64() * 1000.0)
         }
     };
+    let plan_started = Instant::now();
     // The scores hold only for audio that begins with what they scored.
     if !same_samples(&so_far, samples.get(..so_far.len()).unwrap_or_default()) {
         scores = SpeechScores::default();
@@ -370,6 +374,7 @@ fn plan_long_file(
         samples,
         plan,
         audio_decode_ms,
+        plan_ms: elapsed_ms(plan_started),
     })
 }
 
@@ -793,6 +798,7 @@ impl RuntimeService {
             ..runtime_context
         };
         let parent_id = parent.id.as_str();
+        let model = variant.dir_name();
         // A file is transcribed in one language. With none requested, the
         // first chunk detects it and the others wait for that answer, where
         // each would otherwise detect its own and a noisy stretch could come
@@ -823,6 +829,7 @@ impl RuntimeService {
                 let announce = FirstChunkLanguage {
                     tx: (reuse_language && index == 0).then_some(language_tx),
                 };
+                let waiting = Instant::now();
                 let permit = file_rows.acquire();
                 let _permit = match runtime_context.deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline.into(), permit)
@@ -830,6 +837,7 @@ impl RuntimeService {
                         .map_err(|_| Error::Timeout(parent_id.to_string()))?,
                     None => permit.await,
                 };
+                record_asr_file_stage(model, AsrFileStage::RowWait, elapsed_ms(waiting));
                 let submitted_ms = elapsed_ms(started);
                 let admitted = self
                     .build_asr_request(
@@ -875,6 +883,7 @@ impl RuntimeService {
             samples,
             plan,
             audio_decode_ms,
+            plan_ms,
         }) = planned
         else {
             return Ok(None);
@@ -963,6 +972,14 @@ impl RuntimeService {
             duration_secs: duration_secs as f32,
             asr_diagnostics: Some(diagnostics),
         };
+        for (stage, stage_ms) in [
+            (AsrFileStage::Decode, audio_decode_ms),
+            (AsrFileStage::Plan, plan_ms),
+            (AsrFileStage::FirstChunk, first_commit_ms.unwrap_or(0.0)),
+            (AsrFileStage::Total, elapsed_ms(started)),
+        ] {
+            record_asr_file_stage(model, stage, stage_ms);
+        }
         let output = chunk_rows_parent_output(
             &parent.id,
             &transcription,
