@@ -213,6 +213,49 @@ fn chunk_rows_in_flight_across_files_stay_within_the_queue() {
     assert_eq!(chunk_row_permit_count(0, 128), 2);
 }
 
+/// With nobody else waiting a file takes most of a wide decoder and leaves a
+/// quarter of its rows free; a two-row backend keeps its two.
+#[test]
+fn a_file_alone_takes_most_of_the_decode_width() {
+    let cuda = RowShare { file: 8, total: 16 };
+    let share = |file, total| RowShare { file, total };
+    assert_eq!(wide_row_share(None, 32, cuda, 128), share(24, 48));
+    // A load that fitted fewer rows to its memory gives a file fewer too.
+    assert_eq!(wide_row_share(None, 16, cuda, 128), share(12, 24));
+    assert_eq!(wide_row_share(None, 8, cuda, 128), cuda);
+    // Rumble decodes 64 rows; the default share stops at 24.
+    assert_eq!(wide_row_share(None, 64, cuda, 128), share(24, 48));
+    // Files side by side never take more than half the queue.
+    assert_eq!(wide_row_share(None, 32, cuda, 40), share(24, 20));
+    let portable = RowShare { file: 2, total: 4 };
+    assert_eq!(wide_row_share(None, 2, portable, 128), portable);
+    assert_eq!(wide_row_share(None, 1, portable, 128), portable);
+
+    // The operator's own number, within the decode width; 0 turns it off.
+    assert_eq!(wide_row_share(Some(32), 32, cuda, 128), share(32, 64));
+    assert_eq!(wide_row_share(Some(64), 32, cuda, 128), share(32, 64));
+    assert_eq!(wide_row_share(Some(0), 32, cuda, 128), cuda);
+}
+
+/// A file's rows stand behind the requests of callers who wait, and batch
+/// work stays behind everything else.
+#[test]
+fn chunk_rows_run_behind_live_requests() {
+    for class in [
+        WorkloadClass::Realtime,
+        WorkloadClass::Interactive,
+        WorkloadClass::Streaming,
+        WorkloadClass::Online,
+    ] {
+        assert_eq!(chunk_row_class(class), WorkloadClass::Online);
+    }
+    assert_eq!(chunk_row_class(WorkloadClass::Batch), WorkloadClass::Batch);
+    assert_eq!(
+        chunk_row_class(WorkloadClass::Background),
+        WorkloadClass::Background
+    );
+}
+
 /// Rows that finish out of order still commit, stream and report progress
 /// in plan order, with the transcript of rows finishing in order.
 #[tokio::test]

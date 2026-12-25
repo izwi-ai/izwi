@@ -74,6 +74,7 @@ use crate::serve_runtime::{
 };
 use izwi_asr_toolkit::{clean_transcript_text, plan_audio_chunks, AsrLongFormConfig, AudioChunk};
 
+mod chunk_row_gate;
 mod chunk_rows;
 mod realtime;
 mod realtime_push;
@@ -82,6 +83,7 @@ mod saa_seam;
 mod speaker_attribution;
 mod transcribe;
 mod translation_segments;
+pub(crate) use chunk_row_gate::{ChunkRowGate, RowShare};
 pub(crate) use chunk_rows::chunk_row_permit_count;
 #[cfg(test)]
 pub(in crate::runtime) use translation_segments::{append_segment, plan_translation_segments, segment_wav};

@@ -792,6 +792,7 @@ pub struct InferenceCoordinator {
     admission_gate: Mutex<()>,
     idle: Arc<Notify>,
     active_jobs: AtomicUsize,
+    live_jobs: Arc<LiveJobs>,
     active_preparation_bridges: AtomicUsize,
     active_model_loads: AtomicUsize,
     admitted_total: AtomicU64,
@@ -881,6 +882,7 @@ impl InferenceCoordinator {
             admission_gate: Mutex::new(()),
             idle,
             active_jobs: AtomicUsize::new(0),
+            live_jobs: Arc::default(),
             active_preparation_bridges: AtomicUsize::new(0),
             active_model_loads: AtomicUsize::new(0),
             admitted_total: AtomicU64::new(0),
@@ -944,6 +946,11 @@ impl InferenceCoordinator {
 
     pub(crate) fn physical_execution_admission(&self) -> PhysicalExecutionAdmission {
         self.execution.clone()
+    }
+
+    /// The jobs a caller is waiting on.
+    pub(crate) fn live_jobs(&self) -> Arc<LiveJobs> {
+        self.live_jobs.clone()
     }
 
     pub fn snapshot(&self) -> CoordinatorSnapshot {
@@ -1250,9 +1257,7 @@ impl InferenceCoordinator {
                 admitted_at: bridge.admitted_at,
                 _permit: permit,
                 reservation: Mutex::new(reservation),
-                active: ActiveJobGuard {
-                    coordinator: self.clone(),
-                },
+                active: ActiveJobGuard::new(self, execution.workload_class),
             }),
             spec: execution,
             cancellation: None,
@@ -1336,9 +1341,7 @@ impl InferenceCoordinator {
                 admitted_at: Instant::now(),
                 _permit: permit,
                 reservation: Mutex::new(reservation),
-                active: ActiveJobGuard {
-                    coordinator: self.clone(),
-                },
+                active: ActiveJobGuard::new(self, spec.workload_class),
             }),
             spec,
             cancellation: None,
@@ -2954,6 +2957,57 @@ impl Drop for ModelLoadLease {
     }
 }
 
+/// The admitted jobs a caller is waiting on (the latency-sensitive classes),
+/// for work that takes more of the device while there are none.
+#[derive(Debug, Default)]
+pub(crate) struct LiveJobs {
+    state: Mutex<LiveJobsState>,
+}
+
+#[derive(Debug, Default)]
+struct LiveJobsState {
+    jobs: usize,
+    /// When the last one left.
+    last_left: Option<Instant>,
+}
+
+impl LiveJobs {
+    /// Count a live job in until the returned guard drops.
+    pub(crate) fn enter(self: &Arc<Self>) -> LiveJob {
+        self.state().jobs += 1;
+        LiveJob(self.clone())
+    }
+
+    /// Whether a live job is held now, or was within `hold`.
+    pub(crate) fn present(&self, hold: Duration) -> bool {
+        let state = self.state();
+        state.jobs > 0 || state.last_left.is_some_and(|left| left.elapsed() < hold)
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LiveJobsState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forget the last departure, as if a hold had passed.
+    #[cfg(test)]
+    pub(crate) fn lapse(&self) {
+        self.state().last_left = None;
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct LiveJob(Arc<LiveJobs>);
+
+impl Drop for LiveJob {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.jobs = state.jobs.saturating_sub(1);
+        state.last_left = Some(Instant::now());
+    }
+}
+
 #[derive(Debug)]
 struct JobLeaseInner {
     coordinator: Arc<InferenceCoordinator>,
@@ -2969,6 +3023,19 @@ struct JobLeaseInner {
 #[derive(Debug)]
 struct ActiveJobGuard {
     coordinator: Arc<InferenceCoordinator>,
+    _live: Option<LiveJob>,
+}
+
+impl ActiveJobGuard {
+    /// Counts out the job the caller has just counted in.
+    fn new(coordinator: &Arc<InferenceCoordinator>, workload_class: WorkloadClass) -> Self {
+        Self {
+            coordinator: coordinator.clone(),
+            _live: workload_class
+                .is_latency_sensitive()
+                .then(|| coordinator.live_jobs.enter()),
+        }
+    }
 }
 
 impl Drop for ActiveJobGuard {
@@ -5250,6 +5317,36 @@ mod tests {
             .await;
         assert!(matches!(result, Err(Error::Overloaded(_))));
         assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    /// Jobs a caller waits on count as live while they are held, and for the
+    /// hold after; a file's rows and batch work never do.
+    #[tokio::test]
+    async fn live_jobs_are_the_ones_a_caller_waits_on() {
+        let coordinator = Arc::new(InferenceCoordinator::new(BackendKind::Cpu, 1, 4));
+        let live = coordinator.live_jobs();
+        let hold = Duration::from_secs(60);
+        let of_class = |workload_class| JobSpec {
+            workload_class,
+            ..job("live")
+        };
+        for class in [WorkloadClass::Online, WorkloadClass::Batch] {
+            let _lease = coordinator.admit(of_class(class)).await.unwrap();
+            assert!(!live.present(hold), "{class:?}");
+        }
+        for class in [
+            WorkloadClass::Realtime,
+            WorkloadClass::Interactive,
+            WorkloadClass::Streaming,
+        ] {
+            let lease = coordinator.admit(of_class(class)).await.unwrap();
+            assert!(live.present(Duration::ZERO), "{class:?}");
+            drop(lease);
+            assert!(!live.present(Duration::ZERO), "{class:?}");
+            assert!(live.present(hold), "{class:?}");
+            live.lapse();
+            assert!(!live.present(hold), "{class:?}");
+        }
     }
 
     #[tokio::test]

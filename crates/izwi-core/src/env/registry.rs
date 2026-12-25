@@ -60,7 +60,14 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         Flag,
         "true",
         Once,
-        "Transcribes a long file's chunks as concurrent requests (up to the ASR row width at once, committed in order) on Qwen3-ASR, Whisper, Nemotron ASR, Voxtral, SOV-Transcribe-1 and Rumble, so one file batches with itself and others wait at most one chunk; false runs each file's chunks one after another in one request.",
+        "Transcribes a long file's chunks as concurrent requests (IZWI_ASR_LONG_FORM_ROWS at once, committed in order) on Qwen3-ASR, Whisper, Nemotron ASR, Voxtral, SOV-Transcribe-1 and Rumble, so one file batches with itself and others wait at most one chunk; false runs each file's chunks one after another in one request.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_ASR_LONG_FORM_ROWS",
+        Int,
+        "three quarters of the model's decode rows",
+        Once,
+        "The most chunks of one long file that are transcribed at once while the server holds no realtime, interactive or streaming request; while it does, and never below it, a file keeps to the engine row width (8 on CUDA). Files open together share it. 0 always keeps the engine row width and runs the chunks in their request's own workload class instead of behind short requests.",
     ),
     CoreEnvVar::new(
         "IZWI_ASR_MAX_AUDIO_SECS",

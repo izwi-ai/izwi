@@ -6,7 +6,9 @@
 //! four concurrent 10-minute files gained 13% over one (Qwen3-ASR 32 → 35
 //! audio s/s). Here the runtime decodes and plans the file once, as the
 //! request route would, and submits each chunk's samples as an ordinary
-//! single-pass request (a chunk row), up to the ASR row width at once. Rows
+//! single-pass request (a chunk row), as many at once as [`ChunkRowGate`]
+//! lets it: most of the decode width while nobody else is waiting, the
+//! engine row width otherwise. Rows
 //! batch with each other and with other users' requests and may finish in
 //! any order; their texts commit in plan order through the sequential chunk
 //! route's merge, so the transcript, word timings and per-chunk diagnostics
@@ -39,10 +41,58 @@ fn long_form_fanout_enabled() -> bool {
     ENABLED.get()
 }
 
-/// Chunk rows in flight across every file at once: two batches of ASR rows
-/// (one decoding while the next encodes or queues), and never more than half
-/// the coordinator's queue, so files fanned out side by side cannot fill it
-/// and refuse other requests. Each file keeps at most one batch of its own
+/// The rows one file keeps in flight while the runtime holds no live request:
+/// by default three quarters of the model's decode width, up to
+/// [`MAX_DEFAULT_FILE_ROWS`]. `0` keeps every file at the engine row width, in
+/// the class of its request, as before.
+pub(crate) const LONG_FORM_ROWS_ENV: &str = "IZWI_ASR_LONG_FORM_ROWS";
+
+/// The default share stops here: on an L40S a file at 32 rows finished 0.3 s
+/// before one at 24, of 15.
+const MAX_DEFAULT_FILE_ROWS: usize = 24;
+
+fn long_form_rows_setting() -> Option<usize> {
+    static ROWS: crate::env::ReadOnce<Option<usize>> = crate::env::ReadOnce::new(|| {
+        crate::env::value(LONG_FORM_ROWS_ENV).and_then(|raw| raw.parse().ok())
+    });
+    ROWS.get()
+}
+
+/// The share a file may take while nobody else is waiting. The default leaves
+/// a quarter of the model's `decode_width` rows free (the scheduler's
+/// real-time reserve), so a short request that arrives meanwhile decodes at
+/// once. It is never below the `narrow` share.
+fn wide_row_share(
+    setting: Option<usize>,
+    decode_width: usize,
+    narrow: RowShare,
+    max_queued_requests: usize,
+) -> RowShare {
+    let file = setting
+        .unwrap_or((decode_width - decode_width / 4).min(MAX_DEFAULT_FILE_ROWS))
+        .min(decode_width)
+        .max(narrow.file);
+    RowShare {
+        file,
+        total: chunk_row_permit_count(file, max_queued_requests).max(narrow.total),
+    }
+}
+
+/// The class a file's rows run in: behind the short requests of callers who
+/// wait for them, since the file has many rows and they have one. Batch work
+/// keeps its class.
+fn chunk_row_class(class: WorkloadClass) -> WorkloadClass {
+    if class.is_latency_sensitive() {
+        WorkloadClass::Online
+    } else {
+        class
+    }
+}
+
+/// Chunk rows in flight across every file at once: two batches of `row_width`
+/// rows (one decoding while the next encodes or queues), and never more than
+/// half the coordinator's queue, so files fanned out side by side cannot fill
+/// it and refuse other requests. Each file keeps at most one batch of its own
 /// in flight; past the shared limit its rows wait for a free place.
 pub(crate) fn chunk_row_permit_count(row_width: usize, max_queued_requests: usize) -> usize {
     row_width
@@ -488,7 +538,28 @@ impl RuntimeService {
         let Some((samples, plan, audio_decode_ms)) = planned else {
             return Ok(None);
         };
-        let rows_in_flight = self.adapter_registry.max_tensor_batch_size().max(1);
+        let setting = long_form_rows_setting();
+        let narrow = self.asr_chunk_rows.narrow();
+        let decode_width = self
+            .model_registry
+            .asr_decode_width(variant)
+            .unwrap_or(narrow.file);
+        let wide = wide_row_share(
+            setting,
+            decode_width,
+            narrow,
+            self.config.max_queued_requests,
+        );
+        let file_rows = self.asr_chunk_rows.open_file(wide);
+        let rows_in_flight = file_rows.max_in_flight();
+        let row_context = RuntimeRequestContext {
+            workload_class: if setting == Some(0) {
+                runtime_context.workload_class
+            } else {
+                chunk_row_class(runtime_context.workload_class)
+            },
+            ..runtime_context
+        };
         let sample_rate = plan.sample_rate;
         let duration_secs = samples_to_seconds_f64(samples.len(), sample_rate);
         tracing::info!(
@@ -513,6 +584,7 @@ impl RuntimeService {
         let submit = |index: usize, chunk: AudioChunk| {
             let samples = samples.clone();
             let task = task.clone();
+            let file_rows = &file_rows;
             let mut language_rx = language_rx.clone();
             async move {
                 let detected = if reuse_language && index > 0 {
@@ -532,14 +604,13 @@ impl RuntimeService {
                 let announce = FirstChunkLanguage {
                     tx: (reuse_language && index == 0).then_some(language_tx),
                 };
-                let permit = self.asr_chunk_row_permits.clone().acquire_owned();
+                let permit = file_rows.acquire();
                 let _permit = match runtime_context.deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline.into(), permit)
                         .await
                         .map_err(|_| Error::Timeout(parent_id.to_string()))?,
                     None => permit.await,
-                }
-                .map_err(|_| Error::Overloaded("ASR chunk rows are closed".to_string()))?;
+                };
                 let submitted_ms = elapsed_ms(started);
                 // The chunk's own decoded samples: a row neither encodes nor
                 // decodes its audio.
@@ -555,7 +626,7 @@ impl RuntimeService {
                         task,
                         max_tokens,
                         correlation_id,
-                        runtime_context,
+                        row_context,
                         false,
                         native_word_timestamps,
                     )

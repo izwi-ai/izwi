@@ -354,10 +354,13 @@ impl RuntimeService {
             .max_loaded_models
             .or_else(|| positive_usize_env("IZWI_MAX_LOADED_MODELS"));
 
-        let asr_chunk_row_permits = Arc::new(Semaphore::new(chunk_row_permit_count(
-            non_chat_row_width,
-            config.max_queued_requests,
-        )));
+        let asr_chunk_rows = Arc::new(ChunkRowGate::new(
+            RowShare {
+                file: non_chat_row_width.max(1),
+                total: chunk_row_permit_count(non_chat_row_width, config.max_queued_requests),
+            },
+            coordinator.live_jobs(),
+        ));
         Ok(Self {
             config,
             cache_policy,
@@ -378,7 +381,7 @@ impl RuntimeService {
             rumble_encoder_batcher,
             parakeet_encoder_batcher,
             nemotron_encoder_batcher,
-            asr_chunk_row_permits,
+            asr_chunk_rows,
             asr_realtime_sessions,
             telemetry: Arc::new(RuntimeTelemetryCollector::new(2048)),
             completion_waiters: Arc::new(Mutex::new(HashMap::new())),

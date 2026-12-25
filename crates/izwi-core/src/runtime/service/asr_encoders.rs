@@ -241,6 +241,10 @@ struct QueuedEncoderRow<P> {
 /// chose to wait looks at its queue again.
 const PACED_ENCODER_POLL: Duration = Duration::from_millis(1);
 
+/// The longest a row above the batch classes is passed over for rows of
+/// heavier classes; from then on it ranks by age alone.
+const ENCODER_MAX_YIELD: Duration = Duration::from_secs(5);
+
 /// Encoded rows still decoding from which a pass is paced, for a
 /// family whose pass is wider than its prefill.
 const PACED_ENCODER_HOLD_ROWS: usize = 8;
@@ -471,13 +475,19 @@ impl<K: Eq + std::hash::Hash, P: EncoderBatchRow> EncoderBatchFormation<K, P> {
     }
 
     /// Take `width` rows off a queue: the heaviest workload classes first,
-    /// oldest first within a class, held in arrival order.
+    /// oldest first within a class, held in arrival order. A row an online
+    /// caller waits for yields to heavier classes for [`ENCODER_MAX_YIELD`]
+    /// only, so a long file still finishes behind an unbroken run of short
+    /// requests.
     fn take(queue: &mut VecDeque<QueuedEncoderRow<P>>, width: usize) -> Vec<P> {
         // The sort is stable, so rows of one class stay oldest first and a
         // queue of one class yields its first `width` rows, as it always has.
         let mut order = (0..queue.len()).collect::<Vec<_>>();
         order.sort_by_key(|&row| {
-            std::cmp::Reverse(queue[row].row.workload_class().service_weight())
+            let weight = queue[row].row.workload_class().service_weight();
+            let overdue = weight >= WorkloadClass::Online.service_weight()
+                && queue[row].queued_at.elapsed() >= ENCODER_MAX_YIELD;
+            std::cmp::Reverse(if overdue { u64::MAX } else { weight })
         });
         let mut taken = order[..width].to_vec();
         taken.sort_unstable();
@@ -3178,12 +3188,14 @@ impl QwenAsrEncoderBatcher {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use tokio::sync::Notify;
 
-    use super::{EncoderBatchFormation, EncoderBatchRow};
+    use super::{EncoderBatchFormation, EncoderBatchRow, QueuedEncoderRow, ENCODER_MAX_YIELD};
     use crate::engine::WorkloadClass;
 
     type Batches = Arc<Mutex<Vec<Vec<usize>>>>;
@@ -3308,6 +3320,36 @@ mod tests {
                 vec![6]
             ]
         );
+    }
+
+    /// A long file's row stands behind live rows, but not for ever.
+    #[test]
+    fn an_online_row_is_passed_over_only_for_so_long() {
+        struct Classed(u32, WorkloadClass);
+        impl EncoderBatchRow for Classed {
+            fn workload_class(&self) -> WorkloadClass {
+                self.1
+            }
+        }
+        let now = Instant::now();
+        let queued = |id, class, waited| QueuedEncoderRow {
+            row: Classed(id, class),
+            queued_at: now.checked_sub(waited).unwrap(),
+        };
+        let taken = |file_row_waited| {
+            let mut queue = VecDeque::from([
+                queued(0, WorkloadClass::Batch, ENCODER_MAX_YIELD * 2),
+                queued(1, WorkloadClass::Online, file_row_waited),
+                queued(2, WorkloadClass::Interactive, Duration::ZERO),
+                queued(3, WorkloadClass::Interactive, Duration::ZERO),
+            ]);
+            EncoderBatchFormation::<u8, _>::take(&mut queue, 2)
+                .into_iter()
+                .map(|row| row.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(taken(Duration::ZERO), vec![2, 3]);
+        assert_eq!(taken(ENCODER_MAX_YIELD), vec![1, 2]);
     }
 
     struct Row(Arc<AtomicUsize>);
