@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 
 use crate::kernels::FusedSiluMulResult;
 
+pub mod add_layer_norm;
 pub mod bf16_gemm;
 pub mod bias_rows;
 pub mod conformer_step;

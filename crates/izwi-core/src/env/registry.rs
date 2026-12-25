@@ -3758,6 +3758,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, Whisper adds a linear layer's bias, and applies the GELU after it, to the product in place in one launch instead of Candle's broadcast add and GELU. The bits are the same. Any false value runs Candle's ops.",
     ),
     CoreEnvVar::new(
+        "IZWI_WHISPER_FUSED_ENCODER",
+        Flag,
+        "true",
+        Load,
+        "On CUDA, Whisper's encoder adds each attention and MLP output, with its bias, to the residual stream and norms the sum for the next step in one launch, and attends over the packed q, k and v where they lie instead of copying them out. The bits are the same; the kernel is checked against the separate launches at load. Any false value runs the separate launches.",
+    ),
+    CoreEnvVar::new(
         "IZWI_WHISPER_INITIAL_PROMPT_MAX_TOKENS",
         Int,
         "224",

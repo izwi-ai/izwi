@@ -351,9 +351,7 @@ fn try_fused_self_attention_with_options_and_scale(
                 #[cfg(feature = "flash-attn")]
                 {
                     record_flash_layout_copies();
-                    let q = q.transpose(1, 2)?.contiguous()?;
-                    let k = k.transpose(1, 2)?.contiguous()?;
-                    let v = v.transpose(1, 2)?.contiguous()?;
+                    let (q, k, v) = (token_major(q)?, token_major(k)?, token_major(v)?);
                     let flash_result =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             run_cuda_flash_attention(&q, &k, &v, scale, causal, cuda_options)
@@ -438,6 +436,25 @@ fn try_fused_self_attention_with_options_and_scale(
         record_fused_attention_masked_fallback();
     }
     Ok(None)
+}
+
+/// Head-major `x` `[batch, heads, tokens, d]` as FlashAttention takes it,
+/// `[batch, tokens, heads, d]`. A view into wider token-major rows (one of q,
+/// k and v in a packed projection) is read where it lies; any other layout
+/// is copied.
+#[cfg(any(test, feature = "flash-attn"))]
+fn token_major(x: &Tensor) -> candle_core::Result<Tensor> {
+    let x = x.transpose(1, 2)?;
+    let (_, tokens, heads, d) = x.dims4()?;
+    if let [batch_stride, token_stride, head_stride, 1] = *x.stride() {
+        if head_stride >= d
+            && token_stride >= heads * head_stride
+            && batch_stride >= tokens * token_stride
+        {
+            return Ok(x);
+        }
+    }
+    x.contiguous()
 }
 
 #[cfg(feature = "flash-attn")]
@@ -848,13 +865,31 @@ mod tests {
         cuda_flash_attention_head_dim_supported, cuda_flash_attention_window,
         metal_sdpa_mask_shape_supported, metal_sdpa_shape_supported, parse_flash_attention_mode,
         should_try_cuda_flash_attention, should_try_metal_sdpa, should_use_metal_sdpa_f16_cast,
-        CudaFlashAttentionDecision, CudaFlashAttentionOptions, FlashAttentionMode,
+        token_major, CudaFlashAttentionDecision, CudaFlashAttentionOptions, FlashAttentionMode,
         MetalSdpaDecision, CUDA_FLASH_ATTENTION_HEAD_DIM_MULTIPLE,
         CUDA_FLASH_ATTENTION_MAX_HEAD_DIM,
     };
     use crate::models::shared::telemetry::AttentionFallbackReason;
     use candle_core::DType;
     use candle_core::{Device, Tensor};
+
+    #[test]
+    fn a_packed_projection_is_attended_in_place_and_other_layouts_are_copied() {
+        let (batch, tokens, heads, d) = (2usize, 3usize, 4usize, 5usize);
+        let packed = Tensor::arange(0f32, 360.0, &Device::Cpu)
+            .and_then(|x| x.reshape((batch, tokens, 3, heads, d)))
+            .unwrap();
+        let part = packed.narrow(2, 1, 1).unwrap().squeeze(2).unwrap();
+        let view = token_major(&part.transpose(1, 2).unwrap()).unwrap();
+        assert_eq!(view.dims(), [batch, tokens, heads, d]);
+        assert_eq!(view.stride(), [180, 60, 5, 1]);
+        // Contiguous head-major rows are laid out anew.
+        let head_major = part.transpose(1, 2).unwrap().contiguous().unwrap();
+        let copy = token_major(&head_major).unwrap();
+        assert!(copy.is_contiguous());
+        let values = |x: &Tensor| x.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(values(&copy), values(&view));
+    }
 
     #[test]
     fn flash_attention_mode_defaults_to_auto_with_explicit_rollback() {

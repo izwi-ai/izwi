@@ -37,6 +37,26 @@ pub fn serves(device: &candle_core::Device, dtype: candle_core::DType) -> bool {
         && matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
 }
 
+/// `x` [..., in] through `linear` without its bias, contiguous: the matmul of
+/// Candle's `Linear::forward`, case for case.
+pub fn product(linear: &candle_nn::Linear, x: &Tensor) -> Result<Tensor> {
+    let weight = linear.weight();
+    match *x.dims() {
+        [b1, b2, m, k] if x.is_contiguous() => x
+            .reshape((b1 * b2 * m, k))?
+            .matmul(&weight.t()?)?
+            .reshape((b1, b2, m, ()))?,
+        [b1, b2, _, _] => x.matmul(&weight.broadcast_left((b1, b2))?.t()?)?,
+        [b, m, k] if x.is_contiguous() => x
+            .reshape((b * m, k))?
+            .matmul(&weight.t()?)?
+            .reshape((b, m, ()))?,
+        [b, _, _] => x.matmul(&weight.broadcast_left(b)?.t()?)?,
+        _ => x.matmul(&weight.t()?)?,
+    }
+    .contiguous()
+}
+
 /// `x` [..., in] through `linear` exactly as Candle's `Linear::forward`
 /// multiplies, the bias (and GELU) through [`add_bias`] where it serves;
 /// elsewhere Candle's ops (`gelu_erf` for the GELU).
@@ -44,22 +64,7 @@ pub fn linear_forward(linear: &candle_nn::Linear, x: &Tensor, gelu: bool) -> Res
     use candle_nn::Module;
     match linear.bias() {
         Some(bias) if serves(x.device(), x.dtype()) => {
-            // Candle's `Linear::forward` matmul, case for case.
-            let weight = linear.weight();
-            let y = match *x.dims() {
-                [b1, b2, m, k] if x.is_contiguous() => x
-                    .reshape((b1 * b2 * m, k))?
-                    .matmul(&weight.t()?)?
-                    .reshape((b1, b2, m, ()))?,
-                [b1, b2, _, _] => x.matmul(&weight.broadcast_left((b1, b2))?.t()?)?,
-                [b, m, k] if x.is_contiguous() => x
-                    .reshape((b * m, k))?
-                    .matmul(&weight.t()?)?
-                    .reshape((b, m, ()))?,
-                [b, _, _] => x.matmul(&weight.broadcast_left(b)?.t()?)?,
-                _ => x.matmul(&weight.t()?)?,
-            };
-            let y = y.contiguous()?;
+            let y = product(linear, x)?;
             add_bias(&y, bias, gelu)?;
             Ok(y)
         }
