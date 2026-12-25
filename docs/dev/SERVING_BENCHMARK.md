@@ -495,6 +495,38 @@ evenly: 198 audio-s/s of Whisper and 196 of Cohere 2.0, against 415 and 366
 for either alone at 16 in flight. `IZWI_LANE_STEP_DRIVERS=1` gave 206 and
 203, within run-to-run noise, so it stays off.
 
+On 2026-12-25 both encoders began running the steps between their products as
+one launch each, and both models began decoding up to 64 rows. The same clips
+on the same GPU with 8 vCPU, two rounds of the builds before and after in
+turn, audio seconds per second (`short` in the same unit here):
+
+| Model | Clips | | 1 in flight | 8 | 32 | 64 |
+|---|---|---|---|---|---|---|
+| Whisper Large v3 Turbo | `mix` | before | 148 | 426 | 527 | 501 |
+| | | after | 153 | 468 | 598 | 628 |
+| | `short` | before | 80 | 164 | 188 | 184 |
+| | | after | 86 | 186 | 214 | 222 |
+| Cohere Transcribe 2.0 | `mix` | before | 98 | 296 | 542 | 563 |
+| | | after | 104 | 350 | 656 | 777 |
+| | `short` | before | 77 | 173 | 368 | 404 |
+| | | after | 86 | 220 | 437 | 512 |
+
+One 49 minute MP3 alone on the server, and four at once, seconds (a model's
+first file after its load takes 0.3 to 1 s longer). About 2.3 s of each is
+the MP3 decode, which the first chunks overlap:
+
+| Model | One file | Four at once |
+|---|---|---|
+| Whisper Large v3 Turbo | 5.0 → 4.3 | 20.0 → 16.7 |
+| Cohere Transcribe 2.0 | 5.9 → 4.1 | 21.4 → 15.0 |
+| Cohere Transcribe 2.0 Nano | 3.7 → 2.7 | 12.4 → 9.4 |
+| Rumble 2 Flash | 4.3 → 3.7 | 15.0 → 14.5 |
+
+Running each Whisper decode step as one CUDA graph, cross-attention included,
+was tried and left out: the file took 4.6 s against 4.3 and `mix` lost 8 to
+17%, because the graph's own cross-attention kernel is slower than
+FlashAttention and the step is not launch-bound.
+
 Run the rate sweep before changing a service image's admission cap: the
 highest rate whose achieved rate matches the offered one and whose
 `max_in_flight` stays flat is that model's capacity for those clips.
