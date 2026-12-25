@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::{
     extract::multipart::{Field, MultipartError},
     http::StatusCode,
@@ -172,16 +174,27 @@ pub(crate) fn inspect_audio_payload_canonical_with_diagnostics(
     Ok(inspection)
 }
 
-/// [`inspect_audio_payload_canonical_with_diagnostics`] on a blocking thread:
-/// hours of audio take many seconds to decode, which would hold up every
-/// request that shares the async thread. The payload is handed back.
-pub(crate) async fn inspect_long_audio_payload(
+/// An upload whose validating decode is kept: the model reads `samples`, and
+/// the encoded bytes stay for a word aligner.
+#[derive(Debug, Clone)]
+pub(crate) struct DecodedAudioPayload {
+    pub payload: AudioPayload,
+    /// Canonical 16 kHz mono samples.
+    pub samples: Arc<[f32]>,
+}
+
+/// [`decode_audio_payload_canonical_with_diagnostics`] for a route that hands
+/// the samples to the runtime, so the file is decoded once.
+pub(crate) async fn decode_shared_audio_payload(
     route: &'static str,
     payload: AudioPayload,
-) -> Result<AudioPayload, ApiError> {
-    decode_audio_payload_canonical_with_diagnostics(route, payload)
-        .await
-        .map(|(payload, _samples)| payload)
+) -> Result<DecodedAudioPayload, ApiError> {
+    let (payload, samples) =
+        decode_audio_payload_canonical_with_diagnostics(route, payload).await?;
+    Ok(DecodedAudioPayload {
+        payload,
+        samples: samples.into(),
+    })
 }
 
 /// Strictly decode `payload` to canonical 16 kHz mono samples on a blocking
@@ -520,6 +533,27 @@ mod tests {
         let serialized = serde_json::to_value(&diagnostics).expect("serialize diagnostics");
         assert!(serialized.get("filename").is_none());
         assert_eq!(serialized["filename_extension"], "wav");
+    }
+
+    #[tokio::test]
+    async fn a_validated_upload_keeps_its_samples_and_its_bytes() {
+        let bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/fox.wav"),
+        )
+        .unwrap();
+        let upload = || AudioPayload::from_bytes(bytes.clone(), None, None);
+        let decoded = decode_shared_audio_payload("test", upload())
+            .await
+            .expect("a valid upload decodes");
+        let inspection = inspect_audio_payload_canonical(&upload()).unwrap();
+        assert_eq!(decoded.samples.len(), inspection.sample_count);
+        assert_eq!(decoded.payload.bytes, bytes);
+
+        let error =
+            decode_shared_audio_payload("test", AudioPayload::from_bytes("noise", None, None))
+                .await
+                .expect_err("an upload that is not audio is refused");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

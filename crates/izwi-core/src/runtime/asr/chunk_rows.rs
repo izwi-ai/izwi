@@ -28,7 +28,6 @@ use crate::engine::{
     PlannedAsrChunks, WorkloadClass,
 };
 use crate::runtime::asr_no_speech::AsrNoSpeechGate;
-use crate::runtime::audio_io::{wav_duration_seconds_fast, CANONICAL_SPEECH_SAMPLE_RATE};
 
 /// Kill switch for chunk rows (on by default), read once per process; off,
 /// a long file's chunks run one after another in one request.
@@ -415,7 +414,7 @@ impl RuntimeService {
     pub(super) async fn transcribe_in_chunk_rows<F, P>(
         &self,
         variant: ModelVariant,
-        audio_bytes: &[u8],
+        audio: AsrAudioInput<'_>,
         language: Option<&str>,
         prompt: Option<&str>,
         task: &AsrTaskOptions,
@@ -452,22 +451,26 @@ impl RuntimeService {
         let Some(capabilities) = self.chunk_row_capabilities(variant, &parent).await else {
             return Ok(None);
         };
-        // A WAV header that fits one pass needs no decode to know it.
+        // Audio known to fit one pass needs no planning to say so.
         let Some(single_pass_secs) = capabilities.single_pass_limit_secs() else {
             return Ok(None);
         };
-        if wav_duration_seconds_fast(audio_bytes).is_some_and(|secs| secs <= single_pass_secs) {
+        if audio
+            .known_duration_secs()
+            .is_some_and(|secs| secs <= single_pass_secs)
+        {
             return Ok(None);
         }
         validate_asr_language(variant, language)?;
         validate_asr_task(variant, language, prompt, task)?;
-        AsrAudioInput::Bytes(audio_bytes).validate_retained_size()?;
-        let source = audio_bytes.to_vec();
+        audio.validate_retained_size()?;
+        let source = audio.into_owned();
         let gate = variant.family().hallucinates_on_non_speech();
         let planned = tokio::task::spawn_blocking(move || {
             let decode_started = Instant::now();
             // A decode failure is the request route's to report.
-            let (samples, sample_rate) = decode_audio_bytes_canonical(&source).ok()?;
+            let samples = source.into_samples().ok()?;
+            let sample_rate = CANONICAL_SPEECH_SAMPLE_RATE;
             let audio_decode_ms = elapsed_ms(decode_started);
             let plan =
                 crate::engine::asr_route_plan(&samples, sample_rate, &capabilities, streaming);
@@ -498,7 +501,6 @@ impl RuntimeService {
         let metrics = self
             .begin_composite_request_metrics(&parent, streaming)
             .await?;
-        let samples: Arc<[f32]> = samples.into();
         let parent_id = parent.id.as_str();
         // A file is transcribed in one language. With none requested, the
         // first chunk detects it and the others wait for that answer, where

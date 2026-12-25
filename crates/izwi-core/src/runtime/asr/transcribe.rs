@@ -292,7 +292,7 @@ impl RuntimeService {
     ) -> Result<AsrTranscription> {
         self.asr_transcribe_bytes_with_variant_and_prompt_options_and_runtime_context(
             variant,
-            audio_bytes,
+            audio_bytes.into(),
             language,
             prompt,
             AsrTaskOptions::default(),
@@ -308,7 +308,7 @@ impl RuntimeService {
     pub(crate) async fn asr_transcribe_bytes_with_variant_and_prompt_options_and_runtime_context(
         &self,
         variant: ModelVariant,
-        audio_bytes: &[u8],
+        audio: AsrAudioInput<'_>,
         language: Option<&str>,
         prompt: Option<&str>,
         task: AsrTaskOptions,
@@ -320,7 +320,7 @@ impl RuntimeService {
         if let Some(transcription) = self
             .transcribe_in_chunk_rows(
                 variant,
-                audio_bytes,
+                audio,
                 language,
                 prompt,
                 &task,
@@ -339,7 +339,7 @@ impl RuntimeService {
         if let Some(translation) = self
             .translate_in_segments(
                 variant,
-                audio_bytes,
+                audio,
                 language,
                 prompt,
                 &task,
@@ -357,7 +357,7 @@ impl RuntimeService {
         let admitted = self
             .build_asr_request(
                 variant,
-                AsrAudioInput::Bytes(audio_bytes),
+                audio,
                 language,
                 prompt,
                 task,
@@ -455,7 +455,7 @@ impl RuntimeService {
     {
         self.asr_transcribe_bytes_with_variant_callback_and_prompt_options_with_progress(
             variant,
-            audio_bytes,
+            audio_bytes.into(),
             language,
             prompt,
             AsrTaskOptions::default(),
@@ -474,7 +474,7 @@ impl RuntimeService {
     pub(super) async fn asr_transcribe_bytes_with_variant_callback_and_prompt_options_with_progress<F, P>(
         &self,
         variant: ModelVariant,
-        audio_bytes: &[u8],
+        audio: AsrAudioInput<'_>,
         language: Option<&str>,
         prompt: Option<&str>,
         task: AsrTaskOptions,
@@ -493,7 +493,7 @@ impl RuntimeService {
         if let Some(transcription) = self
             .transcribe_in_chunk_rows(
                 variant,
-                audio_bytes,
+                audio,
                 language,
                 prompt,
                 &task,
@@ -512,7 +512,7 @@ impl RuntimeService {
         if let Some(translation) = self
             .translate_in_segments(
                 variant,
-                audio_bytes,
+                audio,
                 language,
                 prompt,
                 &task,
@@ -530,7 +530,7 @@ impl RuntimeService {
         let admitted = self
             .build_asr_request(
                 variant,
-                AsrAudioInput::Bytes(audio_bytes),
+                audio,
                 language,
                 prompt,
                 task,
@@ -804,7 +804,7 @@ impl RuntimeService {
     #[allow(clippy::too_many_arguments)]
     pub async fn asr_transcribe_bytes_with_runtime_context_and_word_timestamps(
         &self,
-        audio_bytes: &[u8],
+        audio: impl Into<AsrAudioInput<'_>>,
         model_id: Option<&str>,
         language: Option<&str>,
         prompt: Option<&str>,
@@ -817,7 +817,7 @@ impl RuntimeService {
         let variant = resolve_asr_model_variant(model_id);
         self.asr_transcribe_bytes_with_variant_and_prompt_options_and_runtime_context(
             variant,
-            audio_bytes,
+            audio.into(),
             language,
             prompt,
             task,
@@ -1021,7 +1021,7 @@ impl RuntimeService {
     #[allow(clippy::too_many_arguments)]
     pub async fn asr_transcribe_streaming_bytes_with_runtime_context<F>(
         &self,
-        audio_bytes: &[u8],
+        audio: impl Into<AsrAudioInput<'_>>,
         model_id: Option<&str>,
         language: Option<&str>,
         prompt: Option<&str>,
@@ -1037,7 +1037,7 @@ impl RuntimeService {
         let variant = resolve_asr_model_variant(model_id);
         self.asr_transcribe_bytes_with_variant_callback_and_prompt_options_with_progress(
             variant,
-            audio_bytes,
+            audio.into(),
             language,
             prompt,
             task,
@@ -1098,7 +1098,7 @@ impl RuntimeService {
         let variant = resolve_asr_model_variant(model_id);
         self.asr_transcribe_bytes_with_variant_callback_and_prompt_options_with_progress(
             variant,
-            audio_bytes,
+            audio_bytes.into(),
             language,
             None,
             AsrTaskOptions::default(),
@@ -1129,7 +1129,7 @@ impl RuntimeService {
         let variant = resolve_asr_model_variant(model_id);
         self.asr_transcribe_bytes_with_variant_callback_and_prompt_options_with_progress(
             variant,
-            audio_bytes,
+            audio_bytes.into(),
             language,
             None,
             AsrTaskOptions::default(),
@@ -1166,7 +1166,7 @@ impl RuntimeService {
         let variant = resolve_asr_model_variant(model_id);
         self.asr_transcribe_bytes_with_variant_callback_and_prompt_options_with_progress(
             variant,
-            audio_bytes,
+            audio_bytes.into(),
             language,
             None,
             task,

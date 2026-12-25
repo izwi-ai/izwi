@@ -16,7 +16,6 @@ use super::speaker_attribution::{
     samples_to_seconds_f64,
 };
 use super::*;
-use crate::runtime::audio_io::CANONICAL_SPEECH_SAMPLE_RATE;
 use futures::StreamExt;
 use izwi_asr_toolkit::spacing_between;
 
@@ -184,7 +183,7 @@ fn segmented_diagnostics(
 }
 
 impl RuntimeService {
-    /// A Nemotron 3.5 Transcribe translation of `audio_bytes`, segment by
+    /// A Nemotron 3.5 Transcribe translation of `audio`, segment by
     /// segment, or `None` when the request runs in one pass (it is no such
     /// translation, or its audio fits one segment). Deltas and chunk progress
     /// come per finished segment, in order; a failed segment fails the
@@ -193,7 +192,7 @@ impl RuntimeService {
     pub(super) async fn translate_in_segments<F, P>(
         &self,
         variant: ModelVariant,
-        audio_bytes: &[u8],
+        audio: AsrAudioInput<'_>,
         language: Option<&str>,
         prompt: Option<&str>,
         task: &AsrTaskOptions,
@@ -213,11 +212,12 @@ impl RuntimeService {
         // Refuse a bad request before decoding its audio.
         validate_asr_language(variant, language)?;
         validate_asr_task(variant, language, prompt, task)?;
-        AsrAudioInput::Bytes(audio_bytes).validate_retained_size()?;
-        let source = audio_bytes.to_vec();
+        audio.validate_retained_size()?;
+        let source = audio.into_owned();
         let (samples, segments) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let (samples, sample_rate) = decode_audio_bytes_canonical(&source)?;
-            let segments = plan_translation_segments(&samples, sample_rate, segment_secs);
+            let samples = source.into_samples()?;
+            let segments =
+                plan_translation_segments(&samples, CANONICAL_SPEECH_SAMPLE_RATE, segment_secs);
             Ok((samples, segments))
         })
         .await
@@ -236,7 +236,6 @@ impl RuntimeService {
             "translating a long recording in segments"
         );
         on_progress(granite_saa_processing_progress(&segments, sample_rate));
-        let samples: Arc<[f32]> = samples.into();
         let mut outputs = futures::stream::iter(segments.iter().copied())
             .map(|segment| {
                 let samples = samples.clone();

@@ -108,13 +108,13 @@ pub use performance::{
 pub use runtime::{
     asr_streams_live, chat_supports_json_object, chat_supports_tool_constraint,
     chat_supports_tools, resolve_chat_max_tokens, resolve_chat_sampling, validate_asr_language,
-    validate_asr_task, AlignedWindow, AlignmentSource, AlignmentWindow, AsrTranscription,
-    ChatFinishReason, ChatGeneration, ChatGenerationControls, ChatSamplingRequest, ChunkStats,
-    DiarizationConfig, DiarizationPipelineOptions, DiarizationResult, DiarizationSegment,
-    DiarizationTranscriptResult, DiarizationUtterance, DiarizationWord, GenerationRequest,
-    GenerationResult, JobCancellation, ResolvedChatSampling, SpeechChunkTurn, SpeechFrameCodes,
-    SpeechSpeakerReference, TtsStopReason, TtsStreamingMode, WindowedAlignment,
-    CHAT_MAX_TOKENS_UNSET,
+    validate_asr_task, AlignedWindow, AlignmentSource, AlignmentWindow, AsrAudioInput,
+    AsrTranscription, ChatFinishReason, ChatGeneration, ChatGenerationControls,
+    ChatSamplingRequest, ChunkStats, DiarizationConfig, DiarizationPipelineOptions,
+    DiarizationResult, DiarizationSegment, DiarizationTranscriptResult, DiarizationUtterance,
+    DiarizationWord, GenerationRequest, GenerationResult, JobCancellation, ResolvedChatSampling,
+    SpeechChunkTurn, SpeechFrameCodes, SpeechSpeakerReference, TtsStopReason, TtsStreamingMode,
+    WindowedAlignment, CHAT_MAX_TOKENS_UNSET,
 };
 pub use runtime::{
     capability_conformance_cases, prometheus_voice_metric_name, prometheus_voice_metric_type,

@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 use super::resolve_audio_upload_limit_bytes;
 use crate::api::asr_task::{split_keywords, validate_asr_task_request, KeywordsField};
 use crate::api::audio_payload::{
-    decode_base64_audio_payload, inspect_long_audio_payload,
+    decode_base64_audio_payload, decode_shared_audio_payload, DecodedAudioPayload,
     read_multipart_audio_base64_payload, read_multipart_audio_file_payload, AudioPayload,
 };
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
@@ -159,7 +159,7 @@ async fn send_transcription_terminal(event_tx: mpsc::Sender<String>, payloads: V
 
 #[derive(Debug, Default)]
 struct TranscriptionRequest {
-    audio: Option<AudioPayload>,
+    audio: Option<DecodedAudioPayload>,
     model: Option<String>,
     aligner_model: Option<String>,
     language: Option<String>,
@@ -474,7 +474,7 @@ async fn transcribe(
 
     info!(
         "OpenAI transcription request: {} source bytes",
-        audio.bytes.len()
+        audio.payload.bytes.len()
     );
     // Reject a format the response cannot take before spending ASR on it.
     let response_format = req
@@ -497,7 +497,7 @@ async fn transcribe(
     if req.stream {
         return transcriptions_stream(state, req, task, audio, caller).await;
     }
-    let audio_bytes = audio.bytes;
+    let audio_bytes = audio.payload.bytes;
 
     if timestamp_request.any() && response_format != "verbose_json" {
         return Err(ApiError::bad_request(
@@ -518,7 +518,7 @@ async fn transcribe(
     let output = state
         .runtime
         .asr_transcribe_bytes_with_runtime_context_and_word_timestamps(
-            audio_bytes.as_slice(),
+            &audio.samples,
             req.model.as_deref(),
             req.language.as_deref(),
             req.prompt.as_deref(),
@@ -831,7 +831,7 @@ async fn transcriptions_stream(
     state: AppState,
     req: TranscriptionRequest,
     task: AsrTaskOptions,
-    audio: AudioPayload,
+    audio: DecodedAudioPayload,
     caller: TranscriptionCaller,
 ) -> Result<Response<Body>, ApiError> {
     let correlation_id = caller.correlation_id.clone();
@@ -840,7 +840,7 @@ async fn transcriptions_stream(
     let prompt = req.prompt;
     let max_tokens = req.max_tokens;
     let service_tier = req.service_tier;
-    let audio_bytes = audio.bytes;
+    let samples = audio.samples;
 
     // Admitted before the stream starts, so a request the server has no
     // room for is a plain `429`, not a stream.
@@ -857,7 +857,7 @@ async fn transcriptions_stream(
         let pending = Arc::new(PendingTranscriptText::default());
         let delta_pending = pending.clone();
         let generation = engine.asr_transcribe_streaming_bytes_with_runtime_context(
-            audio_bytes.as_slice(),
+            &samples,
             model.as_deref(),
             language.as_deref(),
             prompt.as_deref(),
@@ -960,7 +960,7 @@ pub(crate) struct JsonRequestBody {
 
 impl JsonRequestBody {
     /// The request these fields describe, over `audio`.
-    fn into_request(self, audio: AudioPayload, service_tier: ServiceTier) -> TranscriptionRequest {
+    fn into_request(self, audio: DecodedAudioPayload, service_tier: ServiceTier) -> TranscriptionRequest {
         TranscriptionRequest {
             audio: Some(audio),
             model: self.model.map(|model| {
@@ -1033,7 +1033,7 @@ pub(crate) async fn run_batch_line(
     translate: bool,
     service_tier: ServiceTier,
 ) -> Result<Response<Body>, ApiError> {
-    let audio = inspect_long_audio_payload("openai.audio.transcriptions", audio).await?;
+    let audio = decode_shared_audio_payload("openai.audio.transcriptions", audio).await?;
     let req = body.into_request(audio, service_tier);
     if translate {
         run_translation(state, caller, req).await
@@ -1063,7 +1063,7 @@ async fn parse_transcription_request(req: Request) -> Result<TranscriptionReques
         })?;
         let audio_payload = decode_base64_audio_payload(audio_base64)?;
         let audio_payload =
-            inspect_long_audio_payload("openai.audio.transcriptions", audio_payload).await?;
+            decode_shared_audio_payload("openai.audio.transcriptions", audio_payload).await?;
         return Ok(payload.into_request(audio_payload, service_tier));
     }
 
@@ -1094,7 +1094,7 @@ async fn parse_transcription_request(req: Request) -> Result<TranscriptionReques
                     .await?
                     {
                         out.audio = Some(
-                            inspect_long_audio_payload("openai.audio.transcriptions", payload)
+                            decode_shared_audio_payload("openai.audio.transcriptions", payload)
                                 .await?,
                         );
                     }
@@ -1109,7 +1109,7 @@ async fn parse_transcription_request(req: Request) -> Result<TranscriptionReques
                     .await?
                     {
                         out.audio = Some(
-                            inspect_long_audio_payload("openai.audio.transcriptions", payload)
+                            decode_shared_audio_payload("openai.audio.transcriptions", payload)
                                 .await?,
                         );
                     }
@@ -1941,8 +1941,8 @@ mod tests {
             .expect("request should parse");
 
         let audio = parsed.audio.expect("audio payload should parse");
-        assert!(audio.bytes.starts_with(b"RIFF"));
-        assert_eq!(audio.data_url_mime_type.as_deref(), Some("audio/wav"));
+        assert!(audio.payload.bytes.starts_with(b"RIFF"));
+        assert_eq!(audio.payload.data_url_mime_type.as_deref(), Some("audio/wav"));
         assert_eq!(parsed.model.as_deref(), Some("Parakeet-TDT-0.6B-v3"));
     }
 

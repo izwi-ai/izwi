@@ -114,7 +114,7 @@ impl RuntimeService {
             SpeechAudioInput::Bytes(audio) => {
                 self.asr_transcribe_bytes_with_variant_and_prompt_options_and_runtime_context(
                     variant,
-                    audio,
+                    audio.into(),
                     None,
                     None,
                     AsrTaskOptions::default(),
