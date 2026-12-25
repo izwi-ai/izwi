@@ -396,6 +396,35 @@ youngest. Long-form speech asks for the same limit before it fans out its
 segments. `izwi_engine_scheduler_reserve_deferrals_total` counts the requests
 the reserve held back.
 
+**Long files.** A recording longer than a model's window is planned once and
+each chunk runs as an ordinary single-pass request (a chunk row,
+`runtime/asr/chunk_rows.rs`), so a file batches with itself and with other
+requests; the texts commit in plan order. Four rules keep a file fast without
+slowing short requests:
+
+- *One decode.* The decode that validates an upload is the one the model
+  reads (`DecodedAudioPayload`). A file of 1 MiB or more is decoded and
+  resampled on up to `IZWI_AUDIO_DECODE_THREADS` threads, to the same samples
+  bit for bit; all files together share half the cores.
+- *Early rows.* While a long upload is still being decoded, its first settled
+  chunks already run. The plan that counts is made from the whole file, and an
+  early row is kept only if that plan holds the same chunk of the same
+  samples (`early_rows` and `early_rows_kept` in the `chunking` diagnostics;
+  `IZWI_ASR_LONG_FORM_EARLY_ROWS`).
+- *Row share.* While the runtime holds no Realtime, Interactive or Streaming
+  request, and has held none for 2 seconds, a file takes up to three quarters
+  of the model's decode rows; otherwise it keeps to the engine row width.
+  Chunk rows run as Online work, behind short requests
+  (`runtime/asr/chunk_row_gate.rs`, `IZWI_ASR_LONG_FORM_ROWS`).
+- *Admission.* An interactive or streaming transcription longer than two
+  minutes also takes one of `IZWI_MAX_LONG_AUDIO_REQUESTS` places (half the
+  request limit), so a burst of recordings cannot hold every request permit.
+  A recording that has to wait drops its decoded samples and is decoded again
+  once admitted. Batch recordings are bounded by their class limit.
+
+`izwi_asr_long_file_seconds{model,stage}` times a file's decode, plan, row
+waits, first committed chunk and total.
+
 **Bounded batch dispatches.** The same live demand bounds batch work that
 runs outside the scheduler. A long Parakeet recording encodes its windows in
 one pre-sequence preparation job; while its lane has live demand, a Batch or

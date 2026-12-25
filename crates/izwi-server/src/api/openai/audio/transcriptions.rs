@@ -10,6 +10,7 @@ use axum::{
     },
     Json, RequestExt,
 };
+use futures::FutureExt;
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,7 +32,7 @@ use crate::api::request_context::{
 use crate::api::speech_text_upload::multipart_upload_api_error;
 use crate::api::transcript_alignment::align_transcript;
 use crate::error::{core_api_error, ApiError};
-use crate::state::AppState;
+use crate::state::{AppState, OwnedAdmissionPermit};
 use izwi_core::{
     parse_model_variant, resolve_asr_model_variant, validate_asr_language, AlignmentSource,
     AsrTaskOptions, AsrTranscriptStyle, AsrTranscription, WindowedAlignment, WorkloadClass,
@@ -504,9 +505,8 @@ async fn transcribe(
     }
 
     let service_tier = req.service_tier;
-    let permit = state
-        .admit_request(service_tier.workload_class(WorkloadClass::Interactive))
-        .await?;
+    let class = service_tier.workload_class(WorkloadClass::Interactive);
+    let permit = admit_transcription(&state, class, &mut audio).await?;
     let mut runtime_context = permit.runtime_context();
     runtime_context.tenant_key = caller.tenant_key;
     let started = Instant::now();
@@ -826,6 +826,25 @@ impl From<&WindowedAlignment> for AlignmentReport {
     }
 }
 
+/// Admit a transcription. A long recording is admitted as one
+/// ([`AppState::admit_recording_owned`]), and gives up its decoded samples
+/// if it has to wait.
+async fn admit_transcription(
+    state: &AppState,
+    class: WorkloadClass,
+    audio: &mut DecodedAudioPayload,
+) -> Result<OwnedAdmissionPermit, ApiError> {
+    if !audio.is_long().await {
+        return state.admit_request_owned(class).await;
+    }
+    if let Some(admitted) = state.admit_recording_owned(class).now_or_never() {
+        return admitted;
+    }
+    audio
+        .undecoded_during(state.admit_recording_owned(class))
+        .await
+}
+
 async fn transcriptions_stream(
     state: AppState,
     req: TranscriptionRequest,
@@ -839,13 +858,12 @@ async fn transcriptions_stream(
     let prompt = req.prompt;
     let max_tokens = req.max_tokens;
     let service_tier = req.service_tier;
-    let decoding = audio.audio.clone();
 
     // Admitted before the stream starts, so a request the server has no
     // room for is a plain `429`, not a stream.
-    let permit = state
-        .admit_request_owned(service_tier.workload_class(WorkloadClass::Streaming))
-        .await?;
+    let class = service_tier.workload_class(WorkloadClass::Streaming);
+    let permit = admit_transcription(&state, class, &mut audio).await?;
+    let decoding = audio.audio.clone();
     let (event_tx, mut event_rx) = mpsc::channel::<String>(TRANSCRIPTION_STREAM_CAPACITY);
     let engine = state.runtime.clone();
 

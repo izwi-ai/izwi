@@ -192,6 +192,11 @@ pub(crate) static SERVER_ENV: &[EnvVar] = &[
         "Concurrent online-class requests.",
     ),
     var(
+        "IZWI_MAX_LONG_AUDIO_REQUESTS",
+        "half the global request limit",
+        "Concurrent interactive and streaming transcriptions of recordings longer than two minutes. The rest of the request limit stays free for short requests; batch recordings are bounded by IZWI_MAX_BATCH_REQUESTS.",
+    ),
+    var(
         "IZWI_MAX_BATCH_REQUESTS",
         "the global request limit minus one",
         "Concurrent batch-class requests.",

@@ -23,6 +23,7 @@ use izwi_core::{
 use izwi_hooks::{EnterpriseHooks, MediaStorageProvider};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, SemaphorePermit};
@@ -65,6 +66,7 @@ struct RequestAdmissionLimits {
     online: usize,
     batch: usize,
     background: usize,
+    long_audio: usize,
 }
 
 impl RequestAdmissionLimits {
@@ -83,6 +85,7 @@ impl RequestAdmissionLimits {
             online: class_limit_from_env("IZWI_MAX_ONLINE_REQUESTS", global_capacity),
             batch: class_limit_from_env("IZWI_MAX_BATCH_REQUESTS", throughput_default),
             background: class_limit_from_env("IZWI_MAX_BACKGROUND_REQUESTS", throughput_default),
+            long_audio: class_limit_from_env("IZWI_MAX_LONG_AUDIO_REQUESTS", global_capacity / 2),
         }
     }
 }
@@ -101,6 +104,8 @@ pub struct RequestAdmissionLimiter {
     online: Arc<Semaphore>,
     batch: Arc<Semaphore>,
     background: Arc<Semaphore>,
+    /// Long recordings of the latency-sensitive classes.
+    long_audio: Arc<Semaphore>,
 }
 
 pub struct AdmissionPermit<'a> {
@@ -125,6 +130,8 @@ pub struct OwnedAdmissionPermit {
     _class_permit: OwnedSemaphorePermit,
     _non_realtime_permit: Option<OwnedSemaphorePermit>,
     _global_permit: OwnedSemaphorePermit,
+    /// A long recording's place.
+    _long_audio_permit: Option<OwnedSemaphorePermit>,
     class: WorkloadClass,
     wait_ms: f64,
 }
@@ -163,6 +170,7 @@ impl RequestAdmissionLimiter {
             online: Arc::new(Semaphore::new(limits.online)),
             batch: Arc::new(Semaphore::new(limits.batch)),
             background: Arc::new(Semaphore::new(limits.background)),
+            long_audio: Arc::new(Semaphore::new(limits.long_audio.max(1))),
         }
     }
 
@@ -217,6 +225,7 @@ impl RequestAdmissionLimiter {
             _class_permit: class_permit,
             _non_realtime_permit: non_realtime_permit,
             _global_permit: global_permit,
+            _long_audio_permit: None,
             class,
             wait_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
@@ -250,7 +259,37 @@ impl RequestAdmissionLimiter {
         class: WorkloadClass,
         global: Arc<Semaphore>,
     ) -> Result<OwnedAdmissionPermit, ApiError> {
-        let acquire = self.acquire_owned(class, global);
+        self.bounded(class, self.acquire_owned(class, global)).await
+    }
+
+    /// [`Self::admit_owned`] for a long recording, which takes its place
+    /// before its permit: one that waits for a place holds no permit.
+    async fn admit_recording_owned(
+        &self,
+        class: WorkloadClass,
+        global: Arc<Semaphore>,
+    ) -> Result<OwnedAdmissionPermit, ApiError> {
+        let started = Instant::now();
+        let acquire = async {
+            let place = if class.is_latency_sensitive() {
+                Some(self.long_audio.clone().acquire_owned().await?)
+            } else {
+                None
+            };
+            let mut permit = self.acquire_owned(class, global).await?;
+            permit._long_audio_permit = place;
+            permit.wait_ms = started.elapsed().as_secs_f64() * 1000.0;
+            Ok(permit)
+        };
+        self.bounded(class, acquire).await
+    }
+
+    /// Bounds an owned admission by its class's queue timeout.
+    async fn bounded(
+        &self,
+        class: WorkloadClass,
+        acquire: impl Future<Output = Result<OwnedAdmissionPermit, tokio::sync::AcquireError>>,
+    ) -> Result<OwnedAdmissionPermit, ApiError> {
         let acquired = match self.queue_timeout_for(class) {
             Some(limit) => tokio::time::timeout(limit, acquire)
                 .await
@@ -787,6 +826,21 @@ impl AppState {
             .await
     }
 
+    /// [`Self::admit_request_owned`] for a long recording. One is a single
+    /// request, but it can hold its permit for as long as hundreds of short
+    /// clips, so live ones also take one of `IZWI_MAX_LONG_AUDIO_REQUESTS`
+    /// places (half the request limit) and leave the rest of the permits to
+    /// short requests. Batch work is bounded by its own class limit instead,
+    /// so its recordings never take a live one's place.
+    pub async fn admit_recording_owned(
+        &self,
+        class: WorkloadClass,
+    ) -> Result<OwnedAdmissionPermit, ApiError> {
+        self.request_admission
+            .admit_recording_owned(class, self.request_semaphore.clone())
+            .await
+    }
+
     /// The admission queue timeout, for tests of a full server.
     #[cfg(test)]
     pub(crate) fn with_admission_queue_timeout(mut self, queue_timeout: Option<Duration>) -> Self {
@@ -1038,6 +1092,7 @@ mod tests {
             online: 4,
             batch: 3,
             background: 3,
+            long_audio: 1,
         };
         let limiter = RequestAdmissionLimiter::from_limits(limits);
         let global = Arc::new(Semaphore::new(4));
@@ -1079,6 +1134,7 @@ mod tests {
             online: 4,
             batch: 4,
             background: 4,
+            long_audio: 1,
         };
         let limiter = RequestAdmissionLimiter::from_limits(limits);
         let global = Arc::new(Semaphore::new(4));
@@ -1112,6 +1168,50 @@ mod tests {
         assert!(context.admission_ms.is_some_and(|wait_ms| wait_ms >= 0.0));
     }
 
+    /// Long recordings never take every request permit: the next one waits
+    /// outside, and short requests still get in.
+    #[tokio::test]
+    async fn long_recordings_leave_room_for_short_requests() {
+        let limits = RequestAdmissionLimits {
+            global: 4,
+            realtime: 4,
+            interactive: 4,
+            streaming: 4,
+            online: 4,
+            batch: 4,
+            background: 4,
+            long_audio: 1,
+        };
+        let limiter = RequestAdmissionLimiter::from_limits(limits)
+            .with_queue_timeout(Some(Duration::from_millis(20)));
+        let global = Arc::new(Semaphore::new(4));
+
+        let recording = limiter
+            .admit_recording_owned(WorkloadClass::Interactive, global.clone())
+            .await
+            .expect("the first recording has a place");
+        let refused = limiter
+            .admit_recording_owned(WorkloadClass::Streaming, global.clone())
+            .await
+            .err()
+            .expect("the second waits, and is refused in time");
+        assert_eq!(refused.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        let _short = limiter
+            .admit(WorkloadClass::Interactive, &global)
+            .await
+            .expect("a short request gets in");
+
+        drop(recording);
+        let _batch = limiter
+            .admit_recording_owned(WorkloadClass::Batch, global.clone())
+            .await
+            .expect("a batch recording runs");
+        let _next = limiter
+            .admit_recording_owned(WorkloadClass::Streaming, global.clone())
+            .await
+            .expect("without taking the place the first one freed");
+    }
+
     fn full_limiter(queue_timeout: Option<Duration>) -> (RequestAdmissionLimiter, Arc<Semaphore>) {
         let limits = RequestAdmissionLimits {
             global: 2,
@@ -1121,6 +1221,7 @@ mod tests {
             online: 1,
             batch: 1,
             background: 1,
+            long_audio: 1,
         };
         let limiter =
             RequestAdmissionLimiter::from_limits(limits).with_queue_timeout(queue_timeout);
@@ -1351,6 +1452,7 @@ mod tests {
             "IZWI_MAX_ONLINE_REQUESTS",
             "IZWI_MAX_BATCH_REQUESTS",
             "IZWI_MAX_BACKGROUND_REQUESTS",
+            "IZWI_MAX_LONG_AUDIO_REQUESTS",
         ] {
             std::env::remove_var(key);
         }

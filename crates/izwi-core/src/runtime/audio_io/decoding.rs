@@ -45,7 +45,8 @@ struct Shared {
     progress: Mutex<Progress>,
     /// More samples, or the end.
     grew: Condvar,
-    ended: tokio::sync::watch::Sender<bool>,
+    /// The samples decoded so far, and whether that is all of them.
+    decoded: tokio::sync::watch::Sender<(usize, bool)>,
 }
 
 /// The canonical samples of an upload that is being decoded. One reader
@@ -78,7 +79,7 @@ impl DecodingAudio {
                 started: Instant::now(),
                 progress: Mutex::default(),
                 grew: Condvar::new(),
-                ended: tokio::sync::watch::Sender::new(false),
+                decoded: tokio::sync::watch::Sender::new((0, false)),
             }),
         };
         let progress = DecodeProgress {
@@ -121,10 +122,27 @@ impl DecodingAudio {
         self.progress().whole.as_ref()?.samples.clone()
     }
 
+    /// Whether the audio is longer than `secs`, as soon as that much of it is
+    /// decoded or the decode has ended.
+    pub async fn runs_past(&self, secs: f32) -> bool {
+        let limit = (secs * super::CANONICAL_SPEECH_SAMPLE_RATE as f32) as usize;
+        self.shared
+            .decoded
+            .subscribe()
+            .wait_for(|(decoded, ended)| *ended || *decoded > limit)
+            .await
+            .is_ok_and(|decoded| decoded.0 > limit)
+    }
+
     /// All the samples and the time their decode took, once it has ended.
     pub async fn whole(&self) -> Result<(Arc<[f32]>, Duration)> {
         // The sender lives in `shared`, so this ends only with the decode.
-        let _ = self.shared.ended.subscribe().wait_for(|ended| *ended).await;
+        let _ = self
+            .shared
+            .decoded
+            .subscribe()
+            .wait_for(|(_, ended)| *ended)
+            .await;
         Self::ended_with(self.progress().whole.clone())
     }
 
@@ -154,13 +172,14 @@ impl DecodingAudio {
                 return;
             }
             progress.waiting = Vec::new();
+            let decoded = samples.as_ref().map_or(0, |samples| samples.len());
+            self.shared.decoded.send_replace((decoded, true));
             progress.whole = Some(Whole {
                 samples,
                 decode_time: self.shared.started.elapsed(),
             });
         }
         self.shared.grew.notify_all();
-        self.shared.ended.send_replace(true);
     }
 }
 
@@ -187,6 +206,12 @@ impl DecodeProgress {
                 .waiting
                 .extend(samples[start..end].iter().copied().map(canonical_sample));
             progress.decoded += samples.len();
+            let decoded = progress.decoded;
+            self.audio.shared.decoded.send_if_modified(|(known, _)| {
+                let more = decoded > *known;
+                *known = decoded.max(*known);
+                more
+            });
         }
         self.audio.shared.grew.notify_all();
     }
@@ -244,6 +269,24 @@ mod tests {
         drop(progress);
         assert!(whole.await.unwrap().is_err());
         assert!(!audio.wait_for_more(&mut Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn a_long_file_is_known_before_it_is_decoded() {
+        let second = vec![0.1; super::super::CANONICAL_SPEECH_SAMPLE_RATE as usize];
+        let (audio, progress) = DecodingAudio::start();
+        progress.append(&second);
+        progress.append(&second);
+        assert!(audio.runs_past(1.5).await);
+        let longer = tokio::spawn({
+            let audio = audio.clone();
+            async move { audio.runs_past(2.0).await }
+        });
+        progress.finish([second.clone(), second].concat().into());
+        assert!(
+            !longer.await.unwrap(),
+            "two seconds are not longer than two"
+        );
     }
 
     #[test]
