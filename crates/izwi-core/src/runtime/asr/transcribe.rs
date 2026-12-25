@@ -47,6 +47,7 @@ impl RuntimeService {
             streaming,
             runtime_context,
             input_bytes,
+            matches!(audio_input, AsrAudioInput::Samples(_)),
             ResourceVector::zero(),
             move |job| async move {
                 let audio_input = audio_input.into_owned_for_job(&job).await?;

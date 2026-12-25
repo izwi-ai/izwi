@@ -277,9 +277,26 @@ fn runtime_completion(output: EngineOutput) -> Result<EngineOutput> {
 }
 
 pub(crate) fn transient_resources(backend: BackendKind, input_bytes: usize) -> ResourceVector {
+    preparation_resources(backend, input_bytes, 8)
+}
+
+/// [`transient_resources`] for audio that arrives decoded: the shared
+/// samples, a copy of them and their features. The generic eight times the
+/// input covers an encoded upload growing as it is decoded; an hour of
+/// samples (230 MB) would reserve 1.8 GB by it.
+fn decoded_audio_transient_resources(backend: BackendKind, input_bytes: usize) -> ResourceVector {
+    preparation_resources(backend, input_bytes, 3)
+}
+
+fn preparation_resources(
+    backend: BackendKind,
+    input_bytes: usize,
+    input_factor: u64,
+) -> ResourceVector {
     const BASE_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
     let input_bytes = input_bytes as u64;
-    let host_preparation_bytes = BASE_WORKSPACE_BYTES.saturating_add(input_bytes.saturating_mul(8));
+    let host_preparation_bytes =
+        BASE_WORKSPACE_BYTES.saturating_add(input_bytes.saturating_mul(input_factor));
     let mut resources = ResourceVector::zero();
     match backend {
         BackendKind::Cpu => resources.host_bytes = ResourceAmount::Known(host_preparation_bytes),
