@@ -420,6 +420,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "On CUDA, Cohere Transcribe 2 adds a dense layer's bias to its product in place in one launch instead of Candle's broadcast add. The bits are the same. Any false value runs the broadcast add.",
     ),
     CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_FUSED_ENCODER",
+        Flag,
+        "true",
+        Load,
+        "On CUDA with BF16 encoder weights, Cohere Transcribe 2's encoder runs the steps between two of its products (bias, residual add, norm, gate, depthwise convolution, rounding) as one launch each, and attention through FlashAttention on BF16 heads. The kernels are checked against the separate launches at load. Any false value runs the separate launches and scores attention in F32.",
+    ),
+    CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_METAL_CONV",
         Flag,
         "true (Metal only)",

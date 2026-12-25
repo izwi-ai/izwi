@@ -206,6 +206,26 @@ impl Dense {
         weight + self.bias.as_ref().map_or(0, |bias| bias.elem_count() * 4)
     }
 
+    /// Whether [`Self::bf16_product`] serves: a BF16 weight.
+    pub(crate) fn takes_bf16_rows(&self) -> bool {
+        matches!(self.weight, DenseWeight::Bf16(_))
+    }
+
+    /// The product alone, F32 `[rows, out]`, of rows already in BF16. The
+    /// caller adds [`Self::bias`].
+    pub(crate) fn bf16_product(&self, rows: &Tensor) -> Result<Tensor> {
+        let DenseWeight::Bf16(weight) = &self.weight else {
+            return Err(Error::InferenceError(
+                "a Cohere Transcribe 2 projection holds no BF16 weight".into(),
+            ));
+        };
+        Ok(crate::kernels::cuda::bf16_gemm::matmul_t(rows, weight)?)
+    }
+
+    pub(crate) fn bias(&self) -> Option<&Tensor> {
+        self.bias.as_ref()
+    }
+
     pub(crate) fn forward(&self, rows: &Tensor) -> Result<Tensor> {
         let product = match &self.weight {
             DenseWeight::F32(weight) => rows.matmul(weight)?,

@@ -38,11 +38,12 @@ struct QnrDims {
       v_offset, half_r;
 };
 
-template <class T>
+// T: the packed projection's dtype, which the norm rounds to; O: the outputs'.
+template <class T, class O>
 __device__ void qnr_head(const T* __restrict__ packed, const float* __restrict__ q_gain,
                          const float* __restrict__ k_gain, const float* __restrict__ cos_t,
                          const float* __restrict__ sin_t, const unsigned* __restrict__ positions,
-                         T* __restrict__ q, T* __restrict__ k, T* __restrict__ v,
+                         O* __restrict__ q, O* __restrict__ k, O* __restrict__ v,
                          const QnrDims dims, float eps) {
   __shared__ float partial[QNR_THREADS];
   __shared__ float normed[512];
@@ -55,7 +56,7 @@ __device__ void qnr_head(const T* __restrict__ packed, const float* __restrict__
                         (is_q ? dims.q_offset + (long long)head * dims.q_stride
                               : dims.k_offset + (long long)kv * d);
   const float* gain = is_q ? q_gain : k_gain;
-  T* dst = is_q ? q + ((long long)row * heads + head) * d : k + ((long long)row * kv_heads + kv) * d;
+  O* dst = is_q ? q + ((long long)row * heads + head) * d : k + ((long long)row * kv_heads + kv) * d;
   const T* tag = nullptr;
   float acc = 0.0f;
   for (int i = threadIdx.x; i < d; i += QNR_THREADS) {
@@ -88,22 +89,25 @@ __device__ void qnr_head(const T* __restrict__ packed, const float* __restrict__
   }
   if (!is_q) {
     const long long vsrc = (long long)row * width + dims.v_offset + (long long)kv * d;
-    T* vdst = v + ((long long)row * kv_heads + kv) * d;
-    for (int i = threadIdx.x; i < d; i += QNR_THREADS) vdst[i] = packed[vsrc + i];
+    O* vdst = v + ((long long)row * kv_heads + kv) * d;
+    for (int i = threadIdx.x; i < d; i += QNR_THREADS) {
+      qnr_store(vdst, i, qnr_load(packed, vsrc + i));
+    }
   }
 }
 
-#define QNR_EXPORT(NAME, T)                                                           \
+#define QNR_EXPORT(NAME, T, O)                                                        \
   extern "C" __global__ void izwi_qk_norm_rope_##NAME(                               \
       const T* packed, const float* q_gain, const float* k_gain, const float* cos_t, \
-      const float* sin_t, const unsigned* positions, T* q, T* k, T* v, int width,    \
+      const float* sin_t, const unsigned* positions, O* q, O* k, O* v, int width,    \
       int heads, int kv_heads, int d, int rotary, int interleaved, int q_offset,     \
       int q_stride, int k_offset, int v_offset, float eps) {                         \
     const QnrDims dims{width, heads, kv_heads, d, rotary, interleaved, q_offset,     \
                        q_stride, k_offset, v_offset, rotary / 2};                    \
-    qnr_head<T>(packed, q_gain, k_gain, cos_t, sin_t, positions, q, k, v, dims, eps); \
+    qnr_head<T, O>(packed, q_gain, k_gain, cos_t, sin_t, positions, q, k, v, dims, eps); \
   }
 
-QNR_EXPORT(f32, float)
-QNR_EXPORT(f16, __half)
-QNR_EXPORT(bf16, __nv_bfloat16)
+QNR_EXPORT(f32, float, float)
+QNR_EXPORT(f16, __half, __half)
+QNR_EXPORT(bf16, __nv_bfloat16, __nv_bfloat16)
+QNR_EXPORT(f32_bf16, float, __nv_bfloat16)

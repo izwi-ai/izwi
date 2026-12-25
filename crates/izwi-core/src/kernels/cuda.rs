@@ -16,6 +16,7 @@ use crate::kernels::FusedSiluMulResult;
 
 pub mod bf16_gemm;
 pub mod bias_rows;
+pub mod conformer_step;
 pub mod decode_step;
 #[cfg(feature = "cuda")]
 mod epilogues;
