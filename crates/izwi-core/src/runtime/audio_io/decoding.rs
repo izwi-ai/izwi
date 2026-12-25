@@ -18,18 +18,39 @@ use crate::error::{Error, Result};
 pub(super) const MIN_PUBLISHED_SAMPLES: usize = 30 * super::CANONICAL_SPEECH_SAMPLE_RATE as usize;
 
 /// The beginning of a file that is published while it is decoded, half an
-/// hour (115 MB): a GPU is busy with it for longer than the rest of a
-/// four-hour file takes to decode.
+/// hour (115 MB) unless the reader asks for more
+/// ([`DecodingAudio::publish_up_to`]).
 const MAX_PUBLISHED_SAMPLES: usize = 30 * 60 * super::CANONICAL_SPEECH_SAMPLE_RATE as usize;
 
-#[derive(Debug, Default)]
+/// What a reader with a CUDA device asks for, two hours (461 MB). An L40S
+/// transcribes audio at 900 times real time, not far behind the decode's
+/// 1,200, so it ran out of the first half hour of a longer file and waited.
+/// It is busy with two hours for longer than the rest of a four-hour file
+/// takes to decode.
+pub(crate) const MAX_PUBLISHED_SAMPLES_ON_CUDA: usize = 4 * MAX_PUBLISHED_SAMPLES;
+
+#[derive(Debug)]
 struct Progress {
+    /// Samples that are published at most.
+    limit: usize,
     /// Published samples nobody has taken yet; `taken` came before them.
     waiting: Vec<f32>,
     taken: usize,
     /// Samples the current decoder has produced.
     decoded: usize,
     whole: Option<Whole>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            limit: MAX_PUBLISHED_SAMPLES,
+            waiting: Vec::new(),
+            taken: 0,
+            decoded: 0,
+            whole: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,12 +116,19 @@ impl DecodingAudio {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Publish the first `samples` of the file, if that is more than it
+    /// would. A decode already past the old limit keeps to it.
+    pub(crate) fn publish_up_to(&self, samples: usize) {
+        let mut progress = self.progress();
+        progress.limit = progress.limit.max(samples);
+    }
+
     /// Append the next samples to the ones taken before, waiting for some.
     /// `false` once the decode has ended or publishes no more.
     pub(crate) fn wait_for_more(&self, samples: &mut Vec<f32>) -> bool {
         let mut progress = self.progress();
         loop {
-            if progress.whole.is_some() || progress.taken >= MAX_PUBLISHED_SAMPLES {
+            if progress.whole.is_some() || progress.taken >= progress.limit {
                 return false;
             }
             if !progress.waiting.is_empty() {
@@ -195,10 +223,13 @@ impl DecodeProgress {
         {
             let mut progress = self.audio.progress();
             let published = progress.taken + progress.waiting.len();
+            // Samples that do not follow the published ones are not
+            // published: the limit had stopped them before it was raised.
             let start = published
-                .saturating_sub(progress.decoded)
-                .min(samples.len());
-            let end = MAX_PUBLISHED_SAMPLES
+                .checked_sub(progress.decoded)
+                .map_or(samples.len(), |start| start.min(samples.len()));
+            let end = progress
+                .limit
                 .saturating_sub(progress.decoded)
                 .min(samples.len())
                 .max(start);
@@ -299,6 +330,35 @@ mod tests {
         assert!(audio.wait_for_more(&mut samples));
         assert_eq!(samples.len(), MAX_PUBLISHED_SAMPLES);
         assert_eq!(samples.last(), Some(&0.2));
+        assert!(!audio.wait_for_more(&mut samples));
+    }
+
+    #[test]
+    fn a_reader_may_ask_for_more_of_the_file() {
+        let (audio, progress) = DecodingAudio::start();
+        audio.publish_up_to(MAX_PUBLISHED_SAMPLES + 2);
+        progress.append(&vec![0.1; MAX_PUBLISHED_SAMPLES]);
+        progress.append(&[0.2, 0.3, 0.4]);
+        let mut samples = Vec::new();
+        assert!(audio.wait_for_more(&mut samples));
+        assert_eq!(samples.len(), MAX_PUBLISHED_SAMPLES + 2);
+        assert_eq!(samples.last(), Some(&0.3));
+        assert!(!audio.wait_for_more(&mut samples));
+    }
+
+    /// The samples between the old limit and the request are gone, so none
+    /// after them are published.
+    #[test]
+    fn asking_after_the_decode_passed_the_limit_leaves_no_gap() {
+        let (audio, progress) = DecodingAudio::start();
+        progress.append(&vec![0.1; MAX_PUBLISHED_SAMPLES]);
+        progress.append(&[0.2]);
+        audio.publish_up_to(2 * MAX_PUBLISHED_SAMPLES);
+        progress.append(&[0.3]);
+        let mut samples = Vec::new();
+        assert!(audio.wait_for_more(&mut samples));
+        assert_eq!(samples.len(), MAX_PUBLISHED_SAMPLES);
+        progress.finish(vec![0.5; 3].into());
         assert!(!audio.wait_for_more(&mut samples));
     }
 

@@ -3,6 +3,7 @@
 use std::io::Cursor;
 
 use self::decode_threads::DecodeThreads;
+pub(crate) use self::decoding::MAX_PUBLISHED_SAMPLES_ON_CUDA;
 pub use self::decoding::{DecodeProgress, DecodingAudio};
 use crate::audio::AudioSourceMetadata;
 use crate::error::{Error, Result};

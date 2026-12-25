@@ -461,11 +461,17 @@ const PRESENCE_SCAN_MAX_GAIN: f32 = 1000.0;
 /// Gain that brings a quiet input's peak to [`PRESENCE_SCAN_PEAK`]; 1 for
 /// silence and for input already that loud.
 fn presence_scan_gain(samples: &[f32]) -> f32 {
-    let peak = samples
-        .iter()
-        .filter(|sample| sample.is_finite())
-        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-    if peak > 0.0 && peak < PRESENCE_SCAN_PEAK {
+    let mut peak = 0.0f32;
+    for level in samples.iter().map(|sample| sample.abs()) {
+        // A loud sample settles it, usually within the first second.
+        if level >= PRESENCE_SCAN_PEAK && level.is_finite() {
+            return 1.0;
+        }
+        if level.is_finite() {
+            peak = peak.max(level);
+        }
+    }
+    if peak > 0.0 {
         (PRESENCE_SCAN_PEAK / peak).min(PRESENCE_SCAN_MAX_GAIN)
     } else {
         1.0

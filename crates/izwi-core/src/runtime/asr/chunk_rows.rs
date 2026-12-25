@@ -34,6 +34,7 @@ use crate::engine::{
     PlannedAsrChunks, WorkloadClass,
 };
 use crate::runtime::asr_no_speech::AsrNoSpeechGate;
+use crate::runtime::audio_io::MAX_PUBLISHED_SAMPLES_ON_CUDA;
 
 /// Kill switch for chunk rows (on by default), read once per process; off,
 /// a long file's chunks run one after another in one request.
@@ -768,7 +769,12 @@ impl RuntimeService {
                 audio.validate_retained_size()?;
                 PlanAudio::Ready(audio.into_owned())
             }
-            AsrAudioSource::Decoding(audio) => PlanAudio::Decoding(audio.clone()),
+            AsrAudioSource::Decoding(audio) => {
+                if self.backend_router.context().backend_kind == BackendKind::Cuda {
+                    audio.publish_up_to(MAX_PUBLISHED_SAMPLES_ON_CUDA);
+                }
+                PlanAudio::Decoding(audio.clone())
+            }
         };
         let gate = variant.family().hallucinates_on_non_speech();
         let (early_tx, mut early_rx) = tokio::sync::mpsc::unbounded_channel();
