@@ -21,8 +21,8 @@ use crate::kv::{KvSequenceBlockTable, KvSlotRef};
 
 /// The graphed batch widths: a step of `n` rows replays the graph of the
 /// smallest width that holds it. The families capped at 32 rows (Qwen3-ASR,
-/// VibeVoice-ASR, Voxtral, Whisper) never reach 48 or 64; Rumble decodes up
-/// to 64 rows on CUDA.
+/// VibeVoice-ASR, Voxtral) never reach 48 or 64; Rumble, Cohere Transcribe 2
+/// and Whisper decode up to 64 rows on CUDA.
 pub const WIDTHS: [usize; 12] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
 
 /// A spare row's flat KV slot: the KV write skips it (Candle's scatter

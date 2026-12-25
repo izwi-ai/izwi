@@ -342,10 +342,10 @@ prefill turns on unless set explicitly, and the portable chat KV pool plans a
 context per sequence (`max(context, seqs × min(context, 8,192))` tokens).
 `runtime.concurrency` in `/v1/health` reports the resolved values. On CUDA
 with no width fixed, the ASR families with a batched decode (Qwen3-ASR,
-VibeVoice-ASR, Parakeet, Nemotron ASR) decode up to 32 rows while their
-encoders and prefill keep the engine's eight; `asr_row_width` reports that
-ceiling and each loaded model's `asr_decode_width` the width its memory fit
-chose.
+VibeVoice-ASR, Parakeet, Nemotron ASR) decode up to 32 rows, and Rumble,
+Cohere Transcribe 2 and Whisper up to 64, while their encoders and prefill
+keep the engine's eight; `asr_row_width` reports that ceiling and each loaded
+model's `asr_decode_width` the width its memory fit chose.
 
 **Device thread.** One OS thread per device runs every device operation
 (`backends/device_thread.rs`). Control jobs (KV page operations, loads, frees)
@@ -410,10 +410,13 @@ slowing short requests:
   chunks already run. The plan that counts is made from the whole file, and an
   early row is kept only if that plan holds the same chunk of the same
   samples (`early_rows` and `early_rows_kept` in the `chunking` diagnostics;
-  `IZWI_ASR_LONG_FORM_EARLY_ROWS`).
+  `IZWI_ASR_LONG_FORM_EARLY_ROWS`). The planner follows the first two hours
+  of a file on CUDA, which works through half an hour of audio before a
+  longer file is decoded, and the first half hour elsewhere.
 - *Row share.* While the runtime holds no Realtime, Interactive or Streaming
   request, and has held none for 2 seconds, a file takes up to three quarters
-  of the model's decode rows; otherwise it keeps to the engine row width.
+  of the model's decode rows (48 of 64); otherwise it keeps to the engine
+  row width.
   Chunk rows run as Online work, behind short requests
   (`runtime/asr/chunk_row_gate.rs`, `IZWI_ASR_LONG_FORM_ROWS`).
 - *Admission.* An interactive or streaming transcription longer than two

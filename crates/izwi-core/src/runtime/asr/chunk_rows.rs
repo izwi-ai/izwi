@@ -57,14 +57,9 @@ fn long_form_early_rows_enabled() -> bool {
 }
 
 /// The rows one file keeps in flight while the runtime holds no live request:
-/// by default three quarters of the model's decode width, up to
-/// [`MAX_DEFAULT_FILE_ROWS`]. `0` keeps every file at the engine row width, in
-/// the class of its request, as before.
+/// by default three quarters of the model's decode width. `0` keeps every
+/// file at the engine row width, in the class of its request, as before.
 pub(crate) const LONG_FORM_ROWS_ENV: &str = "IZWI_ASR_LONG_FORM_ROWS";
-
-/// The default share stops here: on an L40S a file at 32 rows finished 0.3 s
-/// before one at 24, of 15.
-const MAX_DEFAULT_FILE_ROWS: usize = 24;
 
 fn long_form_rows_setting() -> Option<usize> {
     static ROWS: crate::env::ReadOnce<Option<usize>> = crate::env::ReadOnce::new(|| {
@@ -84,7 +79,7 @@ fn wide_row_share(
     max_queued_requests: usize,
 ) -> RowShare {
     let file = setting
-        .unwrap_or((decode_width - decode_width / 4).min(MAX_DEFAULT_FILE_ROWS))
+        .unwrap_or(decode_width - decode_width / 4)
         .min(decode_width)
         .max(narrow.file);
     RowShare {

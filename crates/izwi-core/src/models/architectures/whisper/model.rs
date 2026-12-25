@@ -700,14 +700,16 @@ const MIB: u64 = 1024 * 1024;
 
 /// What the decoder's step graphs may hold: nine segments a step (the
 /// embeddings, then two per layer between its eager self- and
-/// cross-attention calls) at up to ten widths. Each graph retains its input
-/// copies and outputs: a few `[width, 1280]` rows, or the last segment's
-/// F32 logits (`32 x 51,866 x 4` = 6.6 MB at 32 rows; 22 MB over all
-/// widths). The pool holds the widest step's MLP and logits working set.
+/// cross-attention calls) at up to twelve widths. Each graph retains its
+/// input copies and outputs: a few `[width, 1280]` rows, or the last
+/// segment's F32 logits (`64 x 51,866 x 4` = 13.3 MB at 64 rows); all 108
+/// are 91 MB. The pool grows by 32 MiB at a time and fills before they are
+/// all captured; the rest run eagerly. Room for every one of them took
+/// 1.7 GB more on an L40S and was no faster at 1 to 64 requests in flight.
 const DECODE_GRAPH_LIMITS: ShapeGraphLimits = ShapeGraphLimits {
-    max_graphs: 96,
-    retained_bytes: 64 * MIB,
-    pool_bytes: 32 * MIB,
+    max_graphs: 112,
+    retained_bytes: 128 * MIB,
+    pool_bytes: 64 * MIB,
 };
 
 /// Device bytes a load on `backend` prices for the decoder's step graphs,
@@ -2176,7 +2178,7 @@ mod tests {
         if decode_graphs_requested() {
             assert_eq!(
                 whisper_decode_graph_device_bytes(BackendKind::Cuda),
-                96 << 20
+                192 << 20
             );
             assert!(cpu.diagnostics()["off"].to_string().contains("CUDA only"));
         }

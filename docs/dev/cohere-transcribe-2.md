@@ -186,7 +186,7 @@ memory is held for the call.
 |---------|---------------|-------------|
 | CPU | 1 | 1 |
 | Metal | the engine rows (2) | 2 |
-| CUDA | the engine rows (8) of full windows, up to 32 of shorter clips | 32 |
+| CUDA | the engine rows (8) of full windows, up to 32 of shorter clips | 64 |
 
 The CPU serves one row (`catalog::asr_encoder_width`): the encoder is nearly
 all of the arithmetic and already uses every core, so two rows a pass were

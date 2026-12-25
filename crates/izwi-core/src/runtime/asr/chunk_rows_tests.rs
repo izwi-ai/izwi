@@ -226,8 +226,8 @@ fn a_file_alone_takes_most_of_the_decode_width() {
     // A load that fitted fewer rows to its memory gives a file fewer too.
     assert_eq!(wide_row_share(None, 16, cuda, 128), share(12, 24));
     assert_eq!(wide_row_share(None, 8, cuda, 128), cuda);
-    // Rumble decodes 64 rows; the default share stops at 24.
-    assert_eq!(wide_row_share(None, 64, cuda, 128), share(24, 48));
+    // Whisper, Cohere Transcribe 2 and Rumble decode 64 rows.
+    assert_eq!(wide_row_share(None, 64, cuda, 128), share(48, 64));
     // Files side by side never take more than half the queue.
     assert_eq!(wide_row_share(None, 32, cuda, 40), share(24, 20));
     let portable = RowShare { file: 2, total: 4 };

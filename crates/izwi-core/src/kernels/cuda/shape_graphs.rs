@@ -128,8 +128,10 @@ impl<K: PartialEq, G> Slots<K, G> {
 }
 
 /// Most shapes a cache remembers as eager (their capture would have taken
-/// the pool past its budget); the oldest is forgotten first.
-const MAX_EAGER_SHAPES: usize = 64;
+/// the pool past its budget); the oldest is forgotten first, and its next run
+/// captures again for nothing, so this holds every shape of the family with
+/// the most (Whisper: nine segments at twelve widths).
+const MAX_EAGER_SHAPES: usize = 128;
 
 struct State<K> {
     slots: Slots<K, SegmentGraph>,

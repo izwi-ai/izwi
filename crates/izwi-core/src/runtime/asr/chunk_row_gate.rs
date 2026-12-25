@@ -1,12 +1,13 @@
 //! How many chunk rows long files keep in flight.
 //!
 //! One file at the engine row width leaves most of a GPU's decode rows empty:
-//! on an L40S a 49-minute file spent 9.2 s in Cohere Transcribe 2.0 at 8 rows
-//! and 6.2 s at 24 (Whisper Turbo 7.0 s and 6.4 s). The same 24 rows in front
-//! of a short request cost it seconds. So files take the wide share only
-//! while the runtime holds no live request ([`LiveJobs`]), and fall back to
-//! the engine row width the moment one arrives: rows already running finish,
-//! and no new one starts until the file is back under its share.
+//! on an L40S a 49-minute file took 9.2 s in Cohere Transcribe 2.0 at 8 rows
+//! and 6.2 s at 24; on a later build it took 4.8 s at 24 and 3.9 s at 48. As
+//! many rows in front of a short request cost it seconds. So files take the
+//! wide share only while the runtime holds no live request ([`LiveJobs`]),
+//! and fall back to the engine row width the moment one arrives: rows already
+//! running finish, and no new one starts until the file is back under its
+//! share.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
