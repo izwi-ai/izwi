@@ -6,7 +6,9 @@
 //! four concurrent 10-minute files gained 13% over one (Qwen3-ASR 32 → 35
 //! audio s/s). Here the runtime decodes and plans the file once, as the
 //! request route would, and submits each chunk's samples as an ordinary
-//! single-pass request (a chunk row), up to the ASR row width at once. Rows
+//! single-pass request (a chunk row), as many at once as [`ChunkRowGate`]
+//! lets it: most of the decode width while nobody else is waiting, the
+//! engine row width otherwise. Rows
 //! batch with each other and with other users' requests and may finish in
 //! any order; their texts commit in plan order through the sequential chunk
 //! route's merge, so the transcript, word timings and per-chunk diagnostics
@@ -14,21 +16,25 @@
 //! the parent cancels every row in flight. Rows are internal: the parent
 //! counts once in the request metrics.
 
-use std::future::Future;
+use std::collections::{BTreeMap, VecDeque};
+use std::future::{ready, Future, Ready};
 use std::time::Instant;
 
-use futures::StreamExt;
+use futures::future::{join, AbortHandle, Abortable, FutureExt, Join};
+use futures::stream::{FuturesUnordered, StreamExt};
+use izwi_asr_toolkit::SpeechScores;
 use serde_json::json;
 
 use super::speaker_attribution::samples_to_seconds_f64;
 use super::*;
+use crate::engine::metrics::{record_asr_file_stage, AsrFileStage};
 use crate::engine::{
     timestamp_words_json, AsrChunkTranscription, AsrRouteCapabilities, AudioOutput, ChunkedAsrRun,
     ChunkedAsrTranscription, ExecutorOutput, LatencyBreakdown, NativeExecutor, OutputProcessor,
     PlannedAsrChunks, WorkloadClass,
 };
 use crate::runtime::asr_no_speech::AsrNoSpeechGate;
-use crate::runtime::audio_io::{wav_duration_seconds_fast, CANONICAL_SPEECH_SAMPLE_RATE};
+use crate::runtime::audio_io::MAX_PUBLISHED_SAMPLES_ON_CUDA;
 
 /// Kill switch for chunk rows (on by default), read once per process; off,
 /// a long file's chunks run one after another in one request.
@@ -40,10 +46,63 @@ fn long_form_fanout_enabled() -> bool {
     ENABLED.get()
 }
 
-/// Chunk rows in flight across every file at once: two batches of ASR rows
-/// (one decoding while the next encodes or queues), and never more than half
-/// the coordinator's queue, so files fanned out side by side cannot fill it
-/// and refuse other requests. Each file keeps at most one batch of its own
+/// Kill switch for early rows (on by default), read once per process; off, a
+/// long file's first chunk waits for the whole file to be decoded.
+const LONG_FORM_EARLY_ROWS_ENV: &str = "IZWI_ASR_LONG_FORM_EARLY_ROWS";
+
+fn long_form_early_rows_enabled() -> bool {
+    static ENABLED: crate::env::ReadOnce<bool> =
+        crate::env::ReadOnce::new(|| crate::env::flag_or(LONG_FORM_EARLY_ROWS_ENV, true));
+    ENABLED.get()
+}
+
+/// The rows one file keeps in flight while the runtime holds no live request:
+/// by default three quarters of the model's decode width. `0` keeps every
+/// file at the engine row width, in the class of its request, as before.
+pub(crate) const LONG_FORM_ROWS_ENV: &str = "IZWI_ASR_LONG_FORM_ROWS";
+
+fn long_form_rows_setting() -> Option<usize> {
+    static ROWS: crate::env::ReadOnce<Option<usize>> = crate::env::ReadOnce::new(|| {
+        crate::env::value(LONG_FORM_ROWS_ENV).and_then(|raw| raw.parse().ok())
+    });
+    ROWS.get()
+}
+
+/// The share a file may take while nobody else is waiting. The default leaves
+/// a quarter of the model's `decode_width` rows free (the scheduler's
+/// real-time reserve), so a short request that arrives meanwhile decodes at
+/// once. It is never below the `narrow` share.
+fn wide_row_share(
+    setting: Option<usize>,
+    decode_width: usize,
+    narrow: RowShare,
+    max_queued_requests: usize,
+) -> RowShare {
+    let file = setting
+        .unwrap_or(decode_width - decode_width / 4)
+        .min(decode_width)
+        .max(narrow.file);
+    RowShare {
+        file,
+        total: chunk_row_permit_count(file, max_queued_requests).max(narrow.total),
+    }
+}
+
+/// The class a file's rows run in: behind the short requests of callers who
+/// wait for them, since the file has many rows and they have one. Batch work
+/// keeps its class.
+fn chunk_row_class(class: WorkloadClass) -> WorkloadClass {
+    if class.is_latency_sensitive() {
+        WorkloadClass::Online
+    } else {
+        class
+    }
+}
+
+/// Chunk rows in flight across every file at once: two batches of `row_width`
+/// rows (one decoding while the next encodes or queues), and never more than
+/// half the coordinator's queue, so files fanned out side by side cannot fill
+/// it and refuse other requests. Each file keeps at most one batch of its own
 /// in flight; past the shared limit its rows wait for a free place.
 pub(crate) fn chunk_row_permit_count(row_width: usize, max_queued_requests: usize) -> usize {
     row_width
@@ -211,15 +270,229 @@ fn elapsed_ms(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
 }
 
-/// Run `plan`'s chunks as rows: `submit` starts chunk `index`'s row, and
-/// `rows_in_flight` run at once (a finished row frees its place even while
-/// an earlier one runs). Their texts commit in plan order however they
-/// finish; deltas (when `stream_holdback` is set) and chunk progress follow
-/// the commits. A failed row fails the run at once, and dropping the run's
-/// future drops, and so cancels, every row in flight.
+/// A chunk cut from a file that is still being decoded.
+struct EarlyChunk {
+    chunk: AudioChunk,
+    samples: Arc<[f32]>,
+}
+
+/// A long file, planned.
+struct PlannedFile {
+    samples: Arc<[f32]>,
+    plan: PlannedAsrChunks,
+    audio_decode_ms: f64,
+    /// From the end of the decode to the plan.
+    plan_ms: f64,
+}
+
+/// The audio a long file is planned from.
+enum PlanAudio {
+    Ready(OwnedAsrAudioInput),
+    Decoding(DecodingAudio),
+}
+
+/// Chunks at the end of an early plan that the rest of the file may still
+/// move: the one that ends with the audio so far, and the one before it,
+/// which could take in a short remainder.
+const UNSETTLED_CHUNKS: usize = 2;
+
+/// Plan a long file on a blocking thread, or `None` when it runs as one
+/// request (its audio fits one pass, holds no speech with `gate`, or does not
+/// decode, which is the request route's to report). While the file is still
+/// being decoded, `early` gets the chunks its beginning already settles.
+fn plan_long_file(
+    audio: PlanAudio,
+    capabilities: &AsrRouteCapabilities,
+    streaming: bool,
+    gate: bool,
+    early: &tokio::sync::mpsc::UnboundedSender<Vec<EarlyChunk>>,
+) -> Option<PlannedFile> {
+    let sample_rate = CANONICAL_SPEECH_SAMPLE_RATE;
+    let mut scores = SpeechScores::default();
+    let mut so_far = Vec::new();
+    let (samples, audio_decode_ms) = match audio {
+        PlanAudio::Ready(audio) => {
+            let decode_started = Instant::now();
+            (audio.into_samples().ok()?, elapsed_ms(decode_started))
+        }
+        PlanAudio::Decoding(audio) => {
+            let ahead = long_form_early_rows_enabled() && capabilities.plans_ahead(streaming);
+            let mut sent = 0;
+            while ahead && !early.is_closed() && audio.wait_for_more(&mut so_far) {
+                let plan = crate::engine::asr_route_plan_scored(
+                    &mut scores,
+                    &so_far,
+                    sample_rate,
+                    capabilities,
+                    streaming,
+                );
+                let settled = plan.chunks.len().saturating_sub(UNSETTLED_CHUNKS);
+                if settled > sent {
+                    let chunks = plan.chunks[sent..settled]
+                        .iter()
+                        .map(|chunk| EarlyChunk {
+                            chunk: *chunk,
+                            samples: so_far[chunk.start_sample..chunk.end_sample].into(),
+                        })
+                        .collect();
+                    let _ = early.send(chunks);
+                    sent = settled;
+                }
+            }
+            if early.is_closed() {
+                return None;
+            }
+            let (samples, decode_time) = audio.wait_for_whole().ok()?;
+            AsrAudioInput::Samples(&samples)
+                .validate_retained_size()
+                .ok()?;
+            (samples, decode_time.as_secs_f64() * 1000.0)
+        }
+    };
+    let plan_started = Instant::now();
+    // The scores hold only for audio that begins with what they scored.
+    if !same_samples(&so_far, samples.get(..so_far.len()).unwrap_or_default()) {
+        scores = SpeechScores::default();
+    }
+    drop(so_far);
+    let plan = crate::engine::asr_route_plan_scored(
+        &mut scores,
+        &samples,
+        sample_rate,
+        capabilities,
+        streaming,
+    );
+    if plan.chunks.len() < 2 || (gate && AsrNoSpeechGate::evaluate(&samples, sample_rate).is_some())
+    {
+        return None;
+    }
+    Some(PlannedFile {
+        samples,
+        plan,
+        audio_decode_ms,
+        plan_ms: elapsed_ms(plan_started),
+    })
+}
+
+fn same_samples(left: &[f32], right: &[f32]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| left.to_bits() == right.to_bits())
+}
+
+/// A file's rows, by chunk index: at most `limit` run at once, and finished
+/// ones wait here for their turn to commit.
+struct FileChunkRows<Fut: Future> {
+    limit: usize,
+    /// Rows started before the whole file was planned, in plan order.
+    early: Vec<EarlyChunk>,
+    /// Their successors, waiting for a place.
+    queued: VecDeque<EarlyChunk>,
+    running: FuturesUnordered<Abortable<Join<Ready<usize>, Fut>>>,
+    cancel: Vec<AbortHandle>,
+    finished: BTreeMap<usize, Result<ChunkRow>>,
+}
+
+impl<Fut: Future<Output = Result<ChunkRow>>> FileChunkRows<Fut> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            early: Vec::new(),
+            queued: VecDeque::new(),
+            running: FuturesUnordered::new(),
+            cancel: Vec::new(),
+            finished: BTreeMap::new(),
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.running.len() < self.limit
+    }
+
+    fn start(&mut self, index: usize, row: Fut) {
+        let (row, cancel) = futures::future::abortable(join(ready(index), row));
+        self.running.push(row);
+        self.cancel.push(cancel);
+    }
+
+    /// Start chunks of a file whose decode has not ended.
+    fn start_early<S>(&mut self, chunks: Vec<EarlyChunk>, submit: &mut S)
+    where
+        S: FnMut(usize, Arc<[f32]>) -> Fut,
+    {
+        self.queued.extend(chunks);
+        while self.has_room() {
+            let Some(chunk) = self.queued.pop_front() else {
+                break;
+            };
+            self.start(
+                self.early.len(),
+                submit(self.early.len(), chunk.samples.clone()),
+            );
+            self.early.push(chunk);
+        }
+    }
+
+    /// Keep the early rows that `plan`, the whole file's, begins with, and
+    /// cancel the rest. Returns how many it kept; with none, no early row is
+    /// left, not even to be cancelled.
+    fn settle(&mut self, plan: &PlannedAsrChunks, samples: &[f32]) -> usize {
+        let kept = self
+            .early
+            .iter()
+            .zip(&plan.chunks)
+            .take_while(|(early, chunk)| {
+                early.chunk.start_sample == chunk.start_sample
+                    && early.chunk.end_sample == chunk.end_sample
+                    && samples
+                        .get(chunk.start_sample..chunk.end_sample)
+                        .is_some_and(|samples| same_samples(&early.samples, samples))
+            })
+            .count();
+        for row in self.cancel.drain(kept..) {
+            row.abort();
+        }
+        if kept == 0 {
+            self.running = FuturesUnordered::new();
+        }
+        // A cancelled row gives up its place now, not when the next row ends.
+        while let Some(Some(ended)) = self.running.next().now_or_never() {
+            if let Ok((index, row)) = ended {
+                self.finished.insert(index, row);
+            }
+        }
+        self.finished.retain(|index, _| *index < kept);
+        self.early.clear();
+        self.queued.clear();
+        kept
+    }
+
+    /// Wait for the next row to finish; its index, or `None` with none left.
+    async fn advance(&mut self) -> Option<usize> {
+        loop {
+            // A cancelled row only leaves.
+            if let Ok((index, row)) = self.running.next().await? {
+                self.finished.insert(index, row);
+                return Some(index);
+            }
+        }
+    }
+}
+
+/// Run `plan`'s chunks as rows of `rows`, whose first `kept` ones have
+/// started: `submit` starts chunk `index`'s row on its samples, and a finished
+/// row frees its place even while an earlier one runs. Their texts commit in
+/// plan order however they finish; deltas (when `stream_holdback` is set) and
+/// chunk progress follow the commits. A failed row fails the run at once, and
+/// dropping the run's future drops, and so cancels, every row in flight.
+#[allow(clippy::too_many_arguments)]
 async fn run_chunk_rows<S, Fut, F, P>(
     plan: &PlannedAsrChunks,
-    rows_in_flight: usize,
+    samples: &[f32],
+    mut rows: FileChunkRows<Fut>,
+    kept: usize,
     stream_holdback: Option<usize>,
     started: Instant,
     mut submit: S,
@@ -227,7 +500,7 @@ async fn run_chunk_rows<S, Fut, F, P>(
     on_progress: &mut P,
 ) -> Result<ChunkRowsRun>
 where
-    S: FnMut(usize, AudioChunk) -> Fut,
+    S: FnMut(usize, Arc<[f32]>) -> Fut,
     Fut: Future<Output = Result<ChunkRow>>,
     F: FnMut(String),
     P: FnMut(AsrProgress),
@@ -236,72 +509,92 @@ where
     let (input_samples, sample_rate) = (plan.input_samples, plan.sample_rate);
     let mut run = ChunkedAsrRun::new(&plan.config);
     on_progress(NativeExecutor::asr_processing_progress(chunks, sample_rate));
-    let mut rows = futures::stream::iter(chunks.iter().copied().enumerate())
-        .map(|(index, chunk)| {
-            // A chunk outside the audio is skipped, as the sequential run
-            // skips it.
-            let row =
-                ChunkedAsrRun::chunk_in_bounds(&chunk, input_samples).then(|| submit(index, chunk));
-            async move {
-                let row = match row {
-                    Some(row) => row.await.map(Some),
-                    None => Ok(None),
-                };
-                (index, row)
-            }
-        })
-        .buffer_unordered(rows_in_flight.max(1));
-    // Rows that finished before an earlier one, waiting for their turn.
-    let mut finished = std::collections::BTreeMap::new();
+    let mut next = kept;
+    if let Some(failed) = rows
+        .finished
+        .iter()
+        .find_map(|(index, row)| row.is_err().then_some(*index))
+    {
+        if let Some(Err(error)) = rows.finished.remove(&failed) {
+            return Err(error);
+        }
+    }
     let mut work = Vec::with_capacity(chunks.len());
     let mut first_commit_ms = None;
     let mut index = 0;
-    while let Some((finished_index, row)) = rows.next().await {
-        finished.insert(finished_index, row?);
-        while let Some(row) = finished.remove(&index) {
-            let chunk = &chunks[index];
-            let (transcription, transcribe_ms) = match row {
-                Some(row) => {
-                    for phase in [
-                        AsrProgressPhase::ChunkStarted,
-                        AsrProgressPhase::ChunkFinished,
-                    ] {
-                        on_progress(NativeExecutor::asr_chunk_progress(
-                            phase,
-                            index,
-                            chunk,
-                            chunks,
-                            sample_rate,
-                        ));
-                    }
-                    work.push(row.work);
-                    let transcription = AsrChunkTranscription {
-                        text: row.text,
-                        diagnostics: row.diagnostics,
-                    };
-                    (transcription, row.transcribe_ms)
-                }
-                None => (
-                    AsrChunkTranscription {
-                        text: String::new(),
-                        diagnostics: None,
-                    },
-                    0.0,
-                ),
-            };
-            if let Some(delta) = run.commit_chunk(
-                chunks,
-                input_samples,
-                sample_rate,
-                transcription,
-                transcribe_ms,
-                stream_holdback,
-            ) {
-                on_delta(delta);
+    while index < chunks.len() {
+        while rows.has_room() && next < chunks.len() {
+            // A chunk outside the audio is skipped, as the sequential run
+            // skips it.
+            if ChunkedAsrRun::chunk_in_bounds(&chunks[next], input_samples) {
+                let chunk = samples[chunks[next].start_sample..chunks[next].end_sample].into();
+                rows.start(next, submit(next, chunk));
             }
-            first_commit_ms.get_or_insert_with(|| elapsed_ms(started));
-            index += 1;
+            next += 1;
         }
+        let chunk = &chunks[index];
+        let row = if index < next && !ChunkedAsrRun::chunk_in_bounds(chunk, input_samples) {
+            None
+        } else if let Some(row) = rows.finished.remove(&index) {
+            Some(row?)
+        } else {
+            let Some(finished) = rows.advance().await else {
+                if next < chunks.len() {
+                    // Only cancelled rows were left; their places are free.
+                    continue;
+                }
+                return Err(Error::InferenceError(format!(
+                    "ASR chunk row {index} ended without a result"
+                )));
+            };
+            if rows.finished.get(&finished).is_some_and(Result::is_err) {
+                if let Some(Err(error)) = rows.finished.remove(&finished) {
+                    return Err(error);
+                }
+            }
+            continue;
+        };
+        let (transcription, transcribe_ms) = match row {
+            Some(row) => {
+                for phase in [
+                    AsrProgressPhase::ChunkStarted,
+                    AsrProgressPhase::ChunkFinished,
+                ] {
+                    on_progress(NativeExecutor::asr_chunk_progress(
+                        phase,
+                        index,
+                        chunk,
+                        chunks,
+                        sample_rate,
+                    ));
+                }
+                work.push(row.work);
+                let transcription = AsrChunkTranscription {
+                    text: row.text,
+                    diagnostics: row.diagnostics,
+                };
+                (transcription, row.transcribe_ms)
+            }
+            None => (
+                AsrChunkTranscription {
+                    text: String::new(),
+                    diagnostics: None,
+                },
+                0.0,
+            ),
+        };
+        if let Some(delta) = run.commit_chunk(
+            chunks,
+            input_samples,
+            sample_rate,
+            transcription,
+            transcribe_ms,
+            stream_holdback,
+        ) {
+            on_delta(delta);
+        }
+        first_commit_ms.get_or_insert_with(|| elapsed_ms(started));
+        index += 1;
     }
     if stream_holdback.is_some() {
         let tail = run.final_delta();
@@ -415,7 +708,7 @@ impl RuntimeService {
     pub(super) async fn transcribe_in_chunk_rows<F, P>(
         &self,
         variant: ModelVariant,
-        audio_bytes: &[u8],
+        audio: AsrAudioSource<'_>,
         language: Option<&str>,
         prompt: Option<&str>,
         task: &AsrTaskOptions,
@@ -452,54 +745,61 @@ impl RuntimeService {
         let Some(capabilities) = self.chunk_row_capabilities(variant, &parent).await else {
             return Ok(None);
         };
-        // A WAV header that fits one pass needs no decode to know it.
+        // Audio known to fit one pass needs no planning to say so.
         let Some(single_pass_secs) = capabilities.single_pass_limit_secs() else {
             return Ok(None);
         };
-        if wav_duration_seconds_fast(audio_bytes).is_some_and(|secs| secs <= single_pass_secs) {
-            return Ok(None);
+        if let AsrAudioSource::Ready(audio) = audio {
+            if audio
+                .known_duration_secs()
+                .is_some_and(|secs| secs <= single_pass_secs)
+            {
+                return Ok(None);
+            }
         }
         validate_asr_language(variant, language)?;
         validate_asr_task(variant, language, prompt, task)?;
-        AsrAudioInput::Bytes(audio_bytes).validate_retained_size()?;
-        let source = audio_bytes.to_vec();
-        let gate = variant.family().hallucinates_on_non_speech();
-        let planned = tokio::task::spawn_blocking(move || {
-            let decode_started = Instant::now();
-            // A decode failure is the request route's to report.
-            let (samples, sample_rate) = decode_audio_bytes_canonical(&source).ok()?;
-            let audio_decode_ms = elapsed_ms(decode_started);
-            let plan =
-                crate::engine::asr_route_plan(&samples, sample_rate, &capabilities, streaming);
-            // A whole input without speech is the request route's no-speech
-            // gate to answer.
-            if plan.chunks.len() < 2
-                || (gate && AsrNoSpeechGate::evaluate(&samples, sample_rate).is_some())
-            {
-                return None;
+        let source = match audio {
+            AsrAudioSource::Ready(audio) => {
+                audio.validate_retained_size()?;
+                PlanAudio::Ready(audio.into_owned())
             }
-            Some((samples, plan, audio_decode_ms))
-        })
-        .await
-        .map_err(|error| Error::InferenceError(format!("chunk row planning stopped: {error}")))?;
-        let Some((samples, plan, audio_decode_ms)) = planned else {
-            return Ok(None);
+            AsrAudioSource::Decoding(audio) => {
+                if self.backend_router.context().backend_kind == BackendKind::Cuda {
+                    audio.publish_up_to(MAX_PUBLISHED_SAMPLES_ON_CUDA);
+                }
+                PlanAudio::Decoding(audio.clone())
+            }
         };
-        let rows_in_flight = self.adapter_registry.max_tensor_batch_size().max(1);
-        let sample_rate = plan.sample_rate;
-        let duration_secs = samples_to_seconds_f64(samples.len(), sample_rate);
-        tracing::info!(
-            %variant,
-            chunks = plan.chunks.len(),
-            rows_in_flight,
-            audio_secs = duration_secs,
-            "transcribing a long file as chunk rows"
+        let gate = variant.family().hallucinates_on_non_speech();
+        let (early_tx, mut early_rx) = tokio::sync::mpsc::unbounded_channel();
+        let planning = tokio::task::spawn_blocking(move || {
+            plan_long_file(source, &capabilities, streaming, gate, &early_tx)
+        });
+        let setting = long_form_rows_setting();
+        let narrow = self.asr_chunk_rows.narrow();
+        let decode_width = self
+            .model_registry
+            .asr_decode_width(variant)
+            .unwrap_or(narrow.file);
+        let wide = wide_row_share(
+            setting,
+            decode_width,
+            narrow,
+            self.config.max_queued_requests,
         );
-        let metrics = self
-            .begin_composite_request_metrics(&parent, streaming)
-            .await?;
-        let samples: Arc<[f32]> = samples.into();
+        let file_rows = self.asr_chunk_rows.open_file(wide);
+        let rows_in_flight = file_rows.max_in_flight();
+        let row_context = RuntimeRequestContext {
+            workload_class: if setting == Some(0) {
+                runtime_context.workload_class
+            } else {
+                chunk_row_class(runtime_context.workload_class)
+            },
+            ..runtime_context
+        };
         let parent_id = parent.id.as_str();
+        let model = variant.dir_name();
         // A file is transcribed in one language. With none requested, the
         // first chunk detects it and the others wait for that answer, where
         // each would otherwise detect its own and a noisy stretch could come
@@ -508,9 +808,9 @@ impl RuntimeService {
             language.is_none() && variant.family().asr_long_form_reuses_detected_language();
         let (language_tx, language_rx) = tokio::sync::watch::channel(None::<Option<String>>);
         let language_tx = &language_tx;
-        let submit = |index: usize, chunk: AudioChunk| {
-            let samples = samples.clone();
+        let mut submit = |index: usize, chunk_samples: Arc<[f32]>| {
             let task = task.clone();
+            let file_rows = &file_rows;
             let mut language_rx = language_rx.clone();
             async move {
                 let detected = if reuse_language && index > 0 {
@@ -530,20 +830,16 @@ impl RuntimeService {
                 let announce = FirstChunkLanguage {
                     tx: (reuse_language && index == 0).then_some(language_tx),
                 };
-                let permit = self.asr_chunk_row_permits.clone().acquire_owned();
+                let waiting = Instant::now();
+                let permit = file_rows.acquire();
                 let _permit = match runtime_context.deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline.into(), permit)
                         .await
                         .map_err(|_| Error::Timeout(parent_id.to_string()))?,
                     None => permit.await,
-                }
-                .map_err(|_| Error::Overloaded("ASR chunk rows are closed".to_string()))?;
+                };
+                record_asr_file_stage(model, AsrFileStage::RowWait, elapsed_ms(waiting));
                 let submitted_ms = elapsed_ms(started);
-                // The chunk's own decoded samples: a row neither encodes nor
-                // decodes its audio.
-                let chunk_samples: Arc<[f32]> =
-                    samples[chunk.start_sample..chunk.end_sample].into();
-                drop(samples);
                 let admitted = self
                     .build_asr_request(
                         variant,
@@ -553,7 +849,7 @@ impl RuntimeService {
                         task,
                         max_tokens,
                         correlation_id,
-                        runtime_context,
+                        row_context,
                         false,
                         native_word_timestamps,
                     )
@@ -570,6 +866,49 @@ impl RuntimeService {
                 ))
             }
         };
+        let mut rows = FileChunkRows::new(rows_in_flight);
+        // The planner closes the channel when it has the whole plan.
+        loop {
+            tokio::select! {
+                early = early_rx.recv() => match early {
+                    Some(chunks) => rows.start_early(chunks, &mut submit),
+                    None => break,
+                },
+                Some(_) = rows.advance() => rows.start_early(Vec::new(), &mut submit),
+            }
+        }
+        let planned = planning.await.map_err(|error| {
+            Error::InferenceError(format!("chunk row planning stopped: {error}"))
+        })?;
+        let Some(PlannedFile {
+            samples,
+            plan,
+            audio_decode_ms,
+            plan_ms,
+        }) = planned
+        else {
+            return Ok(None);
+        };
+        let early_rows = rows.early.len();
+        let kept_rows = rows.settle(&plan, &samples);
+        if kept_rows == 0 {
+            // A discarded first chunk does not speak for the file.
+            language_tx.send_replace(None);
+        }
+        let sample_rate = plan.sample_rate;
+        let duration_secs = samples_to_seconds_f64(samples.len(), sample_rate);
+        tracing::info!(
+            %variant,
+            chunks = plan.chunks.len(),
+            rows_in_flight,
+            early_rows,
+            kept_rows,
+            audio_secs = duration_secs,
+            "transcribing a long file as chunk rows"
+        );
+        let metrics = self
+            .begin_composite_request_metrics(&parent, streaming)
+            .await?;
         let stream_holdback = streaming
             .then(|| NativeExecutor::asr_chunk_stream_options().stable_text_holdback_chars);
         let mut streamed = String::new();
@@ -583,7 +922,9 @@ impl RuntimeService {
             first_commit_ms,
         } = match run_chunk_rows(
             &plan,
-            rows_in_flight,
+            &samples,
+            rows,
+            kept_rows,
             stream_holdback,
             started,
             submit,
@@ -606,6 +947,10 @@ impl RuntimeService {
             .and_then(serde_json::Value::as_object_mut)
         {
             chunking.insert("rows_in_flight".to_string(), json!(rows_in_flight));
+            // Rows started before the file was all decoded, and how many of
+            // them the plan of the whole file kept.
+            chunking.insert("early_rows".to_string(), json!(early_rows));
+            chunking.insert("early_rows_kept".to_string(), json!(kept_rows));
         }
         if let Some(root) = diagnostics.as_object_mut() {
             if let Some(words) = chunked.timestamp_words.as_deref() {
@@ -628,6 +973,14 @@ impl RuntimeService {
             duration_secs: duration_secs as f32,
             asr_diagnostics: Some(diagnostics),
         };
+        for (stage, stage_ms) in [
+            (AsrFileStage::Decode, audio_decode_ms),
+            (AsrFileStage::Plan, plan_ms),
+            (AsrFileStage::FirstChunk, first_commit_ms.unwrap_or(0.0)),
+            (AsrFileStage::Total, elapsed_ms(started)),
+        ] {
+            record_asr_file_stage(model, stage, stage_ms);
+        }
         let output = chunk_rows_parent_output(
             &parent.id,
             &transcription,

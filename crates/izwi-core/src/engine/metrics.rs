@@ -1647,6 +1647,43 @@ pub(crate) fn asr_encoder_queue_wait_count(model: &str) -> u64 {
         .count
 }
 
+static ASR_LONG_FILE_SECONDS: HistogramFamily = HistogramFamily::new(
+    "izwi_asr_long_file_seconds",
+    "Seconds of one stage of a long file transcribed as concurrent chunks: decode (encoded file to samples), plan (end of the decode to the chunk plan), first_chunk (start to the first committed chunk) and total, once per file; row_wait (a chunk waiting for a free row) once per chunk. Stages overlap: chunks start while the file is still being decoded.",
+    &["model", "stage"],
+    buckets::REQUEST_SECONDS,
+);
+
+/// One stage of a long file, the `stage` label of
+/// `izwi_asr_long_file_seconds`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsrFileStage {
+    Decode,
+    Plan,
+    RowWait,
+    FirstChunk,
+    Total,
+}
+
+impl AsrFileStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decode => "decode",
+            Self::Plan => "plan",
+            Self::RowWait => "row_wait",
+            Self::FirstChunk => "first_chunk",
+            Self::Total => "total",
+        }
+    }
+}
+
+/// Record `elapsed_ms` of one stage of a long file `model` transcribed.
+pub(crate) fn record_asr_file_stage(model: &str, stage: AsrFileStage, elapsed_ms: f64) {
+    ASR_LONG_FILE_SECONDS
+        .series(&[model, stage.as_str()])
+        .observe(elapsed_ms.max(0.0) / 1000.0);
+}
+
 static ASR_PHASE_SECONDS: HistogramFamily = HistogramFamily::new(
     "izwi_asr_phase_seconds",
     "Seconds an ASR model spent in one phase: per request for host work (decode_audio, features), per physical call for device-thread work (encoder, prefill, decode, detok). Device phases are device-thread time; IZWI_ASR_PHASE_SYNC=1 makes CUDA phases wait for the device first.",
@@ -1884,6 +1921,7 @@ pub fn push_engine_histograms(payload: &mut String) {
     ENGINE_MODEL_CALLS_PER_STEP.render(payload);
     ASR_PREPARATION_BATCH_ROWS.render(payload);
     ASR_PHASE_SECONDS.render(payload);
+    ASR_LONG_FILE_SECONDS.render(payload);
     ASR_ENCODER_PASS_ROWS.render(payload);
     ASR_ENCODER_QUEUE_WAIT_SECONDS.render(payload);
     ENGINE_MIXED_ROWS.render(payload);
@@ -2631,6 +2669,23 @@ mod tests {
         assert!(payload.contains(&format!(
             "izwi_asr_encoder_queue_wait_seconds_count{{model=\"{model}\"}} 2"
         )));
+    }
+
+    #[test]
+    fn long_file_stages_are_exported_per_model() {
+        let model = "asr-long-file-test";
+        record_asr_file_stage(model, AsrFileStage::Decode, 1_500.0);
+        record_asr_file_stage(model, AsrFileStage::RowWait, 0.0);
+        record_asr_file_stage(model, AsrFileStage::RowWait, 20.0);
+        let mut payload = String::new();
+        push_engine_histograms(&mut payload);
+        for line in [
+            "count{model=\"asr-long-file-test\",stage=\"row_wait\"} 2",
+            "sum{model=\"asr-long-file-test\",stage=\"decode\"} 1.5",
+        ] {
+            let line = format!("izwi_asr_long_file_seconds_{line}");
+            assert!(payload.contains(&line), "{line}");
+        }
     }
 
     #[test]

@@ -36,6 +36,7 @@ The module names no other family's module and no other family names it;
 | `checkpoint.rs` | The tensor plan and the header check that runs before any weight is mapped |
 | `frontend.rs` | Log-mel features and the family's own long-audio cuts |
 | `encoder.rs`, `decoder.rs` | The two stacks and their load-time folds |
+| `encoder/fused.rs` | The encoder pass on CUDA, with the steps between its products fused |
 | `linear.rs`, `precision.rs`, `gauge.rs` | Dense layers in F32 or F16, the per-backend choice, the stream gauge |
 | `prompt.rs`, `tokenizer.rs` | The six-token prompt, languages, token ids, the word splitter |
 | `heads.rs`, `alignment.rs` | The CTC and boundary heads; forced alignment and boundary placement |
@@ -185,7 +186,7 @@ memory is held for the call.
 |---------|---------------|-------------|
 | CPU | 1 | 1 |
 | Metal | the engine rows (2) | 2 |
-| CUDA | the engine rows (8) of full windows, up to 32 of shorter clips | 32 |
+| CUDA | the engine rows (8) of full windows, up to 32 of shorter clips | 64 |
 
 The CPU serves one row (`catalog::asr_encoder_width`): the encoder is nearly
 all of the arithmetic and already uses every core, so two rows a pass were
@@ -387,7 +388,30 @@ holds F32 to zero differences and the default to those counts.
   the device's work: the blocks replayed as one captured graph finish in
   9.1 ms against 10.6 ms for one 2.0 Nano row, 45.3 against 47.0 ms for
   eight, and 195 against 198 ms for eight 2.0 rows. So the encoder has no
-  graph; what a pass costs is its dense layers, which run TF32.
+  graph. (That pass ran its products in TF32 and every step between them
+  in a launch of its own; the next item replaced it.)
+- **The fused encoder on an L40S.** The products of a BF16 pass run near the
+  device's peak (184 to 192 TFLOPS on 2,600 rows). The rest of a pass was
+  memory traffic: between two products the rows were read and written five
+  to ten times (bias, residual add, norm, gate, convolution, rounding), the
+  attention scores were F32 GEMMs, and the stem wrote its first
+  convolution's 256 channels in full. `encoder/fused.rs` runs each such
+  stretch as one launch (`kernels::cuda::conformer_step`, whose values are
+  the separate launches' bit for bit but for the order the stem's first
+  convolution sums its nine taps) and attends through FlashAttention on BF16
+  heads, a recording's padding in a span of its own. 2.0, ms a pass, before
+  and after: one 5 s row 17.4 and 11.4, one 26 s row 27.9 and 16.9, eight
+  5 s rows 34.3 and 18.6, eight 26 s rows 159.2 and 83.6. On the accuracy
+  set 10 of 2.0's 3,299 transcripts and 13 of Nano's changed, and no
+  group's error rate by more than 0.07 points in either direction. Through
+  the server (two rounds of each build in turn, 8 vCPU), before and after:
+  a 49 minute MP3 5.9 s and 4.8 s, four at once 21.4 s and 17.9 s; 5 s
+  clips 78 and 86 audio-s/s one at a time, 172 and 218 at 8, 365 and 440 at
+  32; 3 to 35 s clips 98 and 103, 297 and 351, 544 and 660. The kernels
+  check themselves at load;
+  `IZWI_COHERE_TRANSCRIBE2_FUSED_ENCODER=0` keeps the separate launches.
+  Writing the products in BF16 too made a pass another 6 to 10% shorter but
+  no request faster, and its rounding is coarser, so it was left out.
 - **Metal and CPU on an M1 Pro, 2.0 Nano.** A 26 s row on Metal spent
   430 ms in the encoder and 316 ms in its 98 decode steps. Of the encoder
   pass the two depthwise stages of the subsampling took 165 ms and the

@@ -353,7 +353,8 @@ fn padded_batches_match_solo_rows(model: CohereTranscribe2AsrModel, allowed: usi
 // (and on that clip's padded row) and on one word of a Mandarin clip, 0.24 s
 // early in the CTC times and the placed times of both modes; 2.0 Nano
 // matches every transcript and padded row and places two words of a
-// Vietnamese clip 0.09 s apart in both modes.
+// Vietnamese clip 0.09 s apart in both modes. The fused encoder keeps within
+// those counts: 2.0 differs on one transcript and no padded row or word.
 #[cfg(feature = "cuda")]
 const BF16_TRANSCRIPTS_ALLOWED: usize = 1;
 #[cfg(feature = "cuda")]

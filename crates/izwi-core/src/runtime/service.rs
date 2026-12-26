@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
 use tokio::task::yield_now;
 use tracing::{debug, error, info_span, warn};
 
@@ -138,7 +138,9 @@ use crate::runtime::adapters::{
     LoadedCapabilityBinding, LoadedExecutionContract, LoadedModelBundle, RuntimeAdapterRegistry,
     StreamingRequirements,
 };
-use crate::runtime::asr::{chunk_row_permit_count, RealtimeAsrSessionPolicy};
+use crate::runtime::asr::{
+    chunk_row_permit_count, ChunkRowGate, RealtimeAsrSessionPolicy, RowShare,
+};
 use crate::runtime::asr_no_speech::{asr_no_speech_gate_applies, AsrNoSpeechGate};
 use crate::runtime::audio_io::decode_reference_audio_base64;
 use crate::runtime::broker::{InferenceBroker, InferenceBrokerObservation};
@@ -275,9 +277,26 @@ fn runtime_completion(output: EngineOutput) -> Result<EngineOutput> {
 }
 
 pub(crate) fn transient_resources(backend: BackendKind, input_bytes: usize) -> ResourceVector {
+    preparation_resources(backend, input_bytes, 8)
+}
+
+/// [`transient_resources`] for audio that arrives decoded: the shared
+/// samples, a copy of them and their features. The generic eight times the
+/// input covers an encoded upload growing as it is decoded; an hour of
+/// samples (230 MB) would reserve 1.8 GB by it.
+fn decoded_audio_transient_resources(backend: BackendKind, input_bytes: usize) -> ResourceVector {
+    preparation_resources(backend, input_bytes, 3)
+}
+
+fn preparation_resources(
+    backend: BackendKind,
+    input_bytes: usize,
+    input_factor: u64,
+) -> ResourceVector {
     const BASE_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
     let input_bytes = input_bytes as u64;
-    let host_preparation_bytes = BASE_WORKSPACE_BYTES.saturating_add(input_bytes.saturating_mul(8));
+    let host_preparation_bytes =
+        BASE_WORKSPACE_BYTES.saturating_add(input_bytes.saturating_mul(input_factor));
     let mut resources = ResourceVector::zero();
     match backend {
         BackendKind::Cpu => resources.host_bytes = ResourceAmount::Known(host_preparation_bytes),
@@ -1083,9 +1102,8 @@ pub struct RuntimeService {
     rumble_encoder_batcher: Arc<RumbleEncoderBatcher>,
     parakeet_encoder_batcher: Arc<ParakeetEncoderBatcher>,
     nemotron_encoder_batcher: Arc<NemotronEncoderBatcher>,
-    /// Long-form chunk rows in flight across every file (see
-    /// `asr::chunk_row_permit_count`).
-    pub(crate) asr_chunk_row_permits: Arc<Semaphore>,
+    /// The gate of every long file's chunk rows.
+    pub(crate) asr_chunk_rows: Arc<ChunkRowGate>,
     pub(super) asr_realtime_sessions: RealtimeAsrSessionPolicy,
     telemetry: Arc<RuntimeTelemetryCollector>,
     completion_waiters: Arc<RuntimeCompletionWaiters>,

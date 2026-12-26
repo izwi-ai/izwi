@@ -37,6 +37,7 @@ The local role (`izwi-server`, the default `--role local`) reads these variables
 | `IZWI_MAX_INTERACTIVE_REQUESTS` | the global request limit | Concurrent interactive-class requests. |
 | `IZWI_MAX_STREAMING_REQUESTS` | the global request limit | Concurrent streaming-class requests. |
 | `IZWI_MAX_ONLINE_REQUESTS` | the global request limit | Concurrent online-class requests. |
+| `IZWI_MAX_LONG_AUDIO_REQUESTS` | half the global request limit | Concurrent interactive and streaming transcriptions of recordings longer than two minutes. The rest of the request limit stays free for short requests; batch recordings are bounded by IZWI_MAX_BATCH_REQUESTS. |
 | `IZWI_MAX_BATCH_REQUESTS` | the global request limit minus one | Concurrent batch-class requests. |
 | `IZWI_MAX_BACKGROUND_REQUESTS` | the global request limit minus one | Concurrent background-class requests. |
 | `IZWI_MAX_REALTIME_SESSIONS` | `32` | Open realtime websocket sessions. |

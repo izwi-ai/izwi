@@ -1,6 +1,7 @@
 //! Lightweight decoded-audio inspection for request boundary validation.
 
 use crate::error::Result;
+use crate::runtime::audio_io::DecodeProgress;
 
 /// Source-level metadata preserved before audio is downmixed to mono.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,10 +55,21 @@ pub fn decode_and_inspect_audio_bytes(audio_bytes: &[u8]) -> Result<DecodedAudio
 /// boundary API — TTS reference audio and generated-output inspection keep the
 /// native-rate decoder so recorded metadata matches stored bytes.
 pub fn decode_and_inspect_audio_bytes_canonical(audio_bytes: &[u8]) -> Result<DecodedAudio> {
+    decode_and_inspect_audio_bytes_canonical_with_progress(audio_bytes, None)
+}
+
+/// [`decode_and_inspect_audio_bytes_canonical`], publishing the samples to
+/// `progress` as they are decoded so a transcription can start on them. The
+/// caller ends it with [`DecodeProgress::finish`].
+pub fn decode_and_inspect_audio_bytes_canonical_with_progress(
+    audio_bytes: &[u8],
+    progress: Option<&DecodeProgress>,
+) -> Result<DecodedAudio> {
     let (mono_samples, source) =
-        crate::runtime::audio_io::decode_audio_bytes_canonical_with_metadata(
+        crate::runtime::audio_io::decode_audio_bytes_canonical_with_progress(
             audio_bytes,
             crate::runtime::audio_io::DecodeErrorMode::Strict,
+            progress,
         )?;
     let inspection = AudioInspection::from_mono_samples(
         &mono_samples,

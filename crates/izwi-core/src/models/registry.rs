@@ -9608,6 +9608,16 @@ impl ModelRegistry {
             .insert(variant, rows);
     }
 
+    /// The continuous decode width `variant` loaded with, when its load
+    /// fitted one.
+    pub(crate) fn asr_decode_width(&self, variant: ModelVariant) -> Option<usize> {
+        self.asr_decode_widths
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&variant)
+            .copied()
+    }
+
     pub(crate) fn effective_context(&self, variant: ModelVariant) -> Option<usize> {
         self.effective_contexts
             .read()

@@ -10,6 +10,7 @@ use axum::{
     },
     Json, RequestExt,
 };
+use futures::FutureExt;
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,7 +22,7 @@ use tracing::{debug, info, warn};
 use super::resolve_audio_upload_limit_bytes;
 use crate::api::asr_task::{split_keywords, validate_asr_task_request, KeywordsField};
 use crate::api::audio_payload::{
-    decode_base64_audio_payload, inspect_audio_payload_canonical_with_diagnostics,
+    decode_base64_audio_payload, decode_shared_audio_payload, DecodedAudioPayload,
     read_multipart_audio_base64_payload, read_multipart_audio_file_payload, AudioPayload,
 };
 use crate::api::openai::service_tier::{ServiceTier, SERVICE_TIER_HEADER};
@@ -31,7 +32,7 @@ use crate::api::request_context::{
 use crate::api::speech_text_upload::multipart_upload_api_error;
 use crate::api::transcript_alignment::align_transcript;
 use crate::error::{core_api_error, ApiError};
-use crate::state::AppState;
+use crate::state::{AppState, OwnedAdmissionPermit};
 use izwi_core::{
     parse_model_variant, resolve_asr_model_variant, validate_asr_language, AlignmentSource,
     AsrTaskOptions, AsrTranscriptStyle, AsrTranscription, WindowedAlignment, WorkloadClass,
@@ -159,7 +160,7 @@ async fn send_transcription_terminal(event_tx: mpsc::Sender<String>, payloads: V
 
 #[derive(Debug, Default)]
 struct TranscriptionRequest {
-    audio: Option<AudioPayload>,
+    audio: Option<DecodedAudioPayload>,
     model: Option<String>,
     aligner_model: Option<String>,
     language: Option<String>,
@@ -467,14 +468,14 @@ async fn transcribe(
         &task,
         timestamp_request.any(),
     )?;
-    let audio = req
+    let mut audio = req
         .audio
         .take()
         .ok_or_else(|| ApiError::bad_request("Missing audio input (`file` or `audio_base64`)"))?;
 
     info!(
         "OpenAI transcription request: {} source bytes",
-        audio.bytes.len()
+        audio.payload.bytes.len()
     );
     // Reject a format the response cannot take before spending ASR on it.
     let response_format = req
@@ -497,8 +498,6 @@ async fn transcribe(
     if req.stream {
         return transcriptions_stream(state, req, task, audio, caller).await;
     }
-    let audio_bytes = audio.bytes;
-
     if timestamp_request.any() && response_format != "verbose_json" {
         return Err(ApiError::bad_request(
             "`timestamp_granularities` requires `response_format: \"verbose_json\"`",
@@ -506,9 +505,8 @@ async fn transcribe(
     }
 
     let service_tier = req.service_tier;
-    let permit = state
-        .admit_request(service_tier.workload_class(WorkloadClass::Interactive))
-        .await?;
+    let class = service_tier.workload_class(WorkloadClass::Interactive);
+    let permit = admit_transcription(&state, class, &mut audio).await?;
     let mut runtime_context = permit.runtime_context();
     runtime_context.tenant_key = caller.tenant_key;
     let started = Instant::now();
@@ -518,7 +516,7 @@ async fn transcribe(
     let output = state
         .runtime
         .asr_transcribe_bytes_with_runtime_context_and_word_timestamps(
-            audio_bytes.as_slice(),
+            &audio.audio,
             req.model.as_deref(),
             req.language.as_deref(),
             req.prompt.as_deref(),
@@ -528,8 +526,9 @@ async fn transcribe(
             runtime_context,
             timestamp_request.any(),
         )
-        .await
-        .map_err(core_api_error)?;
+        .await;
+    audio.validated().await?;
+    let output = output.map_err(core_api_error)?;
     caller.record(req.model.as_deref(), &output);
 
     let mut words = None;
@@ -558,7 +557,7 @@ async fn transcribe(
         // word timings, not the transcript.
         match align_transcription_words(
             &state,
-            audio_bytes.as_slice(),
+            audio.payload.bytes.as_slice(),
             &output,
             req.language.as_deref(),
             req.aligner_model.as_deref(),
@@ -593,7 +592,7 @@ async fn transcribe(
         if subtitle_segments.is_none() {
             match align_transcription_words(
                 &state,
-                audio_bytes.as_slice(),
+                audio.payload.bytes.as_slice(),
                 &output,
                 req.language.as_deref(),
                 req.aligner_model.as_deref(),
@@ -827,11 +826,30 @@ impl From<&WindowedAlignment> for AlignmentReport {
     }
 }
 
+/// Admit a transcription. A long recording is admitted as one
+/// ([`AppState::admit_recording_owned`]), and gives up its decoded samples
+/// if it has to wait.
+async fn admit_transcription(
+    state: &AppState,
+    class: WorkloadClass,
+    audio: &mut DecodedAudioPayload,
+) -> Result<OwnedAdmissionPermit, ApiError> {
+    if !audio.is_long().await {
+        return state.admit_request_owned(class).await;
+    }
+    if let Some(admitted) = state.admit_recording_owned(class).now_or_never() {
+        return admitted;
+    }
+    audio
+        .undecoded_during(state.admit_recording_owned(class))
+        .await
+}
+
 async fn transcriptions_stream(
     state: AppState,
     req: TranscriptionRequest,
     task: AsrTaskOptions,
-    audio: AudioPayload,
+    mut audio: DecodedAudioPayload,
     caller: TranscriptionCaller,
 ) -> Result<Response<Body>, ApiError> {
     let correlation_id = caller.correlation_id.clone();
@@ -840,13 +858,12 @@ async fn transcriptions_stream(
     let prompt = req.prompt;
     let max_tokens = req.max_tokens;
     let service_tier = req.service_tier;
-    let audio_bytes = audio.bytes;
 
     // Admitted before the stream starts, so a request the server has no
     // room for is a plain `429`, not a stream.
-    let permit = state
-        .admit_request_owned(service_tier.workload_class(WorkloadClass::Streaming))
-        .await?;
+    let class = service_tier.workload_class(WorkloadClass::Streaming);
+    let permit = admit_transcription(&state, class, &mut audio).await?;
+    let decoding = audio.audio.clone();
     let (event_tx, mut event_rx) = mpsc::channel::<String>(TRANSCRIPTION_STREAM_CAPACITY);
     let engine = state.runtime.clone();
 
@@ -857,7 +874,7 @@ async fn transcriptions_stream(
         let pending = Arc::new(PendingTranscriptText::default());
         let delta_pending = pending.clone();
         let generation = engine.asr_transcribe_streaming_bytes_with_runtime_context(
-            audio_bytes.as_slice(),
+            &decoding,
             model.as_deref(),
             language.as_deref(),
             prompt.as_deref(),
@@ -884,6 +901,10 @@ async fn transcriptions_stream(
             send_transcription_terminal(event_tx, terminal).await;
         }
     });
+
+    // A file that does not decode is a plain `400`, not a stream; returning
+    // it closes the channel, which ends the transcription.
+    audio.validated().await?;
 
     let stream = async_stream::stream! {
         while let Some(payload) = event_rx.recv().await {
@@ -960,7 +981,7 @@ pub(crate) struct JsonRequestBody {
 
 impl JsonRequestBody {
     /// The request these fields describe, over `audio`.
-    fn into_request(self, audio: AudioPayload, service_tier: ServiceTier) -> TranscriptionRequest {
+    fn into_request(self, audio: DecodedAudioPayload, service_tier: ServiceTier) -> TranscriptionRequest {
         TranscriptionRequest {
             audio: Some(audio),
             model: self.model.map(|model| {
@@ -1033,7 +1054,7 @@ pub(crate) async fn run_batch_line(
     translate: bool,
     service_tier: ServiceTier,
 ) -> Result<Response<Body>, ApiError> {
-    inspect_audio_payload_canonical_with_diagnostics("openai.audio.transcriptions", &audio)?;
+    let audio = decode_shared_audio_payload("openai.audio.transcriptions", audio).await?;
     let req = body.into_request(audio, service_tier);
     if translate {
         run_translation(state, caller, req).await
@@ -1062,7 +1083,8 @@ async fn parse_transcription_request(req: Request) -> Result<TranscriptionReques
             ApiError::bad_request("Invalid JSON payload: missing field `audio_base64`")
         })?;
         let audio_payload = decode_base64_audio_payload(audio_base64)?;
-        inspect_audio_payload_canonical_with_diagnostics("openai.audio.transcriptions", &audio_payload)?;
+        let audio_payload =
+            decode_shared_audio_payload("openai.audio.transcriptions", audio_payload).await?;
         return Ok(payload.into_request(audio_payload, service_tier));
     }
 
@@ -1092,11 +1114,10 @@ async fn parse_transcription_request(req: Request) -> Result<TranscriptionReques
                     )
                     .await?
                     {
-                        inspect_audio_payload_canonical_with_diagnostics(
-                            "openai.audio.transcriptions",
-                            &payload,
-                        )?;
-                        out.audio = Some(payload);
+                        out.audio = Some(
+                            decode_shared_audio_payload("openai.audio.transcriptions", payload)
+                                .await?,
+                        );
                     }
                 }
                 "audio_base64" => {
@@ -1108,11 +1129,10 @@ async fn parse_transcription_request(req: Request) -> Result<TranscriptionReques
                     )
                     .await?
                     {
-                        inspect_audio_payload_canonical_with_diagnostics(
-                            "openai.audio.transcriptions",
-                            &payload,
-                        )?;
-                        out.audio = Some(payload);
+                        out.audio = Some(
+                            decode_shared_audio_payload("openai.audio.transcriptions", payload)
+                                .await?,
+                        );
                     }
                 }
                 "model" => {
@@ -1942,8 +1962,8 @@ mod tests {
             .expect("request should parse");
 
         let audio = parsed.audio.expect("audio payload should parse");
-        assert!(audio.bytes.starts_with(b"RIFF"));
-        assert_eq!(audio.data_url_mime_type.as_deref(), Some("audio/wav"));
+        assert!(audio.payload.bytes.starts_with(b"RIFF"));
+        assert_eq!(audio.payload.data_url_mime_type.as_deref(), Some("audio/wav"));
         assert_eq!(parsed.model.as_deref(), Some("Parakeet-TDT-0.6B-v3"));
     }
 

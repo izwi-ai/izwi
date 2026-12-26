@@ -337,8 +337,9 @@ files (for example FLEURS utterances in several languages and lengths):
   and order come from `--seed` (default 23).
 - `short`: the first `--short-seconds` (default 5.0) of each clip, built the
   same way.
-- `long`: the one WAV given as `--long-file`, sent whole. `long:4` sends
-  four copies at once.
+- `long`: the one file given as `--long-file`, sent whole, in any format the
+  server takes. `long:4` sends four copies at once. The length of a file
+  other than a WAV is what the server answers for it.
 
 ```bash
 python3 scripts/bench/run-asr-service-benchmark.py \
@@ -372,6 +373,11 @@ never waiting for a response. A rate record adds `offered` (requests sent),
 offered one and a flat `max_in_flight`; one that does not shows both
 latency and `max_in_flight` growing with the rate.
 
+`--rate-files N` keeps N copies of `--long-file` in flight during every
+rate, which shows what long files cost short requests: the record (point
+`rate:4+long:2`) has the latencies of the short requests alone, and
+`files_done`, `files_failed`, `file_p50` and `file_max` for the files.
+
 **Parity.** Before the points of a model and word-timestamp setting, every
 distinct clip of each set is transcribed alone. Each loaded run then
 compares every transcript with the solo text of the same clip, after
@@ -384,6 +390,8 @@ is visible.
 **Server counters.** Around every run the script reads
 `/internal/metrics/prometheus` and stores the change under `server`:
 `phases` (seconds and calls of `izwi_asr_phase_seconds` by phase),
+`file_stages` (the same of `izwi_asr_long_file_seconds` by stage: where the
+time of a long file went),
 `encoder_passes` and `rows_per_pass` (`izwi_asr_preparation_batch_rows`),
 `encoder_queue_waits` and `encoder_queue_wait_mean_s`
 (`izwi_asr_encoder_queue_wait_seconds`), and `engine_steps` and
@@ -486,6 +494,38 @@ requests in flight on each at the same time they share the device about
 evenly: 198 audio-s/s of Whisper and 196 of Cohere 2.0, against 415 and 366
 for either alone at 16 in flight. `IZWI_LANE_STEP_DRIVERS=1` gave 206 and
 203, within run-to-run noise, so it stays off.
+
+On 2026-12-25 both encoders began running the steps between their products as
+one launch each, and both models began decoding up to 64 rows. The same clips
+on the same GPU with 8 vCPU, two rounds of the builds before and after in
+turn, audio seconds per second (`short` in the same unit here):
+
+| Model | Clips | | 1 in flight | 8 | 32 | 64 |
+|---|---|---|---|---|---|---|
+| Whisper Large v3 Turbo | `mix` | before | 148 | 426 | 527 | 501 |
+| | | after | 153 | 468 | 598 | 628 |
+| | `short` | before | 80 | 164 | 188 | 184 |
+| | | after | 86 | 186 | 214 | 222 |
+| Cohere Transcribe 2.0 | `mix` | before | 98 | 296 | 542 | 563 |
+| | | after | 104 | 350 | 656 | 777 |
+| | `short` | before | 77 | 173 | 368 | 404 |
+| | | after | 86 | 220 | 437 | 512 |
+
+One 49 minute MP3 alone on the server, and four at once, seconds (a model's
+first file after its load takes 0.3 to 1 s longer). About 2.3 s of each is
+the MP3 decode, which the first chunks overlap:
+
+| Model | One file | Four at once |
+|---|---|---|
+| Whisper Large v3 Turbo | 5.0 → 4.3 | 20.0 → 16.7 |
+| Cohere Transcribe 2.0 | 5.9 → 4.1 | 21.4 → 15.0 |
+| Cohere Transcribe 2.0 Nano | 3.7 → 2.7 | 12.4 → 9.4 |
+| Rumble 2 Flash | 4.3 → 3.7 | 15.0 → 14.5 |
+
+Running each Whisper decode step as one CUDA graph, cross-attention included,
+was tried and left out: the file took 4.6 s against 4.3 and `mix` lost 8 to
+17%, because the graph's own cross-attention kernel is slower than
+FlashAttention and the step is not launch-bound.
 
 Run the rate sweep before changing a service image's admission cap: the
 highest rate whose achieved rate matches the offered one and whose

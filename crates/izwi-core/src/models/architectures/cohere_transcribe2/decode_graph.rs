@@ -2,7 +2,7 @@
 //! launch-bound on CUDA (about 1 ms a token on an L40S at one row, and with
 //! several rows the F32 self-attention ran one launch a row a layer), so
 //! the step from the token ids to the logits is captured once per padded
-//! width ([`decode_step::WIDTHS`], 1 to 32 rows) and replayed.
+//! width ([`decode_step::WIDTHS`], 1 to 64 rows) and replayed.
 //!
 //! The graph body is the eager step with its per-row values moved to the
 //! device: each row's token, position, flat KV slot and block table come
@@ -43,14 +43,14 @@ pub(crate) const COHERE_TRANSCRIBE2_DECODE_GRAPHS_ENV: &str =
 const MIB: u64 = 1024 * 1024;
 
 /// What the decode graphs may hold. Each kept graph retains its stable
-/// token ids and step buffers and its F32 logits (`width x 16,384`: 108
-/// rows across the ten widths are 7 MB). Each capture grew the graph
+/// token ids and step buffers and its F32 logits (`width x 16,384`: 220
+/// rows across the twelve widths are 14 MB). Each capture grew the graph
 /// memory pool by one 32 MiB step on an L40S (eight widths, 256 MiB), so
-/// the pool holds the ten widths and one step to spare.
+/// the pool holds the twelve widths and one step to spare.
 pub(crate) const DECODE_GRAPH_LIMITS: ShapeGraphLimits = ShapeGraphLimits {
     max_graphs: 32,
     retained_bytes: 16 * MIB,
-    pool_bytes: 352 * MIB,
+    pool_bytes: 416 * MIB,
 };
 
 /// Whether the switch and `cuda.decode_graphs` leave the graphs on.
@@ -198,7 +198,7 @@ mod tests {
             assert!(reason.contains("CUDA only"), "{reason}");
             assert_eq!(
                 cohere_transcribe2_decode_graph_device_bytes(BackendKind::Cuda),
-                368 << 20
+                432 << 20
             );
         }
         for (name, value, expected) in [

@@ -67,9 +67,7 @@ impl QkNormRopeSpec {
     }
 }
 
-/// `(q [n, heads, d], k [n, kv_heads, d], v [n, kv_heads, d])` in `packed`'s
-/// dtype from `packed` `[n, width]`, the F32 gains `[d]`, the F32 tables
-/// `[positions, r / 2]` and each row's position (`[n]` U32).
+/// [`qk_norm_rope_into`] in `packed`'s own dtype.
 #[allow(clippy::too_many_arguments)]
 pub fn qk_norm_rope(
     packed: &Tensor,
@@ -80,12 +78,34 @@ pub fn qk_norm_rope(
     positions: &Tensor,
     spec: QkNormRopeSpec,
 ) -> Result<(Tensor, Tensor, Tensor)> {
+    let out = packed.dtype();
+    qk_norm_rope_into(packed, q_gain, k_gain, cos, sin, positions, spec, out)
+}
+
+/// `(q [n, heads, d], k [n, kv_heads, d], v [n, kv_heads, d])` in `out`:
+/// `packed`'s dtype, or BF16 from an F32 `packed` on the CPU and CUDA, which
+/// norms and rotates in F32 and rounds once. From `packed` `[n, width]`, the
+/// F32 gains `[d]`, the F32 tables `[positions, r / 2]` and each row's
+/// position (`[n]` U32).
+#[allow(clippy::too_many_arguments)]
+pub fn qk_norm_rope_into(
+    packed: &Tensor,
+    q_gain: &Tensor,
+    k_gain: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    positions: &Tensor,
+    spec: QkNormRopeSpec,
+    out: DType,
+) -> Result<(Tensor, Tensor, Tensor)> {
     let (rows, width) = packed.dims2()?;
     spec.validate(width)?;
     let d = spec.head_dim;
     let half = spec.rotary_dims / 2;
     let device = packed.device();
+    let rounds_last = (packed.dtype(), out) == (DType::F32, DType::BF16) && !device.is_metal();
     if !matches!(packed.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        || !(out == packed.dtype() || rounds_last)
         || [q_gain, k_gain]
             .iter()
             .any(|g| g.dims() != [d] || g.dtype() != DType::F32)
@@ -108,13 +128,18 @@ pub fn qk_norm_rope(
     let (cos, sin) = (cos.contiguous()?, sin.contiguous()?);
     let positions = positions.contiguous()?;
     match device {
-        Device::Cpu => cpu(&packed, &q_gain, &k_gain, &cos, &sin, &positions, spec),
+        Device::Cpu => {
+            let (q, k, v) = cpu(&packed, &q_gain, &k_gain, &cos, &sin, &positions, spec)?;
+            Ok((q.to_dtype(out)?, k.to_dtype(out)?, v.to_dtype(out)?))
+        }
         #[cfg(feature = "metal")]
         Device::Metal(_) => {
             metal_impl::run(&packed, &q_gain, &k_gain, &cos, &sin, &positions, spec)
         }
         #[cfg(feature = "cuda")]
-        Device::Cuda(_) => cuda_impl::run(&packed, &q_gain, &k_gain, &cos, &sin, &positions, spec),
+        Device::Cuda(_) => {
+            cuda_impl::run(&packed, &q_gain, &k_gain, &cos, &sin, &positions, spec, out)
+        }
         #[allow(unreachable_patterns)]
         _ => candle_core::bail!("q/k norm + RoPE has no kernel for this device"),
     }
@@ -492,15 +517,17 @@ mod cuda_impl {
         sin: &Tensor,
         positions: &Tensor,
         spec: QkNormRopeSpec,
+        out: DType,
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let device = packed.device().as_cuda_device()?;
         let (rows, width) = packed.dims2()?;
         let d = spec.head_dim;
         let (h, kv) = (spec.heads, spec.kv_heads);
-        let name = match packed.dtype() {
-            DType::F32 => "izwi_qk_norm_rope_f32",
-            DType::F16 => "izwi_qk_norm_rope_f16",
-            DType::BF16 => "izwi_qk_norm_rope_bf16",
+        let name = match (packed.dtype(), out) {
+            (DType::F32, DType::F32) => "izwi_qk_norm_rope_f32",
+            (DType::F32, DType::BF16) => "izwi_qk_norm_rope_f32_bf16",
+            (DType::F16, DType::F16) => "izwi_qk_norm_rope_f16",
+            (DType::BF16, DType::BF16) => "izwi_qk_norm_rope_bf16",
             other => candle_core::bail!("the CUDA q/k norm + RoPE has no {other:?} form"),
         };
         let function = device.get_or_load_custom_func(
@@ -523,12 +550,12 @@ mod cuda_impl {
             shared_mem_bytes: 0,
         };
         macro_rules! go {
-            ($t:ty) => {{
+            ($t:ty, $o:ty) => {{
                 let x = view::<$t>(&x_storage, packed)?;
                 // SAFETY: the kernel writes every element of the outputs.
-                let q = unsafe { device.alloc::<$t>(rows * h * d)? };
-                let k = unsafe { device.alloc::<$t>(rows * kv * d)? };
-                let v = unsafe { device.alloc::<$t>(rows * kv * d)? };
+                let q = unsafe { device.alloc::<$o>(rows * h * d)? };
+                let k = unsafe { device.alloc::<$o>(rows * kv * d)? };
+                let v = unsafe { device.alloc::<$o>(rows * kv * d)? };
                 let mut builder = function.builder();
                 builder.arg(&x);
                 for view in &views {
@@ -561,10 +588,11 @@ mod cuda_impl {
                 )
             }};
         }
-        Ok(match packed.dtype() {
-            DType::F32 => go!(f32),
-            DType::F16 => go!(half::f16),
-            _ => go!(half::bf16),
+        Ok(match (packed.dtype(), out) {
+            (DType::F32, DType::BF16) => go!(f32, half::bf16),
+            (DType::F32, _) => go!(f32, f32),
+            (DType::F16, _) => go!(half::f16, half::f16),
+            _ => go!(half::bf16, half::bf16),
         })
     }
 }
@@ -808,6 +836,43 @@ mod tests {
                 close("k", &k, &ek, dtype);
                 assert_eq!(host(&v), host(&ev), "v is copied bit for bit");
             }
+        }
+    }
+
+    /// F32 rows into BF16 heads: the F32 kernel's values rounded once.
+    fn rounds_once(device: &Device) {
+        for layout in [RopeLayout::HalfSplit, RopeLayout::Interleaved] {
+            let spec = spec(layout);
+            let case = case(&spec, 3, DType::F32, device);
+            let (q, k, v) = run(&case, spec);
+            let got = qk_norm_rope_into(
+                &case.packed,
+                &case.q_gain,
+                &case.k_gain,
+                &case.cos,
+                &case.sin,
+                &case.positions,
+                spec,
+                DType::BF16,
+            )
+            .unwrap();
+            for (got, want) in [(got.0, q), (got.1, k), (got.2, v)] {
+                assert_eq!(got.dtype(), DType::BF16);
+                assert_eq!(host(&got), host(&want.to_dtype(DType::BF16).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_heads_of_f32_rows_round_once() {
+        rounds_once(&Device::Cpu);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_bf16_heads_of_f32_rows_round_once() {
+        if let Some(device) = crate::kernels::cuda::cuda_test_device() {
+            rounds_once(&device);
         }
     }
 

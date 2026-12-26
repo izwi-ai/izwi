@@ -56,11 +56,32 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "While a paced ASR encoder holds requests back (IZWI_WHISPER_ENCODER_MAX_WAIT_MS, IZWI_COHERE_TRANSCRIBE2_ENCODER_MAX_WAIT_MS), the device time its decode is owed after each encoder pass, as a percentage of that pass's own time. Higher values give wider passes and a longer wait in front of the encoder under load.",
     ),
     CoreEnvVar::new(
+        "IZWI_ASR_LONG_FORM_EARLY_ROWS",
+        Flag,
+        "true",
+        Once,
+        "Starts transcribing a long upload's first chunks while the rest of the file is still being decoded. The transcript is the same either way: the chunks come from the plan of the whole file, and an early one it does not hold runs again. false waits for the whole file.",
+    ),
+    CoreEnvVar::new(
         "IZWI_ASR_LONG_FORM_FANOUT",
         Flag,
         "true",
         Once,
-        "Transcribes a long file's chunks as concurrent requests (up to the ASR row width at once, committed in order) on Qwen3-ASR, Whisper, Nemotron ASR, Voxtral, SOV-Transcribe-1 and Rumble, so one file batches with itself and others wait at most one chunk; false runs each file's chunks one after another in one request.",
+        "Transcribes a long file's chunks as concurrent requests (IZWI_ASR_LONG_FORM_ROWS at once, committed in order) on Qwen3-ASR, Whisper, Nemotron ASR, Voxtral, SOV-Transcribe-1 and Rumble, so one file batches with itself and others wait at most one chunk; false runs each file's chunks one after another in one request.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_ASR_LONG_FORM_ROWS",
+        Int,
+        "three quarters of the model's decode rows",
+        Once,
+        "The most chunks of one long file that are transcribed at once while the server holds no realtime, interactive or streaming request; while it does, and never below it, a file keeps to the engine row width (8 on CUDA). Files open together share it. 0 always keeps the engine row width and runs the chunks in their request's own workload class instead of behind short requests.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_ASR_MAX_AUDIO_SECS",
+        Int,
+        "3600",
+        Once,
+        "The longest audio a transcription takes, in seconds, up to 14400. A file is decoded whole: an hour holds 230 MB of memory while it is transcribed, four hours 922 MB, beside the encoded file.",
     ),
     CoreEnvVar::new(
         "IZWI_ASR_PHASE_SYNC",
@@ -259,6 +280,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "Text the Audio8 smoke test synthesizes.",
     ),
     CoreEnvVar::new(
+        "IZWI_AUDIO_DECODE_THREADS",
+        Int,
+        "4",
+        Once,
+        "The most CPU threads one uploaded file of 1 MiB or more is decoded and resampled on (at most half the cores and one). All files together share half the cores. 1 decodes every file on one thread. The samples are the same either way.",
+    ),
+    CoreEnvVar::new(
         "IZWI_BACKEND",
         Choice,
         "auto",
@@ -390,6 +418,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "true",
         Once,
         "On CUDA, Cohere Transcribe 2 adds a dense layer's bias to its product in place in one launch instead of Candle's broadcast add. The bits are the same. Any false value runs the broadcast add.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_COHERE_TRANSCRIBE2_FUSED_ENCODER",
+        Flag,
+        "true",
+        Load,
+        "On CUDA with BF16 encoder weights, Cohere Transcribe 2's encoder runs the steps between two of its products (bias, residual add, norm, gate, depthwise convolution, rounding) as one launch each, and attention through FlashAttention on BF16 heads. The kernels are checked against the separate launches at load. Any false value runs the separate launches and scores attention in F32.",
     ),
     CoreEnvVar::new(
         "IZWI_COHERE_TRANSCRIBE2_METAL_CONV",
@@ -3721,6 +3756,13 @@ pub static CORE_ENV: &[CoreEnvVar] = &[
         "true",
         Once,
         "On CUDA, Whisper adds a linear layer's bias, and applies the GELU after it, to the product in place in one launch instead of Candle's broadcast add and GELU. The bits are the same. Any false value runs Candle's ops.",
+    ),
+    CoreEnvVar::new(
+        "IZWI_WHISPER_FUSED_ENCODER",
+        Flag,
+        "true",
+        Load,
+        "On CUDA, Whisper's encoder adds each attention and MLP output, with its bias, to the residual stream and norms the sum for the next step in one launch, and attends over the packed q, k and v where they lie instead of copying them out. The bits are the same; the kernel is checked against the separate launches at load. Any false value runs the separate launches.",
     ),
     CoreEnvVar::new(
         "IZWI_WHISPER_INITIAL_PROMPT_MAX_TOKENS",

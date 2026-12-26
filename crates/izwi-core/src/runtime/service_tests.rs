@@ -3293,6 +3293,23 @@ fn engine_output_errors_keep_their_kind() {
     );
 }
 
+/// Decoded audio reserves less than an encoded upload of its size, and still
+/// more than the samples and a copy of them.
+#[test]
+fn decoded_audio_is_not_priced_as_an_upload_to_decode() {
+    const HOUR_BYTES: usize = 3_600 * 16_000 * std::mem::size_of::<f32>();
+    for backend in [BackendKind::Cpu, BackendKind::Metal, BackendKind::Cuda] {
+        let decoded = decoded_audio_transient_resources(backend, HOUR_BYTES)
+            .workspace_bytes()
+            .unwrap();
+        let upload = transient_resources(backend, HOUR_BYTES)
+            .workspace_bytes()
+            .unwrap();
+        assert!(decoded < upload / 2, "{backend:?}");
+        assert!(decoded > 2 * HOUR_BYTES as u64, "{backend:?}");
+    }
+}
+
 /// ASR requests are priced by the model's envelope over their audio, not
 /// by a multiple of their input: an hour of decoded audio costs one
 /// chunk's working set beside the retained samples (PIPE-15).

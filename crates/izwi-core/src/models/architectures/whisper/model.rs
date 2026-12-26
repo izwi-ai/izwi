@@ -30,6 +30,8 @@ use crate::models::shared::memory::exact::exact_zeros;
 
 use super::physical::WHISPER_CROSS_STATE_DOMAIN;
 
+mod fused_encoder;
+
 /// A linear layer. On the CPU a call of a few rows (a decoder step) runs as
 /// threaded dot products over the weight where it is stored
 /// ([`few_rows_product`]): Candle's CPU matmul gives a one-row product one
@@ -345,6 +347,7 @@ impl MultiHeadAttention {
 
         let q = (q * scale)?;
         let k = (k.transpose(2, 3)? * scale)?;
+        let v = &v.contiguous()?;
         let (batch, heads, rows, _) = q.dims4()?;
         if rows <= DENSE_ATTENTION_QUERY_BLOCK {
             return self.attend_rows(&q, &k, v);
@@ -697,14 +700,16 @@ const MIB: u64 = 1024 * 1024;
 
 /// What the decoder's step graphs may hold: nine segments a step (the
 /// embeddings, then two per layer between its eager self- and
-/// cross-attention calls) at up to ten widths. Each graph retains its input
-/// copies and outputs: a few `[width, 1280]` rows, or the last segment's
-/// F32 logits (`32 x 51,866 x 4` = 6.6 MB at 32 rows; 22 MB over all
-/// widths). The pool holds the widest step's MLP and logits working set.
+/// cross-attention calls) at up to twelve widths. Each graph retains its
+/// input copies and outputs: a few `[width, 1280]` rows, or the last
+/// segment's F32 logits (`64 x 51,866 x 4` = 13.3 MB at 64 rows); all 108
+/// are 91 MB. The pool grows by 32 MiB at a time and fills before they are
+/// all captured; the rest run eagerly. Room for every one of them took
+/// 1.7 GB more on an L40S and was no faster at 1 to 64 requests in flight.
 const DECODE_GRAPH_LIMITS: ShapeGraphLimits = ShapeGraphLimits {
-    max_graphs: 96,
-    retained_bytes: 64 * MIB,
-    pool_bytes: 32 * MIB,
+    max_graphs: 112,
+    retained_bytes: 128 * MIB,
+    pool_bytes: 64 * MIB,
 };
 
 /// Device bytes a load on `backend` prices for the decoder's step graphs,
@@ -817,6 +822,8 @@ pub struct AudioEncoder {
     positional_embedding: Tensor,
     blocks: Vec<ResidualAttentionBlock>,
     ln_post: LayerNorm,
+    /// Passes run through [`fused_encoder`].
+    fused: bool,
     span: tracing::Span,
     conv1_span: tracing::Span,
     conv2_span: tracing::Span,
@@ -859,6 +866,7 @@ impl AudioEncoder {
             positional_embedding,
             blocks,
             ln_post,
+            fused: fused_encoder::serves(vb.device()),
             conv1_span,
             conv2_span,
             span,
@@ -866,6 +874,10 @@ impl AudioEncoder {
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if self.fused {
+            let _enter = self.span.enter();
+            return self.fused_passes(x);
+        }
         self.forward_observed(x, &mut |_, _| Ok(()))
     }
 
@@ -877,6 +889,17 @@ impl AudioEncoder {
         observe: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
     ) -> Result<Tensor> {
         let _enter = self.span.enter();
+        let mut x = self.stem(x)?;
+        for (index, block) in self.blocks.iter().enumerate() {
+            x = block.forward_encoder(&x)?;
+            observe(index, &x)?;
+        }
+        let x = self.ln_post.forward(&x)?;
+        Ok(x)
+    }
+
+    /// The convolutions and the positions: the stream the blocks read.
+    fn stem(&self, x: &Tensor) -> Result<Tensor> {
         let x = {
             let _enter = self.conv1_span.enter();
             gelu(&self.conv1.forward(x)?)?
@@ -889,13 +912,7 @@ impl AudioEncoder {
         let (_bsize, seq_len, _hidden) = x.dims3()?;
         let positional_embedding = self.positional_embedding.narrow(0, 0, seq_len)?;
         let positional_embedding = to_add_dtype(positional_embedding, x.dtype())?;
-        let mut x = x.broadcast_add(&positional_embedding)?;
-        for (index, block) in self.blocks.iter().enumerate() {
-            x = block.forward_encoder(&x)?;
-            observe(index, &x)?;
-        }
-        let x = self.ln_post.forward(&x)?;
-        Ok(x)
+        Ok(x.broadcast_add(&positional_embedding)?)
     }
 
     pub(crate) fn forward_batch(&self, x: &Tensor) -> Result<Tensor> {
@@ -2161,7 +2178,7 @@ mod tests {
         if decode_graphs_requested() {
             assert_eq!(
                 whisper_decode_graph_device_bytes(BackendKind::Cuda),
-                96 << 20
+                192 << 20
             );
             assert!(cpu.diagnostics()["off"].to_string().contains("CUDA only"));
         }
@@ -2431,6 +2448,66 @@ mod tests {
                 "sum of the ops the encoder runs: {total:.2} ms per layer per pass, {:.1} ms a row over the encoder",
                 total * layers / rows as f64
             );
+        }
+    }
+
+    /// The fused encoder gives the bits of the separate launches on the
+    /// published checkpoint, and prints both paths' time a pass. Run by hand
+    /// with the server's features and `IZWI_WHISPER_MODEL_DIR`.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device and a Whisper checkpoint"]
+    fn cuda_fused_encoder_matches_the_separate_launches() {
+        use std::time::Instant;
+        let device = crate::kernels::cuda::cuda_test_device().expect("a CUDA device");
+        let dir = std::env::var("IZWI_WHISPER_MODEL_DIR").expect("IZWI_WHISPER_MODEL_DIR");
+        let dir = std::path::Path::new(&dir);
+        let config = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        let config: candle_transformers::models::whisper::Config =
+            serde_json::from_str(&config).unwrap();
+        let weights = [dir.join("model.safetensors")];
+        // SAFETY: nothing writes the checkpoint while the test runs.
+        let vb = unsafe {
+            candle_nn::VarBuilder::from_mmaped_safetensors(&weights, DType::F16, &device)
+        }
+        .unwrap();
+        let encoder = super::AudioEncoder::load(vb.pp("model.encoder"), &config).unwrap();
+        assert!(encoder.fused, "the fused encoder is off");
+        for rows in [1usize, 2, 3, 4, 5, 6, 7, 8] {
+            let mel = Tensor::randn(0f32, 0.5, (rows, config.num_mel_bins, 3000), &device)
+                .unwrap()
+                .to_dtype(DType::F16)
+                .unwrap();
+            let run = |fused: bool| -> (Vec<f32>, f64) {
+                let pass = || match fused {
+                    true => encoder.forward(&mel).unwrap(),
+                    false => encoder.forward_observed(&mel, &mut |_, _| Ok(())).unwrap(),
+                };
+                let values = pass()
+                    .to_dtype(DType::F32)
+                    .and_then(|out| out.flatten_all()?.to_vec1::<f32>())
+                    .unwrap();
+                let mut passes = Vec::new();
+                for _ in 0..11 {
+                    device.synchronize().unwrap();
+                    let started = Instant::now();
+                    let out = pass();
+                    device.synchronize().unwrap();
+                    passes.push(started.elapsed().as_secs_f64() * 1e3);
+                    drop(out);
+                }
+                passes.sort_by(f64::total_cmp);
+                (values, passes[5])
+            };
+            let (separate, separate_ms) = run(false);
+            let (fused, fused_ms) = run(true);
+            println!("{rows} row(s): {separate_ms:.2} ms separate, {fused_ms:.2} ms fused");
+            let differ = separate
+                .iter()
+                .zip(&fused)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(differ, 0, "{rows} rows");
         }
     }
 }

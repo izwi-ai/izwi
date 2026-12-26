@@ -4779,6 +4779,20 @@ fn whisper_decode_profile_diagnostics(profile: &WhisperDecodeProfile) -> serde_j
     })
 }
 
+/// Words a transcript may hold and still be judged on its share of distinct
+/// words as a whole.
+const WORD_DIVERSITY_WHOLE_TEXT_WORDS: usize = 32;
+const WORD_DIVERSITY_WHOLE_TEXT_MIN: f32 = 0.6;
+/// `(window, least share of distinct words)` a longer transcript is held to
+/// anywhere in it. The share falls as any text grows (a fluent 100-word chunk
+/// often repeats 40% of its words), so only windows of one length compare.
+/// Speech in nine languages stayed above both in 99.9% of 11,500 chunks; a
+/// looping phrase of up to 10 words falls below one of them once it fills
+/// half of a chunk.
+const WORD_DIVERSITY_WINDOWS: [(usize, f32); 2] = [(24, 0.42), (48, 0.48)];
+
+/// Whether a transcript repeats itself more than speech does, the sign of a
+/// decoder caught in a loop.
 fn has_low_word_diversity(text: &str) -> bool {
     let words: Vec<String> = text
         .split_whitespace()
@@ -4792,8 +4806,17 @@ fn has_low_word_diversity(text: &str) -> bool {
         return false;
     }
 
-    let unique = words.iter().collect::<HashSet<_>>().len();
-    (unique as f32 / words.len() as f32) < 0.6
+    let distinct_share = |words: &[String]| {
+        words.iter().collect::<HashSet<_>>().len() as f32 / words.len() as f32
+    };
+    if words.len() <= WORD_DIVERSITY_WHOLE_TEXT_WORDS {
+        return distinct_share(&words) < WORD_DIVERSITY_WHOLE_TEXT_MIN;
+    }
+    WORD_DIVERSITY_WINDOWS.iter().any(|&(window, least)| {
+        words
+            .windows(window.min(words.len()))
+            .any(|words| distinct_share(words) < least)
+    })
 }
 
 fn is_better_attempt(
@@ -4902,7 +4925,7 @@ mod tests {
         whisper_log_mel_frames, whisper_mel_config, whisper_sot_row,
         whisper_terminal_policy_transition, with_whisper_decode_step_transaction,
         WhisperDecodeAttempt, WhisperDecodeProfile, WhisperDecodeState, WhisperPreparedWindow,
-        WhisperSpecialTokens, WhisperTerminalTransition,
+        WhisperSpecialTokens, WhisperTerminalTransition, WORD_DIVERSITY_WHOLE_TEXT_WORDS,
     };
     use crate::audio::MelSpectrogram;
     use crate::backends::kv::{CpuKvArena, KvArenaConfig, KvLayerConfig};
@@ -5734,6 +5757,36 @@ mod tests {
         assert!(!has_low_word_diversity(
             "The quick brown fox jumps over the lazy dog"
         ));
+    }
+
+    /// A full chunk of fluent speech: 99 words, 49 of them distinct. The share
+    /// of the whole text once sent chunks like it to be decoded again.
+    const FLUENT_CHUNK: &str = "And I think that when you look at the way that we have \
+        built the business, you know, it is about the people and it is about the time that \
+        we put in. We went to the bank and the bank said no, and we went to the next bank and \
+        they said that we could have the money if we could show them the plan. So we wrote the \
+        plan, and we built the first plant, and the plant was full in a year, and that is how \
+        we knew that we had to build the second one.";
+
+    #[test]
+    fn low_word_diversity_allows_a_long_fluent_chunk() {
+        let words = FLUENT_CHUNK.split_whitespace().count();
+        assert!(words > WORD_DIVERSITY_WHOLE_TEXT_WORDS, "{words} words");
+        assert!(!has_low_word_diversity(FLUENT_CHUNK));
+    }
+
+    #[test]
+    fn low_word_diversity_flags_a_loop_inside_a_long_chunk() {
+        for phrase in [
+            "thank you ",
+            "and we will see you in the next one ",
+            "so the thing about the market today is that nobody can say where prices go next week ",
+        ] {
+            let period = phrase.split_whitespace().count();
+            let looped = format!("{FLUENT_CHUNK} {}", phrase.repeat(60 / period));
+            assert!(has_low_word_diversity(&looped), "{phrase}");
+            assert!(has_low_word_diversity(&phrase.repeat(45 / period)), "{phrase}");
+        }
     }
 
     #[test]

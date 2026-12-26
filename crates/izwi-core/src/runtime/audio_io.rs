@@ -2,20 +2,52 @@
 
 use std::io::Cursor;
 
+use self::decode_threads::DecodeThreads;
+pub(crate) use self::decoding::MAX_PUBLISHED_SAMPLES_ON_CUDA;
+pub use self::decoding::{DecodeProgress, DecodingAudio};
 use crate::audio::AudioSourceMetadata;
 use crate::error::{Error, Result};
 
+mod decode_threads;
+mod decoding;
+mod parallel_mp3;
+
 const MIB: usize = 1024 * 1024;
-pub(crate) const MAX_AUDIO_SOURCE_BYTES: usize = 128 * MIB;
+/// The largest encoded file the engine takes. The HTTP routes have their own,
+/// smaller limits; this one is the last guard behind them.
+pub(crate) const MAX_AUDIO_SOURCE_BYTES: usize = 1024 * MIB;
+/// Native-rate decodes keep every sample at the source rate.
 const MAX_DECODED_AUDIO_BYTES: usize = 256 * MIB;
-const MAX_AUDIO_DURATION_SECONDS: u64 = 60 * 60;
+/// The longest audio, unless [`MAX_AUDIO_SECS_ENV`] allows more.
+const DEFAULT_MAX_AUDIO_DURATION_SECONDS: u64 = 60 * 60;
+/// What an operator can raise it to: four hours decode to 922 MB of
+/// canonical samples.
+const MAX_AUDIO_DURATION_SECONDS: u64 = 4 * 60 * 60;
+/// The longest audio transcription takes, in seconds, read once per process.
+pub(crate) const MAX_AUDIO_SECS_ENV: &str = "IZWI_ASR_MAX_AUDIO_SECS";
+
+fn max_audio_duration_seconds() -> u64 {
+    static SECONDS: crate::env::ReadOnce<u64> = crate::env::ReadOnce::new(|| {
+        audio_duration_limit(crate::env::value(MAX_AUDIO_SECS_ENV).as_deref())
+    });
+    SECONDS.get()
+}
+
+/// An hour unless the operator asks for more, and never above four.
+fn audio_duration_limit(configured: Option<&str>) -> u64 {
+    configured
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEFAULT_MAX_AUDIO_DURATION_SECONDS)
+        .min(MAX_AUDIO_DURATION_SECONDS)
+}
+
 const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
 const MAX_AUDIO_CHANNELS: u16 = 32;
 /// Canonical speech representation every ASR/diarization consumer converges on:
 /// all model families resample to 16 kHz internally with identity short-circuits,
 /// so decoding straight into this rate bounds the accumulation buffer to
-/// 64 KB/s (~68 minutes under the 256 MiB guard) instead of the source rate's
-/// ~25 minutes at 44.1 kHz.
+/// 64 KB/s whatever the source rate is.
 pub(crate) const CANONICAL_SPEECH_SAMPLE_RATE: u32 = 16_000;
 /// Native-rate mono frames staged between resampler pushes for the canonical
 /// decode path. Keeps the transient native-rate buffer bounded regardless of
@@ -27,35 +59,61 @@ const MAX_REFERENCE_DURATION_SECONDS: u64 =
     crate::catalog::SpeechModelCapabilities::MAX_REFERENCE_AUDIO_SECS;
 const MAX_BASE64_AUDIO_METADATA_BYTES: usize = 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecodeOutputRate {
+#[derive(Debug, Clone, Copy)]
+enum DecodeOutputRate<'a> {
     /// Accumulate mono samples at the source rate (legacy contract).
     Native,
     /// Accumulate mono samples at [`CANONICAL_SPEECH_SAMPLE_RATE`]; source
-    /// metadata still reports the true source rate.
-    CanonicalSpeech,
+    /// metadata still reports the true source rate. `progress` follows the
+    /// decode, for a transcription that starts before it ends.
+    CanonicalSpeech {
+        progress: Option<&'a DecodeProgress>,
+    },
 }
 
 /// Streams native-rate mono windows through the high-quality resampler into a
 /// canonical-rate accumulation buffer. The projected canonical sample count is
 /// a pure function of the total native count, so the production limit is
 /// enforced before each push instead of after allocation.
-struct CanonicalAccumulator {
+struct CanonicalAccumulator<'a> {
     out: Vec<f32>,
+    progress: Option<&'a DecodeProgress>,
+    /// Samples of `out` published to `progress`.
+    published: usize,
     resampler: Option<crate::audio::HighQualityResampler>,
     src_rate: u32,
     native_mono_samples: usize,
     max_canonical_samples: usize,
+    /// Threads that resample a long file; one resamples each window as it
+    /// comes.
+    threads: usize,
+    /// Native samples waiting for a stretch worth sharing out.
+    staged: Vec<f32>,
 }
 
-impl CanonicalAccumulator {
-    fn new(max_canonical_samples: usize) -> Self {
+/// Native samples resampled together on several threads (about 24 s of
+/// 44.1 kHz audio, 4 MiB).
+const PARALLEL_RESAMPLE_FRAMES: usize = 1024 * 1024;
+
+impl<'a> CanonicalAccumulator<'a> {
+    fn new(
+        max_canonical_samples: usize,
+        threads: usize,
+        progress: Option<&'a DecodeProgress>,
+    ) -> Self {
+        if let Some(progress) = progress {
+            progress.begin();
+        }
         Self {
             out: Vec::new(),
+            progress,
+            published: 0,
             resampler: None,
             src_rate: 0,
             native_mono_samples: 0,
             max_canonical_samples,
+            threads,
+            staged: Vec::new(),
         }
     }
 
@@ -100,9 +158,30 @@ impl CanonicalAccumulator {
         }
         self.native_mono_samples = native_total;
         match &mut self.resampler {
+            Some(_) if self.threads > 1 => {
+                self.staged.extend_from_slice(mono);
+                if self.staged.len() >= PARALLEL_RESAMPLE_FRAMES {
+                    self.resample_staged()?;
+                }
+            }
             Some(resampler) => resampler.push(mono, &mut self.out)?,
             None => self.out.extend_from_slice(mono),
         }
+        if let Some(progress) = self.progress {
+            let new = &self.out[self.published..];
+            if new.len() >= decoding::MIN_PUBLISHED_SAMPLES {
+                progress.append(new);
+                self.published = self.out.len();
+            }
+        }
+        Ok(())
+    }
+
+    fn resample_staged(&mut self) -> Result<()> {
+        if let Some(resampler) = &mut self.resampler {
+            resampler.push_parallel(&self.staged, &mut self.out, self.threads)?;
+        }
+        self.staged.clear();
         Ok(())
     }
 
@@ -112,6 +191,7 @@ impl CanonicalAccumulator {
             self.src_rate,
             CANONICAL_SPEECH_SAMPLE_RATE,
         );
+        self.resample_staged()?;
         if let Some(mut resampler) = self.resampler.take() {
             resampler.finish(&mut self.out, target)?;
         }
@@ -134,9 +214,22 @@ impl AudioDecodeLimits {
         Self {
             max_source_bytes: MAX_AUDIO_SOURCE_BYTES,
             max_decoded_bytes: MAX_DECODED_AUDIO_BYTES,
-            max_duration_seconds: MAX_AUDIO_DURATION_SECONDS,
+            max_duration_seconds: DEFAULT_MAX_AUDIO_DURATION_SECONDS,
             max_sample_rate: MAX_AUDIO_SAMPLE_RATE,
             max_channels: MAX_AUDIO_CHANNELS,
+        }
+    }
+
+    /// Decodes to canonical speech: bounded by the duration, which bounds the
+    /// samples too.
+    fn canonical_speech(max_seconds: u64) -> Self {
+        let samples = max_seconds.saturating_mul(u64::from(CANONICAL_SPEECH_SAMPLE_RATE));
+        Self {
+            max_decoded_bytes: usize::try_from(samples)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(std::mem::size_of::<f32>()),
+            max_duration_seconds: max_seconds,
+            ..Self::inference()
         }
     }
 
@@ -386,11 +479,21 @@ pub(crate) fn decode_audio_bytes_canonical_with_metadata(
     audio_bytes: &[u8],
     error_mode: DecodeErrorMode,
 ) -> Result<(Vec<f32>, AudioSourceMetadata)> {
+    decode_audio_bytes_canonical_with_progress(audio_bytes, error_mode, None)
+}
+
+/// [`decode_audio_bytes_canonical_with_metadata`], publishing the samples to
+/// `progress` as they are decoded.
+pub(crate) fn decode_audio_bytes_canonical_with_progress(
+    audio_bytes: &[u8],
+    error_mode: DecodeErrorMode,
+    progress: Option<&DecodeProgress>,
+) -> Result<(Vec<f32>, AudioSourceMetadata)> {
     decode_audio_bytes_with_metadata_and_limits(
         audio_bytes,
         error_mode,
-        AudioDecodeLimits::inference(),
-        DecodeOutputRate::CanonicalSpeech,
+        AudioDecodeLimits::canonical_speech(max_audio_duration_seconds()),
+        DecodeOutputRate::CanonicalSpeech { progress },
     )
 }
 
@@ -403,7 +506,7 @@ fn decode_audio_bytes_with_metadata_and_limits(
     audio_bytes: &[u8],
     error_mode: DecodeErrorMode,
     limits: AudioDecodeLimits,
-    output_rate: DecodeOutputRate,
+    output_rate: DecodeOutputRate<'_>,
 ) -> Result<(Vec<f32>, AudioSourceMetadata)> {
     if audio_bytes.is_empty() {
         return Err(Error::InvalidInput("Empty audio input".to_string()));
@@ -587,7 +690,7 @@ fn decode_wav_bytes_with_metadata(
     wav_bytes: &[u8],
     error_mode: DecodeErrorMode,
     limits: AudioDecodeLimits,
-    output_rate: DecodeOutputRate,
+    output_rate: DecodeOutputRate<'_>,
 ) -> Result<(Vec<f32>, AudioSourceMetadata)> {
     decode_wav_pcm16_mono_with_metadata(wav_bytes, error_mode, limits, output_rate)
         .or_else(|_| decode_wav_bytes_hound_with_metadata(wav_bytes, error_mode, limits, output_rate))
@@ -597,7 +700,7 @@ fn decode_wav_pcm16_mono_with_metadata(
     wav_bytes: &[u8],
     error_mode: DecodeErrorMode,
     limits: AudioDecodeLimits,
-    output_rate: DecodeOutputRate,
+    output_rate: DecodeOutputRate<'_>,
 ) -> Result<(Vec<f32>, AudioSourceMetadata)> {
     let mut offset = 12usize;
     let mut audio_format = None;
@@ -714,9 +817,12 @@ fn decode_wav_pcm16_mono_with_metadata(
             );
             samples
         }
-        DecodeOutputRate::CanonicalSpeech => {
+        DecodeOutputRate::CanonicalSpeech { progress } => {
+            let threads = DecodeThreads::for_source(wav_bytes.len());
             let mut accumulator = CanonicalAccumulator::new(
                 limits.max_mono_samples(CANONICAL_SPEECH_SAMPLE_RATE)?,
+                threads.count(),
+                progress,
             );
             accumulator.ensure(sample_rate)?;
             let window_frames = CANONICAL_RESAMPLE_WINDOW_FRAMES.min(frame_count);
@@ -769,27 +875,28 @@ fn downmix_pcm16_frames(
     }
 }
 
-fn decode_audio_bytes_symphonia_with_metadata(
-    audio_bytes: &[u8],
-    error_mode: DecodeErrorMode,
-    limits: AudioDecodeLimits,
-    output_rate: DecodeOutputRate,
-) -> Result<(Vec<f32>, AudioSourceMetadata)> {
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
-    use symphonia::core::errors::Error as SymphoniaError;
+/// The default audio track of an encoded file, ready to read from its start.
+struct EncodedTrack<'a> {
+    container: String,
+    format: Box<dyn symphonia::core::formats::FormatReader + 'a>,
+    id: u32,
+    codec_params: symphonia::core::codecs::audio::AudioCodecParameters,
+}
+
+fn open_encoded_track(audio_bytes: &[u8]) -> Result<EncodedTrack<'_>> {
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
-    use symphonia::default::{get_codecs, get_probe};
+    use symphonia::default::get_probe;
 
     let container = detect_audio_container(audio_bytes).to_string();
     let media_source = MediaSourceStream::new(
-        Box::new(Cursor::new(audio_bytes.to_vec())),
+        Box::new(Cursor::new(audio_bytes)),
         Default::default(),
     );
     let hint = Hint::new();
-    let mut format = get_probe()
+    let format = get_probe()
         .probe(
             &hint,
             media_source,
@@ -816,6 +923,62 @@ fn decode_audio_bytes_symphonia_with_metadata(
             })?;
         (track.id, codec_params)
     };
+    Ok(EncodedTrack {
+        container,
+        format,
+        id: track_id,
+        codec_params,
+    })
+}
+
+fn decode_audio_bytes_symphonia_with_metadata(
+    audio_bytes: &[u8],
+    error_mode: DecodeErrorMode,
+    limits: AudioDecodeLimits,
+    output_rate: DecodeOutputRate<'_>,
+) -> Result<(Vec<f32>, AudioSourceMetadata)> {
+    // A long canonical decode runs on several threads; its samples are the
+    // same to the bit.
+    let threads = match output_rate {
+        DecodeOutputRate::Native => DecodeThreads::one(),
+        DecodeOutputRate::CanonicalSpeech { .. } => DecodeThreads::for_source(audio_bytes.len()),
+    };
+    if let DecodeOutputRate::CanonicalSpeech { progress } = output_rate {
+        if threads.count() > 1 {
+            let decoded = parallel_mp3::decode(audio_bytes, limits, threads.count(), progress)?;
+            if let Some(decoded) = decoded {
+                return Ok(decoded);
+            }
+        }
+    }
+    decode_encoded_track(
+        audio_bytes,
+        error_mode,
+        limits,
+        output_rate,
+        threads.count(),
+    )
+}
+
+/// Decode packet after packet with one decoder; `resample_threads` share the
+/// conversion of a long file to the canonical rate.
+fn decode_encoded_track(
+    audio_bytes: &[u8],
+    error_mode: DecodeErrorMode,
+    limits: AudioDecodeLimits,
+    output_rate: DecodeOutputRate<'_>,
+    resample_threads: usize,
+) -> Result<(Vec<f32>, AudioSourceMetadata)> {
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::default::get_codecs;
+
+    let EncodedTrack {
+        container,
+        mut format,
+        id: track_id,
+        codec_params,
+    } = open_encoded_track(audio_bytes)?;
     let codec = get_codecs()
         .get_audio_decoder(codec_params.codec)
         .map(|registered| registered.codec.info.short_name.to_string())
@@ -839,8 +1002,12 @@ fn decode_audio_bytes_symphonia_with_metadata(
     let mut samples = Vec::new();
     let mut canonical = match output_rate {
         DecodeOutputRate::Native => None,
-        DecodeOutputRate::CanonicalSpeech => Some((
-            CanonicalAccumulator::new(limits.max_mono_samples(CANONICAL_SPEECH_SAMPLE_RATE)?),
+        DecodeOutputRate::CanonicalSpeech { progress } => Some((
+            CanonicalAccumulator::new(
+                limits.max_mono_samples(CANONICAL_SPEECH_SAMPLE_RATE)?,
+                resample_threads,
+                progress,
+            ),
             Vec::<f32>::new(),
         )),
     };
@@ -1128,7 +1295,7 @@ fn decode_wav_bytes_hound_with_metadata(
     wav_bytes: &[u8],
     error_mode: DecodeErrorMode,
     limits: AudioDecodeLimits,
-    output_rate: DecodeOutputRate,
+    output_rate: DecodeOutputRate<'_>,
 ) -> Result<(Vec<f32>, AudioSourceMetadata)> {
     let cursor = Cursor::new(wav_bytes);
     let mut reader = hound::WavReader::new(cursor)
@@ -1154,7 +1321,7 @@ fn decode_wav_bytes_hound_with_metadata(
                 )));
             }
         }
-        DecodeOutputRate::CanonicalSpeech => {
+        DecodeOutputRate::CanonicalSpeech { .. } => {
             let max_canonical_samples =
                 limits.max_mono_samples(CANONICAL_SPEECH_SAMPLE_RATE)?;
             let projected = crate::audio::target_sample_count(
@@ -1218,7 +1385,7 @@ fn decode_hound_frames<R, S, F>(
     declared_frames: usize,
     error_mode: DecodeErrorMode,
     mut convert: F,
-    output_rate: DecodeOutputRate,
+    output_rate: DecodeOutputRate<'_>,
     limits: AudioDecodeLimits,
     sample_rate: u32,
 ) -> Result<Vec<f32>>
@@ -1231,11 +1398,15 @@ where
     // source is truncated. Start with a small bounded allocation and let the
     // vector grow only as samples are successfully read.
     const INITIAL_OUTPUT_FRAMES: usize = 16 * 1024;
+    let declared_bytes = declared_frames.saturating_mul(channels * std::mem::size_of::<S>());
+    let threads = DecodeThreads::for_source(declared_bytes);
     let mut canonical = match output_rate {
         DecodeOutputRate::Native => None,
-        DecodeOutputRate::CanonicalSpeech => {
+        DecodeOutputRate::CanonicalSpeech { progress } => {
             let mut accumulator = CanonicalAccumulator::new(
                 limits.max_mono_samples(CANONICAL_SPEECH_SAMPLE_RATE)?,
+                threads.count(),
+                progress,
             );
             accumulator.ensure(sample_rate)?;
             Some(accumulator)
@@ -1359,14 +1530,19 @@ fn finalize_decoded_audio(
     limits.validate_mono_samples(samples.len(), sample_rate)?;
 
     for sample in &mut samples {
-        if !sample.is_finite() {
-            *sample = 0.0;
-        } else {
-            *sample = sample.clamp(-1.0, 1.0);
-        }
+        *sample = canonical_sample(*sample);
     }
 
     Ok((samples, sample_rate))
+}
+
+/// A decoded sample as every consumer gets it: finite and within full scale.
+fn canonical_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 fn finalize_decoded_audio_with_metadata(
@@ -1392,13 +1568,13 @@ fn finalize_decoded_output(
     samples: Vec<f32>,
     source: AudioSourceMetadata,
     limits: AudioDecodeLimits,
-    output_rate: DecodeOutputRate,
+    output_rate: DecodeOutputRate<'_>,
 ) -> Result<(Vec<f32>, AudioSourceMetadata)> {
     match output_rate {
         DecodeOutputRate::Native => {
             finalize_decoded_audio_with_metadata(samples, source, limits)
         }
-        DecodeOutputRate::CanonicalSpeech => {
+        DecodeOutputRate::CanonicalSpeech { .. } => {
             if source.channel_count == 0 {
                 return Err(Error::InferenceError(
                     "Decoded audio has invalid source channel count 0".to_string(),
@@ -1745,11 +1921,44 @@ mod tests {
             &wav_bytes,
             DecodeErrorMode::Permissive,
             limits,
-            DecodeOutputRate::CanonicalSpeech,
+            DecodeOutputRate::CanonicalSpeech { progress: None },
         )
         .expect("canonical accumulation must fit the same byte budget");
         assert_eq!(source.sample_rate, 44_100);
         assert_eq!(samples.len(), 40_000);
+    }
+
+    /// The last second decides: 8 kHz PCM16 keeps the source small.
+    #[test]
+    fn canonical_speech_decodes_up_to_the_configured_duration() {
+        let clip = |seconds: usize| pcm16_wav_bytes(1, 8_000, &vec![0_i16; seconds * 8_000]);
+        let decode = |bytes: &[u8], limit: u64| {
+            decode_audio_bytes_with_metadata_and_limits(
+                bytes,
+                DecodeErrorMode::Strict,
+                AudioDecodeLimits::canonical_speech(limit),
+                DecodeOutputRate::CanonicalSpeech { progress: None },
+            )
+        };
+        let (samples, _) = decode(&clip(120), 120).expect("exactly at the limit");
+        assert_eq!(samples.len(), 120 * 16_000);
+        let error = decode(&clip(121), 120).expect_err("a second over the limit");
+        assert!(error.to_string().contains("production limit"), "{error}");
+        // The native-rate byte guard does not cut a long canonical decode short.
+        let limits = AudioDecodeLimits::canonical_speech(MAX_AUDIO_DURATION_SECONDS);
+        assert_eq!(
+            limits.max_mono_samples(CANONICAL_SPEECH_SAMPLE_RATE).unwrap(),
+            4 * 3_600 * 16_000
+        );
+    }
+
+    #[test]
+    fn the_audio_length_limit_is_an_hour_unless_the_operator_raises_it() {
+        assert_eq!(audio_duration_limit(None), 3_600);
+        assert_eq!(audio_duration_limit(Some("14400")), 14_400);
+        assert_eq!(audio_duration_limit(Some("999999")), 14_400);
+        assert_eq!(audio_duration_limit(Some("0")), 3_600);
+        assert_eq!(audio_duration_limit(Some("four hours")), 3_600);
     }
 
     #[test]

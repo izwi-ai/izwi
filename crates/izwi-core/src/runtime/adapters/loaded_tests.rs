@@ -981,9 +981,9 @@ fn loaded_models_clamp_to_their_family_certified_width() {
 }
 
 /// On CUDA with an automatic width (the registry's ASR engine width at the
-/// CUDA ceiling), Qwen3-ASR, VibeVoice-ASR, Parakeet, Nemotron ASR, Whisper
-/// and Granite Speech 4.1 (on its retained route) decode up to 32 rows per
-/// step while their encoder preparation and prefill stay
+/// CUDA ceiling), Qwen3-ASR, VibeVoice-ASR, Parakeet, Nemotron ASR and
+/// Granite Speech 4.1 (on its retained route) decode up to 32 rows per step
+/// and Whisper up to 64, while their encoder preparation and prefill stay
 /// at the engine's eight, so neither workspace scales with the decode; a
 /// load's fitted width narrows only the decode. Every other ASR family keeps
 /// the engine rows.
@@ -1034,7 +1034,16 @@ fn batched_asr_families_decode_at_the_asr_width_and_prepare_at_the_engine_rows()
     .into_iter()
     .filter(|(variant, _, _)| granite_retained || *variant != ModelVariant::GraniteSpeech412BPlus)
     {
-        for (fitted, decode_rows) in [(None, 32), (Some(32), 32), (Some(16), 16), (Some(8), 8)] {
+        let widest = match variant {
+            ModelVariant::WhisperLargeV3Turbo => 64,
+            _ => 32,
+        };
+        for (fitted, decode_rows) in [
+            (None, widest),
+            (Some(32), 32),
+            (Some(16), 16),
+            (Some(8), 8),
+        ] {
             let contract = sequence_graph(variant, fitted);
             let decode = stage(&contract, StageWorkSelector::SequenceDecode);
             assert_eq!(decode.batch_mode, NativeBatchMode::Continuous, "{variant}");

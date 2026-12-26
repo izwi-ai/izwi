@@ -89,7 +89,7 @@ impl PassbandFilter {
         }
     }
 
-    fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+    fn push(&mut self, samples: &[f32], out: &mut Vec<f32>, workers: usize) {
         // A non-finite input would spread over a whole filter length.
         self.window.extend(
             samples
@@ -101,16 +101,41 @@ impl PassbandFilter {
             return;
         }
         let outputs = self.window.len() - len + 1;
-        out.extend((0..outputs).map(|start| dot(&self.taps, &self.window[start..start + len])));
+        // Outputs do not depend on each other, so any split gives the same.
+        let workers = workers.min(outputs.div_ceil(MIN_PARALLEL_FILTER_OUTPUTS));
+        let first = out.len();
+        out.resize(first + outputs, 0.0);
+        let share = outputs.div_ceil(workers.max(1));
+        let filter = |start: usize, out: &mut [f32]| {
+            for (index, output) in out.iter_mut().enumerate() {
+                let at = start + index;
+                *output = dot(&self.taps, &self.window[at..at + len]);
+            }
+        };
+        std::thread::scope(|scope| {
+            let mut shares = out[first..].chunks_mut(share).enumerate();
+            let own = shares.next();
+            for (index, out) in shares {
+                scope.spawn(move || filter(index * share, out));
+            }
+            if let Some((_, out)) = own {
+                filter(0, out);
+            }
+        });
         self.window.drain(..outputs);
     }
 
     /// Flush the trailing outputs, which see zeros past the end.
     fn finish(&mut self, out: &mut Vec<f32>) {
         let half = self.taps.len() / 2;
-        self.push(&vec![0.0; half], out);
+        self.push(&vec![0.0; half], out, 1);
     }
 }
+
+/// Filter outputs worth a thread of their own (about a millisecond of work).
+const MIN_PARALLEL_FILTER_OUTPUTS: usize = 16_384;
+/// Resampler chunks worth a thread of their own (about 0.4 ms of work).
+const MIN_PARALLEL_CHUNKS: usize = 16;
 
 /// An eight-lane dot product: vectorizable, and the same summation order on
 /// every call.
@@ -172,6 +197,21 @@ fn process_mono_chunk(
         .map_err(|err| failed(&err))
 }
 
+/// Resample `input`, a whole number of `chunk`-frame chunks.
+fn convert_chunks(
+    resampler: &mut Fft<f32>,
+    input: &[f32],
+    chunk: usize,
+    outbuffer: &mut [Vec<f32>],
+) -> Result<Vec<f32>> {
+    let mut converted = Vec::with_capacity(input.len() / chunk * resampler.output_frames_max());
+    for input in input.chunks_exact(chunk) {
+        let (_, written) = process_mono_chunk(resampler, input, outbuffer, None)?;
+        converted.extend_from_slice(&outbuffer[0][..written]);
+    }
+    Ok(converted)
+}
+
 /// Incremental high-quality mono resampler.
 ///
 /// Feed native-rate mono samples through [`Self::push`] and collect
@@ -184,13 +224,38 @@ pub(crate) struct HighQualityResampler {
     resampler: Fft<f32>,
     outbuffer: Vec<Vec<f32>>,
     input_tail: Vec<f32>,
-    delay_holdback: Vec<f32>,
-    delay_holdback_open: bool,
-    produced_total: usize,
+    delay: DelayHoldback,
+    rates: (u32, u32),
     /// Rate-converted samples handed to `passband` so far.
     forwarded: usize,
     passband: PassbandFilter,
     finished: bool,
+}
+
+/// The resampler's leading output delay, cut from the start of the stream.
+struct DelayHoldback {
+    delay: usize,
+    held: Vec<f32>,
+    open: bool,
+    /// Rate-converted samples seen, the delay included.
+    produced_total: usize,
+}
+
+impl DelayHoldback {
+    /// Append newly rate-converted samples to `converted`, minus the delay.
+    fn pass(&mut self, produced: &[f32], converted: &mut Vec<f32>) {
+        self.produced_total = self.produced_total.saturating_add(produced.len());
+        if !self.open {
+            converted.extend_from_slice(produced);
+            return;
+        }
+        self.held.extend_from_slice(produced);
+        if self.held.len() >= self.delay {
+            converted.extend_from_slice(&self.held[self.delay..]);
+            self.held.clear();
+            self.open = false;
+        }
+    }
 }
 
 impl HighQualityResampler {
@@ -204,11 +269,15 @@ impl HighQualityResampler {
             fixed_fft_resampler(src_rate, dst_rate, DEFAULT_FFT_RESAMPLE_CHUNK_FRAMES)?;
         Ok(Self {
             outbuffer: vec![vec![0.0f32; resampler.output_frames_max()]; 1],
+            delay: DelayHoldback {
+                delay: resampler.output_delay(),
+                held: Vec::new(),
+                open: true,
+                produced_total: 0,
+            },
             resampler,
             input_tail: Vec::new(),
-            delay_holdback: Vec::new(),
-            delay_holdback_open: true,
-            produced_total: 0,
+            rates: (src_rate, dst_rate),
             forwarded: 0,
             passband: PassbandFilter::new(passband_filter_taps(src_rate, dst_rate)),
             finished: false,
@@ -217,24 +286,84 @@ impl HighQualityResampler {
 
     /// Push native-rate mono samples, appending produced output to `out`.
     pub(crate) fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        self.push_parallel(samples, out, 1)
+    }
+
+    /// [`Self::push`] on up to `workers` threads. The output is the same to
+    /// the bit whatever their number: a chunk's output depends on that chunk
+    /// and the one before it, which a worker runs first to warm up.
+    pub(crate) fn push_parallel(
+        &mut self,
+        samples: &[f32],
+        out: &mut Vec<f32>,
+        workers: usize,
+    ) -> Result<()> {
         debug_assert!(!self.finished, "push after finish");
-        if samples.is_empty() {
+        self.input_tail.extend_from_slice(samples);
+        // Both chunk sizes are fixed, so every chunk reads this many frames.
+        let chunk = self.resampler.input_frames_next();
+        let chunks = self.input_tail.len() / chunk;
+        if chunks == 0 {
             return Ok(());
         }
-        self.input_tail.extend_from_slice(samples);
-        while self.input_tail.len() >= self.resampler.input_frames_next() {
-            let (consumed, written) = process_mono_chunk(
+        let ready = chunks * chunk;
+        let mut converted = Vec::new();
+        let workers = workers.min(chunks.div_ceil(MIN_PARALLEL_CHUNKS));
+        if workers < 2 {
+            for input in self.input_tail[..ready].chunks_exact(chunk) {
+                let (_, written) =
+                    process_mono_chunk(&mut self.resampler, input, &mut self.outbuffer, None)?;
+                self.delay
+                    .pass(&self.outbuffer[0][..written], &mut converted);
+            }
+        } else {
+            let share = chunks.div_ceil(workers) * chunk;
+            let input = &self.input_tail[..ready];
+            let (src_rate, dst_rate) = self.rates;
+            let resampler = &mut self.resampler;
+            let outbuffer = &mut self.outbuffer;
+            let shares = std::thread::scope(|scope| {
+                let others = (share..ready)
+                    .step_by(share)
+                    .map(|start| {
+                        scope.spawn(move || {
+                            let mut resampler = fixed_fft_resampler(
+                                src_rate,
+                                dst_rate,
+                                DEFAULT_FFT_RESAMPLE_CHUNK_FRAMES,
+                            )?;
+                            let mut outbuffer = vec![vec![0.0f32; resampler.output_frames_max()]];
+                            let warm_up = &input[start - chunk..start];
+                            process_mono_chunk(&mut resampler, warm_up, &mut outbuffer, None)?;
+                            let share = &input[start..(start + share).min(ready)];
+                            convert_chunks(&mut resampler, share, chunk, &mut outbuffer)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                // This thread takes the first share, whose warm-up the
+                // stream's own resampler already holds.
+                let mut shares = vec![convert_chunks(resampler, &input[..share], chunk, outbuffer)];
+                shares.extend(others.into_iter().map(|worker| {
+                    worker.join().unwrap_or_else(|_| {
+                        Err(Error::AudioError("A resampling thread stopped".to_string()))
+                    })
+                }));
+                shares
+            });
+            for share in shares {
+                self.delay.pass(&share?, &mut converted);
+            }
+            // Leave the stream's resampler as if it had run every chunk.
+            process_mono_chunk(
                 &mut self.resampler,
-                &self.input_tail,
+                &self.input_tail[ready - chunk..ready],
                 &mut self.outbuffer,
                 None,
             )?;
-            if consumed == 0 {
-                break;
-            }
-            self.emit(written, out);
-            self.input_tail.drain(..consumed);
         }
+        self.input_tail.drain(..ready);
+        self.forwarded += converted.len();
+        self.passband.push(&converted, out, workers);
         Ok(())
     }
 
@@ -250,8 +379,7 @@ impl HighQualityResampler {
             return Ok(());
         }
         self.finished = true;
-        let output_delay = self.resampler.output_delay();
-        let flush_limit = target_len.saturating_add(output_delay);
+        let flush_limit = target_len.saturating_add(self.delay.delay);
         // The rate-converted tail, cut or padded so the filter sees exactly
         // `target_len` samples and its zero padding starts where the output
         // ends, as in a whole-buffer filter of the aligned signal.
@@ -263,51 +391,22 @@ impl HighQualityResampler {
                 &mut self.outbuffer,
                 Some(self.input_tail.len()),
             )?;
-            self.hold_back_delay(written, &mut tail);
+            self.delay.pass(&self.outbuffer[0][..written], &mut tail);
             self.input_tail.clear();
         }
-        while self.produced_total < flush_limit {
+        while self.delay.produced_total < flush_limit {
             let (_consumed, written) =
                 process_mono_chunk(&mut self.resampler, &[], &mut self.outbuffer, Some(0))?;
             if written == 0 {
                 break;
             }
-            self.hold_back_delay(written, &mut tail);
+            self.delay.pass(&self.outbuffer[0][..written], &mut tail);
         }
         tail.resize(target_len.saturating_sub(self.forwarded), 0.0);
         self.forwarded += tail.len();
-        self.passband.push(&tail, out);
+        self.passband.push(&tail, out, 1);
         self.passband.finish(out);
         Ok(())
-    }
-
-    /// Filter newly rate-converted samples into `out`.
-    fn emit(&mut self, written: usize, out: &mut Vec<f32>) {
-        let mut converted = Vec::new();
-        self.hold_back_delay(written, &mut converted);
-        self.forwarded += converted.len();
-        self.passband.push(&converted, out);
-    }
-
-    /// Append newly rate-converted samples to `converted`, minus the
-    /// resampler's leading output delay.
-    fn hold_back_delay(&mut self, written: usize, converted: &mut Vec<f32>) {
-        if written == 0 {
-            return;
-        }
-        self.produced_total = self.produced_total.saturating_add(written);
-        let produced = &self.outbuffer[0][..written];
-        if !self.delay_holdback_open {
-            converted.extend_from_slice(produced);
-            return;
-        }
-        let delay = self.resampler.output_delay();
-        self.delay_holdback.extend_from_slice(produced);
-        if self.delay_holdback.len() >= delay {
-            converted.extend_from_slice(&self.delay_holdback[delay..]);
-            self.delay_holdback.clear();
-            self.delay_holdback_open = false;
-        }
     }
 }
 
@@ -365,6 +464,40 @@ pub fn target_sample_count(input_samples: usize, src_rate: u32, dst_rate: u32) -
 mod tests {
     use super::*;
     use std::f32::consts::TAU;
+
+    /// Any number of threads gives the streamed output to the bit, whatever
+    /// the window sizes, down- and upsampling.
+    #[test]
+    fn parallel_resampling_matches_one_thread_bit_for_bit() {
+        let mut state = 1u32;
+        let input = (0..700_000)
+            .map(|index| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (state >> 16) as f32 / 65_536.0 - 0.5;
+                0.4 * (index as f32 * 0.031).sin() + 0.2 * noise
+            })
+            .collect::<Vec<_>>();
+        for (src_rate, dst_rate) in [(44_100, 16_000), (48_000, 16_000), (8_000, 16_000)] {
+            let target = target_sample_count(input.len(), src_rate, dst_rate);
+            let run = |window: usize, workers: usize| {
+                let mut resampler = HighQualityResampler::new(src_rate, dst_rate).unwrap();
+                let mut out = Vec::new();
+                for part in input.chunks(window) {
+                    resampler.push_parallel(part, &mut out, workers).unwrap();
+                }
+                resampler.finish(&mut out, target).unwrap();
+                align_resampled_length(&mut out, target);
+                out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            let one = run(1_152, 1);
+            for (window, workers) in [(700_000, 4), (300_001, 3), (200_000, 7), (700_000, 1)] {
+                assert!(
+                    run(window, workers) == one,
+                    "{src_rate} Hz, {workers} threads, windows of {window}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn identity_resampling_preserves_samples() {

@@ -1,7 +1,7 @@
 use izwi_asr_toolkit::{
-    chunk_seam_secs, plan_audio_chunks, plan_speech_audio_chunks, AsrLongFormConfig,
-    AsrSpeechChunkConfig, AudioChunk, SettledChunkOverlap, SpeechChunkPlan, TimedWord,
-    TranscriptAssembler,
+    chunk_seam_secs, plan_audio_chunks, plan_scored_speech_chunks, AsrLongFormConfig,
+    AsrSpeechChunkConfig, AudioChunk, SettledChunkOverlap, SpeechChunkPlan, SpeechScores,
+    TimedWord, TranscriptAssembler,
 };
 use serde_json::json;
 use std::time::Instant;
@@ -411,6 +411,12 @@ impl AsrRouteCapabilities {
     fn latency_chunks_when_streaming(&self) -> bool {
         !self.streams_within_chunk && !self.fixed_encoder_window
     }
+
+    /// Whether the first chunks of a long file can be cut before all of it is
+    /// decoded. The latency chunks of a stream depend on the file's length.
+    pub(crate) fn plans_ahead(&self, streaming: bool) -> bool {
+        !(streaming && self.latency_chunks_when_streaming())
+    }
 }
 
 fn samples_to_seconds(samples: usize, sample_rate: u32) -> f32 {
@@ -610,6 +616,23 @@ impl NativeExecutor {
         capabilities: &AsrRouteCapabilities,
         streaming: bool,
     ) -> PlannedAsrChunks {
+        Self::asr_route_plan_scored(
+            &mut SpeechScores::default(),
+            samples,
+            sample_rate,
+            capabilities,
+            streaming,
+        )
+    }
+
+    /// [`Self::asr_route_plan`], keeping the speech detector's `scores`.
+    pub(crate) fn asr_route_plan_scored(
+        scores: &mut SpeechScores,
+        samples: &[f32],
+        sample_rate: u32,
+        capabilities: &AsrRouteCapabilities,
+        streaming: bool,
+    ) -> PlannedAsrChunks {
         let planning_started = Instant::now();
         let audio_secs = samples_to_seconds(samples.len(), sample_rate);
         let finish = |config: AsrLongFormConfig,
@@ -657,8 +680,14 @@ impl NativeExecutor {
         let tuned_limit = capabilities.tuned_chunk_limit_secs(&cfg);
         if capabilities.prefers_vad_planner {
             let speech_cfg = AsrSpeechChunkConfig::default();
-            let speech_plan =
-                plan_speech_audio_chunks(samples, sample_rate, &cfg, &speech_cfg, tuned_limit);
+            let speech_plan = plan_scored_speech_chunks(
+                scores,
+                samples,
+                sample_rate,
+                &cfg,
+                &speech_cfg,
+                tuned_limit,
+            );
             let chunks = speech_plan.chunks.clone();
             return finish(cfg, chunks, AsrChunkPlannerKind::Speech, Some(speech_plan));
         }

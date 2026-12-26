@@ -2047,6 +2047,37 @@ fn offline_asr_observations_include_owned_and_decoded_storage() {
     );
 }
 
+/// A route that decoded an upload to validate it hands the samples over: the
+/// request shares them, knows their length without decoding, and reads what
+/// it would have decoded itself.
+#[test]
+fn an_upload_decoded_by_its_route_is_not_decoded_again() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    for name in ["fox.wav", "diarization-2.mp3"] {
+        let bytes = std::fs::read(data.join(name)).unwrap();
+        let validated = crate::audio::decode_and_inspect_audio_bytes_canonical(&bytes)
+            .unwrap()
+            .mono_samples;
+        let own = AsrAudioInput::from(&bytes).into_owned().into_samples().unwrap();
+        assert_eq!(validated[..], own[..], "{name}");
+
+        let samples: Arc<[f32]> = validated.into();
+        let input = AsrAudioInput::from(&samples);
+        assert_eq!(
+            input.known_duration_secs(),
+            Some(samples.len() as f32 / 16_000.0),
+            "{name}"
+        );
+        let shared = input.into_owned().into_samples().unwrap();
+        assert!(Arc::ptr_eq(&samples, &shared), "{name}");
+    }
+    // Only a WAV header tells an encoded upload's length without decoding.
+    let wav = std::fs::read(data.join("fox.wav")).unwrap();
+    assert!(AsrAudioInput::from(&wav).known_duration_secs().is_some());
+    let mp3 = std::fs::read(data.join("diarization-2.mp3")).unwrap();
+    assert_eq!(AsrAudioInput::from(&mp3).known_duration_secs(), None);
+}
+
 #[test]
 fn qwen_asr_build_route_accounts_retained_prepared_audio_once() {
     let variant = ModelVariant::Qwen3Asr06BGguf;

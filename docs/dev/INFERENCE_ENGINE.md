@@ -342,10 +342,10 @@ prefill turns on unless set explicitly, and the portable chat KV pool plans a
 context per sequence (`max(context, seqs × min(context, 8,192))` tokens).
 `runtime.concurrency` in `/v1/health` reports the resolved values. On CUDA
 with no width fixed, the ASR families with a batched decode (Qwen3-ASR,
-VibeVoice-ASR, Parakeet, Nemotron ASR) decode up to 32 rows while their
-encoders and prefill keep the engine's eight; `asr_row_width` reports that
-ceiling and each loaded model's `asr_decode_width` the width its memory fit
-chose.
+VibeVoice-ASR, Parakeet, Nemotron ASR) decode up to 32 rows, and Rumble,
+Cohere Transcribe 2 and Whisper up to 64, while their encoders and prefill
+keep the engine's eight; `asr_row_width` reports that ceiling and each loaded
+model's `asr_decode_width` the width its memory fit chose.
 
 **Device thread.** One OS thread per device runs every device operation
 (`backends/device_thread.rs`). Control jobs (KV page operations, loads, frees)
@@ -395,6 +395,38 @@ the request of the lightest workload class, then lowest priority, then
 youngest. Long-form speech asks for the same limit before it fans out its
 segments. `izwi_engine_scheduler_reserve_deferrals_total` counts the requests
 the reserve held back.
+
+**Long files.** A recording longer than a model's window is planned once and
+each chunk runs as an ordinary single-pass request (a chunk row,
+`runtime/asr/chunk_rows.rs`), so a file batches with itself and with other
+requests; the texts commit in plan order. Four rules keep a file fast without
+slowing short requests:
+
+- *One decode.* The decode that validates an upload is the one the model
+  reads (`DecodedAudioPayload`). A file of 1 MiB or more is decoded and
+  resampled on up to `IZWI_AUDIO_DECODE_THREADS` threads, to the same samples
+  bit for bit; all files together share half the cores.
+- *Early rows.* While a long upload is still being decoded, its first settled
+  chunks already run. The plan that counts is made from the whole file, and an
+  early row is kept only if that plan holds the same chunk of the same
+  samples (`early_rows` and `early_rows_kept` in the `chunking` diagnostics;
+  `IZWI_ASR_LONG_FORM_EARLY_ROWS`). The planner follows the first two hours
+  of a file on CUDA, which works through half an hour of audio before a
+  longer file is decoded, and the first half hour elsewhere.
+- *Row share.* While the runtime holds no Realtime, Interactive or Streaming
+  request, and has held none for 2 seconds, a file takes up to three quarters
+  of the model's decode rows (48 of 64); otherwise it keeps to the engine
+  row width.
+  Chunk rows run as Online work, behind short requests
+  (`runtime/asr/chunk_row_gate.rs`, `IZWI_ASR_LONG_FORM_ROWS`).
+- *Admission.* An interactive or streaming transcription longer than two
+  minutes also takes one of `IZWI_MAX_LONG_AUDIO_REQUESTS` places (half the
+  request limit), so a burst of recordings cannot hold every request permit.
+  A recording that has to wait drops its decoded samples and is decoded again
+  once admitted. Batch recordings are bounded by their class limit.
+
+`izwi_asr_long_file_seconds{model,stage}` times a file's decode, plan, row
+waits, first committed chunk and total.
 
 **Bounded batch dispatches.** The same live demand bounds batch work that
 runs outside the scheduler. A long Parakeet recording encodes its windows in

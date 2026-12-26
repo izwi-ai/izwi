@@ -1358,22 +1358,21 @@ mod tests {
         );
         assert_eq!(whisper / MIB, 67);
         const GIB: u64 = 1024 * MIB;
-        // H100 80 GB and L4 24 GB take the full 32 rows after the ~1.6 GB
-        // of weights; it takes a device with under ~4.5 GiB of headroom to
-        // narrow the decode.
+        // An H100 80 GB and an L4 24 GB take the full 64 rows after the
+        // ~1.6 GB of weights; under ~8.4 GiB of headroom the decode narrows.
         assert_eq!(
-            crate::catalog::fit_asr_decode_width(32, 8, whisper, 75 * GIB),
-            32
+            crate::catalog::fit_asr_decode_width(64, 8, whisper, 75 * GIB),
+            64
         );
         assert_eq!(
-            crate::catalog::fit_asr_decode_width(32, 8, whisper, 20 * GIB),
-            32
+            crate::catalog::fit_asr_decode_width(64, 8, whisper, 20 * GIB),
+            64
         );
         assert_eq!(
-            crate::catalog::fit_asr_decode_width(32, 8, whisper, 3 * GIB),
+            crate::catalog::fit_asr_decode_width(64, 8, whisper, 3 * GIB),
             16
         );
-        assert_eq!(crate::catalog::fit_asr_decode_width(32, 8, whisper, GIB), 8);
+        assert_eq!(crate::catalog::fit_asr_decode_width(64, 8, whisper, GIB), 8);
         // A Voxtral row holds BF16 K and V of its 26 layers and its BF16
         // prepared audio embedding (3,072 wide) over one 30 s chunk's 918
         // tokens, and an F32 logits row: about 99 MiB, so 32 rows take about

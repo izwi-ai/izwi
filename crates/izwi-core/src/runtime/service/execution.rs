@@ -57,6 +57,7 @@ impl RuntimeService {
             streaming,
             runtime_context,
             input_bytes,
+            false,
             additional_resources,
             |_job| async { Ok(()) },
             move |registry, ()| build(registry),
@@ -72,6 +73,9 @@ impl RuntimeService {
         streaming: bool,
         runtime_context: RuntimeRequestContext,
         input_bytes: usize,
+        // Whether the input is audio already decoded, which needs less
+        // working memory for its size than an encoded upload.
+        input_decoded: bool,
         additional_resources: ResourceVector,
         prepare_input: P,
         build: F,
@@ -112,6 +116,12 @@ impl RuntimeService {
             effective_context,
             input_bytes,
         );
+        if input_decoded {
+            spec.resources = decoded_audio_transient_resources(
+                self.backend_router.context().backend_kind,
+                input_bytes,
+            );
+        }
         if task_type == TaskType::ASR {
             // The audio length is unknown before decoding; one full chunk
             // bounds the request whatever its length.

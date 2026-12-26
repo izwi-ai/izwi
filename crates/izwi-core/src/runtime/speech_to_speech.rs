@@ -114,7 +114,7 @@ impl RuntimeService {
             SpeechAudioInput::Bytes(audio) => {
                 self.asr_transcribe_bytes_with_variant_and_prompt_options_and_runtime_context(
                     variant,
-                    audio,
+                    audio.into(),
                     None,
                     None,
                     AsrTaskOptions::default(),
@@ -182,6 +182,7 @@ impl RuntimeService {
             streaming,
             runtime_context,
             input_bytes,
+            false,
             ResourceVector::zero(),
             move |job| async move {
                 let audio_input = audio_input.into_owned_for_job(&job).await?;

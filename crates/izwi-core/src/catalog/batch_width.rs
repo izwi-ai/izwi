@@ -27,10 +27,10 @@
 //! Voxtral's offline rows and Granite Speech 4.1's, Granite Speech 5.0's
 //! and Rumble's retained rows);
 //! their encoders, preparation and prefill stay at the engine rows, and each
-//! load fits the width to its memory. Rumble's decode alone goes past that
-//! ceiling, to [`CUDA_ASR_MAX_WIDTH`]: its rows are small (about 59 MiB),
-//! its decode graphs are captured up to that width, and its encoder and
-//! prefill batch on CUDA too.
+//! load fits the width to its memory. The decode of Rumble, Cohere
+//! Transcribe 2 and Whisper goes past that ceiling, to
+//! [`CUDA_ASR_MAX_WIDTH`]: their rows are small, their decode graphs are
+//! captured up to that width, and their encoders batch on CUDA too.
 
 use super::ModelFamily;
 use crate::backends::BackendKind;
@@ -46,8 +46,9 @@ pub(crate) const MING_TTS_METAL_WIDTH: usize = 8;
 pub(crate) const CUDA_MAX_WIDTH: usize = 32;
 
 /// The ASR decode ceiling on CUDA: the ASR engine width when no width is
-/// fixed. Only Rumble is certified past [`CUDA_MAX_WIDTH`]; every other ASR
-/// family clamps to its own certified width.
+/// fixed. Only Rumble, Cohere Transcribe 2 and Whisper are certified past
+/// [`CUDA_MAX_WIDTH`]; every other ASR family clamps to its own certified
+/// width.
 pub(crate) const CUDA_ASR_MAX_WIDTH: usize = 64;
 
 /// The automatic CUDA width of the engine rows, and of chat families not
@@ -67,8 +68,8 @@ pub(crate) const CUDA_DEFAULT_WIDTH: usize = 8;
 /// | Qwen3, Qwen3-MoE, Gemma3 | 2 | 2 | 8 | No checkpoint measured |
 /// | Fish Audio Drama 3 (TTS) | 1 | 1 | 8 | Defaults until its row-invariance and throughput evidence |
 /// | Qwen3-ASR, VibeVoice-ASR, Parakeet, Nemotron ASR (decode only) | 2 | 2 | 32 | Unmeasured past 8. H100 (`e8f189691`): Qwen3-ASR and VibeVoice-ASR scaled 2.4–2.9x from 1 to 8 streams, then stayed flat at the width (Qwen3-ASR ~82 audio-s/s); each decode step runs all rows per launch |
-/// | Whisper (decode only) | 2 | 2 | 32 | Unmeasured. Its ~316 MB decoder was launch-bound at one row per step; rows now share each launch, one flash-attention call per layer for cross attention, and a row decodes the same alone as beside others (CPU tiny-model parity test) |
-/// | Cohere Transcribe 2 (decode only) | 1 | 2 | 32 | CUDA unmeasured. On the CPU its encoder is nearly all of the arithmetic and already uses every core, so two rows a pass were slower than one after another (M1 Pro, 2.0 Nano: a 624 s file in 55 s at two rows, 44 s at one; 12 clips four at a time in 21.6 s against 17.0 s); on Metal two rows served 56 clips in 25 s against 34 s. Its decoder (8 layers, Nano 4) was launch-bound at one row per step inside one invocation per request; retained rows now step together (one paged append and attention per layer for self attention, one static-attention call per layer over each row's own encoder frames), and on the synthetic checkpoint a row's solo-encoded window decodes the atomic route's tokens and word times alone and beside others (`retained_rows_match_the_atomic_route`) |
+/// | Whisper (decode only) | 2 | 2 | 64 | L40S (Large v3 Turbo): a 49 minute file at 24, 32 and 48 rows in 4.6, 4.4 and 4.3 s; 3 to 35 s clips 64 at a time 572 audio-s/s at 32 rows and 633 at 64, and level at 32 at a time. Its ~316 MB decoder was launch-bound at one row per step; rows now share each launch, one flash-attention call per layer for cross attention, and a row decodes the same alone as beside others (CPU tiny-model parity test) |
+/// | Cohere Transcribe 2 (decode only) | 1 | 2 | 64 | L40S (2.0): a 49 minute file at 24 and 48 rows in 4.8 and 3.9 s; 3 to 35 s clips 64 at a time 688 audio-s/s at 32 rows and 762 at 64, and level at 32 at a time. On the CPU its encoder is nearly all of the arithmetic and already uses every core, so two rows a pass were slower than one after another (M1 Pro, 2.0 Nano: a 624 s file in 55 s at two rows, 44 s at one; 12 clips four at a time in 21.6 s against 17.0 s); on Metal two rows served 56 clips in 25 s against 34 s. Its decoder (8 layers, Nano 4) was launch-bound at one row per step inside one invocation per request; retained rows now step together (one paged append and attention per layer for self attention, one static-attention call per layer over each row's own encoder frames), and on the synthetic checkpoint a row's solo-encoded window decodes the atomic route's tokens and word times alone and beside others (`retained_rows_match_the_atomic_route`) |
 /// | Granite Speech 4.1 (decode only) | 2 | 2 | 32 | Unmeasured past one row. Each request held the device for its whole decode; retained rows now step together (one token upload, one RoPE gather, one paged append and attention per layer, one argmax readback for every row), and the real 2B Plus checkpoint emits the atomic route's tokens through spans, scalar steps and a two-row batch on CPU and Metal (`granite_speech_retained_decode_matches_atomic_on_*`) |
 /// | Granite Speech 5.0 (decode only) | 2 | 2 | 32 | Unmeasured past one row. Each request held the device for its whole decode on a 16k-token KV lease; retained rows now step together (one token upload, one RoPE gather, one paged append and attention per layer, one argmax readback for every row), a row decodes bit-identically alone and beside others on the CPU, and the real GGUF checkpoint emits the atomic route's tokens through spans, scalar steps and a three-row batch on Metal (`granite_speech5_retained_decode_matches_atomic_on_metal`) |
 /// | SOV-Transcribe-1 (CUDA only) | — | — | 32 | Unmeasured. Decode reads about 4.8 GB of dense weights per step plus the routed experts; the fused expert kernels read each used expert once for every row of a step and sum each row in a fixed order, so wider steps share the reads and a row decodes the same alone as beside others (CPU synthetic test, every expert path). A 30 s row holds about 190 MiB of KV, so 32 rows fit in the 32,768-token pool |
@@ -83,7 +84,10 @@ pub(crate) const CUDA_DEFAULT_WIDTH: usize = 8;
 /// `IZWI_FISH_DRAMA3_NATIVE_BATCHING`, and CUDA keeps the automatic eight.
 pub(crate) const fn certified_decode_width(family: ModelFamily, backend: BackendKind) -> usize {
     match (backend, family) {
-        (BackendKind::Cuda, ModelFamily::RumbleAsr) => CUDA_ASR_MAX_WIDTH,
+        (
+            BackendKind::Cuda,
+            ModelFamily::RumbleAsr | ModelFamily::CohereTranscribe2Asr | ModelFamily::WhisperAsr,
+        ) => CUDA_ASR_MAX_WIDTH,
         (
             BackendKind::Cuda,
             ModelFamily::Qwen35Chat
@@ -98,8 +102,6 @@ pub(crate) const fn certified_decode_width(family: ModelFamily, backend: Backend
             | ModelFamily::VibeVoiceAsr
             | ModelFamily::ParakeetAsr
             | ModelFamily::NemotronAsr
-            | ModelFamily::WhisperAsr
-            | ModelFamily::CohereTranscribe2Asr
             | ModelFamily::Voxtral
             | ModelFamily::GraniteSpeechAsr
             | ModelFamily::GraniteSpeech5Asr
@@ -119,8 +121,8 @@ pub(crate) const fn certified_decode_width(family: ModelFamily, backend: Backend
 
 /// The widest certified width of any family on `backend`: the engine-wide
 /// tensor width ceiling, and the automatic width on CPU and Metal (each
-/// loaded model then clamps to its own family's width). Rumble's ASR decode
-/// past it on CUDA comes from the ASR engine width ([`asr_engine_width`]),
+/// loaded model then clamps to its own family's width). The ASR decode
+/// widths past it on CUDA come from the ASR engine width ([`asr_engine_width`]),
 /// not the engine rows.
 pub(crate) const fn max_certified_decode_width(backend: BackendKind) -> usize {
     match backend {
@@ -394,25 +396,34 @@ mod tests {
         }
     }
 
-    /// The engine ceiling is the widest certified family, but for Rumble's
-    /// ASR decode on CUDA, which only the ASR engine width reaches.
+    /// The ASR families whose CUDA decode goes past the engine ceiling.
+    const PAST_THE_CEILING: [ModelFamily; 3] = [
+        ModelFamily::RumbleAsr,
+        ModelFamily::CohereTranscribe2Asr,
+        ModelFamily::WhisperAsr,
+    ];
+
+    /// The engine ceiling is the widest certified family, but for the ASR
+    /// decodes on CUDA that only the ASR engine width reaches.
     #[test]
     fn the_engine_ceiling_is_the_widest_certified_family() {
         for backend in BACKENDS {
             let widest = crate::model::ModelVariant::all()
                 .iter()
                 .filter(|variant| {
-                    backend != BackendKind::Cuda || variant.family() != ModelFamily::RumbleAsr
+                    backend != BackendKind::Cuda || !PAST_THE_CEILING.contains(&variant.family())
                 })
                 .map(|variant| certified_decode_width(variant.family(), backend))
                 .max()
                 .unwrap();
             assert_eq!(max_certified_decode_width(backend), widest, "{backend:?}");
         }
-        assert_eq!(
-            certified_decode_width(ModelFamily::RumbleAsr, BackendKind::Cuda),
-            CUDA_ASR_MAX_WIDTH
-        );
+        for family in PAST_THE_CEILING {
+            assert_eq!(
+                certified_decode_width(family, BackendKind::Cuda),
+                CUDA_ASR_MAX_WIDTH
+            );
+        }
         assert_eq!(
             asr_engine_width(BackendKind::Cuda, 8, true),
             CUDA_ASR_MAX_WIDTH
@@ -506,9 +517,9 @@ mod tests {
     }
 
     /// The eleven ASR families whose decode steps every row per launch take
-    /// the CUDA ceiling (Rumble the ASR ceiling past it); every other speech
-    /// family keeps the engine rows, and none changes on CPU or Metal but
-    /// Cohere Transcribe 2 on the CPU.
+    /// the CUDA ceiling (three of them the ASR ceiling past it); every other
+    /// speech family keeps the engine rows, and none changes on CPU or Metal
+    /// but Cohere Transcribe 2 on the CPU.
     #[test]
     fn batched_asr_decode_families_take_the_cuda_ceiling() {
         const WIDE: [ModelFamily; 11] = [
@@ -527,7 +538,7 @@ mod tests {
         for family in WIDE {
             assert_eq!(
                 certified_decode_width(family, BackendKind::Cuda),
-                if family == ModelFamily::RumbleAsr {
+                if PAST_THE_CEILING.contains(&family) {
                     CUDA_ASR_MAX_WIDTH
                 } else {
                     CUDA_MAX_WIDTH
@@ -584,10 +595,6 @@ mod tests {
             CUDA_MAX_WIDTH
         );
         assert_eq!(
-            decode(ModelFamily::WhisperAsr, BackendKind::Cuda, 8, true),
-            CUDA_MAX_WIDTH
-        );
-        assert_eq!(
             decode(ModelFamily::GraniteSpeechAsr, BackendKind::Cuda, 8, true),
             CUDA_MAX_WIDTH
         );
@@ -595,15 +602,17 @@ mod tests {
             decode(ModelFamily::GraniteSpeech5Asr, BackendKind::Cuda, 8, true),
             CUDA_MAX_WIDTH
         );
-        assert_eq!(
-            decode(ModelFamily::RumbleAsr, BackendKind::Cuda, 8, true),
-            CUDA_ASR_MAX_WIDTH
-        );
+        for family in PAST_THE_CEILING {
+            assert_eq!(
+                decode(family, BackendKind::Cuda, 8, true),
+                CUDA_ASR_MAX_WIDTH
+            );
+        }
         // Every other ASR family stays at its certified 32 under the wider
         // ASR engine width, and TTS at its own.
         for variant in crate::model::ModelVariant::all() {
             let family = variant.family();
-            if family != ModelFamily::RumbleAsr {
+            if !PAST_THE_CEILING.contains(&family) {
                 assert!(
                     decode(family, BackendKind::Cuda, 8, true) <= CUDA_MAX_WIDTH,
                     "{family:?}"
@@ -683,7 +692,7 @@ mod tests {
         assert_eq!(asr_encoder_width(family, BackendKind::Metal, 2), 2);
         assert_eq!(asr_decode_width(family, BackendKind::Metal, 2, 2), 2);
         assert_eq!(asr_encoder_width(family, BackendKind::Cuda, 8), 8);
-        assert_eq!(asr_decode_width(family, BackendKind::Cuda, 8, 64), 32);
+        assert_eq!(asr_decode_width(family, BackendKind::Cuda, 8, 64), 64);
         // Every other ASR family keeps the non-chat rows.
         assert_eq!(
             asr_encoder_width(ModelFamily::WhisperAsr, BackendKind::Cpu, 2),

@@ -110,12 +110,13 @@ The tests below are ignored and need the checkpoint.
 | Qwen3.6, Qwen3.8 | 2 | 2 | 32 | CPU and Metal: no checkpoint on the measuring machine. CUDA: every row's DeltaNet state and q/k RoPE run in one launch per layer, and the block-FP8 projections run tensor-core kernels whose cost barely grows from 2 to 16 rows (about 0.013 ms per 5120x5120 projection on an H100). H100 (2026-11-05, 789bf38e4). Parity: greedy decode through the server (32 prompts x 96 tokens, top-2 logprobs) at 8, 16 and 32 concurrent users against one never left the width-1 token where its top-two logit margin was 1.0 or more. The logits are BF16, and every divergence came at a margin of 0.75 or less; the worst chosen-token logprob delta on matching steps was 0.12 (Qwen3.8) and 0.28 (Qwen3.6). Throughput, as server busy tokens/s (greedy, 256 in / 256 out, width 8 in brackets): Qwen3.8 at 16 and 32 users 433 and 418 (282, 292); Qwen3.6 349 and 364 (318, 321) |
 | Qwen3, Qwen3-MoE, Gemma3 | 2 | 2 | 8 | No checkpoint on the measuring machine; the historical portable width |
 | Qwen3-ASR, VibeVoice-ASR, Parakeet, Nemotron ASR (continuous decode only) | 2 | 2 | 32 (unmeasured past 8) | H100 (`e8f189691`): Qwen3-ASR 0.6B/1.7B and VibeVoice-ASR scaled 2.4–2.9x from 1 to 8 streams, then stayed flat at the width (Qwen3-ASR ~82 audio-s/s). Their decode steps every row per launch: the Qwen3 core rotates a whole batch with one RoPE call per layer, Parakeet's TDT and Nemotron's RNNT joints step all rows with one readback |
+| Rumble, Cohere Transcribe 2, Whisper (continuous decode only) | 2 (Cohere 1) | 2 | 64 | L40S: 3 to 35 s clips 64 at a time on Cohere Transcribe 2.0 688 audio-s/s at 32 rows and 762 at 64, on Whisper Large v3 Turbo 572 and 633; a 49 minute file at 24 and 48 rows 4.8 and 3.9 s on Cohere, 4.6 and 4.3 s on Whisper and 4.2 and 3.7 s on Rumble |
 
 CUDA keeps its automatic width of eight for the engine rows and every family
-not certified wider, and a ceiling of 32 for chat and for the ASR decode of
-the families above. The 32 is a policy constant (`catalog/batch_width.rs`),
-not a kernel or metadata limit. A family certified past eight decodes at its
-stage's width (`engine/executor.rs`, read from the same table), and its
+not certified wider, and a ceiling of 32 for chat and of 32 or 64 for the ASR
+decode of the families above. Both are policy constants
+(`catalog/batch_width.rs`), not kernel or metadata limits. A family certified
+past eight decodes at its stage's width (`engine/executor.rs`, read from the same table), and its
 pre-load CUDA state floor prices staged rows at that width. On a smaller GPU
 an operator can keep the old width with `IZWI_MAX_BATCH_SIZE=8`. An explicit
 `IZWI_MAX_BATCH_SIZE` above a certified width is honoured up to 32 with a
@@ -125,7 +126,7 @@ ASR widens only its continuous decode stage. The encoder, preparation and
 prefill stages (and the Parakeet and Nemotron encoder batchers, which form
 at most the preparation stage's width) stay at the engine rows, so their
 workspace does not grow. Each load fits the decode width to memory: the
-widest of 32, 16 and 8 rows whose per-row bytes take at most half the
+widest of 64, 32, 16 and 8 rows whose per-row bytes take at most half the
 planning headroom left after the model's resident weights. A row is its
 retained sequence state, one prepared-input row and its decode workspace
 (`asr_envelope::cuda_decode_row_bytes`):
@@ -142,7 +143,7 @@ A load that cannot price its headroom keeps eight. The ASR state of a
 widened model stages one step at its decode width, past the engine's
 automatic staged rows, and retains as many sequences (Parakeet and Nemotron
 keep at least their realtime session count). The startup log and
-`runtime.concurrency.asr_row_width` in `/v1/health` report the ceiling (32
+`runtime.concurrency.asr_row_width` in `/v1/health` report the ceiling (64
 on CUDA with an automatic width, the non-chat rows otherwise); each load
 logs its fitted width, which `runtime.loaded_models[].asr_decode_width`
 reports. With an explicit `IZWI_MAX_BATCH_SIZE` or `IZWI_MAX_NUM_SEQS` every

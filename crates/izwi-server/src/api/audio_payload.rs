@@ -1,11 +1,15 @@
+use std::future::Future;
+use std::sync::Arc;
+
 use axum::{
     extract::multipart::{Field, MultipartError},
     http::StatusCode,
 };
 use base64::Engine;
 use izwi_core::audio::{
-    decode_and_inspect_audio_bytes_canonical, inspect_audio_bytes, inspect_audio_bytes_canonical,
-    AudioInspection,
+    decode_and_inspect_audio_bytes_canonical,
+    decode_and_inspect_audio_bytes_canonical_with_progress, inspect_audio_bytes,
+    inspect_audio_bytes_canonical, AudioInspection, DecodingAudio,
 };
 use serde::Serialize;
 use tracing::info;
@@ -172,6 +176,126 @@ pub(crate) fn inspect_audio_payload_canonical_with_diagnostics(
     Ok(inspection)
 }
 
+/// Encoded bytes from which an upload is handed on while it is still being
+/// decoded. A smaller one decodes in milliseconds.
+const DECODE_AHEAD_BYTES: usize = 1024 * 1024;
+
+/// An upload whose validating decode is kept: the model reads `audio`, and
+/// the encoded bytes stay for a word aligner.
+#[derive(Debug)]
+pub(crate) struct DecodedAudioPayload {
+    route: &'static str,
+    pub payload: Arc<AudioPayload>,
+    /// Canonical 16 kHz mono samples, for a long file still arriving.
+    pub audio: DecodingAudio,
+    /// The decode of a long file, until [`Self::validated`] has seen it end.
+    decode: Option<tokio::task::JoinHandle<Result<(), ApiError>>>,
+}
+
+/// Audio longer than this is a long recording to admission: over a quarter
+/// of a second of a GPU to itself, against tens of milliseconds for a clip.
+const LONG_AUDIO_SECS: f32 = 120.0;
+
+impl DecodedAudioPayload {
+    /// Whether this is a long recording, known as soon as that much of it is
+    /// decoded.
+    pub(crate) async fn is_long(&self) -> bool {
+        self.audio.runs_past(LONG_AUDIO_SECS).await
+    }
+
+    fn decoding(route: &'static str, payload: Arc<AudioPayload>) -> Self {
+        let (audio, decode) = spawn_decode(route, &payload);
+        Self {
+            route,
+            payload,
+            audio,
+            decode: Some(decode),
+        }
+    }
+
+    /// Hold only the encoded upload while `wait` runs, and decode it again
+    /// after: an hour of samples is 230 MB, and any number of recordings may
+    /// be waiting for a place.
+    pub(crate) async fn undecoded_during<T>(
+        &mut self,
+        wait: impl Future<Output = Result<T, ApiError>>,
+    ) -> Result<T, ApiError> {
+        self.audio = DecodingAudio::start().0;
+        self.decode = None;
+        let waited = wait.await?;
+        *self = Self::decoding(self.route, self.payload.clone());
+        Ok(waited)
+    }
+
+    /// Wait until the upload is known to be good: its decode's error is the
+    /// request's, whatever the runtime made of the part it saw.
+    pub(crate) async fn validated(&mut self) -> Result<(), ApiError> {
+        match self.decode.take() {
+            Some(decode) => decode.await.map_err(decode_task_error)?,
+            None => Ok(()),
+        }
+    }
+}
+
+/// [`decode_audio_payload_canonical_with_diagnostics`] for a route that hands
+/// the samples to the runtime, so the file is decoded once. A long file comes
+/// back at once, still being decoded: ask [`DecodedAudioPayload::validated`]
+/// before answering.
+pub(crate) async fn decode_shared_audio_payload(
+    route: &'static str,
+    payload: AudioPayload,
+) -> Result<DecodedAudioPayload, ApiError> {
+    if payload.bytes.len() < DECODE_AHEAD_BYTES {
+        let (payload, samples) =
+            decode_audio_payload_canonical_with_diagnostics(route, payload).await?;
+        return Ok(DecodedAudioPayload {
+            route,
+            payload: Arc::new(payload),
+            audio: Arc::<[f32]>::from(samples).into(),
+            decode: None,
+        });
+    }
+    Ok(DecodedAudioPayload::decoding(route, Arc::new(payload)))
+}
+
+/// Start decoding `payload` on a blocking thread.
+fn spawn_decode(
+    route: &'static str,
+    payload: &Arc<AudioPayload>,
+) -> (DecodingAudio, tokio::task::JoinHandle<Result<(), ApiError>>) {
+    let (audio, progress) = DecodingAudio::start();
+    let decode = tokio::task::spawn_blocking({
+        let payload = payload.clone();
+        move || {
+            let decoded = decode_and_inspect_audio_bytes_canonical_with_progress(
+                &payload.bytes,
+                Some(&progress),
+            )
+            .map_err(undecodable_audio)?;
+            progress.finish(decoded.mono_samples.into());
+            AudioIngestDiagnostics::from_payload_resampler(
+                route,
+                &payload,
+                &decoded.inspection,
+                "fft_16k",
+            )
+            .emit();
+            Ok(())
+        }
+    });
+    (audio, decode)
+}
+
+fn undecodable_audio(err: izwi_core::Error) -> ApiError {
+    ApiError::bad_request(format!(
+        "Invalid audio payload: failed to decode audio metadata: {err}"
+    ))
+}
+
+fn decode_task_error(err: tokio::task::JoinError) -> ApiError {
+    ApiError::internal(format!("Audio decode task failed: {err}"))
+}
+
 /// Strictly decode `payload` to canonical 16 kHz mono samples on a blocking
 /// thread, for a route that keeps the samples (PIPE-14): the decode that
 /// validates the upload is the job's only decode. The payload is handed back.
@@ -180,11 +304,8 @@ pub(crate) async fn decode_audio_payload_canonical_with_diagnostics(
     payload: AudioPayload,
 ) -> Result<(AudioPayload, Vec<f32>), ApiError> {
     tokio::task::spawn_blocking(move || {
-        let decoded = decode_and_inspect_audio_bytes_canonical(&payload.bytes).map_err(|err| {
-            ApiError::bad_request(format!(
-                "Invalid audio payload: failed to decode audio metadata: {err}"
-            ))
-        })?;
+        let decoded =
+            decode_and_inspect_audio_bytes_canonical(&payload.bytes).map_err(undecodable_audio)?;
         AudioIngestDiagnostics::from_payload_resampler(
             route,
             &payload,
@@ -195,7 +316,7 @@ pub(crate) async fn decode_audio_payload_canonical_with_diagnostics(
         Ok((payload, decoded.mono_samples))
     })
     .await
-    .map_err(|err| ApiError::internal(format!("Audio decode task failed: {err}")))?
+    .map_err(decode_task_error)?
 }
 
 pub(crate) fn inspect_audio_payload_bytes(bytes: &[u8]) -> Result<AudioInspection, ApiError> {
@@ -508,6 +629,76 @@ mod tests {
         let serialized = serde_json::to_value(&diagnostics).expect("serialize diagnostics");
         assert!(serialized.get("filename").is_none());
         assert_eq!(serialized["filename_extension"], "wav");
+    }
+
+    #[tokio::test]
+    async fn a_validated_upload_keeps_its_samples_and_its_bytes() {
+        let bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/fox.wav"),
+        )
+        .unwrap();
+        let upload = || AudioPayload::from_bytes(bytes.clone(), None, None);
+        let decoded = decode_shared_audio_payload("test", upload())
+            .await
+            .expect("a valid upload decodes");
+        let inspection = inspect_audio_payload_canonical(&upload()).unwrap();
+        let (samples, _) = decoded.audio.whole().await.unwrap();
+        assert_eq!(samples.len(), inspection.sample_count);
+        assert_eq!(decoded.payload.bytes, bytes);
+
+        let error =
+            decode_shared_audio_payload("test", AudioPayload::from_bytes("noise", None, None))
+                .await
+                .expect_err("an upload that is not audio is refused");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A long upload is handed on before it is decoded; the end of its decode
+    /// says whether it was good.
+    #[tokio::test]
+    async fn a_long_upload_is_validated_after_it_is_handed_on() {
+        let samples = 2 * DECODE_AHEAD_BYTES / 2;
+        let mut wav = Vec::new();
+        for (tag, value) in [(b"RIFF", 36 + 2 * samples as u32), (b"WAVE", 0)] {
+            wav.extend_from_slice(tag);
+            if value > 0 {
+                wav.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        wav.extend_from_slice(b"fmt ");
+        for value in [16u32, 0x0001_0001, 16_000, 32_000, 0x0010_0002] {
+            wav.extend_from_slice(&value.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(2 * samples as u32).to_le_bytes());
+        wav.extend((0..samples).flat_map(|index| ((index % 100) as i16 * 50).to_le_bytes()));
+        let mut decoded =
+            decode_shared_audio_payload("test", AudioPayload::from_bytes(wav, None, None))
+                .await
+                .expect("a long upload is handed on");
+        decoded.validated().await.expect("it was good");
+        let first = decoded.audio.whole().await.unwrap().0;
+        assert_eq!(first.len(), samples);
+
+        // Waiting for a place it holds no samples; admitted, the same ones.
+        let held = Arc::downgrade(&first);
+        drop(first);
+        let waited = decoded
+            .undecoded_during(async { Ok(held.strong_count()) })
+            .await
+            .expect("it was admitted");
+        assert_eq!(waited, 0);
+        decoded.validated().await.expect("it is still good");
+        assert_eq!(decoded.audio.whole().await.unwrap().0.len(), samples);
+
+        let noise = vec![0x55; DECODE_AHEAD_BYTES];
+        let mut decoded =
+            decode_shared_audio_payload("test", AudioPayload::from_bytes(noise, None, None))
+                .await
+                .expect("a long upload is handed on");
+        assert!(decoded.audio.whole().await.is_err());
+        let error = decoded.validated().await.expect_err("it was not audio");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

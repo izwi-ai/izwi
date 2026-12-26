@@ -46,7 +46,8 @@ use crate::runtime::adapters::{
 };
 use crate::runtime::audio_io::{
     base64_decode, decode_audio_bytes_canonical, validate_base64_audio_retained_size,
-    validate_base64_audio_source_size, MAX_AUDIO_SOURCE_BYTES,
+    validate_base64_audio_source_size, wav_duration_seconds_fast, DecodingAudio,
+    CANONICAL_SPEECH_SAMPLE_RATE, MAX_AUDIO_SOURCE_BYTES,
 };
 use crate::runtime::coordinator::{InferenceCoordinator, JobLease, JobResourceObservation};
 use crate::runtime::diarization::samples_to_ms;
@@ -73,6 +74,7 @@ use crate::serve_runtime::{
 };
 use izwi_asr_toolkit::{clean_transcript_text, plan_audio_chunks, AsrLongFormConfig, AudioChunk};
 
+mod chunk_row_gate;
 mod chunk_rows;
 mod realtime;
 mod realtime_push;
@@ -81,6 +83,7 @@ mod saa_seam;
 mod speaker_attribution;
 mod transcribe;
 mod translation_segments;
+pub(crate) use chunk_row_gate::{ChunkRowGate, RowShare};
 pub(crate) use chunk_rows::chunk_row_permit_count;
 #[cfg(test)]
 pub(in crate::runtime) use translation_segments::{append_segment, plan_translation_segments, segment_wav};
@@ -115,13 +118,88 @@ use speaker_attribution::{
     GraniteSaaTranscriptAssembler,
 };
 
+/// The audio of a transcription request.
 #[derive(Clone, Copy)]
-pub(super) enum AsrAudioInput<'a> {
+pub enum AsrAudioInput<'a> {
     Base64(&'a str),
     Bytes(&'a [u8]),
-    /// Canonical 16 kHz mono samples already decoded (a long file's chunk
-    /// row), which the request neither encodes nor decodes.
+    /// Canonical 16 kHz mono samples already decoded (an upload its route
+    /// decoded to validate it, a long file's chunk row), which the request
+    /// neither encodes nor decodes.
     Samples(&'a Arc<[f32]>),
+}
+
+impl<'a> From<&'a [u8]> for AsrAudioInput<'a> {
+    fn from(audio: &'a [u8]) -> Self {
+        Self::Bytes(audio)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for AsrAudioInput<'a> {
+    fn from(audio: &'a [u8; N]) -> Self {
+        Self::Bytes(audio)
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for AsrAudioInput<'a> {
+    fn from(audio: &'a Vec<u8>) -> Self {
+        Self::Bytes(audio)
+    }
+}
+
+impl<'a> From<&'a Arc<[f32]>> for AsrAudioInput<'a> {
+    fn from(samples: &'a Arc<[f32]>) -> Self {
+        Self::Samples(samples)
+    }
+}
+
+/// Where a transcription's audio comes from: at hand, or still being decoded,
+/// in which case a long file's first chunks start on what is there.
+#[derive(Clone, Copy)]
+pub enum AsrAudioSource<'a> {
+    Ready(AsrAudioInput<'a>),
+    Decoding(&'a DecodingAudio),
+}
+
+impl<'a, T> From<&'a T> for AsrAudioSource<'a>
+where
+    T: ?Sized,
+    AsrAudioInput<'a>: From<&'a T>,
+{
+    fn from(audio: &'a T) -> Self {
+        Self::Ready(audio.into())
+    }
+}
+
+impl<'a> From<&'a DecodingAudio> for AsrAudioSource<'a> {
+    fn from(audio: &'a DecodingAudio) -> Self {
+        Self::Decoding(audio)
+    }
+}
+
+impl<'a> AsrAudioSource<'a> {
+    /// The audio as it is known now: a decode that has ended is ready.
+    /// `whole` keeps its samples.
+    fn settled(self, whole: &'a mut Option<Arc<[f32]>>) -> Self {
+        match self {
+            Self::Decoding(audio) => match audio.decoded() {
+                Some(samples) => Self::Ready(AsrAudioInput::Samples(whole.insert(samples))),
+                None => self,
+            },
+            ready => ready,
+        }
+    }
+
+    /// The audio once all of it is there. `whole` keeps a decode's samples.
+    async fn ready(self, whole: &'a mut Option<Arc<[f32]>>) -> Result<AsrAudioInput<'a>> {
+        match self {
+            Self::Decoding(audio) => {
+                let (samples, _) = audio.whole().await?;
+                Ok(AsrAudioInput::Samples(whole.insert(samples)))
+            }
+            Self::Ready(audio) => Ok(audio),
+        }
+    }
 }
 
 enum OwnedAsrAudioInput {
@@ -131,6 +209,18 @@ enum OwnedAsrAudioInput {
 }
 
 impl AsrAudioInput<'_> {
+    /// The audio's length when it is known without decoding: decoded samples,
+    /// or a WAV upload whose header says it.
+    fn known_duration_secs(self) -> Option<f32> {
+        match self {
+            Self::Base64(_) => None,
+            Self::Bytes(audio) => wav_duration_seconds_fast(audio),
+            Self::Samples(samples) => {
+                Some(samples.len() as f32 / CANONICAL_SPEECH_SAMPLE_RATE as f32)
+            }
+        }
+    }
+
     fn input_bytes(self) -> usize {
         match self {
             Self::Base64(audio) => audio.len(),
@@ -167,6 +257,15 @@ impl AsrAudioInput<'_> {
         }
     }
 
+    /// An owned copy for a blocking stage; decoded samples are shared.
+    fn into_owned(self) -> OwnedAsrAudioInput {
+        match self {
+            Self::Base64(audio) => OwnedAsrAudioInput::Base64(audio.to_string()),
+            Self::Bytes(audio) => OwnedAsrAudioInput::Bytes(audio.to_vec()),
+            Self::Samples(samples) => OwnedAsrAudioInput::Samples(samples.clone()),
+        }
+    }
+
     async fn into_owned_for_job(self, job: &JobLease) -> Result<OwnedAsrAudioInput> {
         match self {
             Self::Base64(audio) => Ok(OwnedAsrAudioInput::Base64(
@@ -197,10 +296,15 @@ impl OwnedAsrAudioInput {
                 decode_audio_bytes_canonical(&audio)
             }
             Self::Bytes(audio) => decode_audio_bytes_canonical(audio),
-            Self::Samples(samples) => Ok((
-                samples.to_vec(),
-                crate::runtime::audio_io::CANONICAL_SPEECH_SAMPLE_RATE,
-            )),
+            Self::Samples(samples) => Ok((samples.to_vec(), CANONICAL_SPEECH_SAMPLE_RATE)),
+        }
+    }
+
+    /// Canonical samples, decoded here unless the caller already did.
+    fn into_samples(self) -> Result<Arc<[f32]>> {
+        match self {
+            Self::Samples(samples) => Ok(samples),
+            encoded => encoded.decode().map(|(samples, _)| samples.into()),
         }
     }
 

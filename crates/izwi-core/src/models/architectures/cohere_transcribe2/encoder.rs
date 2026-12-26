@@ -22,10 +22,14 @@
 //! each depthwise convolution, and padded keys are masked in attention, so a
 //! row's valid frames get the values they get when the row runs alone, up to
 //! the kernels' summation order.
+//!
+//! On CUDA with BF16 projections a pass runs through [`fused`] instead: the
+//! same steps in fewer launches, with FlashAttention for the scores.
 
 use candle_core::{DType, Device, Tensor};
 
 use crate::error::{Error, Result};
+use crate::kernels::cuda::conformer_step;
 use crate::kernels::depthwise_conv::{
     batch_norm_affine, depthwise_conv1d, depthwise_conv2d, fold_channel_affine, ConvLayout,
     DepthwiseConv1dSpec, DepthwiseConv2dSpec,
@@ -39,6 +43,8 @@ use super::config::{CohereTranscribe2Config, CohereTranscribe2EncoderConfig};
 use super::frontend::CohereTranscribe2Features;
 use super::linear::{Dense, WeightSource};
 use super::precision::LoadPrecision;
+
+mod fused;
 
 /// PyTorch's default BatchNorm epsilon; the checkpoint stores none.
 const BATCH_NORM_EPS: f64 = 1e-5;
@@ -649,6 +655,8 @@ pub(crate) struct Encoder {
     eps: f32,
     width: usize,
     bins: usize,
+    /// Passes run with the steps between their products fused ([`fused`]).
+    fused: bool,
     device: Device,
 }
 
@@ -673,6 +681,10 @@ impl Encoder {
         }
         let head_dim = config.encoder_head_dim();
         let theta = encoder.rope_parameters.rope_theta;
+        // Every projection is in the one form.
+        let fused = fused::requested()
+            && subsampling.out.takes_bf16_rows()
+            && conformer_step::prepare(&device);
         Ok(Self {
             subsampling,
             blocks,
@@ -686,6 +698,7 @@ impl Encoder {
             eps: precision.gauge.stream_eps(encoder.rms_norm_eps),
             width: encoder.hidden_size,
             bins: encoder.num_mel_bins,
+            fused,
             device,
         })
     }
@@ -742,7 +755,11 @@ impl Encoder {
             )));
         }
         let (features, mel_lengths) = self.feature_batch(rows)?;
-        let (hidden, frames) = self.subsampling.forward(&features, &mel_lengths)?;
+        let (hidden, frames) = if self.fused {
+            self.subsampling.forward_fused(&features, &mel_lengths)?
+        } else {
+            self.subsampling.forward(&features, &mel_lengths)?
+        };
         let (batch, time, _) = hidden.dims3()?;
         let masks = PaddingMasks::new(&frames, time, &self.device)?;
         let grown;
@@ -758,6 +775,9 @@ impl Encoder {
             &self.device,
         )?;
         let mut stream = hidden.reshape((batch * time, self.width))?;
+        if self.fused {
+            return self.encode_fused(stream, frames, time, rope, &positions, masks.as_ref(), taps);
+        }
         let mut tapped = vec![None; taps.len()];
         for (index, block) in self.blocks.iter().enumerate() {
             stream = block.forward(

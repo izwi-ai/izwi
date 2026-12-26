@@ -3,9 +3,9 @@
 use std::cmp;
 
 use izwi_vad::{
-    configured_snr_margin_db, detect_speech_regions_f32, SpeechEvidence, SpeechEvidenceConfig,
-    VadRegionConfig, VadScorer, DEFAULT_EVIDENCE_WINDOW_MS, DEFAULT_EXIT_THRESHOLD,
-    DEFAULT_MIN_EVIDENCE_MS, DEFAULT_SPEECH_THRESHOLD,
+    configured_snr_margin_db, detect_speech_regions_from_frames, SpeechEvidence,
+    SpeechEvidenceConfig, VadFrame, VadRegionConfig, VadScorer, DEFAULT_EVIDENCE_WINDOW_MS,
+    DEFAULT_EXIT_THRESHOLD, DEFAULT_MIN_EVIDENCE_MS, DEFAULT_SPEECH_THRESHOLD,
 };
 
 /// Tunables for long-form ASR chunking and transcript stitching.
@@ -321,6 +321,32 @@ pub fn plan_audio_chunks(
     chunks
 }
 
+/// The speech detector's frames for audio that may still be arriving. Every
+/// sample is scored once, however often [`plan_scored_speech_chunks`] plans.
+#[derive(Default)]
+pub struct SpeechScores {
+    scorer: VadScorer,
+    frames: Vec<VadFrame>,
+    scored_samples: usize,
+    /// The detector refused the audio; it holds no speech it can report.
+    failed: bool,
+}
+
+impl SpeechScores {
+    /// Score what `samples` holds past the samples scored before, which it
+    /// must begin with.
+    pub fn extend_to(&mut self, samples: &[f32], sample_rate: u32) {
+        let Some(new) = samples.get(self.scored_samples..) else {
+            return;
+        };
+        match self.scorer.push_f32(new, sample_rate) {
+            Ok(frames) => self.frames.extend(frames),
+            Err(_) => self.failed = true,
+        }
+        self.scored_samples = samples.len();
+    }
+}
+
 /// Build chunk boundaries from detected speech islands.
 ///
 /// This keeps chunks in the original waveform timeline instead of concatenating
@@ -334,20 +360,42 @@ pub fn plan_speech_audio_chunks(
     speech_config: &AsrSpeechChunkConfig,
     model_max_chunk_secs: Option<f32>,
 ) -> SpeechChunkPlan {
+    plan_scored_speech_chunks(
+        &mut SpeechScores::default(),
+        samples,
+        sample_rate,
+        long_form_config,
+        speech_config,
+        model_max_chunk_secs,
+    )
+}
+
+/// [`plan_speech_audio_chunks`] over `scores`, which keep what they scored
+/// for the next plan of the same audio with more of it decoded.
+pub fn plan_scored_speech_chunks(
+    scores: &mut SpeechScores,
+    samples: &[f32],
+    sample_rate: u32,
+    long_form_config: &AsrLongFormConfig,
+    speech_config: &AsrSpeechChunkConfig,
+    model_max_chunk_secs: Option<f32>,
+) -> SpeechChunkPlan {
     if samples.is_empty() || sample_rate == 0 {
         return SpeechChunkPlan::no_speech(samples.len());
     }
 
     let vad_config = speech_config_to_vad_region_config(speech_config);
-    let regions = match detect_speech_regions_f32(samples, sample_rate, &vad_config) {
-        Ok(regions) => regions
+    scores.extend_to(samples, sample_rate);
+    let regions = if scores.failed {
+        Vec::new()
+    } else {
+        detect_speech_regions_from_frames(&scores.frames, samples.len(), sample_rate, &vad_config)
             .into_iter()
             .map(|region| SpeechRegion {
                 start_sample: region.start_sample,
                 end_sample: region.end_sample,
             })
-            .collect::<Vec<_>>(),
-        Err(_) => Vec::new(),
+            .collect::<Vec<_>>()
     };
     if regions.is_empty() {
         return SpeechChunkPlan::no_speech(samples.len());
@@ -413,11 +461,17 @@ const PRESENCE_SCAN_MAX_GAIN: f32 = 1000.0;
 /// Gain that brings a quiet input's peak to [`PRESENCE_SCAN_PEAK`]; 1 for
 /// silence and for input already that loud.
 fn presence_scan_gain(samples: &[f32]) -> f32 {
-    let peak = samples
-        .iter()
-        .filter(|sample| sample.is_finite())
-        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-    if peak > 0.0 && peak < PRESENCE_SCAN_PEAK {
+    let mut peak = 0.0f32;
+    for level in samples.iter().map(|sample| sample.abs()) {
+        // A loud sample settles it, usually within the first second.
+        if level >= PRESENCE_SCAN_PEAK && level.is_finite() {
+            return 1.0;
+        }
+        if level.is_finite() {
+            peak = peak.max(level);
+        }
+    }
+    if peak > 0.0 {
         (PRESENCE_SCAN_PEAK / peak).min(PRESENCE_SCAN_MAX_GAIN)
     } else {
         1.0
