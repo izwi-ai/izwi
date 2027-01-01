@@ -18,7 +18,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Build the React UI
 # -----------------------------------------------------------------------------
-FROM node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea AS ui-builder
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS ui-builder
 
 WORKDIR /app/ui
 
@@ -33,7 +33,7 @@ RUN npm run build
 # Stage 2: The Rust toolchain. The full rust image already has the C and C++
 # toolchain the -sys crates need; nothing links OpenSSL.
 # -----------------------------------------------------------------------------
-FROM rust:1.99.1-trixie@sha256:931c2c0531a8b143e044f0f3914dfe802f15bb3d1955f0b657e9359327ac2ffc AS rust-toolchain
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS rust-toolchain
 
 # -----------------------------------------------------------------------------
 # Stage 2a: Build the Rust backend (CPU)
@@ -89,7 +89,7 @@ RUN --mount=type=cache,id=izwi-cargo-registry,target=/usr/local/cargo/registry,s
 # digest-pinned rust image above rather than fetched with curl | sh; rustup's
 # release binaries run on any glibc distribution.
 # -----------------------------------------------------------------------------
-FROM nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04@sha256:0230b7f243483cb15969fa3cc724a9459599604427052fc2a0d4291c7c0647dd AS rust-builder-cuda
+FROM nvidia/cuda:13.5.1-cudnn-devel-ubuntu24.04@sha256:4911635169eb95f61de7336c29d8cef4990505b423491c45c0a6c3518d8c37ef AS rust-builder-cuda
 ARG TARGETARCH
 ARG CUDA_COMPUTE_CAP=80
 ARG IZWI_CUDA_FEATURES=cuda,cudnn
@@ -137,7 +137,7 @@ RUN --mount=type=cache,id=izwi-cargo-registry,target=/usr/local/cargo/registry,s
 # -----------------------------------------------------------------------------
 # Stage 4: Production runtime (CPU)
 # -----------------------------------------------------------------------------
-FROM debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad AS production
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS production
 
 LABEL org.opencontainers.image.title="Izwi Audio" \
       org.opencontainers.image.description="Open-source voice AI that runs on your machine" \
@@ -193,7 +193,7 @@ CMD ["izwi-server"]
 # -----------------------------------------------------------------------------
 # Stage 5: Production runtime with CUDA support (Docker-only CUDA artifact)
 # -----------------------------------------------------------------------------
-FROM nvidia/cuda:13.0.3-cudnn-runtime-ubuntu24.04@sha256:14f6d08d1cd4a96effbfe3101d0b56326f552c199d05e4979ee0bd616df5811b AS production-cuda
+FROM nvidia/cuda:13.5.1-cudnn-runtime-ubuntu24.04@sha256:a655819abc3a2bc27eeecc98cab0afb8f0bcca70bdf4a2fdad47d91430d740dc AS production-cuda
 
 LABEL org.opencontainers.image.title="Izwi Audio (CUDA)" \
       org.opencontainers.image.description="Open-source voice AI that runs on your machine, with CUDA support" \
@@ -253,7 +253,7 @@ CMD ["izwi-server"]
 # fleets: the gateway never runs a model. Distroless: no shell or package
 # manager, only glibc, libgcc and CA certificates.
 # -----------------------------------------------------------------------------
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:83b9b50586253821cf63ffcec87d3d94265a093ad30da232039af962dd8f4edf AS production-gateway
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS production-gateway
 
 LABEL org.opencontainers.image.title="Izwi Gateway" \
       org.opencontainers.image.description="Izwi public API gateway: OpenAI-compatible routing to approved inference workers" \
